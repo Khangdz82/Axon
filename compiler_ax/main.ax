@@ -218,6 +218,8 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
     dep_meta := ibuf_new(256)
     file_caps := ibuf_new(1024)
     ibuf_push(file_caps, -1) // entry_fid (0) is unrestricted
+    file_std_cap := ibuf_new(1024)
+    ibuf_push(file_std_cap, 0) // 0=non-std, -2=pure-compute std, >0=privileged std cap mask
     mut dep_toml_dir := ""
     mut toml_src := buf_new(0)
     if str_len(entry_dir) > 0 {
@@ -254,6 +256,26 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
         seg_off := ast_get(nodes, un, 5)
         seg_cnt := ast_get(nodes, un, 6)
         if seg_cnt >= 2 {
+            seg0_soff := ibuf_get(extra, seg_off)
+            seg0_slen := ibuf_get(extra, seg_off + 1)
+            is_std_mod := pool_str_eq_lit(pool, seg0_soff, seg0_slen, "std")
+            parent_fid := span_file(ast_span(nodes, un))
+            mut std_req_cap := 0
+            if is_std_mod {
+                seg1_soff := ibuf_get(extra, seg_off + 2)
+                seg1_slen := ibuf_get(extra, seg_off + 3)
+                std_req_cap = v2_required_cap_for_std_mod(buf_slice_str(pool, seg1_soff, seg1_soff + seg1_slen))
+                // Enforce import-time capability gate on restricted packages BEFORE dedup (blocks `use std::requests` etc. even if already loaded by main!)
+                if std_req_cap > 0 and parent_fid >= 0 and parent_fid < ibuf_len(file_caps) {
+                    p_cap := ibuf_get(file_caps, parent_fid)
+                    if p_cap >= 0 and (p_cap & std_req_cap) != std_req_cap {
+                        ibuf_set(err_out, 0, 504)
+                        ibuf_set(err_out, 1, ast_span(nodes, un))
+                        load_ok = false
+                        continue
+                    }
+                }
+            }
             rel_key := build_use_mod_path(pool, extra, path_scratch, "", seg_off, seg_cnt)
             rel_soff := pool_intern_str(pool, rel_key)
             rel_slen := str_len(rel_key)
@@ -262,15 +284,12 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
                 ibuf_push(loaded_mods, rel_slen)
 
                 // Check if `seg0` matches a capability-sandboxed `[dependencies]` entry in `axon.toml`
-                seg0_soff := ibuf_get(extra, seg_off)
-                seg0_slen := ibuf_get(extra, seg_off + 1)
                 didx := axpm_find_dep_idx(pool, dep_pool, dep_meta, seg0_soff, seg0_slen)
                 mut mod_cap := -1
                 // Propagate parent file capability restriction to transitive non-`std` imports
-                parent_fid := span_file(ast_span(nodes, un))
                 if didx < 0 and parent_fid >= 0 and parent_fid < ibuf_len(file_caps) {
                     p_cap := ibuf_get(file_caps, parent_fid)
-                    if p_cap >= 0 and not pool_str_eq_lit(pool, seg0_soff, seg0_slen, "std") {
+                    if p_cap >= 0 and not is_std_mod {
                         mod_cap = p_cap
                     }
                 }
@@ -302,6 +321,12 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
                     mfid := diag_register_file(pool, files_meta, src_arena, rel_key, msrc)
                     while ibuf_len(file_caps) <= mfid { ibuf_push(file_caps, -1) }
                     ibuf_set(file_caps, mfid, mod_cap)
+                    while ibuf_len(file_std_cap) <= mfid { ibuf_push(file_std_cap, 0) }
+                    if is_std_mod {
+                        ibuf_set(file_std_cap, mfid, if std_req_cap > 0 { std_req_cap } else { -2 })
+                    } else {
+                        ibuf_set(file_std_cap, mfid, 0)
+                    }
                     mut mtoks_cap := buf_len(msrc) * 4 + 32768
                     if mtoks_cap < 65536 { mtoks_cap = 65536 }
                     mtoks := ibuf_new(mtoks_cap)
@@ -387,10 +412,24 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
         l_slen := ast_get(nodes, cin, 4)
         hp1 := buf_slice_str(pool, h_soff, h_soff + h_slen)
 
-        // When invoked from MCP sandbox, block path traversal / UNC / arbitrary host reads in @cImport!
-        if sandbox_mcp and not mcp_is_safe_path(hp1) {
+        // Enforce E0504 `ffi` capability on `@cImport` inside capability-sandboxed dependencies!
+        cimp_sp := ast_span(nodes, cin)
+        cimp_fid := span_file(cimp_sp)
+        mut cimp_denied := false
+        if cimp_fid >= 0 and cimp_fid < ibuf_len(file_caps) {
+            c_cap := ibuf_get(file_caps, cimp_fid)
+            if c_cap >= 0 and (c_cap & 8) == 0 {
+                cimp_denied = true
+            }
+        }
+        if cimp_denied {
+            ibuf_set(err_out, 0, 504)
+            ibuf_set(err_out, 1, cimp_sp)
+            load_ok = false
+        } else if sandbox_mcp and not mcp_is_safe_path(hp1) {
+            // When invoked from MCP sandbox, block path traversal / UNC / arbitrary host reads in @cImport!
             ibuf_set(err_out, 0, 30)
-            ibuf_set(err_out, 1, ast_span(nodes, cin))
+            ibuf_set(err_out, 1, cimp_sp)
             load_ok = false
         } else {
             hs0 := buf_len(path_scratch)
@@ -443,6 +482,7 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
     }
 
     if not load_ok {
+        buf_free(move file_std_cap)
         buf_free(move file_caps)
         buf_free(move dep_meta)
         buf_free(move dep_pool)
@@ -505,13 +545,16 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
     buf_free(move dep_meta)
     buf_free(move dep_pool)
     if not lower_v2_constructs(pool, nodes, extra, err_out) {
+        buf_free(move file_std_cap)
         buf_free(move file_caps)
         return false
     }
-    if not verify_package_capabilities(pool, nodes, extra, file_caps, err_out) {
+    if not verify_package_capabilities(pool, nodes, extra, file_caps, file_std_cap, err_out) {
+        buf_free(move file_std_cap)
         buf_free(move file_caps)
         return false
     }
+    buf_free(move file_std_cap)
     buf_free(move file_caps)
     return true
 }
@@ -1855,6 +1898,11 @@ fn main() -> i32 {
     }
 
     if cmd == "run" or cmd == "test" {
+        if not mcp_is_safe_cmd_line(out_path) or repl_str_contains(out_path, "\"") {
+            println("Error: unsafe output binary path rejected")
+            if is_temp_run_out { ax_remove_file(out_path) }
+            return 1
+        }
         mut est_len := str_len(out_path) + 64
         mut ek := run_args_start
         while ek < argc {
