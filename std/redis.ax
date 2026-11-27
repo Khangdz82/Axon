@@ -56,7 +56,13 @@ fn _redis_push_bulk_str(b: ByteBuf, s: str) {
 
 fn redis_encode_args(args: StrVec) -> ByteBuf {
     k := svec_len(args)
-    out := buf_new(k * 32 + 64)
+    mut total_bytes := 32
+    mut si := 0
+    while si < k {
+        total_bytes += str_len(svec_get(args, si)) + 24
+        si += 1
+    }
+    out := buf_new(total_bytes)
     buf_push(out, 42) // '*'
     buf_push_str(out, str_from_i64(k))
     _redis_push_crlf(out)
@@ -130,13 +136,15 @@ fn _redis_find_crlf(raw: ByteBuf, start: i64) -> i64 {
 }
 
 // Parses one RESP2/RESP3 frame starting at `off = ibuf_get(cursor, 0)` and advances `cursor[0]`.
-fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf) -> RedisReply ! i64 {
+// Enforces recursion depth (<= 32), bulk/array caps (CWE-674/CWE-770), and overflow-safe bounds (CWE-190).
+fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisReply ! i64 {
+    if depth > 32 { return err(422) }
     off := ibuf_get(cursor, 0)
     blen := buf_len(raw)
     if off < 0 or off >= blen { return err(400) }
     prefix := buf_get(raw, off)
     eol := _redis_find_crlf(raw, off + 1)
-    if eol < 0 { return err(422) }
+    if eol < 0 or eol - off > 16384 { return err(422) }
     line := if eol > off + 1 { "" + buf_slice_str(raw, off + 1, eol) } else { "" }
     ibuf_set(cursor, 0, eol + 2)
 
@@ -168,7 +176,7 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf) -> RedisReply ! i64 {
             return ok(RedisReply(5, 0, "", svec_new(2, 16)))
         }
         cur := ibuf_get(cursor, 0)
-        if cur + nb + 2 > blen { return err(422) }
+        if nb > 16777216 or blen - cur < 2 or nb > blen - cur - 2 { return err(422) }
         val_s := if nb > 0 { "" + buf_slice_str(raw, cur, cur + nb) } else { "" }
         ibuf_set(cursor, 0, cur + nb + 2)
         return ok(RedisReply(4, nb, val_s, svec_new(2, 16)))
@@ -179,14 +187,25 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf) -> RedisReply ! i64 {
         if raw_cnt < 0 {
             return ok(RedisReply(5, 0, "", svec_new(2, 16)))
         }
+        if raw_cnt > 65536 { return err(422) }
         elem_cnt := if prefix == 37 { raw_cnt * 2 } else { raw_cnt }
-        mut items := svec_new(elem_cnt + 4, elem_cnt * 16 + 32)
+        mut items := svec_new(if elem_cnt < 256 { elem_cnt + 4 } else { 256 }, 1024)
         mut i := 0
+        mut ok_all := true
         while i < elem_cnt {
-            sub := redis_decode_from_buf(raw, cursor) or return err(422)
+            sub := redis_decode_from_buf(raw, cursor, depth + 1) or RedisReply(-1, 0, "", svec_new(1, 4))
+            if sub.kind < 0 {
+                redis_reply_free(move sub)
+                ok_all = false
+                break
+            }
             svec_push(mut items, sub.str_val)
             redis_reply_free(move sub)
             i += 1
+        }
+        if not ok_all {
+            svec_free(move items)
+            return err(422)
         }
         return ok(RedisReply(6, elem_cnt, "", items))
     }
@@ -198,16 +217,27 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf) -> RedisReply ! i64 {
 // ============================================================================
 
 fn _redis_recv_line(sock: TcpStream) -> str ! i64 {
-    line_b := buf_new(128)
+    max_line := 16384
+    line_b := buf_new(max_line + 4)
     mut guard := 0
-    while guard < 65536 {
+    while guard < max_line {
         guard += 1
-        ch_b := tcp_recv_exact(sock, 1) or return err(-401)
+        ch_b := tcp_recv_exact(sock, 1) or buf_new(0)
+        if buf_len(ch_b) == 0 {
+            buf_free(move ch_b)
+            buf_free(move line_b)
+            return err(-401)
+        }
         b0 := buf_get(ch_b, 0)
         buf_free(move ch_b)
         if b0 == 13 {
-            lf_b := tcp_recv_exact(sock, 1) or return err(-401)
+            lf_b := tcp_recv_exact(sock, 1) or buf_new(0)
+            ok_lf := buf_len(lf_b) == 1 and buf_get(lf_b, 0) == 10
             buf_free(move lf_b)
+            if not ok_lf {
+                buf_free(move line_b)
+                return err(-402)
+            }
             return ok(buf_to_owned_str(move line_b))
         }
         buf_push(line_b, b0)
@@ -216,7 +246,8 @@ fn _redis_recv_line(sock: TcpStream) -> str ! i64 {
     return err(-402)
 }
 
-fn redis_recv_reply(sock: TcpStream) -> RedisReply ! i64 {
+fn redis_recv_reply(sock: TcpStream, depth: i64 = 0) -> RedisReply ! i64 {
+    if depth > 32 { return err(-402) }
     p_b := tcp_recv_exact(sock, 1) or return err(-401)
     prefix := buf_get(p_b, 0)
     buf_free(move p_b)
@@ -233,6 +264,7 @@ fn redis_recv_reply(sock: TcpStream) -> RedisReply ! i64 {
     if prefix == 36 {
         nb := _redis_parse_i64_line(line)
         if nb < 0 { return ok(RedisReply(5, 0, "", svec_new(2, 16))) }
+        if nb > 16777216 { return err(-402) }
         body := tcp_recv_exact(sock, nb + 2) or return err(-401)
         val_s := if nb > 0 { "" + buf_slice_str(body, 0, nb) } else { "" }
         buf_free(move body)
@@ -241,14 +273,25 @@ fn redis_recv_reply(sock: TcpStream) -> RedisReply ! i64 {
     if prefix == 42 or prefix == 37 {
         raw_cnt := _redis_parse_i64_line(line)
         if raw_cnt < 0 { return ok(RedisReply(5, 0, "", svec_new(2, 16))) }
+        if raw_cnt > 65536 { return err(-402) }
         elem_cnt := if prefix == 37 { raw_cnt * 2 } else { raw_cnt }
-        mut items := svec_new(elem_cnt + 4, elem_cnt * 16 + 32)
+        mut items := svec_new(if elem_cnt < 256 { elem_cnt + 4 } else { 256 }, 1024)
         mut i := 0
+        mut ok_all := true
         while i < elem_cnt {
-            sub := redis_recv_reply(sock) or return err(-401)
+            sub := redis_recv_reply(sock, depth + 1) or RedisReply(-1, 0, "", svec_new(1, 4))
+            if sub.kind < 0 {
+                redis_reply_free(move sub)
+                ok_all = false
+                break
+            }
             svec_push(mut items, sub.str_val)
             redis_reply_free(move sub)
             i += 1
+        }
+        if not ok_all {
+            svec_free(move items)
+            return err(-401)
         }
         return ok(RedisReply(6, elem_cnt, "", items))
     }
