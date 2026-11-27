@@ -28,7 +28,7 @@ use compiler_ax::pkg_mcp
 fn print_axc_usage() {
     println("Axon v1.2.0 Self-Hosted Multi-OS Native Compiler, AxIR Optimizer, Package Manager & AI MCP Server")
     println("Usage:")
-    println("  axc build [file.ax] [-o out] [-O0|-O2|-O3|-Os] [--target <tgt>] [--shared] [--shield] [--simd=scalar|avx2|avx512] [--link-lib <obj|lib>] [--emit-gpu] [--emit-map]")
+    println("  axc build [file.ax] [-o out] [-O0|-O2|-O3|-Os] [--target <tgt>] [--shared] [--shield] [--simd=scalar|avx2|avx512] [--link-lib <obj|lib>] [--emit-gpu] [--emit-map] [--timings] [--emit-size-report]")
     println("  axc check [file.ax] [--json]                 Verify types, Perceus FBIP, taint, @no_alloc & shapes")
     println("  axc run   [file.ax] [--simd=...]             Compile and execute immediately")
     println("  axc test  [file.ax]                          Compile and run all @test functions")
@@ -1345,6 +1345,117 @@ fn run_mcp_server_stdio() -> i32 {
     return 0
 }
 
+fn sr_rd_u16(b: ByteBuf, off: i64) -> i64 {
+    if off < 0 or off + 2 > buf_len(b) { return 0 }
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8)
+}
+
+fn sr_rd_u32(b: ByteBuf, off: i64) -> i64 {
+    if off < 0 or off + 4 > buf_len(b) { return 0 }
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8) | (buf_get(b, off + 2) << 16) | (buf_get(b, off + 3) << 24)
+}
+
+fn print_size_report_v2(pool: ByteBuf, nodes: IntBuf, sym: IntBuf, bin_out: ByteBuf, written: i64, target_id: i64) {
+    text_v := ibuf_get(sym, 36)
+    rdata_v := ibuf_get(sym, 37)
+    mcnt := ibuf_get(sym, 34)
+    println(f"[AXC SIZE REPORT] file={written} B | .text={text_v} B | .rdata={rdata_v} B | units={mcnt} | target={target_display_name(target_id)}")
+
+    // Scan PE32+ x86-64 `.text` section for code-density metrics (disp32 spills, unrelaxed rel32 branches, NOP sleds)
+    blen := buf_len(bin_out)
+    if target_id == tgt_win_x64() and blen >= 512 and buf_get(bin_out, 0) == 77 and buf_get(bin_out, 1) == 90 {
+        pe_off := sr_rd_u32(bin_out, 60)
+        if pe_off > 0 and pe_off + 24 < blen {
+            opt_sz := sr_rd_u16(bin_out, pe_off + 20)
+            sec0 := pe_off + 24 + opt_sz
+            if sec0 + 40 <= blen {
+                t_vsz := sr_rd_u32(bin_out, sec0 + 8)
+                t_rptr := sr_rd_u32(bin_out, sec0 + 20)
+                mut t_end := t_rptr + t_vsz
+                if t_end > blen { t_end = blen }
+                mut d32_ld := 0
+                mut d32_st := 0
+                mut d8_ld := 0
+                mut d8_st := 0
+                mut jcc32 := 0
+                mut jmp32 := 0
+                mut chk_nop := 0
+                mut endbr := 0
+                mut p := t_rptr
+                while p < t_end {
+                    b0 := buf_get(bin_out, p)
+                    if b0 == 0x48 and p + 2 < t_end {
+                        b1 := buf_get(bin_out, p + 1)
+                        b2 := buf_get(bin_out, p + 2)
+                        if b1 == 0x8B and b2 == 0x85 { d32_ld += 1 }
+                        else if b1 == 0x89 and b2 == 0x85 { d32_st += 1 }
+                        else if b1 == 0x8B and b2 == 0x45 { d8_ld += 1 }
+                        else if b1 == 0x89 and b2 == 0x45 { d8_st += 1 }
+                    } else if b0 == 0x0F and p + 1 < t_end {
+                        b1 := buf_get(bin_out, p + 1)
+                        if b1 >= 0x80 and b1 <= 0x8F { jcc32 += 1 }
+                    } else if b0 == 0xE9 {
+                        jmp32 += 1
+                    } else if b0 == 0x66 and p + 5 < t_end {
+                        if buf_get(bin_out, p + 1) == 0x0F and buf_get(bin_out, p + 2) == 0x1F and buf_get(bin_out, p + 3) == 0x44 and buf_get(bin_out, p + 4) == 0x00 and buf_get(bin_out, p + 5) == 0x00 {
+                            chk_nop += 1
+                        }
+                    } else if b0 == 0xF3 and p + 3 < t_end {
+                        if buf_get(bin_out, p + 1) == 0x0F and buf_get(bin_out, p + 2) == 0x1E and buf_get(bin_out, p + 3) == 0xFA {
+                            endbr += 1
+                        }
+                    }
+                    p += 1
+                }
+                d32_bytes := (d32_ld + d32_st) * 7
+                d8_bytes := (d8_ld + d8_st) * 4
+                println(f"  x86-64 density: [rbp+disp32]={d32_ld + d32_st} ({d32_bytes} B) | [rbp+disp8]={d8_ld + d8_st} ({d8_bytes} B) | jcc32={jcc32} | jmp32={jmp32} | chkstk_nop={chk_nop} | endbr64={endbr}")
+            }
+        }
+    }
+
+    // Print Top 20 largest emitted functions via O(20 * F) selection
+    if mcnt > 0 {
+        mbase := ibuf_get(sym, 33)
+        fb := ibuf_get(sym, 7)
+        picked := ibuf_new(mcnt + 4)
+        mut zi := 0
+        while zi < mcnt {
+            ibuf_push(picked, 0)
+            zi += 1
+        }
+        mut top_k := 20
+        if mcnt < top_k { top_k = mcnt }
+        println(f"  Top {top_k} largest functions:")
+        mut rk := 0
+        while rk < top_k {
+            mut best_i := -1
+            mut best_sz := -1
+            mut mi := 0
+            while mi < mcnt {
+                if ibuf_get(picked, mi) == 0 {
+                    sz := ibuf_get(sym, mbase + mi * 3 + 1) - ibuf_get(sym, mbase + mi * 3)
+                    if sz > best_sz {
+                        best_sz = sz
+                        best_i = mi
+                    }
+                }
+                mi += 1
+            }
+            if best_i < 0 { break }
+            ibuf_set(picked, best_i, 1)
+            fni := ibuf_get(sym, mbase + best_i * 3 + 2)
+            fo := fb + fni * 10
+            fnid := ibuf_get(sym, fo + 2)
+            fline := span_line(ast_span(nodes, fnid))
+            fname := buf_slice_str(pool, ibuf_get(sym, fo), ibuf_get(sym, fo) + ibuf_get(sym, fo + 1))
+            println(f"    #{rk + 1}: {best_sz} B  (line {fline})  {fname}")
+            rk += 1
+        }
+        buf_free(move picked)
+    }
+}
+
 @shield
 fn main() -> i32 {
     t0 := clock_ns()
@@ -1418,6 +1529,8 @@ fn main() -> i32 {
     mut json_mode := false
     mut emit_gpu := false
     mut emit_map := false
+    mut show_timings := false
+    mut emit_size_report := false
     mut simd_override := -1
     mut is_dce := true
     mut opt_level := 2
@@ -1484,6 +1597,12 @@ fn main() -> i32 {
         } else if arg == "--emit-map" {
             emit_map = true
             ai += 1
+        } else if arg == "--timings" {
+            show_timings = true
+            ai += 1
+        } else if arg == "--emit-size-report" {
+            emit_size_report = true
+            ai += 1
         } else if arg == "--dce" or arg == "--strip" {
             is_dce = true
             ai += 1
@@ -1538,6 +1657,7 @@ fn main() -> i32 {
     err_out := ibuf_new(8)
     ibuf_push(err_out, 0); ibuf_push(err_out, 0); ibuf_push(err_out, 0)
 
+    t_load0 := clock_ns()
     if not load_and_merge_program_v7(in_path, pool, nodes, extra, files_meta, src_arena, err_out) {
         elapsed_us := (clock_ns() - t0) / 1000
         diag_emit_error(pool, files_meta, src_arena, in_path, ibuf_get(err_out, 0), ibuf_get(err_out, 1), json_mode, elapsed_us)
@@ -1546,12 +1666,15 @@ fn main() -> i32 {
         }
         return 1
     }
+    t_load_us := (clock_ns() - t_load0) / 1000
 
+    t_sema0 := clock_ns()
     if not analyze_semantics_and_perceus(pool, nodes, extra, sym) {
         elapsed_us := (clock_ns() - t0) / 1000
         diag_emit_error(pool, files_meta, src_arena, in_path, ibuf_get(sym, 2), ibuf_get(sym, 1), json_mode, elapsed_us)
         return 1
     }
+    t_sema_us := (clock_ns() - t_sema0) / 1000
 
     // Update `axon.lock` when building from a workspace with `axon.toml`
     if cmd == "build" {
@@ -1632,17 +1755,49 @@ fn main() -> i32 {
         }
     }
 
+    t_ir0 := clock_ns()
     ir_opt_module(pool, nodes, extra, sym, opt_level, is_shared, test_mode, force_shield)
+    t_ir_us := (clock_ns() - t_ir0) / 1000
 
+    t_cg0 := clock_ns()
     mut bout_cap := ibuf_len(nodes) * 64 + ibuf_get(sym, 8) * 2048 + buf_len(pool) * 2 + 262144
     if bout_cap < 262144 { bout_cap = 262144 }
     bin_out := buf_new(bout_cap)
     f_cnt := compile_for_target_v7(pool, nodes, extra, sym, target_id, is_shared, test_mode, force_shield, simd_override, static_libs, bin_out, is_dce, is_gui)
+    t_cg_total_us := (clock_ns() - t_cg0) / 1000
 
+    t_wr0 := clock_ns()
     written := fs_write_file(out_path, bin_out) or -1
+    t_wr_us := (clock_ns() - t_wr0) / 1000
     if written < 0 {
         println(f"Error: cannot write output binary `{out_path}`")
         return 1
+    }
+
+    if emit_size_report {
+        print_size_report_v2(pool, nodes, sym, bin_out, written, target_id)
+    }
+
+    if show_timings {
+        total_us := (clock_ns() - t0) / 1000
+        cg_emit_us := ibuf_get(sym, 39)
+        cg_link_us := ibuf_get(sym, 40)
+        mut loc_cnt := 0
+        src_n := buf_len(src_arena)
+        mut si := 0
+        while si < src_n {
+            if buf_get(src_arena, si) == 10 { loc_cnt += 1 }
+            si += 1
+        }
+        mut tot_div := total_us
+        if tot_div <= 0 { tot_div = 1 }
+        loc_per_sec := (loc_cnt * 1000000) / tot_div
+        println(f"[AXC TIMINGS] total={total_us} us ({loc_cnt} LOC, {loc_per_sec} LOC/s)")
+        println(f"  load+parse  : {t_load_us} us ({(t_load_us * 100) / tot_div}%)")
+        println(f"  sema+perceus: {t_sema_us} us ({(t_sema_us * 100) / tot_div}%)")
+        println(f"  ir_opt      : {t_ir_us} us ({(t_ir_us * 100) / tot_div}%)")
+        println(f"  codegen+link: {t_cg_total_us} us ({(t_cg_total_us * 100) / tot_div}%) [emit={cg_emit_us} us, link={cg_link_us} us]")
+        println(f"  disk_write  : {t_wr_us} us ({(t_wr_us * 100) / tot_div}%)")
     }
 
     if emit_gpu {
