@@ -258,10 +258,40 @@ fn ph_clear_bb_stores(ph_dinfo: IntBuf, touched: IntBuf) {
     ibuf_truncate(touched, 0)
 }
 
-// Appends peephole rewrite & hot-slot remap records directly into `recs` (6 words per record, `seq >= 1000000`)
+fn ph_bsearch_rec(recs: IntBuf, orig_k: i64, target_off: i64) -> i64 {
+    mut lo := 0
+    mut hi := orig_k - 1
+    while lo <= hi {
+        mid := lo + ((hi - lo) >> 1)
+        moff := ibuf_get(recs, mid * 6)
+        if moff == target_off { return mid }
+        if moff < target_off { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    return -1
+}
+
+fn ph_next_clobbers_or_ignores_flags(c: ByteBuf, base: i64, off: i64, ln: i64) -> bool {
+    b0 := buf_get(c, base + off) & 255
+    if b0 == 0xE8 or b0 == 0xE9 or b0 == 0xEB or b0 == 0xC3 or b0 == 0xC9 or b0 == 0x31 or b0 == 0x33 or (b0 >= 0xB8 and b0 <= 0xBF) or (b0 >= 0x50 and b0 <= 0x5F) {
+        return true
+    }
+    if b0 == 0x41 and ln >= 2 {
+        op1 := buf_get(c, base + off + 1) & 255
+        if (op1 >= 0xB8 and op1 <= 0xBF) or (op1 >= 0x50 and op1 <= 0x5F) { return true }
+    }
+    if (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and ln >= 2 {
+        op1 := buf_get(c, base + off + 1) & 255
+        if op1 == 0x8B or op1 == 0x89 or op1 == 0x8D or op1 == 0xC7 or op1 == 0x39 or op1 == 0x3B or op1 == 0x85 or op1 == 0x83 or op1 == 0x81 or op1 == 0x01 or op1 == 0x03 or op1 == 0x29 or op1 == 0x2B or op1 == 0x31 or op1 == 0x33 or (op1 >= 0xB8 and op1 <= 0xBF) {
+            return true
+        }
+    }
+    return false
+}
+
+// Appends peephole rewrite, non-null trap elim & hot-slot remap records directly into `recs` (6 words per record, `seq >= 1000000`)
 // for unified compaction & cascading branch relaxation by `mc_relax_fn`.
 // Returns number of new rewrite records added (0 if bailed or no opportunities).
-fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, max_slot: i64, pin_base: i64, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf) -> i64 {
+fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, max_slot: i64, pin_base: i64, stub_rel: i64, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf) -> i64 {
     if flen <= 4 or flen > 450000 { return 0 }
 
     // 1. Exact instruction boundary walk
@@ -312,7 +342,9 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
         }
         mut m := 0
         while m < olen and roff + m < flen {
-            ibuf_set(ph_flags, roff + m, ibuf_get(ph_flags, roff + m) | 2)
+            mut rf := 2
+            if kd == 13 { rf = 2 | 32 } // bit 5 (32) = pre-existing br_del (e.g. dead rep stosq skip)
+            ibuf_set(ph_flags, roff + m, ibuf_get(ph_flags, roff + m) | rf)
             m += 1
         }
         if kd <= 12 {
@@ -344,6 +376,10 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
     while ii < icnt {
         off := ibuf_get(ph_insns, ii * 2)
         ln := ibuf_get(ph_insns, ii * 2 + 1)
+        if (ibuf_get(ph_flags, off) & 32) != 0 {
+            ii += 1
+            continue
+        }
         b0 := buf_get(c, fn_start + off) & 255
         if ((b0 >= 0x70 and b0 <= 0x7F) or b0 == 0xEB) and ln == 2 {
             d8 := mc_i8_at(c, fn_start + off + 1)
@@ -380,20 +416,76 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
         ii += 1
     }
 
-    // 3. Init `ph_regs[0..15] = 0` & `ph_dinfo[0..3071]` (slot 0..1023 x 3: [reads, unsafe, bb_last_st])
-    //    `ph_regs[16..]` reused as `touched` list for O(1) BB store reset!
+    // 3. Init `ph_regs[0..15] = 0` & `ph_dinfo` only for active `0..lim_sl` slots (O(max_slot) instead of O(8192)!)
     ibuf_truncate(ph_regs, 0)
     mut zi := 0
     while zi < 16 { ibuf_push(ph_regs, 0); zi += 1 }
-    ibuf_truncate(ph_dinfo, 0)
+    mut lim_sl := max_slot + 1
+    if lim_sl < 32 { lim_sl = 32 }
+    if lim_sl > 1024 { lim_sl = 1024 }
+    while ibuf_len(ph_dinfo) < 8192 { ibuf_push(ph_dinfo, 0) }
     zi = 0
-    while zi < 1024 {
-        ibuf_push(ph_dinfo, 0)
-        ibuf_push(ph_dinfo, 0)
-        ibuf_push(ph_dinfo, -1)
+    while zi < lim_sl {
+        ibuf_set(ph_dinfo, zi * 3, 0)
+        ibuf_set(ph_dinfo, zi * 3 + 1, 0)
+        ibuf_set(ph_dinfo, zi * 3 + 2, -1)
+        mut init_sc := 0
+        if pin_base > 0 and zi >= 1 {
+            if (ibuf_get(state, pin_base + (zi >> 6)) & (1 << (zi & 63))) != 0 { init_sc = 999 }
+        }
+        ibuf_set(ph_dinfo, 4096 + zi * 3, init_sc)
+        ibuf_set(ph_dinfo, 4096 + zi * 3 + 1, 0)
+        ibuf_set(ph_dinfo, 4096 + zi * 3 + 2, 0)
         zi += 1
     }
     ibuf_truncate(ph_stores, 0)
+
+    // Phase 9A pre-scan: compute `first_branch_off` (end of strictly entry-dominating BB) & per-slot `store_cnt`!
+    mut first_branch_off := flen
+    if stub_rel > 0 {
+        ii = 0
+        while ii < icnt {
+            off := ibuf_get(ph_insns, ii * 2)
+            ln := ibuf_get(ph_insns, ii * 2 + 1)
+            fl := ibuf_get(ph_flags, off)
+            if (fl & 32) != 0 { ii += 1; continue }
+            if (fl & 1) != 0 and off < first_branch_off { first_branch_off = off }
+            b0 := buf_get(c, fn_start + off) & 255
+            if off < first_branch_off {
+                if b0 == 0xE9 or b0 == 0xEB or b0 == 0xC3 or b0 == 0xC9 or (b0 >= 0x70 and b0 <= 0x7F) {
+                    first_branch_off = off
+                } else if b0 == 0x0F and ln == 6 {
+                    b1 := buf_get(c, fn_start + off + 1) & 255
+                    if b1 >= 0x80 and b1 <= 0x8F {
+                        if off + 6 + mc_i32_le(c, fn_start + off + 2) != stub_rel {
+                            first_branch_off = off
+                        }
+                    }
+                }
+            }
+            if (b0 == 0x48 or b0 == 0x4C) and (ln == 7 or ln == 4) {
+                op1 := buf_get(c, fn_start + off + 1) & 255
+                md := buf_get(c, fn_start + off + 2) & 255
+                m_low := md & 0xC7
+                if (op1 == 0x89 or op1 == 0x8D) and ((ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45)) {
+                    mut d := 0
+                    if ln == 7 { d = mc_i32_le(c, fn_start + off + 3) }
+                    else { d = mc_i8_at(c, fn_start + off + 3) }
+                    if d < 0 and (d & 7) == 0 {
+                        sl := (0 - d) >> 3
+                        if sl >= 1 and sl < 1024 {
+                            if op1 == 0x8D { ibuf_set(ph_dinfo, 4096 + sl * 3, 999) }
+                            else { ibuf_set(ph_dinfo, 4096 + sl * 3, ibuf_get(ph_dinfo, 4096 + sl * 3) + 1) }
+                        }
+                    }
+                }
+            }
+            ii += 1
+        }
+    }
+
+    mut bb_reg_nn := 0
+    mut nn_tcnt := 0
     // Use tail of `ph_dinfo` (starting at 3072) as `touched` stack? Simpler: store touched slots via `ph_regs` indices >= 16!
 
     mut has_lea := false
@@ -409,6 +501,13 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
 
         if (fl & 1) != 0 {
             ph_clear_regs(ph_regs)
+            bb_reg_nn = 0
+            mut nni := 0
+            while nni < nn_tcnt {
+                ibuf_set(ph_dinfo, 4096 + ibuf_get(ph_dinfo, 7168 + nni) * 3 + 2, 0)
+                nni += 1
+            }
+            nn_tcnt = 0
             // Clear BB last_st entries
             mut ti := 16
             tn := ibuf_len(ph_regs)
@@ -453,6 +552,15 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                     }
                     ibuf_set(ph_regs, rsrc, d)
                     if sl >= 1 and sl < 1024 {
+                        if (bb_reg_nn & (1 << rsrc)) != 0 {
+                            if ibuf_get(ph_dinfo, 4096 + sl * 3 + 2) == 0 and nn_tcnt < 1020 {
+                                ibuf_set(ph_dinfo, 7168 + nn_tcnt, sl)
+                                nn_tcnt += 1
+                            }
+                            ibuf_set(ph_dinfo, 4096 + sl * 3 + 2, 1)
+                        } else {
+                            ibuf_set(ph_dinfo, 4096 + sl * 3 + 2, 0)
+                        }
                         // Intra-BB overwrite dead-store check!
                         prev_st := ibuf_get(ph_dinfo, sl * 3 + 2)
                         if prev_st >= 0 and has_secret == 0 {
@@ -550,9 +658,17 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                         ibuf_set(ph_dinfo, sl * 3 + 2, -1)
                     }
                     ibuf_set(ph_regs, rdst, d)
+                    if sl >= 1 and sl < 1024 and (ibuf_get(ph_dinfo, 4096 + sl * 3 + 1) != 0 or ibuf_get(ph_dinfo, 4096 + sl * 3 + 2) != 0) {
+                        bb_reg_nn = bb_reg_nn | (1 << rdst)
+                    } else {
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                    }
                 } else {
-                    if rdst >= 0 and rdst < 16 { ibuf_set(ph_regs, rdst, 0) }
-                    if rdst == 5 { ph_clear_regs(ph_regs) }
+                    if rdst >= 0 and rdst < 16 {
+                        ibuf_set(ph_regs, rdst, 0)
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                    }
+                    if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0 }
                 }
                 ii += 1
                 continue
@@ -580,8 +696,11 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                     added += 1
                 } else if rdst == 5 {
                     ph_clear_regs(ph_regs)
+                    bb_reg_nn = 0
                 } else {
                     ibuf_set(ph_regs, rdst, ibuf_get(ph_regs, rsrc))
+                    if (bb_reg_nn & (1 << rsrc)) != 0 { bb_reg_nn = bb_reg_nn | (1 << rdst) }
+                    else { bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst)) }
                 }
                 ii += 1
                 continue
@@ -610,6 +729,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                     added += 1
                 }
                 ibuf_set(ph_regs, rdst, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
                 ii += 1
                 continue
             }
@@ -623,8 +743,11 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
             if (b0 & 1) == 0 and ((md & 0xC7) == 0x85 or (md & 0xC7) == 0x45) {
                 has_lea = true
             }
-            if rdst == 5 { ph_clear_regs(ph_regs) }
-            else { ibuf_set(ph_regs, rdst, 0) }
+            if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0 }
+            else {
+                ibuf_set(ph_regs, rdst, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+            }
             ii += 1
             continue
         }
@@ -653,6 +776,64 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
             op1 := buf_get(c, fn_start + off + 1) & 255
             md := buf_get(c, fn_start + off + 2) & 255
             if op1 == 0x39 or op1 == 0x3B or op1 == 0x85 or (op1 == 0x83 and ((md >> 3) & 7) == 7) or (op1 == 0x81 and ((md >> 3) & 7) == 7) {
+                // Phase 9A: Entry-Dominated & Intra-BB Non-Null Trap Elimination (`TEST r, r ; JE stub_rel`)
+                if stub_rel > 0 and op1 == 0x85 and ln == 3 and (b0 == 0x48 or b0 == 0x4D) and (md & 0xC0) == 0xC0 and ((md >> 3) & 7) == (md & 7) and ii + 2 < icnt {
+                    off2 := ibuf_get(ph_insns, (ii + 1) * 2)
+                    ln2 := ibuf_get(ph_insns, (ii + 1) * 2 + 1)
+                    fl2 := ibuf_get(ph_flags, off2)
+                    if ln2 == 6 and (fl2 & 1) == 0 and (buf_get(c, fn_start + off2) & 255) == 0x0F and (buf_get(c, fn_start + off2 + 1) & 255) == 0x84 {
+                        if off2 + 6 + mc_i32_le(c, fn_start + off2 + 2) == stub_rel {
+                            mut r_t := md & 7
+                            if b0 == 0x4D { r_t += 8 }
+                            d_r := ibuf_get(ph_regs, r_t)
+                            mut sl_r := 0
+                            if d_r < 0 and (d_r & 7) == 0 { sl_r = (0 - d_r) >> 3 }
+                            mut is_nn := (bb_reg_nn & (1 << r_t)) != 0
+                            if not is_nn and sl_r >= 1 and sl_r < 1024 {
+                                if ibuf_get(ph_dinfo, 4096 + sl_r * 3 + 1) != 0 or ibuf_get(ph_dinfo, 4096 + sl_r * 3 + 2) != 0 {
+                                    is_nn = true
+                                }
+                            }
+                            if is_nn and can_rw and (fl2 & 4) == 0 {
+                                off3 := ibuf_get(ph_insns, (ii + 2) * 2)
+                                ln3 := ibuf_get(ph_insns, (ii + 2) * 2 + 1)
+                                if ph_next_clobbers_or_ignores_flags(c, fn_start, off3, ln3) {
+                                    ridx2 := ph_bsearch_rec(recs, orig_k, off2)
+                                    if ridx2 >= 0 and ibuf_get(recs, ridx2 * 6 + 2) == 10 and ibuf_len(recs) + 6 <= 393210 {
+                                        // Delete BOTH `TEST r, r` (3B) and `JE stub_rel` (6B) -> -9 B!
+                                        ibuf_set(recs, ridx2 * 6 + 2, 13)
+                                        ibuf_set(recs, ridx2 * 6 + 5, 0)
+                                        ibuf_push(recs, off)
+                                        ibuf_push(recs, seq)
+                                        ibuf_push(recs, 13)
+                                        ibuf_push(recs, 3)
+                                        ibuf_push(recs, 0)
+                                        ibuf_push(recs, 0)
+                                        ibuf_set(ph_flags, off, fl | 16)
+                                        ibuf_set(ph_flags, off2, fl2 | 16)
+                                        seq += 1
+                                        added += 1
+                                        ii += 2
+                                        continue
+                                    }
+                                }
+                            } else {
+                                // First check proves `r_t != 0` (since `stub_rel` is noreturn!)
+                                bb_reg_nn = bb_reg_nn | (1 << r_t)
+                                if sl_r >= 1 and sl_r < 1024 {
+                                    if ibuf_get(ph_dinfo, 4096 + sl_r * 3 + 2) == 0 and nn_tcnt < 1020 {
+                                        ibuf_set(ph_dinfo, 7168 + nn_tcnt, sl_r)
+                                        nn_tcnt += 1
+                                    }
+                                    ibuf_set(ph_dinfo, 4096 + sl_r * 3 + 2, 1)
+                                    if off < first_branch_off and ibuf_get(ph_dinfo, 4096 + sl_r * 3) <= 1 {
+                                        ibuf_set(ph_dinfo, 4096 + sl_r * 3 + 1, 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // If comparing against [rbp+d] memory, mark slot unsafe + clear BB store window
                 if (md & 0xC0) != 0xC0 {
                     if (b0 & 1) == 0 and ((md & 0xC7) == 0x85 or (md & 0xC7) == 0x45) {
@@ -681,8 +862,11 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                     ti += 1
                 }
                 ibuf_truncate(ph_regs, 16)
-                if rdst == 5 { ph_clear_regs(ph_regs) }
-                else { ibuf_set(ph_regs, rdst, 0) }
+                if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0 }
+                else {
+                    ibuf_set(ph_regs, rdst, 0)
+                    bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                }
                 ii += 1
                 continue
             }
@@ -691,16 +875,22 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                 if op1 == 0x01 or op1 == 0x29 or op1 == 0x31 or op1 == 0x21 or op1 == 0x09 or op1 == 0x83 or op1 == 0x81 or op1 == 0xC1 or op1 == 0xD3 or op1 == 0xC7 {
                     mut rdst := md & 7
                     if (b0 & 1) != 0 { rdst += 8 }
-                    if rdst == 5 { ph_clear_regs(ph_regs) }
-                    else { ibuf_set(ph_regs, rdst, 0) }
+                    if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0 }
+                    else {
+                        ibuf_set(ph_regs, rdst, 0)
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                    }
                     ii += 1
                     continue
                 }
                 if op1 == 0x03 or op1 == 0x2B or op1 == 0x33 or op1 == 0x23 or op1 == 0x0B or op1 == 0x6B or op1 == 0x69 {
                     mut rdst := (md >> 3) & 7
                     if (b0 & 4) != 0 { rdst += 8 }
-                    if rdst == 5 { ph_clear_regs(ph_regs) }
-                    else { ibuf_set(ph_regs, rdst, 0) }
+                    if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0 }
+                    else {
+                        ibuf_set(ph_regs, rdst, 0)
+                        bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+                    }
                     ii += 1
                     continue
                 }
@@ -709,14 +899,18 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
 
         // Case H: `MOV r32, imm32` (`B8..BF` / `41 B8..BF`) and `XOR r32, r32` (`31 C0..FF`)
         if b0 >= 0xB8 and b0 <= 0xBF and ln == 5 {
-            ibuf_set(ph_regs, b0 - 0xB8, 0)
+            rd := b0 - 0xB8
+            ibuf_set(ph_regs, rd, 0)
+            bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
             ii += 1
             continue
         }
         if b0 == 0x41 and ln == 6 {
             op1 := buf_get(c, fn_start + off + 1) & 255
             if op1 >= 0xB8 and op1 <= 0xBF {
-                ibuf_set(ph_regs, 8 + (op1 - 0xB8), 0)
+                rd := 8 + (op1 - 0xB8)
+                ibuf_set(ph_regs, rd, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
                 ii += 1
                 continue
             }
@@ -724,7 +918,9 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
         if b0 == 0x31 and ln == 2 {
             md := buf_get(c, fn_start + off + 1) & 255
             if (md & 0xC0) == 0xC0 {
-                ibuf_set(ph_regs, md & 7, 0)
+                rd := md & 7
+                ibuf_set(ph_regs, rd, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
                 ii += 1
                 continue
             }
@@ -732,7 +928,9 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
         if b0 == 0x33 and ln == 2 {
             md := buf_get(c, fn_start + off + 1) & 255
             if (md & 0xC0) == 0xC0 {
-                ibuf_set(ph_regs, (md >> 3) & 7, 0)
+                rd := (md >> 3) & 7
+                ibuf_set(ph_regs, rd, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
                 ii += 1
                 continue
             }
@@ -745,28 +943,30 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
         // `POP r` (58..5F / 41 58..5F): only modifies popped register!
         if b0 >= 0x58 and b0 <= 0x5F and ln == 1 {
             rdst := b0 - 0x58
-            if rdst == 5 { ph_clear_regs(ph_regs) } else { ibuf_set(ph_regs, rdst, 0) }
+            if rdst == 5 { ph_clear_regs(ph_regs); bb_reg_nn = 0 }
+            else {
+                ibuf_set(ph_regs, rdst, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rdst))
+            }
             ii += 1
             continue
         }
         if b0 == 0x41 and ln == 2 {
             op1 := buf_get(c, fn_start + off + 1) & 255
             if op1 >= 0x58 and op1 <= 0x5F {
-                ibuf_set(ph_regs, 8 + (op1 - 0x58), 0)
+                rd := 8 + (op1 - 0x58)
+                ibuf_set(ph_regs, rd, 0)
+                bb_reg_nn = bb_reg_nn & (-1 ^ (1 << rd))
                 ii += 1
                 continue
             }
         }
 
         // Any other instruction (CALL, JMP, RET, XMM, memory writes, SYSCALL, DIV, MUL, etc.):
-        // Conservatively reset BOTH `ph_regs` AND BB dead-store window!
-        // Also: if it touches [rbp+d] (e.g. XMM MOVSD [rbp+d] or ALU [rbp+d]), mark `has_lea = true` so Pass 2 stays 100% sound!
+        // Conservatively reset `ph_regs`, `bb_reg_nn`, `bb_nn`, AND BB dead-store window!
         if ln >= 4 {
-            // Quick conservative check for XMM/other instructions referencing RBP
             if b0 == 0xF2 or b0 == 0xF3 or b0 == 0x66 or b0 == 0xC4 or b0 == 0xC5 or b0 == 0x62 or b0 == 0x48 or b0 == 0x4C or b0 == 0x0F {
-                // Only set `has_lea` if not a simple CALL/JMP/RET/PUSH/POP/MOV-imm
                 if b0 != 0xE8 and b0 != 0xE9 and b0 != 0xC3 and b0 != 0xC9 {
-                    // Check if any ModRM-like byte in instruction could be RBP-based: mark unsafe conservatively for XMM/mem ops!
                     if b0 == 0xF2 or b0 == 0xF3 or b0 == 0x66 or b0 == 0xC4 or b0 == 0xC5 or b0 == 0x62 {
                         has_lea = true
                     } else if (b0 == 0x48 or b0 == 0x4C) and ln >= 4 {
@@ -781,6 +981,13 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
         }
 
         ph_clear_regs(ph_regs)
+        bb_reg_nn = 0
+        mut nni := 0
+        while nni < nn_tcnt {
+            ibuf_set(ph_dinfo, 4096 + ibuf_get(ph_dinfo, 7168 + nni) * 3 + 2, 0)
+            nni += 1
+        }
+        nn_tcnt = 0
         mut ti := 16
         tn := ibuf_len(ph_regs)
         while ti < tn {
