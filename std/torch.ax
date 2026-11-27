@@ -59,11 +59,7 @@ fn tensor_from_array(arr: NdArray, requires_grad: bool = false) -> Tensor {
 fn tensor_zero_grad(t: Tensor) {
     unsafe {
     if t.grad.data_ptr == 0 or t.grad.size <= 0 { return }
-    mut i := 0
-    while i < t.grad.size {
-        ptr_write_f32(t.grad.data_ptr, i, 0.0)
-        i += 1
-    }
+    mem_set(t.grad.data_ptr, 0, t.grad.size * 4)
     }
 }
 
@@ -125,13 +121,7 @@ fn torch_relu(a: Tensor) -> Tensor {
     unsafe {
     out_arr := np_zeros(a.data.rows, a.data.cols)
     if a.data.data_ptr != 0 and out_arr.data_ptr != 0 {
-        mut i := 0
-        while i < a.data.size {
-            v := ptr_read_f32(a.data.data_ptr, i)
-            val := if v > 0.0 { v } else { 0.0 }
-            ptr_write_f32(out_arr.data_ptr, i, val)
-            i += 1
-        }
+        relu_fwd_f32(out_arr.data_ptr, a.data.data_ptr, a.data.size)
     }
     t := tensor_from_array(out_arr, a.requires_grad)
     return Tensor(
@@ -154,11 +144,9 @@ fn tensor_backward_step_relu(out_grad_ptr: i64, in_data_ptr: i64, in_grad_ptr: i
     if out_grad_ptr == 0 or in_data_ptr == 0 or in_grad_ptr == 0 or size <= 0 { return }
     mut i := 0
     while i < size {
-        d_out := ptr_read_f32(out_grad_ptr, i)
-        in_val := ptr_read_f32(in_data_ptr, i)
-        d_in := if in_val > 0.0 { d_out } else { 0.0 }
-        old_g := ptr_read_f32(in_grad_ptr, i)
-        ptr_write_f32(in_grad_ptr, i, old_g + d_in)
+        if ptr_read_f32(in_data_ptr, i) > 0.0 {
+            ptr_write_f32(in_grad_ptr, i, ptr_read_f32(in_grad_ptr, i) + ptr_read_f32(out_grad_ptr, i))
+        }
         i += 1
     }
     }
@@ -168,15 +156,8 @@ fn tensor_backward_step_relu(out_grad_ptr: i64, in_data_ptr: i64, in_grad_ptr: i
 fn tensor_backward_step_add(out_grad_ptr: i64, grad_a_ptr: i64, grad_b_ptr: i64, size: i64) {
     unsafe {
     if out_grad_ptr == 0 or grad_a_ptr == 0 or grad_b_ptr == 0 or size <= 0 { return }
-    mut i := 0
-    while i < size {
-        d_out := ptr_read_f32(out_grad_ptr, i)
-        ga := ptr_read_f32(grad_a_ptr, i)
-        gb := ptr_read_f32(grad_b_ptr, i)
-        ptr_write_f32(grad_a_ptr, i, ga + d_out)
-        ptr_write_f32(grad_b_ptr, i, gb + d_out)
-        i += 1
-    }
+    dlpack_scale_add_f32(grad_a_ptr, out_grad_ptr, 1.0, size)
+    dlpack_scale_add_f32(grad_b_ptr, out_grad_ptr, 1.0, size)
     }
 }
 
@@ -193,44 +174,35 @@ fn tensor_backward_step_matmul(
     unsafe {
     if d_out_ptr == 0 or a_data_ptr == 0 or a_grad_ptr == 0 or b_data_ptr == 0 or b_grad_ptr == 0 { return }
     if m <= 0 or k <= 0 or n <= 0 { return }
-    // dL/dA = d_out [M x N] * B^T [N x K] -> [M x K]
+    // dL/dA = d_out [M x N] @ B^T [N x K] -> contiguous AVX2 dot!
+    n_bytes := n * 4
     mut i := 0
     while i < m {
+        do_row_p := d_out_ptr + i * n_bytes
+        ga_row := i * k
         mut p := 0
         while p < k {
-            mut sum_a := 0.0
-            mut j := 0
-            while j < n {
-                do := ptr_read_f32(d_out_ptr, i * n + j)
-                b_val := ptr_read_f32(b_data_ptr, p * n + j) // B^T[j, p] = B[p, j]
-                sum_a = sum_a + do * b_val
-                j += 1
-            }
-            old_ga := ptr_read_f32(a_grad_ptr, i * k + p)
-            ptr_write_f32(a_grad_ptr, i * k + p, old_ga + sum_a)
+            sum_a := dlpack_dot_f32(do_row_p, b_data_ptr + p * n_bytes, n)
+            ptr_write_f32(a_grad_ptr, ga_row + p, ptr_read_f32(a_grad_ptr, ga_row + p) + sum_a)
             p += 1
         }
         i += 1
     }
 
-    // dL/dB = A^T [K x M] * d_out [M x N] -> [K x N]
-    mut p := 0
-    while p < k {
-        mut j := 0
-        while j < n {
-            mut sum_b := 0.0
-            mut i_m := 0
-            while i_m < m {
-                a_val := ptr_read_f32(a_data_ptr, i_m * k + p) // A^T[p, i_m] = A[i_m, p]
-                do := ptr_read_f32(d_out_ptr, i_m * n + j)
-                sum_b = sum_b + a_val * do
-                i_m += 1
+    // dL/dB = A^T [K x M] @ d_out [M x N] -> contiguous AVX2 outer-product AXPY!
+    mut i_m := 0
+    while i_m < m {
+        a_row := i_m * k
+        do_row_p := d_out_ptr + i_m * n_bytes
+        mut p := 0
+        while p < k {
+            a_val := ptr_read_f32(a_data_ptr, a_row + p)
+            if a_val != 0.0 {
+                dlpack_scale_add_f32(b_grad_ptr + p * n_bytes, do_row_p, a_val, n)
             }
-            old_gb := ptr_read_f32(b_grad_ptr, p * n + j)
-            ptr_write_f32(b_grad_ptr, p * n + j, old_gb + sum_b)
-            j += 1
+            p += 1
         }
-        p += 1
+        i_m += 1
     }
     }
 }
@@ -281,18 +253,20 @@ fn tensor_free(move t: Tensor) {
 }
 
 fn torch_linear_forward(layer: TorchLinear, input: Tensor) -> Tensor {
-    // Y = X * W + b (fused without leaking intermediate mm Tensor)
+    // Y = X * W + b (fused AVX2 GEMM + AVX2 row bias add)
     mm := np_matmul(input.data, layer.weight.data)
-    mut r := 0
-    while r < mm.rows {
-        mut c := 0
-        while c < mm.cols {
-            v := np_get(mm, r, c)
-            bias_val := np_get(layer.bias.data, 0, c)
-            np_set(mm, r, c, v + bias_val)
-            c += 1
+    unsafe {
+    bp := layer.bias.data.data_ptr
+    mp := mm.data_ptr
+    if bp != 0 and mp != 0 and mm.cols > 0 {
+        eff_c := if mm.cols < layer.bias.data.size { mm.cols } else { layer.bias.data.size }
+        stride_b := mm.cols * 4
+        mut r := 0
+        while r < mm.rows {
+            dlpack_scale_add_f32(mp + r * stride_b, bp, 1.0, eff_c)
+            r += 1
         }
-        r += 1
+    }
     }
     req := input.requires_grad or layer.weight.requires_grad or layer.bias.requires_grad
     t := tensor_from_array(mm, req)
@@ -325,17 +299,13 @@ fn torch_linear_backward(layer: TorchLinear, input: Tensor, out_grad: Tensor) {
         m, k, n
     )
     if layer.bias.requires_grad and layer.bias.grad.data_ptr != 0 and layer.bias.grad.size >= n {
-        mut c := 0
-        while c < n {
-            mut sb := 0.0
-            mut r := 0
-            while r < m {
-                sb = sb + ptr_read_f32(out_grad.grad.data_ptr, r * n + c)
-                r += 1
-            }
-            old_bg := ptr_read_f32(layer.bias.grad.data_ptr, c)
-            ptr_write_f32(layer.bias.grad.data_ptr, c, old_bg + sb)
-            c += 1
+        bgp := layer.bias.grad.data_ptr
+        ogp := out_grad.grad.data_ptr
+        stride_b := n * 4
+        mut r := 0
+        while r < m {
+            dlpack_scale_add_f32(bgp, ogp + r * stride_b, 1.0, n)
+            r += 1
         }
     }
     }
@@ -351,20 +321,31 @@ fn nn_mse_loss(pred: Tensor, target: Tensor, mut loss_tensor: Tensor) -> f64 {
     if n <= 0 or pred.data.data_ptr == 0 or target.data.data_ptr == 0 or target.data.size < n {
         return 0.0
     }
-    mut sum_sq := 0.0
-    mut i := 0
-    while i < n {
-        p := ptr_read_f32(pred.data.data_ptr, i)
-        t := ptr_read_f32(target.data.data_ptr, i)
-        diff := p - t
-        sum_sq = sum_sq + diff * diff
-        // dL/dp = (2/N) * (p - t)
-        if pred.requires_grad and pred.grad.data_ptr != 0 and pred.grad.size >= n {
-            ptr_write_f32(pred.grad.data_ptr, i, (2.0 / (n as f64)) * diff)
+    pp := pred.data.data_ptr
+    tp := target.data.data_ptr
+    inv_n := 1.0 / (n as f64)
+    mut mse := 0.0
+    if pred.requires_grad and pred.grad.data_ptr != 0 and pred.grad.size >= n {
+        mse = mse_loss_grad_f32(pp, tp, pred.grad.data_ptr, n)
+    } else {
+        mut s0 := 0.0; mut s1 := 0.0; mut s2 := 0.0; mut s3 := 0.0
+        mut i := 0
+        while i + 3 < n {
+            d0 := ptr_read_f32(pp, i) - ptr_read_f32(tp, i)
+            d1 := ptr_read_f32(pp, i + 1) - ptr_read_f32(tp, i + 1)
+            d2 := ptr_read_f32(pp, i + 2) - ptr_read_f32(tp, i + 2)
+            d3 := ptr_read_f32(pp, i + 3) - ptr_read_f32(tp, i + 3)
+            s0 += d0 * d0; s1 += d1 * d1; s2 += d2 * d2; s3 += d3 * d3
+            i += 4
         }
-        i += 1
+        mut sum_sq := (s0 + s1) + (s2 + s3)
+        while i < n {
+            diff := ptr_read_f32(pp, i) - ptr_read_f32(tp, i)
+            sum_sq += diff * diff
+            i += 1
+        }
+        mse = sum_sq * inv_n
     }
-    mse := sum_sq / (n as f64)
     if loss_tensor.data.data_ptr != 0 and loss_tensor.data.size > 0 {
         ptr_write_f32(loss_tensor.data.data_ptr, 0, mse)
     }
@@ -392,30 +373,26 @@ fn nn_cross_entropy_loss(logits: Tensor, target_class: i64, mut loss_tensor: Ten
         i += 1
     }
 
-    // 2. Sum exp
+    lp := logits.data.data_ptr
+    do_grad := logits.requires_grad and logits.grad.data_ptr != 0 and logits.grad.size >= n
+    gp := logits.grad.data_ptr
+    // 2. Single-pass exp (cached in grad buffer when requires_grad)
     mut sum_exp := 0.0
     i = 0
     while i < n {
-        v := ptr_read_f32(logits.data.data_ptr, i)
-        sum_exp = sum_exp + exp_f64(v - max_val)
+        e := exp_f64(ptr_read_f32(lp, i) - max_val)
+        if do_grad { ptr_write_f32(gp, i, e) }
+        sum_exp += e
         i += 1
     }
     if sum_exp <= 0.0 { return 0.0 }
-    log_sum_exp := max_val + log2_f64(sum_exp) * 0.6931471805599453
+    log_sum_exp := max_val + ln_f64(sum_exp)
+    loss := log_sum_exp - ptr_read_f32(lp, target_class)
 
-    target_logit := ptr_read_f32(logits.data.data_ptr, target_class)
-    loss := log_sum_exp - target_logit
-
-    // 3. Compute gradients: dL/d(logit_i) = softmax(logit_i) - (i == target)
-    if logits.requires_grad and logits.grad.data_ptr != 0 and logits.grad.size >= n {
-        i = 0
-        while i < n {
-            v := ptr_read_f32(logits.data.data_ptr, i)
-            sm := exp_f64(v - max_val) / sum_exp
-            grad := if i == target_class { sm - 1.0 } else { sm }
-            ptr_write_f32(logits.grad.data_ptr, i, grad)
-            i += 1
-        }
+    if do_grad {
+        inv_sum := 1.0 / sum_exp
+        vec_scale_f32(gp, gp, inv_sum, n)
+        ptr_write_f32(gp, target_class, ptr_read_f32(gp, target_class) - 1.0)
     }
 
     if loss_tensor.data.data_ptr != 0 and loss_tensor.data.size > 0 {
@@ -448,11 +425,7 @@ fn optim_sgd_new(total_params: i64, lr: f64 = 0.01, momentum: f64 = 0.9, weight_
     if v_mem == 0 {
         return SgdOptimizer(velocity_ptr = 0, total_params = 0, lr = lr, momentum = momentum, weight_decay = weight_decay)
     }
-    mut i := 0
-    while i < total_params {
-        ptr_write_f32(v_mem, i, 0.0)
-        i += 1
-    }
+    mem_set(v_mem, 0, total_params * 4)
     return SgdOptimizer(velocity_ptr = v_mem, total_params = total_params, lr = lr, momentum = momentum, weight_decay = weight_decay)
     }
 }
@@ -469,15 +442,21 @@ fn optim_sgd_step(opt: SgdOptimizer, param: Tensor, param_offset: i64) {
     if opt.velocity_ptr == 0 or param.data.data_ptr == 0 or param.grad.data_ptr == 0 { return }
     if param.data.size <= 0 or param.grad.size < param.data.size { return }
     if param_offset < 0 or param_offset > opt.total_params - param.data.size { return }
+    dp := param.data.data_ptr
+    gp := param.grad.data_ptr
+    vp := opt.velocity_ptr
+    n := param.data.size
+    lr := opt.lr
+    mom := opt.momentum
+    wd := opt.weight_decay
     mut i := 0
-    while i < param.data.size {
-        w := ptr_read_f32(param.data.data_ptr, i)
-        g := ptr_read_f32(param.grad.data_ptr, i) + opt.weight_decay * w
+    while i < n {
+        w := ptr_read_f32(dp, i)
+        g := ptr_read_f32(gp, i) + wd * w
         idx := param_offset + i
-        v := ptr_read_f32(opt.velocity_ptr, idx)
-        new_v := opt.momentum * v + g
-        ptr_write_f32(opt.velocity_ptr, idx, new_v)
-        ptr_write_f32(param.data.data_ptr, i, w - opt.lr * new_v)
+        new_v := mom * ptr_read_f32(vp, idx) + g
+        ptr_write_f32(vp, idx, new_v)
+        ptr_write_f32(dp, i, w - lr * new_v)
         i += 1
     }
     }
@@ -508,12 +487,8 @@ fn optim_adamw_new(total_params: i64, lr: f64 = 0.001, beta1: f64 = 0.9, beta2: 
         if v_mem != 0 { mem_free_aligned(v_mem) }
         return AdamWOptimizer(m_ptr = 0, v_ptr = 0, total_params = 0, lr = lr, beta1 = beta1, beta2 = beta2, eps = 0.00000001, weight_decay = wd, step_count = 0)
     }
-    mut i := 0
-    while i < total_params {
-        ptr_write_f32(m_mem, i, 0.0)
-        ptr_write_f32(v_mem, i, 0.0)
-        i += 1
-    }
+    mem_set(m_mem, 0, total_params * 4)
+    mem_set(v_mem, 0, total_params * 4)
     return AdamWOptimizer(
         m_ptr = m_mem,
         v_ptr = v_mem,
@@ -538,10 +513,12 @@ fn optim_adamw_free(move opt: AdamWOptimizer) {
 @no_alloc
 fn torch_pow_i64(base: f64, exp: i64) -> f64 {
     mut res := 1.0
-    mut i := 0
-    while i < exp {
-        res = res * base
-        i += 1
+    mut b := base
+    mut e := exp
+    while e > 0 {
+        if (e & 1) != 0 { res = res * b }
+        e = e >> 1
+        if e > 0 { b = b * b }
     }
     return res
 }
@@ -560,24 +537,27 @@ fn optim_adamw_step(mut opt: AdamWOptimizer, param: Tensor, param_offset: i64) {
     bc1 := if bias_correction1 > 0.000000001 { bias_correction1 } else { 0.000000001 }
     step_size := opt.lr * (sqrt_f64(bias_correction2) / bc1)
 
+    dp := param.data.data_ptr
+    gp := param.grad.data_ptr
+    mp := opt.m_ptr
+    vp := opt.v_ptr
+    n := param.data.size
+    b1 := opt.beta1
+    one_m_b1 := 1.0 - b1
+    b2 := opt.beta2
+    one_m_b2 := 1.0 - b2
+    eps := opt.eps
+    keep_w := 1.0 - opt.lr * opt.weight_decay
     mut i := 0
-    while i < param.data.size {
-        w := ptr_read_f32(param.data.data_ptr, i)
-        g := ptr_read_f32(param.grad.data_ptr, i)
+    while i < n {
+        w := ptr_read_f32(dp, i)
+        g := ptr_read_f32(gp, i)
         idx := param_offset + i
-
-        m := ptr_read_f32(opt.m_ptr, idx)
-        v := ptr_read_f32(opt.v_ptr, idx)
-
-        new_m := opt.beta1 * m + (1.0 - opt.beta1) * g
-        new_v := opt.beta2 * v + (1.0 - opt.beta2) * g * g
-
-        ptr_write_f32(opt.m_ptr, idx, new_m)
-        ptr_write_f32(opt.v_ptr, idx, new_v)
-
-        denom := sqrt_f64(new_v) + opt.eps
-        decoupled_wd := opt.lr * opt.weight_decay * w
-        ptr_write_f32(param.data.data_ptr, i, w - step_size * (new_m / denom) - decoupled_wd)
+        new_m := b1 * ptr_read_f32(mp, idx) + one_m_b1 * g
+        new_v := b2 * ptr_read_f32(vp, idx) + one_m_b2 * g * g
+        ptr_write_f32(mp, idx, new_m)
+        ptr_write_f32(vp, idx, new_v)
+        ptr_write_f32(dp, i, w * keep_w - step_size * (new_m / (sqrt_f64(new_v) + eps)))
         i += 1
     }
     }

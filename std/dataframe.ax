@@ -1,6 +1,6 @@
 // Axon Standard Library — Columnar Arrow-Style `DataFrame` & `Series` (`std/dataframe.ax`)
 // 100% Pure Axon, Perceus 0-GC, Dictionary-Encoded Strings, Explicit Null Bitmasks,
-// RFC-4180 CSV + JSONL + Binary IPC (`AXDF`), Hash `GroupBy`, Hash `Join`, `Sort`, and `MatF64` Export.
+// RFC-4180 CSV + JSONL + Bulk Binary IPC (`AXDF`), Hash `GroupBy`, Hash `Join`, `Sort`, and `MatF64` Export.
 
 use std::str
 use std::ds
@@ -9,7 +9,6 @@ use std::fmt
 use std::linalg
 use std::numeric
 
-// Column Data Type Tags (`col_types`)
 fn df_type_i64() -> i64  { return 1 }
 fn df_type_f64() -> i64  { return 2 }
 fn df_type_bool() -> i64 { return 3 }
@@ -28,7 +27,7 @@ struct DataFrame {
 fn df_new(nrows: i64 = 0) -> DataFrame {
     nr := if nrows < 0 { 0 } else { nrows }
     mut pool := svec_new(32, 512)
-    svec_push(mut pool, "") // ID 0 reserved for empty string `""`
+    svec_push(mut pool, "")
     return DataFrame(
         nrows = nr,
         ncols = 0,
@@ -83,7 +82,6 @@ fn df_col_index(df: DataFrame, name: str) -> i64 {
 fn _df_intern_str(mut df: DataFrame, s: str) -> i64 {
     if str_len(s) == 0 { return 0 }
     n := svec_len(df.str_pool)
-    // Linear probe on small pools (`<= 128`), direct append above to stay O(1) amortized
     if n <= 128 {
         mut i := 1
         while i < n {
@@ -97,23 +95,20 @@ fn _df_intern_str(mut df: DataFrame, s: str) -> i64 {
 }
 
 fn _df_push_col_raw(mut df: DataFrame, name: str, dtype: i64, data_ptr: i64, null_ptr: i64) {
-    if ibuf_len(df.col_types) >= df.ncols + 1 or true {
-        // Ensure IntBuf capacity if > initial 32 columns
-        cur_len := ibuf_len(df.col_types)
-        if cur_len > 0 and (cur_len & 31) == 31 {
-            nt := ibuf_new(cur_len * 2 + 16)
-            nc := ibuf_new(cur_len * 2 + 16)
-            nn := ibuf_new(cur_len * 2 + 16)
-            mut i := 0
-            while i < cur_len {
-                ibuf_push(nt, ibuf_get(df.col_types, i))
-                ibuf_push(nc, ibuf_get(df.col_ptrs, i))
-                ibuf_push(nn, ibuf_get(df.null_ptrs, i))
-                i += 1
-            }
-            buf_free(move df.col_types); buf_free(move df.col_ptrs); buf_free(move df.null_ptrs)
-            df.col_types = nt; df.col_ptrs = nc; df.null_ptrs = nn
+    cur_len := ibuf_len(df.col_types)
+    if cur_len > 0 and (cur_len & 31) == 31 {
+        nt := ibuf_new(cur_len * 2 + 16)
+        nc := ibuf_new(cur_len * 2 + 16)
+        nn := ibuf_new(cur_len * 2 + 16)
+        mut i := 0
+        while i < cur_len {
+            ibuf_push(nt, ibuf_get(df.col_types, i))
+            ibuf_push(nc, ibuf_get(df.col_ptrs, i))
+            ibuf_push(nn, ibuf_get(df.null_ptrs, i))
+            i += 1
         }
+        buf_free(move df.col_types); buf_free(move df.col_ptrs); buf_free(move df.null_ptrs)
+        df.col_types = nt; df.col_ptrs = nc; df.null_ptrs = nn
     }
     svec_push(mut df.col_names, name)
     ibuf_push(df.col_types, dtype)
@@ -161,11 +156,7 @@ fn df_add_col_i64(mut df: DataFrame, name: str, vals: IntBuf) -> bool {
     if df.ncols == 0 { df.nrows = n }
     cp := _df_alloc_col(n)
     np := _df_alloc_nulls(n)
-    mut i := 0
-    while i < n {
-        unsafe { ptr_write_i64(cp, i, ibuf_get(vals, i)) }
-        i += 1
-    }
+    if n > 0 { unsafe { mem_copy(cp, (vals as i64) + 16, n << 3) } }
     _df_push_col_raw(mut df, name, 1, cp, np)
     return true
 }
@@ -185,10 +176,6 @@ fn df_add_col_str(mut df: DataFrame, name: str, vals: StrVec) -> bool {
     _df_push_col_raw(mut df, name, 4, cp, np)
     return true
 }
-
-// ============================================================================
-// Cell Accessors & Mutators
-// ============================================================================
 
 fn df_is_null(df: DataFrame, col: i64, row: i64) -> bool {
     if col < 0 or col >= df.ncols or row < 0 or row >= df.nrows { return true }
@@ -269,126 +256,162 @@ fn df_set_str(mut df: DataFrame, col: i64, row: i64, val: str) {
 }
 
 // ============================================================================
-// CSV / JSONL / Binary Columnar IPC Readers & Writers
+// CSV / JSONL / Bulk Binary Columnar IPC Readers & Writers
 // ============================================================================
 
 fn _df_is_missing_token(s: str) -> bool {
     n := str_len(s)
     if n == 0 { return true }
-    if str_eq(s, "null") or str_eq(s, "NULL") or str_eq(s, "NA") or str_eq(s, "NaN") or str_eq(s, "None") {
-        return true
-    }
-    return false
+    if n > 4 or n == 1 { return false }
+    b0 := str_byte(s, 0)
+    if b0 != 110 and b0 != 78 { return false } // 'n' or 'N'
+    if n == 2 { return str_eq(s, "NA") }
+    if n == 3 { return str_eq(s, "NaN") }
+    return str_eq(s, "null") or str_eq(s, "NULL") or str_eq(s, "None")
 }
 
-// Returns `1` (`i64`), `2` (`f64`), `3` (`bool`), `4` (`str`).
 fn _df_classify_token(s: str) -> i64 {
     n := str_len(s)
     if n == 0 { return 0 }
-    if str_eq(s, "true") or str_eq(s, "false") or str_eq(s, "TRUE") or str_eq(s, "FALSE") {
-        return 3
-    }
-    mut pos := 0
-    c0 := str_byte(s, 0)
-    if c0 == 45 or c0 == 43 { pos = 1 }
-    if pos >= n { return 4 }
-    mut has_digit := false
-    mut has_dot := false
-    mut has_exp := false
-    while pos < n {
-        ch := str_byte(s, pos)
-        if ch >= 48 and ch <= 57 {
-            has_digit = true
-        } else if ch == 46 and not has_dot and not has_exp {
-            has_dot = true
-        } else if (ch == 101 or ch == 69) and has_digit and not has_exp {
-            has_exp = true
-            has_digit = false
-            if pos + 1 < n {
-                nx := str_byte(s, pos + 1)
-                if nx == 45 or nx == 43 { pos += 1 }
+    unsafe {
+        sp := s as i64
+        c0 := ptr_read_u8(sp, 0)
+        if (n == 4 and (c0 == 116 or c0 == 84)) or (n == 5 and (c0 == 102 or c0 == 70)) {
+            if str_eq(s, "true") or str_eq(s, "false") or str_eq(s, "TRUE") or str_eq(s, "FALSE") {
+                return 3
             }
-        } else {
-            return 4
         }
-        pos += 1
+        mut pos := 0
+        if c0 == 45 or c0 == 43 { pos = 1 }
+        if pos >= n { return 4 }
+        mut has_digit := false
+        mut has_dot := false
+        mut has_exp := false
+        while pos < n {
+            ch := ptr_read_u8(sp + pos, 0)
+            if ch >= 48 and ch <= 57 {
+                has_digit = true
+            } else if ch == 46 and not has_dot and not has_exp {
+                has_dot = true
+            } else if (ch == 101 or ch == 69) and has_digit and not has_exp {
+                has_exp = true
+                has_digit = false
+                if pos + 1 < n {
+                    nx := ptr_read_u8(sp + pos + 1, 0)
+                    if nx == 45 or nx == 43 { pos += 1 }
+                }
+            } else {
+                return 4
+            }
+            pos += 1
+        }
+        if not has_digit { return 4 }
+        if has_dot or has_exp { return 2 }
+        if n > 18 { return 2 }
+        return 1
     }
-    if not has_digit { return 4 }
-    if has_dot or has_exp { return 2 }
-    if n > 18 { return 2 }
-    return 1
 }
 
 fn _df_parse_i64(s: str) -> i64 {
     n := str_len(s)
     if n == 0 { return 0 }
-    mut pos := 0
-    mut neg := false
-    c0 := str_byte(s, 0)
-    if c0 == 45 { neg = true; pos = 1 } else if c0 == 43 { pos = 1 }
-    mut acc := 0
-    while pos < n {
-        ch := str_byte(s, pos)
-        if ch < 48 or ch > 57 { break }
-        acc = acc * 10 + (ch - 48)
-        pos += 1
+    unsafe {
+        sp := s as i64
+        mut pos := 0
+        mut neg := false
+        c0 := ptr_read_u8(sp, 0)
+        if c0 == 45 { neg = true; pos = 1 } else if c0 == 43 { pos = 1 }
+        mut acc := 0
+        while pos < n {
+            ch := ptr_read_u8(sp + pos, 0)
+            if ch < 48 or ch > 57 { break }
+            acc = acc * 10 + (ch - 48)
+            pos += 1
+        }
+        return if neg { 0 - acc } else { acc }
     }
-    return if neg { 0 - acc } else { acc }
 }
 
 fn _df_parse_f64(s: str) -> f64 {
     n := str_len(s)
     if n == 0 { return 0.0 }
-    mut pos := 0
-    mut sign := 1.0
-    c0 := str_byte(s, 0)
-    if c0 == 45 { sign = -1.0; pos = 1 } else if c0 == 43 { pos = 1 }
-    mut int_part := 0.0
-    while pos < n {
-        ch := str_byte(s, pos)
-        if ch >= 48 and ch <= 57 {
-            int_part = int_part * 10.0 + ((ch - 48) as f64)
-            pos += 1
-        } else {
-            break
-        }
-    }
-    mut frac_part := 0.0
-    mut frac_scale := 1.0
-    if pos < n and str_byte(s, pos) == 46 {
-        pos += 1
+    unsafe {
+        sp := s as i64
+        mut pos := 0
+        mut sign := 1.0
+        c0 := ptr_read_u8(sp, 0)
+        if c0 == 45 { sign = -1.0; pos = 1 } else if c0 == 43 { pos = 1 }
+        mut int_part := 0.0
         while pos < n {
-            ch := str_byte(s, pos)
+            ch := ptr_read_u8(sp + pos, 0)
             if ch >= 48 and ch <= 57 {
-                frac_part = frac_part * 10.0 + ((ch - 48) as f64)
-                frac_scale = frac_scale * 10.0
+                int_part = int_part * 10.0 + ((ch - 48) as f64)
                 pos += 1
             } else {
                 break
             }
         }
-    }
-    mut val := sign * (int_part + frac_part / frac_scale)
-    if pos < n and (str_byte(s, pos) == 101 or str_byte(s, pos) == 69) {
-        pos += 1
-        mut exp_neg := false
-        if pos < n and str_byte(s, pos) == 45 { exp_neg = true; pos += 1 }
-        else if pos < n and str_byte(s, pos) == 43 { pos += 1 }
-        mut exp_v := 0
-        while pos < n {
-            ch := str_byte(s, pos)
-            if ch >= 48 and ch <= 57 { exp_v = exp_v * 10 + (ch - 48); pos += 1 } else { break }
+        mut frac_part := 0.0
+        mut frac_scale := 1.0
+        if pos < n and ptr_read_u8(sp + pos, 0) == 46 {
+            pos += 1
+            while pos < n {
+                ch := ptr_read_u8(sp + pos, 0)
+                if ch >= 48 and ch <= 57 {
+                    frac_part = frac_part * 10.0 + ((ch - 48) as f64)
+                    frac_scale = frac_scale * 10.0
+                    pos += 1
+                } else {
+                    break
+                }
+            }
         }
-        p10 := num_pow(10.0, exp_v as f64)
-        val = if exp_neg { val / p10 } else { val * p10 }
+        mut val := sign * (int_part + frac_part / frac_scale)
+        if pos < n {
+            eb := ptr_read_u8(sp + pos, 0)
+            if eb == 101 or eb == 69 {
+                pos += 1
+                mut exp_neg := false
+                if pos < n {
+                    sb := ptr_read_u8(sp + pos, 0)
+                    if sb == 45 { exp_neg = true; pos += 1 }
+                    else if sb == 43 { pos += 1 }
+                }
+                mut exp_v := 0
+                while pos < n {
+                    ch := ptr_read_u8(sp + pos, 0)
+                    if ch >= 48 and ch <= 57 { exp_v = exp_v * 10 + (ch - 48); pos += 1 } else { break }
+                }
+                p10 := num_pow(10.0, exp_v as f64)
+                val = if exp_neg { val / p10 } else { val * p10 }
+            }
+        }
+        return val
     }
-    return val
 }
 
-// Splits a single CSV line respecting RFC-4180 double-quoted fields (`"a,b"`, `""`).
 fn _df_split_csv_line(line: str, sep: i64) -> StrVec {
-    mut out := svec_new(16, str_len(line) + 16)
     n := str_len(line)
+    mut out := svec_new(16, n + 16)
+    // Zero-alloc fast path when line contains no quotes `"`
+    if str_find_byte(line, 34, 0) < 0 {
+        unsafe {
+            sp := line as i64
+            mut pos := 0
+            while true {
+                mut end := pos
+                while end < n and ptr_read_u8(sp + end, 0) != sep { end += 1 }
+                mut s0 := pos
+                mut s1 := end
+                while s0 < s1 and ptr_read_u8(sp + s0, 0) <= 32 { s0 += 1 }
+                while s1 > s0 and ptr_read_u8(sp + s1 - 1, 0) <= 32 { s1 -= 1 }
+                svec_push(mut out, if s1 > s0 { str_slice(line, s0, s1) } else { "" })
+                if end >= n { break }
+                pos = end + 1
+            }
+        }
+        return out
+    }
     cell := buf_new(n + 16)
     mut in_q := false
     mut i := 0
@@ -424,15 +447,16 @@ fn _df_split_csv_line(line: str, sep: i64) -> StrVec {
     return out
 }
 
-// Parses CSV text with automatic column schema inference (`i64`, `f64`, `bool`, `str`) + null bitmask.
 fn df_parse_csv(csv_text: str, sep: i64 = 44) -> DataFrame ! i64 {
+    tlen := str_len(csv_text)
+    if tlen <= 0 { return err(400) }
     ranges := str_split_ranges(csv_text, 10)
     raw_cnt := str_split_count(ranges)
     if raw_cnt <= 0 {
         buf_free(move ranges)
         return err(400)
     }
-    mut lines := svec_new(raw_cnt + 4, str_len(csv_text) + 32)
+    mut lines := svec_new(raw_cnt + 4, tlen + 32)
     mut li := 0
     while li < raw_cnt {
         mut ln := str_split_at(csv_text, ranges, li)
@@ -454,29 +478,54 @@ fn df_parse_csv(csv_text: str, sep: i64 = 44) -> DataFrame ! i64 {
     hdr := _df_split_csv_line(svec_get(lines, 0), sep)
     ncols := svec_len(hdr)
     nrows := total_lines - 1
-    // Flatten parsed cells `[row * ncols + col]` into one `StrVec` for 2-pass schema inference
-    mut cells := svec_new(nrows * ncols + 16, str_len(csv_text) + 64)
+    mut cells := svec_new(nrows * ncols + 16, tlen + 64)
     mut r := 0
     while r < nrows {
-        row_sv := _df_split_csv_line(svec_get(lines, r + 1), sep)
-        rc := svec_len(row_sv)
-        mut c := 0
-        while c < ncols {
-            svec_push(mut cells, if c < rc { svec_get(row_sv, c) } else { "" })
-            c += 1
+        line := svec_get(lines, r + 1)
+        if str_find_byte(line, 34, 0) < 0 {
+            // Fast direct append into `cells` (ZERO per-row StrVec allocation!)
+            unsafe {
+                ln_n := str_len(line)
+                sp := line as i64
+                mut pos := 0
+                mut c := 0
+                while c < ncols {
+                    if pos <= ln_n {
+                        mut end := pos
+                        while end < ln_n and ptr_read_u8(sp + end, 0) != sep { end += 1 }
+                        mut s0 := pos
+                        mut s1 := end
+                        while s0 < s1 and ptr_read_u8(sp + s0, 0) <= 32 { s0 += 1 }
+                        while s1 > s0 and ptr_read_u8(sp + s1 - 1, 0) <= 32 { s1 -= 1 }
+                        svec_push(mut cells, if s1 > s0 { str_slice(line, s0, s1) } else { "" })
+                        pos = end + 1
+                    } else {
+                        svec_push(mut cells, "")
+                    }
+                    c += 1
+                }
+            }
+        } else {
+            row_sv := _df_split_csv_line(line, sep)
+            rc := svec_len(row_sv)
+            mut c := 0
+            while c < ncols {
+                svec_push(mut cells, if c < rc { svec_get(row_sv, c) } else { "" })
+                c += 1
+            }
+            svec_free(move row_sv)
         }
-        svec_free(move row_sv)
         r += 1
     }
     svec_free(move lines)
     mut df := df_new(nrows)
     mut c := 0
     while c < ncols {
-        // Infer column type: `0`=unknown -> `1`=`i64` -> `2`=`f64`; `3`=`bool`; `4`=`str`
         mut inferred := 0
         r = 0
+        mut idx := c
         while r < nrows {
-            tok := svec_get(cells, r * ncols + c)
+            tok := svec_get(cells, idx)
             if not _df_is_missing_token(tok) {
                 tk := _df_classify_token(tok)
                 if inferred == 0 {
@@ -486,28 +535,35 @@ fn df_parse_csv(csv_text: str, sep: i64 = 44) -> DataFrame ! i64 {
                         inferred = 2
                     } else {
                         inferred = 4
+                        break
                     }
                 }
             }
+            idx += ncols
             r += 1
         }
         if inferred == 0 { inferred = 2 }
         col_idx := df_add_empty_col(mut df, svec_get(hdr, c), inferred)
+        cp := ibuf_get(df.col_ptrs, col_idx)
+        np := ibuf_get(df.null_ptrs, col_idx)
         r = 0
+        idx = c
         while r < nrows {
-            tok := svec_get(cells, r * ncols + c)
+            tok := svec_get(cells, idx)
             if _df_is_missing_token(tok) {
-                df_set_null(df, col_idx, r, true)
+                unsafe { ptr_write_u8(np, r, 1) }
             } else if inferred == 1 {
-                df_set_i64(df, col_idx, r, _df_parse_i64(tok))
+                unsafe { ptr_write_i64(cp, r, _df_parse_i64(tok)) }
             } else if inferred == 2 {
-                df_set_f64(df, col_idx, r, _df_parse_f64(tok))
+                unsafe { ptr_write_f64(cp, r, _df_parse_f64(tok)) }
             } else if inferred == 3 {
                 bv := if str_eq(tok, "true") or str_eq(tok, "TRUE") { 1 } else { 0 }
-                df_set_i64(df, col_idx, r, bv)
+                unsafe { ptr_write_i64(cp, r, bv) }
             } else {
-                df_set_str(mut df, col_idx, r, tok)
+                sid := _df_intern_str(mut df, tok)
+                unsafe { ptr_write_i64(cp, r, sid) }
             }
+            idx += ncols
             r += 1
         }
         c += 1
@@ -537,13 +593,21 @@ fn df_to_csv(df: DataFrame) -> str {
         while c < df.ncols {
             if c > 0 { buf_push(out, 44) }
             if not df_is_null(df, c, r) {
-                val_s := df_get_str(df, c, r)
-                if str_find(val_s, ",") >= 0 or str_find(val_s, "\"") >= 0 {
-                    buf_push(out, 34)
-                    buf_push_str(out, val_s)
-                    buf_push(out, 34)
+                dt := ibuf_get(df.col_types, c)
+                cp := ibuf_get(df.col_ptrs, c)
+                if dt == 1 {
+                    buf_append_i64(out, unsafe { ptr_read_i64(cp, r) })
+                } else if dt == 3 {
+                    buf_push_str(out, if unsafe { ptr_read_i64(cp, r) } != 0 { "true" } else { "false" })
                 } else {
-                    buf_push_str(out, val_s)
+                    val_s := df_get_str(df, c, r)
+                    if str_find_byte(val_s, 44, 0) >= 0 or str_find_byte(val_s, 34, 0) >= 0 {
+                        buf_push(out, 34)
+                        buf_push_str(out, val_s)
+                        buf_push(out, 34)
+                    } else {
+                        buf_push_str(out, val_s)
+                    }
                 }
             }
             c += 1
@@ -558,59 +622,47 @@ fn df_write_csv(df: DataFrame, path: str) -> bool {
     return fs_write_text(path, df_to_csv(df))
 }
 
-// Binary Columnar IPC (`AXDF` v1): writes raw aligned column buffers + null masks + string pool directly to disk!
 fn _df_buf_put_u64_le(b: ByteBuf, v: i64) {
-    mut k := 0
-    while k < 8 {
-        buf_push(b, ushr64(v, k * 8) & 255)
-        k += 1
-    }
+    buf_push_u64(b, v)
 }
 
 fn _df_buf_get_u64_le(b: ByteBuf, off: i64) -> i64 {
-    mut acc := 0
-    mut k := 0
-    while k < 8 {
-        acc = acc | ((buf_get(b, off + k) & 255) << (k * 8))
-        k += 1
-    }
-    return acc
+    return unsafe { ptr_read_i64((b as i64) + 16 + off, 0) }
 }
 
 fn df_write_ipc(df: DataFrame, path: str) -> bool {
-    est := 64 + df.ncols * (64 + df.nrows * 9) + svec_len(df.str_pool) * 32
-    b := buf_new(est)
-    // Magic: "AXDF\x01\x00\x00\x00"
-    buf_push(b, 65); buf_push(b, 88); buf_push(b, 68); buf_push(b, 70)
-    buf_push(b, 1);  buf_push(b, 0);  buf_push(b, 0);  buf_push(b, 0)
-    _df_buf_put_u64_le(b, df.nrows)
-    _df_buf_put_u64_le(b, df.ncols)
     pool_n := svec_len(df.str_pool)
-    _df_buf_put_u64_le(b, pool_n)
+    mut est := 64 + df.ncols * (64 + df.nrows * 9) + pool_n * 32
     mut pi := 0
+    while pi < pool_n { est += str_len(svec_get(df.str_pool, pi)) + 8; pi += 1 }
+    b := buf_new(est)
+    buf_push_u64(b, 65 | (88 << 8) | (68 << 16) | (70 << 24) | (1 << 32))
+    buf_push_u64(b, df.nrows)
+    buf_push_u64(b, df.ncols)
+    buf_push_u64(b, pool_n)
+    pi = 0
     while pi < pool_n {
         ps := svec_get(df.str_pool, pi)
-        _df_buf_put_u64_le(b, str_len(ps))
+        buf_push_u64(b, str_len(ps))
         if str_len(ps) > 0 { buf_push_str(b, ps) }
         pi += 1
     }
     mut c := 0
     while c < df.ncols {
         nm := svec_get(df.col_names, c)
-        _df_buf_put_u64_le(b, str_len(nm))
+        buf_push_u64(b, str_len(nm))
         if str_len(nm) > 0 { buf_push_str(b, nm) }
-        _df_buf_put_u64_le(b, ibuf_get(df.col_types, c))
+        buf_push_u64(b, ibuf_get(df.col_types, c))
         cp := ibuf_get(df.col_ptrs, c)
         np := ibuf_get(df.null_ptrs, c)
-        mut r := 0
-        while r < df.nrows {
-            _df_buf_put_u64_le(b, unsafe { ptr_read_i64(cp, r) })
-            r += 1
-        }
-        r = 0
-        while r < df.nrows {
-            buf_push(b, unsafe { ptr_read_u8(np, r) })
-            r += 1
+        if df.nrows > 0 {
+            unsafe {
+                bhdr := b as i64
+                cur_l := ptr_read_i64(bhdr, 0)
+                mem_copy(bhdr + 16 + cur_l, cp, df.nrows << 3)
+                mem_copy(bhdr + 16 + cur_l + (df.nrows << 3), np, df.nrows)
+                ptr_write_i64(bhdr, 0, cur_l + (df.nrows << 3) + df.nrows)
+            }
         }
         c += 1
     }
@@ -641,6 +693,7 @@ fn df_read_ipc(path: str) -> DataFrame ! i64 {
         svec_push(mut df.str_pool, ps)
         pi += 1
     }
+    bp := (b as i64) + 16
     mut c := 0
     while c < ncols {
         nlen := _df_buf_get_u64_le(b, off); off += 8
@@ -650,17 +703,13 @@ fn df_read_ipc(path: str) -> DataFrame ! i64 {
         idx := df_add_empty_col(mut df, nm, dt)
         cp := ibuf_get(df.col_ptrs, idx)
         np := ibuf_get(df.null_ptrs, idx)
-        mut r := 0
-        while r < nrows {
-            unsafe { ptr_write_i64(cp, r, _df_buf_get_u64_le(b, off)) }
-            off += 8
-            r += 1
-        }
-        r = 0
-        while r < nrows {
-            unsafe { ptr_write_u8(np, r, buf_get(b, off)) }
-            off += 1
-            r += 1
+        if nrows > 0 {
+            unsafe {
+                mem_copy(cp, bp + off, nrows << 3)
+                off += nrows << 3
+                mem_copy(np, bp + off, nrows)
+                off += nrows
+            }
         }
         c += 1
     }
@@ -668,21 +717,19 @@ fn df_read_ipc(path: str) -> DataFrame ! i64 {
     return ok(df)
 }
 
-// ============================================================================
-// Relational & Analytical Engines (`gather`, `head`, `select`, `filter`, `sort`, `groupby_agg`, `join`, `describe`, `to_mat_f64`)
-// ============================================================================
-
 fn df_gather_rows(df: DataFrame, row_indices: IntBuf) -> DataFrame {
     m := ibuf_len(row_indices)
     mut out := df_new(m)
-    // Copy `str_pool` so string IDs remain valid O(1)
     svec_free(out.str_pool)
-    out.str_pool = svec_new(svec_len(df.str_pool) + 8, 512)
+    pool_n := svec_len(df.str_pool)
+    out.str_pool = svec_new(pool_n + 8, 512)
     mut pi := 0
-    while pi < svec_len(df.str_pool) {
+    while pi < pool_n {
         svec_push(mut out.str_pool, svec_get(df.str_pool, pi))
         pi += 1
     }
+    nrows := df.nrows
+    ri_p := (row_indices as i64) + 16
     mut c := 0
     while c < df.ncols {
         dt := ibuf_get(df.col_types, c)
@@ -691,18 +738,18 @@ fn df_gather_rows(df: DataFrame, row_indices: IntBuf) -> DataFrame {
         src_n := ibuf_get(df.null_ptrs, c)
         dst_p := ibuf_get(out.col_ptrs, oc)
         dst_n := ibuf_get(out.null_ptrs, oc)
-        mut i := 0
-        while i < m {
-            sr := ibuf_get(row_indices, i)
-            if sr >= 0 and sr < df.nrows {
-                unsafe {
+        unsafe {
+            mut i := 0
+            while i < m {
+                sr := ptr_read_i64(ri_p, i)
+                if sr >= 0 and sr < nrows {
                     ptr_write_i64(dst_p, i, ptr_read_i64(src_p, sr))
                     ptr_write_u8(dst_n, i, ptr_read_u8(src_n, sr))
+                } else {
+                    ptr_write_u8(dst_n, i, 1)
                 }
-            } else {
-                unsafe { ptr_write_u8(dst_n, i, 1) }
+                i += 1
             }
-            i += 1
         }
         c += 1
     }
@@ -712,8 +759,12 @@ fn df_gather_rows(df: DataFrame, row_indices: IntBuf) -> DataFrame {
 fn df_head(df: DataFrame, n: i64 = 5) -> DataFrame {
     cnt := if n < df.nrows { (if n < 0 { 0 } else { n }) } else { df.nrows }
     idx := ibuf_new(cnt + 4)
-    mut i := 0
-    while i < cnt { ibuf_push(idx, i); i += 1 }
+    unsafe {
+        ip := (idx as i64) + 16
+        mut i := 0
+        while i < cnt { ptr_write_i64(ip, i, i); i += 1 }
+        ptr_write_i64(idx as i64, 0, cnt)
+    }
     out := df_gather_rows(df, idx)
     buf_free(move idx)
     return out
@@ -753,20 +804,43 @@ fn df_filter_f64(df: DataFrame, col_name: str, op: str, rhs: f64) -> DataFrame {
     col := df_col_index(df, col_name)
     keep := ibuf_new(df.nrows + 8)
     if col >= 0 {
-        mut r := 0
-        while r < df.nrows {
-            if not df_is_null(df, col, r) {
-                v := df_get_f64(df, col, r)
-                mut hit := false
-                if str_eq(op, ">") { hit = v > rhs }
-                else if str_eq(op, ">=") { hit = v >= rhs }
-                else if str_eq(op, "<") { hit = v < rhs }
-                else if str_eq(op, "<=") { hit = v <= rhs }
-                else if str_eq(op, "==") { hit = v == rhs }
-                else if str_eq(op, "!=") { hit = v != rhs }
-                if hit { ibuf_push(keep, r) }
+        mut op_c := -1
+        if str_eq(op, ">") { op_c = 0 }
+        else if str_eq(op, ">=") { op_c = 1 }
+        else if str_eq(op, "<") { op_c = 2 }
+        else if str_eq(op, "<=") { op_c = 3 }
+        else if str_eq(op, "==") { op_c = 4 }
+        else if str_eq(op, "!=") { op_c = 5 }
+        if op_c >= 0 {
+            dt := ibuf_get(df.col_types, col)
+            cp := ibuf_get(df.col_ptrs, col)
+            np := ibuf_get(df.null_ptrs, col)
+            nrows := df.nrows
+            unsafe {
+                kp := (keep as i64) + 16
+                mut kw := 0
+                mut r := 0
+                while r < nrows {
+                    if ptr_read_u8(np, r) == 0 {
+                        mut v := 0.0
+                        if dt == 2 { v = ptr_read_f64(cp, r) }
+                        else if dt == 1 or dt == 3 { v = ptr_read_i64(cp, r) as f64 }
+                        mut hit := false
+                        if op_c == 0 { hit = v > rhs }
+                        else if op_c == 1 { hit = v >= rhs }
+                        else if op_c == 2 { hit = v < rhs }
+                        else if op_c == 3 { hit = v <= rhs }
+                        else if op_c == 4 { hit = v == rhs }
+                        else { hit = v != rhs }
+                        if hit {
+                            ptr_write_i64(kp, kw, r)
+                            kw += 1
+                        }
+                    }
+                    r += 1
+                }
+                ptr_write_i64(keep as i64, 0, kw)
             }
-            r += 1
         }
     }
     out := df_gather_rows(df, keep)
@@ -778,12 +852,30 @@ fn df_filter_str_eq(df: DataFrame, col_name: str, val: str) -> DataFrame {
     col := df_col_index(df, col_name)
     keep := ibuf_new(df.nrows + 8)
     if col >= 0 {
-        mut r := 0
-        while r < df.nrows {
-            if not df_is_null(df, col, r) and str_eq(df_get_str(df, col, r), val) {
-                ibuf_push(keep, r)
+        dt := ibuf_get(df.col_types, col)
+        cp := ibuf_get(df.col_ptrs, col)
+        np := ibuf_get(df.null_ptrs, col)
+        nrows := df.nrows
+        if dt == 4 {
+            // Find matching sid(s) directly against str_pool with ZERO allocations per row!
+            mut r := 0
+            while r < nrows {
+                if unsafe { ptr_read_u8(np, r) } == 0 {
+                    sid := unsafe { ptr_read_i64(cp, r) }
+                    if str_eq(svec_get(df.str_pool, sid), val) {
+                        ibuf_push(keep, r)
+                    }
+                }
+                r += 1
             }
-            r += 1
+        } else {
+            mut r := 0
+            while r < nrows {
+                if unsafe { ptr_read_u8(np, r) } == 0 and str_eq(df_get_str(df, col, r), val) {
+                    ibuf_push(keep, r)
+                }
+                r += 1
+            }
         }
     }
     out := df_gather_rows(df, keep)
@@ -795,7 +887,7 @@ fn _df_cmp_rows(df: DataFrame, col: i64, r1: i64, r2: i64, asc: bool) -> i64 {
     n1 := df_is_null(df, col, r1)
     n2 := df_is_null(df, col, r2)
     if n1 and n2 { return 0 }
-    if n1 { return 1 }  // Nulls always sort last
+    if n1 { return 1 }
     if n2 { return -1 }
     dt := ibuf_get(df.col_types, col)
     mut c := 0
@@ -813,49 +905,77 @@ fn _df_cmp_rows(df: DataFrame, col: i64, r1: i64, r2: i64, asc: bool) -> i64 {
     return if asc { c } else { 0 - c }
 }
 
-// Stable `O(N log N)` bottom-up merge sort on row index buffer!
+// Fast hoisted ping-pong bottom-up stable merge sort!
 fn df_sort_by(df: DataFrame, col_name: str, ascending: bool = true) -> DataFrame {
     col := df_col_index(df, col_name)
     n := df.nrows
     idx := ibuf_new(n + 8)
-    mut i := 0
-    while i < n { ibuf_push(idx, i); i += 1 }
+    unsafe {
+        ip := (idx as i64) + 16
+        mut i := 0
+        while i < n { ptr_write_i64(ip, i, i); i += 1 }
+        ptr_write_i64(idx as i64, 0, n)
+    }
     if col < 0 or n <= 1 {
         out := df_gather_rows(df, idx)
         buf_free(move idx)
         return out
     }
     tmp := ibuf_new(n + 8)
-    i = 0
-    while i < n { ibuf_push(tmp, 0); i += 1 }
-    mut width := 1
-    while width < n {
-        mut left := 0
-        while left < n {
-            mid := if left + width < n { left + width } else { n }
-            right := if left + 2 * width < n { left + 2 * width } else { n }
-            mut p := left
-            mut q := mid
-            mut k := left
-            while p < mid and q < right {
-                rp := ibuf_get(idx, p)
-                rq := ibuf_get(idx, q)
-                if _df_cmp_rows(df, col, rp, rq, ascending) <= 0 {
-                    ibuf_set(tmp, k, rp)
-                    p += 1
-                } else {
-                    ibuf_set(tmp, k, rq)
-                    q += 1
+    dt := ibuf_get(df.col_types, col)
+    cp := ibuf_get(df.col_ptrs, col)
+    np := ibuf_get(df.null_ptrs, col)
+    unsafe {
+        mut src := (idx as i64) + 16
+        mut dst := (tmp as i64) + 16
+        mut swapped := false
+        mut width := 1
+        while width < n {
+            mut left := 0
+            while left < n {
+                mid := if left + width < n { left + width } else { n }
+                right := if left + (width << 1) < n { left + (width << 1) } else { n }
+                mut p := left; mut q := mid; mut k := left
+                while p < mid and q < right {
+                    rp := ptr_read_i64(src, p)
+                    rq := ptr_read_i64(src, q)
+                    n1 := ptr_read_u8(np, rp)
+                    n2 := ptr_read_u8(np, rq)
+                    mut take_left := false
+                    if n1 != 0 or n2 != 0 {
+                        take_left = (n1 == 0) or (n2 != 0)
+                    } else if dt == 1 or dt == 3 {
+                        v1 := ptr_read_i64(cp, rp)
+                        v2 := ptr_read_i64(cp, rq)
+                        take_left = if ascending { v1 <= v2 } else { v1 >= v2 }
+                    } else if dt == 2 {
+                        v1 := ptr_read_f64(cp, rp)
+                        v2 := ptr_read_f64(cp, rq)
+                        take_left = if ascending { v1 <= v2 } else { v1 >= v2 }
+                    } else {
+                        c := str_cmp(svec_get(df.str_pool, ptr_read_i64(cp, rp)), svec_get(df.str_pool, ptr_read_i64(cp, rq)))
+                        take_left = if ascending { c <= 0 } else { c >= 0 }
+                    }
+                    if take_left {
+                        ptr_write_i64(dst, k, rp)
+                        p += 1
+                    } else {
+                        ptr_write_i64(dst, k, rq)
+                        q += 1
+                    }
+                    k += 1
                 }
-                k += 1
+                while p < mid { ptr_write_i64(dst, k, ptr_read_i64(src, p)); p += 1; k += 1 }
+                while q < right { ptr_write_i64(dst, k, ptr_read_i64(src, q)); q += 1; k += 1 }
+                left += width << 1
             }
-            while p < mid { ibuf_set(tmp, k, ibuf_get(idx, p)); p += 1; k += 1 }
-            while q < right { ibuf_set(tmp, k, ibuf_get(idx, q)); q += 1; k += 1 }
-            mut cp := left
-            while cp < right { ibuf_set(idx, cp, ibuf_get(tmp, cp)); cp += 1 }
-            left += 2 * width
+            ts := src; src = dst; dst = ts
+            swapped = not swapped
+            width = width << 1
         }
-        width = width * 2
+        if swapped {
+            mem_copy((idx as i64) + 16, (tmp as i64) + 16, n << 3)
+        }
     }
     buf_free(move tmp)
     out := df_gather_rows(df, idx)
@@ -863,83 +983,102 @@ fn df_sort_by(df: DataFrame, col_name: str, ascending: bool = true) -> DataFrame
     return out
 }
 
-// `O(N)` Hash GroupBy Aggregation (`agg_op` in `"sum"`, `"mean"`, `"min"`, `"max"`, `"count"`, `"std"`).
+// Fast hoisted `O(N)` Hash GroupBy Aggregation (zero per-row string cloning!)
 fn df_groupby_agg(df: DataFrame, key_col: str, val_col: str, agg_op: str) -> DataFrame {
     kc := df_col_index(df, key_col)
     vc := df_col_index(df, val_col)
     if kc < 0 or vc < 0 { return df_new(0) }
     mut gmap := smap_new(64)
     mut keys := svec_new(32, 512)
-    // Per-group accumulators (up to `df.nrows + 8` distinct groups)
     cap_g := df.nrows + 8
     cnts := ibuf_new(cap_g)
     sums := mat_zeros(cap_g, 1)
     sum_sqs := mat_zeros(cap_g, 1)
     mins := mat_zeros(cap_g, 1)
     maxs := mat_zeros(cap_g, 1)
+    k_dt := ibuf_get(df.col_types, kc)
+    v_dt := ibuf_get(df.col_types, vc)
+    k_cp := ibuf_get(df.col_ptrs, kc)
+    k_np := ibuf_get(df.null_ptrs, kc)
+    v_cp := ibuf_get(df.col_ptrs, vc)
+    v_np := ibuf_get(df.null_ptrs, vc)
+    psums := sums.ptr; psqs := sum_sqs.ptr; pmins := mins.ptr; pmaxs := maxs.ptr
+    cnts_p := (cnts as i64) + 16
+    big_val := num_pow2_int(996)
+    neg_big := 0.0 - big_val
+    nrows := df.nrows
     mut ng := 0
     mut r := 0
-    while r < df.nrows {
-        if not df_is_null(df, kc, r) {
-            ks := df_get_str(df, kc, r)
+    while r < nrows {
+        if unsafe { ptr_read_u8(k_np, r) } == 0 {
+            ks := if k_dt == 4 {
+                svec_get(df.str_pool, unsafe { ptr_read_i64(k_cp, r) })
+            } else {
+                df_get_str(df, kc, r)
+            }
             mut gid := smap_get_i64(gmap, ks, -1)
             if gid < 0 {
                 gid = ng
                 ng += 1
                 smap_set_i64(mut gmap, ks, gid)
                 svec_push(mut keys, ks)
-                ibuf_push(cnts, 0)
                 unsafe {
-                    ptr_write_f64(mins.ptr, gid, num_pow2_int(996))
-                    ptr_write_f64(maxs.ptr, gid, 0.0 - num_pow2_int(996))
+                    ptr_write_i64(cnts_p, gid, 0)
+                    ptr_write_f64(pmins, gid, big_val)
+                    ptr_write_f64(pmaxs, gid, neg_big)
                 }
             }
-            if not df_is_null(df, vc, r) {
-                v := df_get_f64(df, vc, r)
-                c_prev := ibuf_get(cnts, gid)
-                ibuf_set(cnts, gid, c_prev + 1)
+            if unsafe { ptr_read_u8(v_np, r) } == 0 {
                 unsafe {
-                    ptr_write_f64(sums.ptr, gid, ptr_read_f64(sums.ptr, gid) + v)
-                    ptr_write_f64(sum_sqs.ptr, gid, ptr_read_f64(sum_sqs.ptr, gid) + v * v)
-                    if v < ptr_read_f64(mins.ptr, gid) { ptr_write_f64(mins.ptr, gid, v) }
-                    if v > ptr_read_f64(maxs.ptr, gid) { ptr_write_f64(maxs.ptr, gid, v) }
+                    mut v := 0.0
+                if v_dt == 2 { v = ptr_read_f64(v_cp, r) }
+                else if v_dt == 1 or v_dt == 3 { v = ptr_read_i64(v_cp, r) as f64 }
+                    ptr_write_i64(cnts_p, gid, ptr_read_i64(cnts_p, gid) + 1)
+                    ptr_write_f64(psums, gid, ptr_read_f64(psums, gid) + v)
+                    ptr_write_f64(psqs, gid, ptr_read_f64(psqs, gid) + v * v)
+                    if v < ptr_read_f64(pmins, gid) { ptr_write_f64(pmins, gid, v) }
+                    if v > ptr_read_f64(pmaxs, gid) { ptr_write_f64(pmaxs, gid, v) }
                 }
             }
         }
         r += 1
     }
+    unsafe { ptr_write_i64(cnts as i64, 0, ng) }
     mut out := df_new(ng)
-    k_dt := ibuf_get(df.col_types, kc)
     oc_k := df_add_empty_col(mut out, key_col, k_dt)
-    oc_v := df_add_empty_col(mut out, val_col + "_" + agg_op, if str_eq(agg_op, "count") { 1 } else { 2 })
+    is_cnt := str_eq(agg_op, "count")
+    is_sum := str_eq(agg_op, "sum")
+    is_mean := str_eq(agg_op, "mean")
+    is_min := str_eq(agg_op, "min")
+    is_max := str_eq(agg_op, "max")
+    oc_v := df_add_empty_col(mut out, val_col + "_" + agg_op, if is_cnt { 1 } else { 2 })
     mut g := 0
     while g < ng {
         ks := svec_get(keys, g)
         if k_dt == 1 { df_set_i64(out, oc_k, g, _df_parse_i64(ks)) }
         else if k_dt == 2 { df_set_f64(out, oc_k, g, _df_parse_f64(ks)) }
         else { df_set_str(mut out, oc_k, g, ks) }
-        c_g := ibuf_get(cnts, g)
-        if str_eq(agg_op, "count") {
+        c_g := unsafe { ptr_read_i64(cnts_p, g) }
+        if is_cnt {
             df_set_i64(out, oc_v, g, c_g)
         } else if c_g == 0 {
             df_set_null(out, oc_v, g, true)
         } else {
-            s_g := unsafe { ptr_read_f64(sums.ptr, g) }
-            if str_eq(agg_op, "sum") {
+            s_g := unsafe { ptr_read_f64(psums, g) }
+            if is_sum {
                 df_set_f64(out, oc_v, g, s_g)
-            } else if str_eq(agg_op, "mean") {
+            } else if is_mean {
                 df_set_f64(out, oc_v, g, s_g / (c_g as f64))
-            } else if str_eq(agg_op, "min") {
-                df_set_f64(out, oc_v, g, unsafe { ptr_read_f64(mins.ptr, g) })
-            } else if str_eq(agg_op, "max") {
-                df_set_f64(out, oc_v, g, unsafe { ptr_read_f64(maxs.ptr, g) })
+            } else if is_min {
+                df_set_f64(out, oc_v, g, unsafe { ptr_read_f64(pmins, g) })
+            } else if is_max {
+                df_set_f64(out, oc_v, g, unsafe { ptr_read_f64(pmaxs, g) })
             } else {
-                // Sample std (`ddof = 1` when `c_g > 1`)
                 if c_g <= 1 {
                     df_set_f64(out, oc_v, g, 0.0)
                 } else {
                     mean_g := s_g / (c_g as f64)
-                    ss := unsafe { ptr_read_f64(sum_sqs.ptr, g) } - (c_g as f64) * mean_g * mean_g
+                    ss := unsafe { ptr_read_f64(psqs, g) } - (c_g as f64) * mean_g * mean_g
                     df_set_f64(out, oc_v, g, sqrt_f64(if ss > 0.0 { ss / ((c_g - 1) as f64) } else { 0.0 }))
                 }
             }
@@ -951,21 +1090,22 @@ fn df_groupby_agg(df: DataFrame, key_col: str, val_col: str, agg_op: str) -> Dat
     return out
 }
 
-// `O(N + M)` Chained Hash Join (`how` = `"inner"` or `"left"`).
 fn df_join(left: DataFrame, right: DataFrame, left_on: str, right_on: str, how: str = "inner") -> DataFrame {
     lc := df_col_index(left, left_on)
     rc := df_col_index(right, right_on)
     if lc < 0 or rc < 0 { return df_new(0) }
     is_left := str_eq(how, "left")
-    // Build hash index on `right`: `StrMap(key -> head_r)` + `next_r` chain for 1-to-many matches!
     mut r_heads := smap_new(right.nrows * 2 + 16)
     r_next := ibuf_new(right.nrows + 8)
+    r_dt := ibuf_get(right.col_types, rc)
+    r_cp := ibuf_get(right.col_ptrs, rc)
+    r_np := ibuf_get(right.null_ptrs, rc)
     mut r := 0
     while r < right.nrows {
-        if df_is_null(right, rc, r) {
+        if unsafe { ptr_read_u8(r_np, r) } != 0 {
             ibuf_push(r_next, -1)
         } else {
-            ks := df_get_str(right, rc, r)
+            ks := if r_dt == 4 { svec_get(right.str_pool, unsafe { ptr_read_i64(r_cp, r) }) } else { df_get_str(right, rc, r) }
             prev := smap_get_i64(r_heads, ks, -1)
             ibuf_push(r_next, prev)
             smap_set_i64(mut r_heads, ks, r)
@@ -974,15 +1114,19 @@ fn df_join(left: DataFrame, right: DataFrame, left_on: str, right_on: str, how: 
     }
     mut l_pairs := dvec_new(left.nrows + 16)
     mut r_pairs := dvec_new(left.nrows + 16)
+    l_dt := ibuf_get(left.col_types, lc)
+    l_cp := ibuf_get(left.col_ptrs, lc)
+    l_np := ibuf_get(left.null_ptrs, lc)
+    rn_p := (r_next as i64) + 16
     mut lr := 0
     while lr < left.nrows {
-        if df_is_null(left, lc, lr) {
+        if unsafe { ptr_read_u8(l_np, lr) } != 0 {
             if is_left {
                 dvec_push(mut l_pairs, lr)
                 dvec_push(mut r_pairs, -1)
             }
         } else {
-            ks := df_get_str(left, lc, lr)
+            ks := if l_dt == 4 { svec_get(left.str_pool, unsafe { ptr_read_i64(l_cp, lr) }) } else { df_get_str(left, lc, lr) }
             mut cur := smap_get_i64(r_heads, ks, -1)
             if cur < 0 {
                 if is_left {
@@ -993,7 +1137,7 @@ fn df_join(left: DataFrame, right: DataFrame, left_on: str, right_on: str, how: 
                 while cur >= 0 {
                     dvec_push(mut l_pairs, lr)
                     dvec_push(mut r_pairs, cur)
-                    cur = ibuf_get(r_next, cur)
+                    cur = unsafe { ptr_read_i64(rn_p, cur) }
                 }
             }
         }
@@ -1003,26 +1147,27 @@ fn df_join(left: DataFrame, right: DataFrame, left_on: str, right_on: str, how: 
     buf_free(move r_next)
     m := dvec_len(l_pairs)
     mut out := df_new(m)
-    // Copy left columns
     mut c := 0
     while c < left.ncols {
         dt := ibuf_get(left.col_types, c)
         oc := df_add_empty_col(mut out, svec_get(left.col_names, c), dt)
+        src_p := ibuf_get(left.col_ptrs, c); src_n := ibuf_get(left.null_ptrs, c)
+        dst_p := ibuf_get(out.col_ptrs, oc); dst_n := ibuf_get(out.null_ptrs, oc)
         mut i := 0
         while i < m {
             sr := dvec_get(l_pairs, i)
-            if df_is_null(left, c, sr) {
-                df_set_null(out, oc, i, true)
+            if unsafe { ptr_read_u8(src_n, sr) } != 0 {
+                unsafe { ptr_write_u8(dst_n, i, 1) }
             } else if dt == 4 {
-                df_set_str(mut out, oc, i, df_get_str(left, c, sr))
+                sid := _df_intern_str(mut out, svec_get(left.str_pool, unsafe { ptr_read_i64(src_p, sr) }))
+                unsafe { ptr_write_i64(dst_p, i, sid) }
             } else {
-                unsafe { ptr_write_i64(ibuf_get(out.col_ptrs, oc), i, ptr_read_i64(ibuf_get(left.col_ptrs, c), sr)) }
+                unsafe { ptr_write_i64(dst_p, i, ptr_read_i64(src_p, sr)) }
             }
             i += 1
         }
         c += 1
     }
-    // Copy non-key right columns (suffix `_right` if name collides)
     c = 0
     while c < right.ncols {
         if c != rc {
@@ -1030,15 +1175,18 @@ fn df_join(left: DataFrame, right: DataFrame, left_on: str, right_on: str, how: 
             oname := if df_col_index(left, rname) >= 0 { rname + "_right" } else { rname }
             dt := ibuf_get(right.col_types, c)
             oc := df_add_empty_col(mut out, oname, dt)
+            src_p := ibuf_get(right.col_ptrs, c); src_n := ibuf_get(right.null_ptrs, c)
+            dst_p := ibuf_get(out.col_ptrs, oc); dst_n := ibuf_get(out.null_ptrs, oc)
             mut i := 0
             while i < m {
                 sr := dvec_get(r_pairs, i)
-                if sr < 0 or df_is_null(right, c, sr) {
-                    df_set_null(out, oc, i, true)
+                if sr < 0 or unsafe { ptr_read_u8(src_n, sr) } != 0 {
+                    unsafe { ptr_write_u8(dst_n, i, 1) }
                 } else if dt == 4 {
-                    df_set_str(mut out, oc, i, df_get_str(right, c, sr))
+                    sid := _df_intern_str(mut out, svec_get(right.str_pool, unsafe { ptr_read_i64(src_p, sr) }))
+                    unsafe { ptr_write_i64(dst_p, i, sid) }
                 } else {
-                    unsafe { ptr_write_i64(ibuf_get(out.col_ptrs, oc), i, ptr_read_i64(ibuf_get(right.col_ptrs, c), sr)) }
+                    unsafe { ptr_write_i64(dst_p, i, ptr_read_i64(src_p, sr)) }
                 }
                 i += 1
             }
@@ -1070,25 +1218,33 @@ fn df_drop_nulls(df: DataFrame) -> DataFrame {
 
 fn df_fill_null_f64(df: DataFrame, col_name: str, fill_val: f64) -> DataFrame {
     all_idx := ibuf_new(df.nrows + 4)
-    mut r := 0
-    while r < df.nrows { ibuf_push(all_idx, r); r += 1 }
+    unsafe {
+        ip := (all_idx as i64) + 16
+        mut r := 0
+        while r < df.nrows { ptr_write_i64(ip, r, r); r += 1 }
+        ptr_write_i64(all_idx as i64, 0, df.nrows)
+    }
     out := df_gather_rows(df, all_idx)
     buf_free(move all_idx)
     col := df_col_index(out, col_name)
     if col < 0 { return out }
     dt := ibuf_get(out.col_types, col)
-    r = 0
-    while r < out.nrows {
-        if df_is_null(out, col, r) {
-            if dt == 2 { df_set_f64(out, col, r, fill_val) }
-            else if dt == 1 { df_set_i64(out, col, r, fill_val as i64) }
+    cp := ibuf_get(out.col_ptrs, col)
+    np := ibuf_get(out.null_ptrs, col)
+    unsafe {
+        mut r := 0
+        while r < out.nrows {
+            if ptr_read_u8(np, r) != 0 {
+                if dt == 2 { ptr_write_f64(cp, r, fill_val); ptr_write_u8(np, r, 0) }
+                else if dt == 1 { ptr_write_i64(cp, r, fill_val as i64); ptr_write_u8(np, r, 0) }
+            }
+            r += 1
         }
-        r += 1
     }
     return out
 }
 
-// Summary table (`column`, `count`, `nulls`, `mean`, `std`, `min`, `max`) for all numeric columns.
+// Fast hoisted 2-pass `df_describe` (eliminates N divisions + per-row function calls!)
 fn df_describe(df: DataFrame) -> DataFrame {
     mut num_cols := ibuf_new(df.ncols + 4)
     mut c := 0
@@ -1106,34 +1262,54 @@ fn df_describe(df: DataFrame) -> DataFrame {
     c_std  := df_add_empty_col(mut out, "std", 2)
     c_min  := df_add_empty_col(mut out, "min", 2)
     c_max  := df_add_empty_col(mut out, "max", 2)
+    big_val := num_pow2_int(996)
+    neg_big := 0.0 - big_val
+    nrows := df.nrows
     mut i := 0
     while i < k {
         sc := ibuf_get(num_cols, i)
         df_set_str(mut out, c_name, i, svec_get(df.col_names, sc))
+        dt := ibuf_get(df.col_types, sc)
+        cp := ibuf_get(df.col_ptrs, sc)
+        np := ibuf_get(df.null_ptrs, sc)
         mut cnt := 0
         mut nulls := 0
-        mut mean := 0.0
-        mut m2 := 0.0
-        mut vmin := num_pow2_int(996)
-        mut vmax := 0.0 - num_pow2_int(996)
-        mut r := 0
-        while r < df.nrows {
-            if df_is_null(df, sc, r) {
-                nulls += 1
-            } else {
-                v := df_get_f64(df, sc, r)
-                cnt += 1
-                delta := v - mean
-                mean += delta / (cnt as f64)
-                m2 += delta * (v - mean)
-                if v < vmin { vmin = v }
-                if v > vmax { vmax = v }
+        mut sum_v := 0.0
+        mut vmin := big_val
+        mut vmax := neg_big
+        unsafe {
+            mut r := 0
+            while r < nrows {
+                if ptr_read_u8(np, r) != 0 {
+                    nulls += 1
+                } else {
+                    v := if dt == 2 { ptr_read_f64(cp, r) } else { ptr_read_i64(cp, r) as f64 }
+                    cnt += 1
+                    sum_v += v
+                    if v < vmin { vmin = v }
+                    if v > vmax { vmax = v }
+                }
+                r += 1
             }
-            r += 1
         }
         df_set_i64(out, c_cnt, i, cnt)
         df_set_i64(out, c_null, i, nulls)
         if cnt > 0 {
+            mean := sum_v / (cnt as f64)
+            mut m2 := 0.0
+            if cnt > 1 {
+                unsafe {
+                    mut r := 0
+                    while r < nrows {
+                        if ptr_read_u8(np, r) == 0 {
+                            v := if dt == 2 { ptr_read_f64(cp, r) } else { ptr_read_i64(cp, r) as f64 }
+                            d := v - mean
+                            m2 += d * d
+                        }
+                        r += 1
+                    }
+                }
+            }
             df_set_f64(out, c_mean, i, mean)
             df_set_f64(out, c_std, i, if cnt > 1 { sqrt_f64(m2 / ((cnt - 1) as f64)) } else { 0.0 })
             df_set_f64(out, c_min, i, vmin)
@@ -1150,7 +1326,6 @@ fn df_describe(df: DataFrame) -> DataFrame {
     return out
 }
 
-// Extracts selected numeric columns into a dense row-major `[nrows x k]` `MatF64` matrix for `std::stats` & `std::ml`.
 fn df_to_mat_f64(df: DataFrame, cols_csv: str) -> MatF64 {
     names := _df_split_csv_line(cols_csv, 44)
     k := svec_len(names)
@@ -1166,24 +1341,35 @@ fn df_to_mat_f64(df: DataFrame, cols_csv: str) -> MatF64 {
     }
     svec_free(move names)
     m := mat_zeros(df.nrows, k)
-    mut r := 0
-    while r < df.nrows {
-        j = 0
-        while j < k {
-            cid := ibuf_get(col_ids, j)
-            v := if cid >= 0 { df_get_f64(df, cid, r) } else { 0.0 }
-            unsafe { ptr_write_f64(m.ptr, r * k + j, v) }
-            j += 1
+    pm := m.ptr
+    nrows := df.nrows
+    j = 0
+    while j < k {
+        cid := ibuf_get(col_ids, j)
+        if cid >= 0 {
+            dt := ibuf_get(df.col_types, cid)
+            cp := ibuf_get(df.col_ptrs, cid)
+            np := ibuf_get(df.null_ptrs, cid)
+            unsafe {
+                mut r := 0
+                mut off := j
+                while r < nrows {
+                    mut v := 0.0
+            if ptr_read_u8(np, r) == 0 {
+                if dt == 2 { v = ptr_read_f64(cp, r) }
+                else if dt == 1 or dt == 3 { v = ptr_read_i64(cp, r) as f64 }
+            }
+                    ptr_write_f64(pm, off, v)
+                    off += k
+                    r += 1
+                }
+            }
         }
-        r += 1
+        j += 1
     }
     buf_free(move col_ids)
     return m
 }
-
-// ============================================================================
-// JSON Lines (`JSONL`) Flat Record Reader (`df_parse_jsonl`, `df_read_jsonl`)
-// ============================================================================
 
 fn _df_jsonl_extract_kv(line: str, mut row_map: StrMap, mut col_order: StrVec, mut col_seen: StrMap) {
     n := str_len(line)
@@ -1246,7 +1432,6 @@ fn df_parse_jsonl(jsonl_text: str) -> DataFrame ! i64 {
     if nrows <= 0 { svec_free(move lines); return err(400) }
     mut col_order := svec_new(16, 256)
     mut col_seen := smap_new(32)
-    // First pass: discover union of column names in appearance order
     mut r := 0
     while r < nrows {
         mut dummy := smap_new(16)
@@ -1259,7 +1444,6 @@ fn df_parse_jsonl(jsonl_text: str) -> DataFrame ! i64 {
         svec_free(move lines); svec_free(move col_order); smap_free(move col_seen)
         return err(400)
     }
-    // Convert into CSV buffer or cell grid and reuse schema-inferring column loader
     csv_b := buf_new(str_len(jsonl_text) + ncols * 16 + 64)
     mut c := 0
     while c < ncols {
@@ -1278,7 +1462,7 @@ fn df_parse_jsonl(jsonl_text: str) -> DataFrame ! i64 {
             k := svec_get(col_order, c)
             if smap_has(rmap, k) {
                 vs := smap_get_str(rmap, k, "")
-                if str_find(vs, ",") >= 0 {
+                if str_find_byte(vs, 44, 0) >= 0 {
                     buf_push(csv_b, 34); buf_push_str(csv_b, vs); buf_push(csv_b, 34)
                 } else {
                     buf_push_str(csv_b, vs)
@@ -1299,4 +1483,3 @@ fn df_read_jsonl(path: str) -> DataFrame ! i64 {
     txt := fs_read_text(path) or return err(404)
     return df_parse_jsonl(txt)
 }
-
