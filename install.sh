@@ -24,6 +24,12 @@ if ! printf '%s' "${AXON_REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; 
 fi
 
 if [ "${1:-}" = "--uninstall" ]; then
+    case "${AXON_ROOT}" in
+        ""|"/"|"."|".."|"${HOME}"|"${HOME}/")
+            echo "[-] Refusing to remove unsafe AXON_HOME path: ${AXON_ROOT}" >&2
+            exit 1
+            ;;
+    esac
     rm -rf "${AXON_ROOT}"
     echo "[+] Uninstalled Axon from ${AXON_ROOT}"
     exit 0

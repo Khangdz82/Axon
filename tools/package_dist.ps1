@@ -4,6 +4,9 @@ param(
     [string]$Version = "2.0.0"
 )
 $ErrorActionPreference = "Stop"
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$') {
+    throw "Invalid Version format: $Version"
+}
 
 $ProjectRoot = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
 $DistDir = Join-Path $ProjectRoot "dist"

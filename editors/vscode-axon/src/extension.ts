@@ -11,12 +11,17 @@ import {
 let client: LanguageClient | undefined;
 
 function resolveAxcBinary(): string {
-  const cfg = vscode.workspace.getConfiguration("axon").get<string>("compilerPath") || "axc";
+  const config = vscode.workspace.getConfiguration("axon");
+  const inspected = config.inspect<string>("compilerPath");
+  // Security (CWE-426): never honor workspace-level compilerPath or workspace bin/axc in untrusted workspaces
+  const cfg = vscode.workspace.isTrusted
+    ? (config.get<string>("compilerPath") || "axc")
+    : (inspected?.globalValue || "axc");
   if (cfg !== "axc") return cfg;
 
   const folders = vscode.workspace.workspaceFolders;
   const binName = process.platform === "win32" ? "axc.exe" : "axc";
-  if (folders && folders.length > 0) {
+  if (vscode.workspace.isTrusted && folders && folders.length > 0) {
     const localWin = path.join(folders[0].uri.fsPath, "bin", binName);
     if (fs.existsSync(localWin)) return localWin;
     const localLinux = path.join(folders[0].uri.fsPath, "bin", "axc-linux-x64");
@@ -31,16 +36,26 @@ function resolveAxcBinary(): string {
 }
 
 function runInTerminal(name: string, args: string[]) {
+  if (!vscode.workspace.isTrusted) {
+    vscode.window.showWarningMessage("Axon: Trust this workspace before running compiler commands.");
+    return;
+  }
   const axc = resolveAxcBinary();
-  const term = vscode.window.createTerminal({ name });
-  const quoted = [axc, ...args].map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ");
-  term.show(true);
-  term.sendText(quoted);
+  // Security (CWE-78): ProcessExecution passes argv[] directly with zero shell interpolation
+  const task = new vscode.Task(
+    { type: "axon", task: name },
+    vscode.TaskScope.Workspace,
+    name,
+    "axon",
+    new vscode.ProcessExecution(axc, args)
+  );
+  task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Shared };
+  void vscode.tasks.executeTask(task);
 }
 
 async function startLsp(context: vscode.ExtensionContext) {
   const enabled = vscode.workspace.getConfiguration("axon").get<boolean>("enableLsp", true);
-  if (!enabled) return;
+  if (!enabled || !vscode.workspace.isTrusted) return;
 
   const axc = resolveAxcBinary();
   const serverOptions: ServerOptions = {

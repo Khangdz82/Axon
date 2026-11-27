@@ -23,6 +23,11 @@ $InstallStd = Join-Path $AxonRoot "std"
 $AxcExe = Join-Path $InstallBin "axc.exe"
 
 if ($Uninstall) {
+    $ResolvedRoot = [System.IO.Path]::GetFullPath($AxonRoot).TrimEnd('\', '/')
+    $ResolvedHome = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/')
+    if ([string]::IsNullOrWhiteSpace($ResolvedRoot) -or $ResolvedRoot.Length -le 3 -or $ResolvedRoot -ieq $ResolvedHome) {
+        throw "Refusing to remove unsafe AXON_HOME path: $AxonRoot"
+    }
     if (Test-Path -LiteralPath $AxonRoot) { Remove-Item -LiteralPath $AxonRoot -Recurse -Force }
     $UserPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)
     if ($UserPath) {
