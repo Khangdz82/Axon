@@ -493,14 +493,299 @@ fn emit_section_header(out: ByteBuf, name_str: str, vsize: i64, vrva: i64, raw_s
 
 fn append_padded_section(out: ByteBuf, sec_data: ByteBuf, target_raw_size: i64) {
     slen := buf_len(sec_data)
-    mut i := 0
-    while i < slen {
-        buf_push(out, buf_get(sec_data, i))
-        i += 1
+    if slen > 0 {
+        buf_push_str(out, buf_slice_str(sec_data, 0, slen))
     }
     if target_raw_size > slen {
         emit_zeros(out, target_raw_size - slen)
     }
+}
+
+fn pe_rd_u32_le(b: ByteBuf, off: i64) -> i64 {
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8) | (buf_get(b, off + 2) << 16) | (buf_get(b, off + 3) << 24)
+}
+
+fn pe_is_win64_nonvol_gpr(r: i64) -> bool {
+    return r == 3 or r == 6 or r == 7 or (r >= 12 and r <= 15)
+}
+
+// Interns an exact Microsoft x64 `UNWIND_INFO` blob into `rdata_full` (deduplicated via `u_pool` = `[off, len, rva]*`).
+fn pe_intern_unwind_blob(rdata_full: ByteBuf, rdata_rva: i64, u_pool: IntBuf, ubuf: ByteBuf) -> i64 {
+    ulen := buf_len(ubuf)
+    pcnt := ibuf_len(u_pool) / 3
+    mut pi := 0
+    while pi < pcnt {
+        pb := pi * 3
+        if ibuf_get(u_pool, pb + 1) == ulen {
+            poff := ibuf_get(u_pool, pb)
+            mut eq := true
+            mut k := 0
+            while k < ulen {
+                if buf_get(rdata_full, poff + k) != buf_get(ubuf, k) {
+                    eq = false
+                    break
+                }
+                k += 1
+            }
+            if eq { return ibuf_get(u_pool, pb + 2) }
+        }
+        pi += 1
+    }
+    while (buf_len(rdata_full) & 3) != 0 {
+        buf_push(rdata_full, 0)
+    }
+    off := buf_len(rdata_full)
+    rva := rdata_rva + off
+    buf_push_str(rdata_full, buf_slice_str(ubuf, 0, ulen))
+    ibuf_push(u_pool, off)
+    ibuf_push(u_pool, ulen)
+    ibuf_push(u_pool, rva)
+    return rva
+}
+
+// Decodes actual emitted x86-64 prologue bytes `[rf_start .. e_off)` into exact Microsoft Win64 `UNWIND_INFO` codes (Fix S1!).
+// Ops recorded in `ops` (3 words each: `[code_off, op_kind_info, extra_word]`), then serialized in descending `code_off` order.
+fn pe_build_unwind_for_prolog(rdata_full: ByteBuf, rdata_rva: i64, u_pool: IntBuf, text_code: ByteBuf, rf_start: i64, e_off: i64, ops: IntBuf, ubuf: ByteBuf) -> i64 {
+    ibuf_truncate(ops, 0)
+    buf_truncate(ubuf, 0)
+    tlen := buf_len(text_code)
+    mut lim := e_off
+    if lim > tlen { lim = tlen }
+    mut p := rf_start
+    // Skip leading `ENDBR64` (`F3 0F 1E FA`)
+    if p + 4 <= lim and buf_get(text_code, p) == 0xF3 and buf_get(text_code, p + 1) == 0x0F and buf_get(text_code, p + 2) == 0x1E and buf_get(text_code, p + 3) == 0xFA {
+        p += 4
+    }
+    // Skip `h_sec_trap` non-stack-modifying capture prelude (`MOV R13, [RSP]; MOV R14, RBP` = `4C 8B 2C 24 49 89 EE`)
+    if p + 7 <= lim and buf_get(text_code, p) == 0x4C and buf_get(text_code, p + 1) == 0x8B and buf_get(text_code, p + 2) == 0x2C and buf_get(text_code, p + 3) == 0x24 and buf_get(text_code, p + 4) == 0x49 and buf_get(text_code, p + 5) == 0x89 and buf_get(text_code, p + 6) == 0xEE {
+        p += 7
+    }
+
+    mut has_fp := false
+    mut alloc_bytes := 0
+    mut prolog_end := p
+    while p < lim and (p - rf_start) <= 220 {
+        b0 := buf_get(text_code, p)
+        // Skip `AND RSP, -16` (`48 83 E4 F0`) frame alignment after `MOV RBP, RSP`
+        if b0 == 0x48 and has_fp and p + 4 <= lim and buf_get(text_code, p + 1) == 0x83 and buf_get(text_code, p + 2) == 0xE4 and buf_get(text_code, p + 3) == 0xF0 {
+            p += 4
+            prolog_end = p
+            continue
+        }
+        // PUSH RBP / RBX / RSI / RDI (`55`, `53`, `56`, `57`)
+        if b0 == 0x55 or b0 == 0x53 or b0 == 0x56 or b0 == 0x57 {
+            mut reg := 5
+            if b0 == 0x53 { reg = 3 }
+            else if b0 == 0x56 { reg = 6 }
+            else if b0 == 0x57 { reg = 7 }
+            p += 1
+            ibuf_push(ops, p - rf_start)
+            ibuf_push(ops, (reg << 4) | 0) // UWOP_PUSH_NONVOL
+            ibuf_push(ops, -1)
+            prolog_end = p
+            continue
+        }
+        // PUSH R12..R15 (`41 54..57`)
+        if b0 == 0x41 and p + 2 <= lim {
+            b1 := buf_get(text_code, p + 1)
+            if b1 >= 0x54 and b1 <= 0x57 {
+                reg := 12 + (b1 - 0x54)
+                p += 2
+                ibuf_push(ops, p - rf_start)
+                ibuf_push(ops, (reg << 4) | 0) // UWOP_PUSH_NONVOL
+                ibuf_push(ops, -1)
+                prolog_end = p
+                continue
+            }
+        }
+        // MOV RBP, RSP (`48 89 E5`)
+        if b0 == 0x48 and p + 3 <= lim and buf_get(text_code, p + 1) == 0x89 and buf_get(text_code, p + 2) == 0xE5 {
+            p += 3
+            has_fp = true
+            ibuf_push(ops, p - rf_start)
+            ibuf_push(ops, 0x03) // UWOP_SET_FPREG
+            ibuf_push(ops, -1)
+            prolog_end = p
+            continue
+        }
+        // SUB RSP, imm8 (`48 83 EC imm8`)
+        if b0 == 0x48 and p + 4 <= lim and buf_get(text_code, p + 1) == 0x83 and buf_get(text_code, p + 2) == 0xEC {
+            imm := buf_get(text_code, p + 3)
+            if imm > 0 and imm <= 128 and (imm & 7) == 0 {
+                p += 4
+                alloc_bytes += imm
+                ibuf_push(ops, p - rf_start)
+                ibuf_push(ops, (((imm / 8) - 1) << 4) | 2) // UWOP_ALLOC_SMALL
+                ibuf_push(ops, -1)
+                prolog_end = p
+                continue
+            }
+            break
+        }
+        // SUB RSP, imm32 (`48 81 EC imm32`) [+ optional 6B NOP `66 0F 1F 44 00 00`]
+        if b0 == 0x48 and p + 7 <= lim and buf_get(text_code, p + 1) == 0x81 and buf_get(text_code, p + 2) == 0xEC {
+            imm := pe_rd_u32_le(text_code, p + 3)
+            if imm > 0 and (imm & 7) == 0 {
+                p += 7
+                alloc_bytes += imm
+                code_off := p - rf_start
+                if imm <= 128 {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, (((imm / 8) - 1) << 4) | 2) // UWOP_ALLOC_SMALL
+                    ibuf_push(ops, -1)
+                } else if imm <= 524280 {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x01) // UWOP_ALLOC_LARGE (info=0: 1 extra u16 = imm/8)
+                    ibuf_push(ops, imm / 8)
+                } else {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x11) // UWOP_ALLOC_LARGE (info=1: 2 extra u16 = imm)
+                    ibuf_push(ops, imm)
+                }
+                if p + 6 <= lim and buf_get(text_code, p) == 0x66 and buf_get(text_code, p + 1) == 0x0F and buf_get(text_code, p + 2) == 0x1F and buf_get(text_code, p + 3) == 0x44 and buf_get(text_code, p + 4) == 0x00 and buf_get(text_code, p + 5) == 0x00 {
+                    p += 6
+                }
+                prolog_end = p
+                continue
+            }
+            break
+        }
+        // MOV EAX, imm32; CALL __chkstk; SUB RSP, RAX (`B8 imm32 E8 rel32 48 29 C4`)
+        if b0 == 0xB8 and p + 13 <= lim and buf_get(text_code, p + 5) == 0xE8 and buf_get(text_code, p + 10) == 0x48 and buf_get(text_code, p + 11) == 0x29 and buf_get(text_code, p + 12) == 0xC4 {
+            imm := pe_rd_u32_le(text_code, p + 1)
+            if imm > 0 and (imm & 7) == 0 {
+                p += 13
+                alloc_bytes += imm
+                code_off := p - rf_start
+                if imm <= 524280 {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x01)
+                    ibuf_push(ops, imm / 8)
+                } else {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x11)
+                    ibuf_push(ops, imm)
+                }
+                prolog_end = p
+                continue
+            }
+            break
+        }
+        // MOV [RBP + disp8/disp32], nonvol_gpr (`48|4C 89 45|85 ...`)
+        if (b0 == 0x48 or b0 == 0x4C) and has_fp and alloc_bytes > 0 and p + 4 <= lim and buf_get(text_code, p + 1) == 0x89 {
+            m := buf_get(text_code, p + 2)
+            rm_mod := m & 0xC7
+            hw := (m >> 3) & 7
+            reg := hw + (if b0 == 0x4C { 8 } else { 0 })
+            if pe_is_win64_nonvol_gpr(reg) and (rm_mod == 0x45 or rm_mod == 0x85) {
+                mut disp := 0
+                mut insn_len := 0
+                if rm_mod == 0x45 {
+                    raw8 := buf_get(text_code, p + 3)
+                    disp = if raw8 >= 128 { raw8 - 256 } else { raw8 }
+                    insn_len = 4
+                } else if p + 7 <= lim {
+                    raw32 := pe_rd_u32_le(text_code, p + 3)
+                    disp = if raw32 >= 2147483648 { raw32 - 4294967296 } else { raw32 }
+                    insn_len = 7
+                }
+                if insn_len > 0 and disp < 0 {
+                    rsp_off := alloc_bytes + disp
+                    if rsp_off >= 0 and rsp_off <= 524280 and (rsp_off & 7) == 0 {
+                        p += insn_len
+                        ibuf_push(ops, p - rf_start)
+                        ibuf_push(ops, (reg << 4) | 4) // UWOP_SAVE_NONVOL
+                        ibuf_push(ops, rsp_off / 8)
+                        prolog_end = p
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        // MOVUPS [RBP + disp8/disp32], xmm6..13 (`[44] 0F 11 45|85 ...`)
+        if has_fp and alloc_bytes > 0 and ((b0 == 0x0F and p + 4 <= lim and buf_get(text_code, p + 1) == 0x11) or (b0 == 0x44 and p + 5 <= lim and buf_get(text_code, p + 1) == 0x0F and buf_get(text_code, p + 2) == 0x11)) {
+            has44 := b0 == 0x44
+            off_m := if has44 { 3 } else { 2 }
+            m := buf_get(text_code, p + off_m)
+            rm_mod := m & 0xC7
+            hw := (m >> 3) & 7
+            xreg := hw + (if has44 { 8 } else { 0 })
+            if xreg >= 6 and (rm_mod == 0x45 or rm_mod == 0x85) {
+                mut disp := 0
+                mut insn_len := 0
+                if rm_mod == 0x45 {
+                    raw8 := buf_get(text_code, p + off_m + 1)
+                    disp = if raw8 >= 128 { raw8 - 256 } else { raw8 }
+                    insn_len = off_m + 2
+                } else if p + off_m + 5 <= lim {
+                    raw32 := pe_rd_u32_le(text_code, p + off_m + 1)
+                    disp = if raw32 >= 2147483648 { raw32 - 4294967296 } else { raw32 }
+                    insn_len = off_m + 5
+                }
+                if insn_len > 0 and disp < 0 {
+                    rsp_off := alloc_bytes + disp
+                    if rsp_off >= 0 and rsp_off <= 1048560 and (rsp_off & 15) == 0 {
+                        p += insn_len
+                        ibuf_push(ops, p - rf_start)
+                        ibuf_push(ops, (xreg << 4) | 8) // UWOP_SAVE_XMM128
+                        ibuf_push(ops, rsp_off / 16)
+                        prolog_end = p
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        break
+    }
+
+    // Count total 16-bit UNWIND_CODE slots
+    ocnt := ibuf_len(ops) / 3
+    mut slot_cnt := 0
+    mut oi := 0
+    while oi < ocnt {
+        op_b := ibuf_get(ops, oi * 3 + 1)
+        kind := op_b & 15
+        info_n := (op_b >> 4) & 15
+        if kind == 1 and info_n == 1 { slot_cnt += 3 }
+        else if kind == 1 or kind == 4 or kind == 8 { slot_cnt += 2 }
+        else { slot_cnt += 1 }
+        oi += 1
+    }
+
+    mut prolog_sz := prolog_end - rf_start
+    if ocnt == 0 { prolog_sz = 0 }
+    if prolog_sz > 255 { prolog_sz = 255 }
+
+    buf_push(ubuf, 0x01)                         // Version=1, Flags=0
+    buf_push(ubuf, prolog_sz)                    // SizeOfProlog
+    buf_push(ubuf, slot_cnt)                     // CountOfCodes
+    buf_push(ubuf, if has_fp { 0x05 } else { 0 }) // FrameRegister=RBP(5), FrameOffset=0
+
+    // Emit UNWIND_CODE array in reverse order (strictly descending CodeOffset per Win64 ABI!)
+    oi = ocnt - 1
+    while oi >= 0 {
+        ob := oi * 3
+        coff := ibuf_get(ops, ob)
+        op_b := ibuf_get(ops, ob + 1)
+        extra_v := ibuf_get(ops, ob + 2)
+        kind := op_b & 15
+        info_n := (op_b >> 4) & 15
+        buf_push(ubuf, coff & 255)
+        buf_push(ubuf, op_b & 255)
+        if kind == 1 and info_n == 1 {
+            buf_push_u16(ubuf, extra_v & 0xFFFF)
+            buf_push_u16(ubuf, (extra_v >> 16) & 0xFFFF)
+        } else if kind == 1 or kind == 4 or kind == 8 {
+            buf_push_u16(ubuf, extra_v & 0xFFFF)
+        }
+        oi -= 1
+    }
+    if (slot_cnt & 1) != 0 {
+        buf_push_u16(ubuf, 0)
+    }
+    return pe_intern_unwind_blob(rdata_full, rdata_rva, u_pool, ubuf)
 }
 
 fn pe_nonzero_len(buf: ByteBuf) -> i64 {
@@ -512,31 +797,90 @@ fn pe_nonzero_len(buf: ByteBuf) -> i64 {
     return 0
 }
 
-// Appends Win64 SEH `.pdata` (`RUNTIME_FUNCTION` table) and High-Entropy ASLR `BaseReloc` block directly into `.rdata`!
-fn append_pe_pdata_and_reloc(rdata_full: ByteBuf, rdata_rva: i64, fn_ranges: IntBuf, text_len: i64, info: IntBuf) {
-    while (buf_len(rdata_full) & 3) != 0 {
-        buf_push(rdata_full, 0)
-    }
-    unwind_rva := ibuf_get(info, 1)
-    pdata_start := buf_len(rdata_full)
-    pdata_rva := rdata_rva + pdata_start
+// Appends exact per-signature deduplicated `.xdata` UNWIND_INFOs, Win64 SEH `.pdata` (`RUNTIME_FUNCTION` table),
+// and High-Entropy ASLR `BaseReloc` block directly into `.rdata` (Fix S1!).
+fn append_pe_pdata_and_reloc(rdata_full: ByteBuf, rdata_rva: i64, fn_ranges: IntBuf, text_code: ByteBuf, info: IntBuf) {
+    text_len := buf_len(text_code)
     rcnt := ibuf_len(fn_ranges) / 2
+    u_pool := ibuf_new(rcnt * 6 + 64)
+    ops := ibuf_new(256)
+    ubuf := buf_new(256)
+    // Pre-build deduplicated `.xdata` UNWIND_INFOs and collect `[begin_rva, end_rva, unwind_rva]` triples
+    rf_triples := ibuf_new(rcnt * 6 + 16)
+
     if rcnt == 0 {
-        buf_push_u32(rdata_full, pe_text_rva())
-        buf_push_u32(rdata_full, pe_text_rva() + text_len)
-        buf_push_u32(rdata_full, unwind_rva)
+        urva := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, 0, text_len, ops, ubuf)
+        ibuf_push(rf_triples, pe_text_rva())
+        ibuf_push(rf_triples, pe_text_rva() + text_len)
+        ibuf_push(rf_triples, urva)
     } else {
         mut ri := 0
         while ri < rcnt {
             s_off := ibuf_get(fn_ranges, ri * 2)
             e_off := ibuf_get(fn_ranges, ri * 2 + 1)
-            buf_push_u32(rdata_full, pe_text_rva() + s_off)
-            buf_push_u32(rdata_full, pe_text_rva() + e_off)
-            buf_push_u32(rdata_full, unwind_rva)
+            if e_off > s_off {
+                // Detect shrink-wrapped early leaf path before a delayed framed prologue (`PUSH RBP; MOV RBP, RSP` or `PUSH nonvol ...; SUB RSP`)
+                mut split_mid := -1
+                mut p0 := s_off
+                if p0 + 4 <= e_off and buf_get(text_code, p0) == 0xF3 and buf_get(text_code, p0 + 1) == 0x0F and buf_get(text_code, p0 + 2) == 0x1E and buf_get(text_code, p0 + 3) == 0xFA {
+                    p0 += 4
+                }
+                if p0 + 10 <= e_off and (buf_get(text_code, p0) & 0xF0) == 0x40 and buf_get(text_code, p0 + 1) == 0x39 and buf_get(text_code, p0 + 5) == 0xC3 and buf_get(text_code, p0 + 6) == 0x55 and buf_get(text_code, p0 + 7) == 0x48 and buf_get(text_code, p0 + 8) == 0x89 and buf_get(text_code, p0 + 9) == 0xE5 {
+                    split_mid = p0 + 6
+                } else if p0 + 24 < e_off and buf_get(text_code, p0) != 0x55 and buf_get(text_code, p0) != 0x53 and buf_get(text_code, p0) != 0x56 and buf_get(text_code, p0) != 0x57 and not (buf_get(text_code, p0) == 0x48 and (buf_get(text_code, p0 + 1) == 0x83 or buf_get(text_code, p0 + 1) == 0x81) and buf_get(text_code, p0 + 2) == 0xEC) {
+                    // Check for runtime helper shrink-wrap (`... RET; ...; PUSH RBX; PUSH R12; SUB RSP, imm8`)
+                    mut sk := p0 + 1
+                    mut sk_lim := p0 + 28
+                    if sk_lim + 6 > e_off { sk_lim = e_off - 6 }
+                    while sk <= sk_lim {
+                        b_s := buf_get(text_code, sk)
+                        if b_s == 0x53 and buf_get(text_code, sk + 1) == 0x41 and buf_get(text_code, sk + 2) >= 0x54 and buf_get(text_code, sk + 2) <= 0x57 and buf_get(text_code, sk + 3) == 0x48 and buf_get(text_code, sk + 4) == 0x83 and buf_get(text_code, sk + 5) == 0xEC {
+                            split_mid = sk
+                            break
+                        }
+                        sk += 1
+                    }
+                }
+                if split_mid > s_off {
+                    u_leaf := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, s_off, split_mid, ops, ubuf)
+                    ibuf_push(rf_triples, pe_text_rva() + s_off)
+                    ibuf_push(rf_triples, pe_text_rva() + split_mid)
+                    ibuf_push(rf_triples, u_leaf)
+                    u_frm := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, split_mid, e_off, ops, ubuf)
+                    ibuf_push(rf_triples, pe_text_rva() + split_mid)
+                    ibuf_push(rf_triples, pe_text_rva() + e_off)
+                    ibuf_push(rf_triples, u_frm)
+                } else {
+                    urva := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, s_off, e_off, ops, ubuf)
+                    ibuf_push(rf_triples, pe_text_rva() + s_off)
+                    ibuf_push(rf_triples, pe_text_rva() + e_off)
+                    ibuf_push(rf_triples, urva)
+                }
+            }
             ri += 1
         }
     }
+
+    while (buf_len(rdata_full) & 3) != 0 {
+        buf_push(rdata_full, 0)
+    }
+    pdata_start := buf_len(rdata_full)
+    pdata_rva := rdata_rva + pdata_start
+    tcnt := ibuf_len(rf_triples) / 3
+    mut ti := 0
+    while ti < tcnt {
+        tb := ti * 3
+        buf_push_u32(rdata_full, ibuf_get(rf_triples, tb))
+        buf_push_u32(rdata_full, ibuf_get(rf_triples, tb + 1))
+        buf_push_u32(rdata_full, ibuf_get(rf_triples, tb + 2))
+        ti += 1
+    }
     pdata_vsize := buf_len(rdata_full) - pdata_start
+
+    buf_free(move rf_triples)
+    buf_free(move ubuf)
+    buf_free(move ops)
+    buf_free(move u_pool)
 
     while (buf_len(rdata_full) & 3) != 0 {
         buf_push(rdata_full, 0)
