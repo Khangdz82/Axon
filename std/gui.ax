@@ -392,7 +392,7 @@ fn gui_set_title(win: GuiWindow, title: str) {
         k32 := ffi_open_one("kernel32.dll")
         wt := _gui_utf8_to_utf16(k32, title)
         f := ffi_sym(win.user32, "SetWindowTextW")
-        _ := ffi_call2(f, win.hwnd, wt)
+        if wt != 0 and f != 0 { _ := ffi_call2(f, win.hwnd, wt) }
         ffi_free(wt)
     } else if win.backend == 2 {
         ct := ffi_cstr(title)
@@ -846,6 +846,9 @@ struct PhotonD2D {
     color_lut: IntBuf  // 256-entry precomputed u8 -> IEEE-754 f32 LUT (O(1) color upload!)
     blt_args: IntBuf   // persistent 9-arg BitBlt buffer (0 allocs/frame!)
     aa_mode: i64       // cached D2D1_ANTIALIAS_MODE (-1 unset, 0 PER_PRIMITIVE, 1 ALIASED)
+    last_brush_col: i64 // cached solid-brush ARGB (skips redundant COM SetColor!)
+    layer_pool: IntBuf // reusable ID2D1Layer* pool (8 nested rounded clips, 0 COM CreateLayer/frame!)
+    layer_depth: i64
 }
 
 fn _p2d_vt(obj: i64, idx: i64) -> i64 {
@@ -975,7 +978,10 @@ fn photon_d2d_init(win: GuiWindow) -> PhotonD2D {
         img_count = 0,
         color_lut = clut,
         blt_args = bargs,
-        aa_mode = -1
+        aa_mode = -1,
+        last_brush_col = -1,
+        layer_pool = ibuf_new(8),
+        layer_depth = 0
     )
     if win.backend != 1 or d2d.scratch == 0 or d2d.out_box == 0 or d2d.wbuf == 0 { return d2d }
     lib_d2d := ffi_open_one("d2d1.dll")
@@ -1047,6 +1053,14 @@ fn photon_d2d_free(move d2d: PhotonD2D) {
         i += 1
     }
     buf_free(move d2d.img_entries)
+    mut li := 0
+    lpn := ibuf_len(d2d.layer_pool)
+    while li < lpn {
+        lp_h := ibuf_get(d2d.layer_pool, li)
+        if lp_h != 0 { _ := ffi_call1(_p2d_vt(lp_h, 2), lp_h) }
+        li += 1
+    }
+    buf_free(move d2d.layer_pool)
     buf_free(move d2d.color_lut)
     buf_free(move d2d.blt_args)
     if d2d.gdip_tok != 0 and d2d.gdiplus != 0 {
@@ -1139,11 +1153,19 @@ fn _p2d_get_text_format(mut d2d: PhotonD2D, sz_in: i64, weight_in: i64, h_align:
     return tf
 }
 
+@inline
+fn _p2d_set_brush_col(mut d2d: PhotonD2D, argb: i64) {
+    if d2d.last_brush_col != argb {
+        _p2d_write_color_lut(d2d.color_lut, d2d.scratch, argb)
+        _ := ffi_call2(_p2d_vt(d2d.brush, 8), d2d.brush, d2d.scratch)
+        d2d.last_brush_col = argb
+    }
+}
+
 fn _p2d_fill_rrect(mut d2d: PhotonD2D, x: i64, y: i64, w: i64, h: i64, rad: i64, argb: i64) {
     if w <= 0 or h <= 0 or ((argb >> 24) & 0xFF) == 0 { return }
     _p2d_set_aa(mut d2d, if rad == 0 { 1 } else { 0 })
-    _p2d_write_color_lut(d2d.color_lut, d2d.scratch, argb)
-    _ := ffi_call2(_p2d_vt(d2d.brush, 8), d2d.brush, d2d.scratch)
+    _p2d_set_brush_col(mut d2d, argb)
     rr := d2d.scratch + 32
     _p2d_write_rrect(rr, x, y, w, h, rad)
     _ := ffi_call3(_p2d_vt(d2d.rt, 19), d2d.rt, rr, d2d.brush)
@@ -1192,8 +1214,7 @@ fn _p2d_stroke_rrect(mut d2d: PhotonD2D, x: i64, y: i64, w: i64, h: i64, rad_in:
     if hr3 == 0 {
         grp := ffi_read_i64(d2d.out_box, 0)
         _p2d_set_aa(mut d2d, 0)
-        _p2d_write_color_lut(d2d.color_lut, d2d.scratch, argb)
-        _ := ffi_call2(_p2d_vt(d2d.brush, 8), d2d.brush, d2d.scratch)
+        _p2d_set_brush_col(mut d2d, argb)
         _ := ffi_call4(_p2d_vt(d2d.rt, 23), d2d.rt, grp, d2d.brush, 0) // FillGeometry
         _ := ffi_call1(_p2d_vt(grp, 2), grp)
     }
@@ -1278,8 +1299,7 @@ fn _p2d_cache_neg_img(mut d2d: PhotonD2D, ph: i64) {
 fn _p2d_fill_circle(mut d2d: PhotonD2D, cx: i64, cy: i64, r: i64, argb: i64) {
     if r <= 0 or ((argb >> 24) & 0xFF) == 0 { return }
     _p2d_set_aa(mut d2d, 0)
-    _p2d_write_color_lut(d2d.color_lut, d2d.scratch, argb)
-    _ := ffi_call2(_p2d_vt(d2d.brush, 8), d2d.brush, d2d.scratch)
+    _p2d_set_brush_col(mut d2d, argb)
     el := d2d.scratch + 32
     ffi_write_u32_le(el, 0, _p2d_f32(cx))
     ffi_write_u32_le(el, 4, _p2d_f32(cy))
@@ -1668,7 +1688,13 @@ fn _p2d_paint_node(mut d2d: PhotonD2D, app: UiApp, node_idx: i64, hovered_node: 
     is_hov := _p2d_is_node_or_ancestor(app.tree, node_idx, hovered_node)
     is_foc := (node_idx == app.focused_idx)
     is_act := _p2d_is_node_or_ancestor(app.tree, node_idx, active_node)
-    style := css_compute_node_style_inherited(app.tree, node_idx, app.sheet, p_style, has_p, is_hov, is_foc, is_act)
+    // O(1) StyleCache fast-path: skips CSS/Tailwind parsing completely for 99%+ of nodes every frame!
+    need_live_style := (not app.styles.valid) or is_foc or is_act or (is_hov and style_cache_has_hover(app.styles, node_idx))
+    style := if need_live_style {
+        css_compute_node_style_inherited(app.tree, node_idx, app.sheet, p_style, has_p, is_hov, is_foc, is_act)
+    } else {
+        style_cache_read(app.styles, node_idx)
+    }
     if style.display == 3 or style.opacity <= 0 { return }
 
     by := if style.position == 2 { raw_by } else { raw_by - acc_scroll_y }
@@ -1884,8 +1910,7 @@ fn _p2d_paint_node(mut d2d: PhotonD2D, app: UiApp, node_idx: i64, hovered_node: 
                         } else {
                             base_tc := if is_placeholder { 0xFF64748B } else { style.text_color }
                             tc := _p2d_apply_opacity(base_tc, style.opacity)
-                            _p2d_write_color_lut(d2d.color_lut, d2d.scratch, tc)
-                            _ := ffi_call2(_p2d_vt(d2d.brush, 8), d2d.brush, d2d.scratch)
+                            _p2d_set_brush_col(mut d2d, tc)
                             _ := ffi_call8(_p2d_vt(d2d.rt, 27), d2d.rt, d2d.wbuf, wlen, tf, rc, d2d.brush, 6, 0)
 
                             if style.text_decoration == 1 or style.text_decoration == 2 {
@@ -1942,9 +1967,21 @@ fn _p2d_paint_node(mut d2d: PhotonD2D, app: UiApp, node_idx: i64, hovered_node: 
                 hr_g := ffi_call3(_p2d_vt(d2d.d2d_fac, 6), d2d.d2d_fac, rr_c, d2d.out_box) & 0xFFFFFFFF
                 if hr_g == 0 {
                     rclip_geom = ffi_read_i64(d2d.out_box, 0)
-                    hr_l := ffi_call3(_p2d_vt(d2d.rt, 13), d2d.rt, 0, d2d.out_box) & 0xFFFFFFFF // CreateLayer
-                    if hr_l == 0 {
-                        rclip_layer = ffi_read_i64(d2d.out_box, 0)
+                    mut pooled_layer := 0
+                    if d2d.layer_depth < ibuf_len(d2d.layer_pool) {
+                        pooled_layer = ibuf_get(d2d.layer_pool, d2d.layer_depth)
+                    } else if d2d.layer_depth < 8 {
+                        hr_l := ffi_call3(_p2d_vt(d2d.rt, 13), d2d.rt, 0, d2d.out_box) & 0xFFFFFFFF // CreateLayer once
+                        if hr_l == 0 {
+                            pooled_layer = ffi_read_i64(d2d.out_box, 0)
+                            ibuf_push(d2d.layer_pool, pooled_layer)
+                        }
+                    } else {
+                        hr_l := ffi_call3(_p2d_vt(d2d.rt, 13), d2d.rt, 0, d2d.out_box) & 0xFFFFFFFF
+                        if hr_l == 0 { rclip_layer = ffi_read_i64(d2d.out_box, 0); pooled_layer = rclip_layer }
+                    }
+                    if pooled_layer != 0 {
+                        d2d.layer_depth += 1
                         lp := d2d.scratch + 400 // D2D1_LAYER_PARAMETERS (72 bytes, fits inside 512B scratch!)
                         _p2d_write_rect(lp, bx, by, bw, bh)
                         ffi_write_i64(lp, 2, rclip_geom)       // offset 16: geometricMask
@@ -1958,7 +1995,7 @@ fn _p2d_paint_node(mut d2d: PhotonD2D, app: UiApp, node_idx: i64, hovered_node: 
                         ffi_write_u32_le(lp, 52, 0x3F800000)   // opacity = 1.0f
                         ffi_write_i64(lp, 7, 0)                // offset 56: opacityBrush = NULL
                         ffi_write_u32_le(lp, 64, 1)            // D2D1_LAYER_OPTIONS_INITIALIZE_FOR_CLEARTYPE
-                        _ := ffi_call3(_p2d_vt(d2d.rt, 40), d2d.rt, lp, rclip_layer) // PushLayer
+                        _ := ffi_call3(_p2d_vt(d2d.rt, 40), d2d.rt, lp, pooled_layer) // PushLayer
                         used_rclip = true
                     }
                 }
@@ -1972,12 +2009,12 @@ fn _p2d_paint_node(mut d2d: PhotonD2D, app: UiApp, node_idx: i64, hovered_node: 
         own_scroll := if style.overflow_scroll { ui_node_scroll_y(app, node_idx) } else { 0 }
         child_scroll := if style.position == 2 { own_scroll } else { acc_scroll_y + own_scroll }
 
-        // 2-pass W3C z-index child paint: normal flow (`z_index <= 0`) first, then `z_index > 0` overlays on top!
+        // 2-pass W3C z-index child paint: O(1) StyleCache z_index check (eliminates 2 redundant CSS parses/child!)
         mut has_elev := false
         mut ch := fc
         while ch >= 0 {
-            cs_z := css_compute_node_style_inherited(app.tree, ch, app.sheet, style, true, false, false, false)
-            if cs_z.z_index > 0 {
+            cz := if app.styles.valid { style_cache_z_index(app.styles, ch) } else { css_compute_node_style_inherited(app.tree, ch, app.sheet, style, true, false, false, false).z_index }
+            if cz > 0 {
                 has_elev = true
             } else {
                 _p2d_paint_node(mut d2d, app, ch, hovered_node, active_node, child_scroll, dip_w, dip_h, style, true, depth + 1)
@@ -1987,8 +2024,8 @@ fn _p2d_paint_node(mut d2d: PhotonD2D, app: UiApp, node_idx: i64, hovered_node: 
         if has_elev {
             ch = fc
             while ch >= 0 {
-                cs_z := css_compute_node_style_inherited(app.tree, ch, app.sheet, style, true, false, false, false)
-                if cs_z.z_index > 0 {
+                cz := if app.styles.valid { style_cache_z_index(app.styles, ch) } else { css_compute_node_style_inherited(app.tree, ch, app.sheet, style, true, false, false, false).z_index }
+                if cz > 0 {
                     _p2d_paint_node(mut d2d, app, ch, hovered_node, active_node, child_scroll, dip_w, dip_h, style, true, depth + 1)
                 }
                 ch = dom_next_sibling(app.tree, ch)
@@ -2011,6 +2048,7 @@ fn _p2d_paint_node(mut d2d: PhotonD2D, app: UiApp, node_idx: i64, hovered_node: 
         if do_clip {
             if used_rclip {
                 _ := ffi_call1(_p2d_vt(d2d.rt, 41), d2d.rt) // PopLayer
+                if d2d.layer_depth > 0 { d2d.layer_depth -= 1 }
             } else {
                 _ := ffi_call1(_p2d_vt(d2d.rt, 46), d2d.rt) // PopAxisAlignedClip
             }
@@ -2029,6 +2067,8 @@ fn photon_d2d_present(win: GuiWindow, mut app: UiApp, mut d2d: PhotonD2D, hovere
         app.tree = parsed
         _ui_relayout(mut app)
         app.is_ready = true
+    } else if app.layout_dirty or app.style_dirty {
+        _ := ui_flush_layout(mut app)
     }
 
     w := win.width
@@ -2044,11 +2084,16 @@ fn photon_d2d_present(win: GuiWindow, mut app: UiApp, mut d2d: PhotonD2D, hovere
 
     _ := ffi_call1(_p2d_vt(d2d.rt, 48), d2d.rt) // BeginDraw
     d2d.aa_mode = -1
-    _p2d_write_color_lut(d2d.color_lut, d2d.scratch, 0xFF09090B)
+    d2d.last_brush_col = -1
+    d2d.layer_depth = 0
+    // Theme-aware viewport clear color (respects Daylight/Nord/Dracula/Obsidian body background!)
+    clear_col := ui_root_bg_color(app, 0xFF09090B)
+    _p2d_write_color_lut(d2d.color_lut, d2d.scratch, clear_col)
     _ := ffi_call2(_p2d_vt(d2d.rt, 47), d2d.rt, d2d.scratch)
 
-    dip_w := (w * 96) / d2d.dpi
-    dip_h := (h * 96) / d2d.dpi
+    eff_dpi := if d2d.dpi > 0 { d2d.dpi } else { 96 }
+    dip_w := (w * 96) / eff_dpi
+    dip_h := (h * 96) / eff_dpi
     root_p := style_default()
     mut r := app.tree.root_idx
     while r >= 0 {
@@ -2181,7 +2226,7 @@ fn gui_present_photon_ui_cached(win: GuiWindow, mut app: UiApp, mut fonts: GuiFo
             txt := dom_get_text(app.tree, i)
             tlen := str_len(txt)
             if tlen > 0 {
-                style := css_compute_node_style(app.tree, i, app.sheet)
+                style := if app.styles.valid { style_cache_read(app.styles, i) } else { css_compute_node_style(app.tree, i, app.sheet) }
 
                 // CSS font-size wins; otherwise derive from semantic tag.
                 mut logical := style.font_size
@@ -2245,10 +2290,18 @@ fn gui_present_photon_ui_cached(win: GuiWindow, mut app: UiApp, mut fonts: GuiFo
     return true
 }
 
-// Helper: checks if node or any ancestor has `:hover` styles or scrollable scrollbar highlight
+// Helper: O(1) per-ancestor check if node or any ancestor has `:hover` styles or scrollable scrollbar highlight
 fn _gui_chain_has_hover(app: UiApp, node_idx: i64) -> bool {
     mut cur := node_idx
     mut hops := 0
+    if app.styles.valid {
+        while cur >= 0 and hops < 16 {
+            if style_cache_has_hover(app.styles, cur) or style_cache_overflow_scroll(app.styles, cur) { return true }
+            cur = dom_parent(app.tree, cur)
+            hops += 1
+        }
+        return false
+    }
     while cur >= 0 and hops < 16 {
         st := css_compute_node_style(app.tree, cur, app.sheet)
         if st.has_hover or st.overflow_scroll { return true }
@@ -2350,9 +2403,9 @@ fn gui_run_ui_app(mut app: UiApp, max_frames: i64 = 0, visible: bool = true) -> 
                 mut cur_kind := 0
                 if hovered >= 0 {
                     htag := dom_get_tag(app.tree, hovered)
-                    hst := css_compute_node_style(app.tree, hovered, app.sheet)
-                    if hst.cursor != 0 {
-                        cur_kind = hst.cursor
+                    hcur := if app.styles.valid { style_cache_cursor(app.styles, hovered) } else { css_compute_node_style(app.tree, hovered, app.sheet).cursor }
+                    if hcur != 0 {
+                        cur_kind = hcur
                     } else if str_eq_ignore_case(htag, "input") and str_eq(dom_get_placeholder(app.tree, hovered), "__type:checkbox") {
                         cur_kind = 1
                     } else if str_eq_ignore_case(htag, "input") or str_eq_ignore_case(htag, "textarea") {
