@@ -15,6 +15,7 @@
 //   [3] target     (absolute target offset in `cg.code`, or `aligned_frame` for kind 14/15)
 
 use compiler_ax::codegen_runtime
+use compiler_ax::mc_peephole
 
 fn br_jcc32() -> i64    { return 10 }
 fn br_jmp32() -> i64    { return 11 }
@@ -72,9 +73,53 @@ fn mc_strip_br_fixups(fixups: IntBuf, fix_mark: i64) {
     ibuf_truncate(fixups, dst)
 }
 
-// Iterative x86-64 branch relaxation & prologue compaction for a single emitted function `cg.code[fn_start..fn_end]`.
+// Iterative x86-64 branch relaxation, peephole compaction & prologue compaction for `cg.code[fn_start..fn_end]`.
 // Extracts & compacts `kind >= 10` records out of `cg.fixups[fix_mark..]` in-place.
-fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: IntBuf, off_map: IntBuf, out_tmp: ByteBuf) -> i64 {
+fn mc_sort_recs(recs: IntBuf, k: i64) {
+    mut gap := 1
+    while gap < k / 3 { gap = gap * 3 + 1 }
+    while gap >= 1 {
+        mut i := gap
+        while i < k {
+            ib := i * 6
+            v0 := ibuf_get(recs, ib)
+            v1 := ibuf_get(recs, ib + 1)
+            v2 := ibuf_get(recs, ib + 2)
+            v3 := ibuf_get(recs, ib + 3)
+            v4 := ibuf_get(recs, ib + 4)
+            v5 := ibuf_get(recs, ib + 5)
+            mut j := i
+            while j >= gap {
+                pb := (j - gap) * 6
+                p0 := ibuf_get(recs, pb)
+                p1 := ibuf_get(recs, pb + 1)
+                if p0 > v0 or (p0 == v0 and p1 > v1) {
+                    jb := j * 6
+                    ibuf_set(recs, jb, p0)
+                    ibuf_set(recs, jb + 1, p1)
+                    ibuf_set(recs, jb + 2, ibuf_get(recs, pb + 2))
+                    ibuf_set(recs, jb + 3, ibuf_get(recs, pb + 3))
+                    ibuf_set(recs, jb + 4, ibuf_get(recs, pb + 4))
+                    ibuf_set(recs, jb + 5, ibuf_get(recs, pb + 5))
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            jb := j * 6
+            ibuf_set(recs, jb, v0)
+            ibuf_set(recs, jb + 1, v1)
+            ibuf_set(recs, jb + 2, v2)
+            ibuf_set(recs, jb + 3, v3)
+            ibuf_set(recs, jb + 4, v4)
+            ibuf_set(recs, jb + 5, v5)
+            i += 1
+        }
+        gap = gap / 3
+    }
+}
+
+fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: IntBuf, off_map: IntBuf, out_tmp: ByteBuf, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf) -> i64 {
     flen := fn_end - fn_start
     fixups := cg.fixups
     fend := ibuf_len(fixups)
@@ -124,82 +169,63 @@ fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: 
     }
     ibuf_truncate(fixups, real_dst)
 
-    mut k := ibuf_len(recs) / 6
-    if flen <= 0 or flen > 450000 or k <= 0 {
+    if flen <= 0 or flen > 450000 {
         return fn_end
     }
+    mut k := ibuf_len(recs) / 6
 
-    // 2. Shell-sort `recs` by `(off, seq)` ascending (deterministic, O(K^1.2), zero stack recursion)
-    mut gap := 1
-    while gap < k / 3 { gap = gap * 3 + 1 }
-    while gap >= 1 {
-        mut i := gap
-        while i < k {
-            ib := i * 6
-            v0 := ibuf_get(recs, ib)
-            v1 := ibuf_get(recs, ib + 1)
-            v2 := ibuf_get(recs, ib + 2)
-            v3 := ibuf_get(recs, ib + 3)
-            v4 := ibuf_get(recs, ib + 4)
-            v5 := ibuf_get(recs, ib + 5)
-            mut j := i
-            while j >= gap {
-                pb := (j - gap) * 6
-                p0 := ibuf_get(recs, pb)
-                p1 := ibuf_get(recs, pb + 1)
-                if p0 > v0 or (p0 == v0 and p1 > v1) {
-                    jb := j * 6
-                    ibuf_set(recs, jb, p0)
-                    ibuf_set(recs, jb + 1, p1)
-                    ibuf_set(recs, jb + 2, ibuf_get(recs, pb + 2))
-                    ibuf_set(recs, jb + 3, ibuf_get(recs, pb + 3))
-                    ibuf_set(recs, jb + 4, ibuf_get(recs, pb + 4))
-                    ibuf_set(recs, jb + 5, ibuf_get(recs, pb + 5))
-                    j -= gap
-                } else {
-                    break
+    // 2. Shell-sort & deduplicate initial branch/prologue records
+    if k > 0 {
+        mc_sort_recs(recs, k)
+        mut out_k := 0
+        mut si := 0
+        while si < k {
+            cur_off := ibuf_get(recs, si * 6)
+            while si + 1 < k and ibuf_get(recs, (si + 1) * 6) == cur_off {
+                si += 1
+            }
+            sb := si * 6
+            if out_k > 0 {
+                prev_b := (out_k - 1) * 6
+                if ibuf_get(recs, prev_b) + ibuf_get(recs, prev_b + 3) > cur_off {
+                    return fn_end
                 }
             }
-            jb := j * 6
-            ibuf_set(recs, jb, v0)
-            ibuf_set(recs, jb + 1, v1)
-            ibuf_set(recs, jb + 2, v2)
-            ibuf_set(recs, jb + 3, v3)
-            ibuf_set(recs, jb + 4, v4)
-            ibuf_set(recs, jb + 5, v5)
-            i += 1
-        }
-        gap = gap / 3
-    }
-
-    // 3. Deduplicate identical `off` (keep latest `seq`) & verify strict non-overlap
-    mut out_k := 0
-    mut si := 0
-    while si < k {
-        cur_off := ibuf_get(recs, si * 6)
-        while si + 1 < k and ibuf_get(recs, (si + 1) * 6) == cur_off {
+            if out_k != si {
+                db := out_k * 6
+                ibuf_set(recs, db, ibuf_get(recs, sb))
+                ibuf_set(recs, db + 1, ibuf_get(recs, sb + 1))
+                ibuf_set(recs, db + 2, ibuf_get(recs, sb + 2))
+                ibuf_set(recs, db + 3, ibuf_get(recs, sb + 3))
+                ibuf_set(recs, db + 4, ibuf_get(recs, sb + 4))
+                ibuf_set(recs, db + 5, ibuf_get(recs, sb + 5))
+            }
+            out_k += 1
             si += 1
         }
-        sb := si * 6
-        if out_k > 0 {
-            prev_b := (out_k - 1) * 6
-            if ibuf_get(recs, prev_b) + ibuf_get(recs, prev_b + 3) > cur_off {
+        k = out_k
+        ibuf_truncate(recs, k * 6)
+    }
+
+    // 3. Phase 7: Machine-level peephole & dead-store elimination (appends into `recs`!)
+    has_sec := ibuf_get(cg.state, 27)
+    ph_added := mc_peephole_fn(cg.code, fixups, fn_start, flen, fix_mark, real_dst, recs, k, has_sec, ph_insns, ph_flags, ph_regs, ph_dinfo, ph_stores)
+    if ph_added > 0 {
+        k = ibuf_len(recs) / 6
+        mc_sort_recs(recs, k)
+        // Re-verify strict non-overlap after merge (paranoia guard)
+        mut vi := 1
+        while vi < k {
+            pb := (vi - 1) * 6
+            if ibuf_get(recs, pb) + ibuf_get(recs, pb + 3) > ibuf_get(recs, vi * 6) {
                 return fn_end
             }
+            vi += 1
         }
-        if out_k != si {
-            db := out_k * 6
-            ibuf_set(recs, db, ibuf_get(recs, sb))
-            ibuf_set(recs, db + 1, ibuf_get(recs, sb + 1))
-            ibuf_set(recs, db + 2, ibuf_get(recs, sb + 2))
-            ibuf_set(recs, db + 3, ibuf_get(recs, sb + 3))
-            ibuf_set(recs, db + 4, ibuf_get(recs, sb + 4))
-            ibuf_set(recs, db + 5, ibuf_get(recs, sb + 5))
-        }
-        out_k += 1
-        si += 1
     }
-    k = out_k
+    if k <= 0 {
+        return fn_end
+    }
 
     // 4. Fixed-point iterative relaxation (monotonically shrinking -> guaranteed convergence in 2..4 passes!)
     ibuf_truncate(off_map, 0)
@@ -324,6 +350,17 @@ fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: 
             } else if kd == br_subrsp32() {
                 mc_b3(out_tmp, 0x48, 0x81, 0xEC)
                 mc_u32(out_tmp, tgt)
+            } else if kd == br_mov_rr() {
+                rsrc := (tgt >> 4) & 15
+                rdst := tgt & 15
+                rex := 0x48 | ((rsrc >> 3) << 2) | (rdst >> 3)
+                modrm := 0xC0 | ((rsrc & 7) << 3) | (rdst & 7)
+                mc_b3(out_tmp, rex, 0x89, modrm)
+            } else if kd == br_mov_u32() {
+                rdst := (tgt >> 32) & 15
+                if rdst >= 8 { mc_b1(out_tmp, 0x41) }
+                mc_b1(out_tmp, 0xB8 + (rdst & 7))
+                mc_u32(out_tmp, tgt & 0xFFFFFFFF)
             } else {
                 src_s := ibuf_get(off_map, roff)
                 dst_s := ibuf_get(off_map, tgt)

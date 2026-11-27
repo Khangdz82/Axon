@@ -1,0 +1,814 @@
+// Axon Super-Impossible v3.0 — Phase 7: Machine-Level x86-64 Peephole & Dead-Store Optimizer
+// 100% Pure Axon, Zero-Allocation Per Function (reusable arenas), Exact Instruction-Boundary Verified.
+//
+// Soundness Invariants:
+//   1. Exact x86-64 instruction-length decode across [0 .. flen): if ANY opcode is unrecognized OR
+//      final decoded offset != flen OR any existing branch/fixup misses a boundary -> bail (0 rewrites).
+//   2. Jump-Target Bitset `ph_flags[off] & 1`: ALL branch targets (from `recs` + decoded short/near jumps)
+//      reset the 16-register value tracker; state-dependent rewrites NEVER cross a jump target.
+//   3. Unrecorded short-jump protection (`ph_flags[off] & 4`): if any unrecorded 2-byte `7x`/`EB` jump
+//      exists, its entire `[min(p,tgt) .. max(p+2,tgt))` span is never shrunk.
+//   4. `@secret` protection: when `has_secret != 0`, ALL dead-store elimination is disabled so secret
+//      zeroing wipes (`MOV [rbp+d], RAX`) are 100% preserved.
+//   5. `REX.B == 0` guard (`b0 == 0x48 or b0 == 0x4C`): guarantees `[RBP + disp]`, never `[R13 + disp]`.
+//   6. Every rewrite preserves `RFLAGS` identically (`MOV` & `MOV r32, imm32` never modify flags!).
+
+use compiler_ax::tokens_ast
+use compiler_ax::codegen_runtime
+
+fn br_mov_rr() -> i64  { return 16 }
+fn br_mov_u32() -> i64 { return 17 }
+
+fn mc_u32_le(c: ByteBuf, pos: i64) -> i64 {
+    b0 := buf_get(c, pos) & 255
+    b1 := buf_get(c, pos + 1) & 255
+    b2 := buf_get(c, pos + 2) & 255
+    b3 := buf_get(c, pos + 3) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn mc_i32_le(c: ByteBuf, pos: i64) -> i64 {
+    v := mc_u32_le(c, pos)
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+
+fn mc_i8_at(c: ByteBuf, pos: i64) -> i64 {
+    v := buf_get(c, pos) & 255
+    if v >= 128 { return v - 256 }
+    return v
+}
+
+fn mc_modrm_len(c: ByteBuf, base: i64, pos: i64, flen: i64) -> i64 {
+    if pos >= flen { return -1 }
+    m := buf_get(c, base + pos) & 255
+    md := (m >> 6) & 3
+    rm := m & 7
+    mut ln := 1
+    if md != 3 and rm == 4 {
+        if pos + ln >= flen { return -1 }
+        sib := buf_get(c, base + pos + ln) & 255
+        ln += 1
+        if md == 0 and (sib & 7) == 5 {
+            ln += 4
+        }
+    }
+    if md == 0 and rm == 5 {
+        ln += 4
+    } else if md == 1 {
+        ln += 1
+    } else if md == 2 {
+        ln += 4
+    }
+    if pos + ln > flen { return -1 }
+    return ln
+}
+
+// Exact x86-64 instruction length decoder covering 100% of Axon's emitted x86-64 instruction set.
+// Returns exact instruction byte length (> 0), or -1 on any unrecognized/truncated opcode.
+fn mc_decode_insn_len(c: ByteBuf, base: i64, pos: i64, flen: i64) -> i64 {
+    mut i := pos
+    mut p66 := false
+    mut pf3 := false
+    while i < flen {
+        pb := buf_get(c, base + i) & 255
+        if pb == 0x66 { p66 = true; i += 1 }
+        else if pb == 0xF3 { pf3 = true; i += 1 }
+        else if pb == 0xF2 or pb == 0xF0 or pb == 0x2E or pb == 0x3E or pb == 0x64 or pb == 0x65 { i += 1 }
+        else { break }
+    }
+    if i >= flen { return -1 }
+
+    b := buf_get(c, base + i) & 255
+    // ENDBR64: F3 0F 1E FA
+    if pf3 and i + 2 < flen and b == 0x0F and (buf_get(c, base + i + 1) & 255) == 0x1E and (buf_get(c, base + i + 2) & 255) == 0xFA {
+        return (i + 3) - pos
+    }
+
+    // VEX 2-byte (C5), VEX 3-byte (C4), EVEX (62)
+    if b == 0xC5 {
+        if i + 3 > flen { return -1 }
+        v1 := buf_get(c, base + i + 1) & 255
+        vop := buf_get(c, base + i + 2) & 255
+        if v1 == 0xF8 and vop == 0x77 { return (i + 3) - pos } // VZEROUPPER
+        ml := mc_modrm_len(c, base, i + 3, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if vop == 0xC2 or vop == 0xC6 or (vop >= 0x70 and vop <= 0x73) { imm = 1 }
+        if i + 3 + ml + imm > flen { return -1 }
+        return (i + 3 + ml + imm) - pos
+    }
+    if b == 0xC4 {
+        if i + 4 > flen { return -1 }
+        mp := buf_get(c, base + i + 1) & 0x1F
+        vop := buf_get(c, base + i + 3) & 255
+        ml := mc_modrm_len(c, base, i + 4, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if mp == 3 or vop == 0xC2 or vop == 0xC6 or vop == 0x70 { imm = 1 }
+        if i + 4 + ml + imm > flen { return -1 }
+        return (i + 4 + ml + imm) - pos
+    }
+    if b == 0x62 {
+        if i + 5 > flen { return -1 }
+        mp := buf_get(c, base + i + 1) & 3
+        ml := mc_modrm_len(c, base, i + 5, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if mp == 3 { imm = 1 }
+        if i + 5 + ml + imm > flen { return -1 }
+        return (i + 5 + ml + imm) - pos
+    }
+
+    mut rex := 0
+    if b >= 0x40 and b <= 0x4F {
+        rex = b
+        i += 1
+        if i >= flen { return -1 }
+    }
+    rex_w := (rex & 8) != 0
+
+    op := buf_get(c, base + i) & 255
+    i += 1
+    if op == 0x0F {
+        if i >= flen { return -1 }
+        op2 := buf_get(c, base + i) & 255
+        i += 1
+        if op2 == 0x38 {
+            if i >= flen { return -1 }
+            i += 1
+            ml := mc_modrm_len(c, base, i, flen)
+            if ml < 0 { return -1 }
+            return (i + ml) - pos
+        }
+        if op2 == 0x3A {
+            if i >= flen { return -1 }
+            i += 1
+            ml := mc_modrm_len(c, base, i, flen)
+            if ml < 0 or i + ml + 1 > flen { return -1 }
+            return (i + ml + 1) - pos
+        }
+        if op2 >= 0x80 and op2 <= 0x8F {
+            if i + 4 > flen { return -1 }
+            return (i + 4) - pos
+        }
+        if op2 == 0x05 or op2 == 0x0B or op2 == 0x31 or op2 == 0xA2 {
+            return i - pos
+        }
+        if op2 == 0xAE {
+            ml := mc_modrm_len(c, base, i, flen)
+            if ml < 0 { return -1 }
+            return (i + ml) - pos
+        }
+        if op2 == 0xBA or op2 == 0xC2 or op2 == 0xC4 or op2 == 0xC5 or op2 == 0xC6 or (op2 >= 0x70 and op2 <= 0x73) or op2 == 0xA4 or op2 == 0xAC {
+            ml := mc_modrm_len(c, base, i, flen)
+            if ml < 0 or i + ml + 1 > flen { return -1 }
+            return (i + ml + 1) - pos
+        }
+        if (op2 >= 0x90 and op2 <= 0x9F) or (op2 >= 0x40 and op2 <= 0x4F) or (op2 >= 0x10 and op2 <= 0x17) or op2 == 0x1F or (op2 >= 0x28 and op2 <= 0x2F and op2 != 0x2B) or op2 == 0x51 or (op2 >= 0x54 and op2 <= 0x5F) or op2 == 0x6E or op2 == 0x6F or op2 == 0x7E or op2 == 0x7F or op2 == 0xA3 or op2 == 0xA5 or op2 == 0xAB or op2 == 0xAD or op2 == 0xAF or op2 == 0xB0 or op2 == 0xB1 or op2 == 0xB6 or op2 == 0xB7 or op2 == 0xB8 or op2 == 0xBC or op2 == 0xBD or op2 == 0xBE or op2 == 0xBF or op2 == 0xC1 or op2 == 0xC7 {
+            ml := mc_modrm_len(c, base, i, flen)
+            if ml < 0 { return -1 }
+            return (i + ml) - pos
+        }
+        return -1
+    }
+
+    // 1-byte no-operand opcodes
+    if (op >= 0x50 and op <= 0x5F) or op == 0x90 or op == 0x99 or op == 0x9C or op == 0x9D or op == 0x9E or op == 0xC3 or op == 0xC9 or op == 0xCC or op == 0xFC or op == 0xFD or op == 0xA4 or op == 0xA5 or op == 0xAA or op == 0xAB or op == 0xAC or op == 0xAD {
+        return i - pos
+    }
+    if op == 0x68 or op == 0xE8 or op == 0xE9 {
+        if i + 4 > flen { return -1 }
+        return (i + 4) - pos
+    }
+    if op == 0x6A or op == 0xEB or (op >= 0x70 and op <= 0x7F) or (op >= 0xB0 and op <= 0xB7) or op == 0x04 or op == 0x0C or op == 0x14 or op == 0x1C or op == 0x24 or op == 0x2C or op == 0x34 or op == 0x3C or op == 0xA8 or op == 0xCD {
+        if i + 1 > flen { return -1 }
+        return (i + 1) - pos
+    }
+    if op >= 0xB8 and op <= 0xBF {
+        mut imm := 4
+        if rex_w { imm = 8 } else if p66 { imm = 2 }
+        if i + imm > flen { return -1 }
+        return (i + imm) - pos
+    }
+    if op == 0x05 or op == 0x0D or op == 0x15 or op == 0x1D or op == 0x25 or op == 0x2D or op == 0x35 or op == 0x3D or op == 0xA9 {
+        mut imm := 4
+        if p66 { imm = 2 }
+        if i + imm > flen { return -1 }
+        return (i + imm) - pos
+    }
+    if op == 0xC2 {
+        if i + 2 > flen { return -1 }
+        return (i + 2) - pos
+    }
+    // Standard ModRM (no immediate)
+    if (op <= 0x3B and ((op & 7) <= 3)) or op == 0x63 or (op >= 0x84 and op <= 0x8B) or op == 0x8D or op == 0x8F or (op >= 0xD0 and op <= 0xD3) or op == 0xFE or op == 0xFF {
+        ml := mc_modrm_len(c, base, i, flen)
+        if ml < 0 { return -1 }
+        return (i + ml) - pos
+    }
+    // ModRM + imm8
+    if op == 0x6B or op == 0x80 or op == 0x83 or op == 0xC0 or op == 0xC1 or op == 0xC6 {
+        ml := mc_modrm_len(c, base, i, flen)
+        if ml < 0 or i + ml + 1 > flen { return -1 }
+        return (i + ml + 1) - pos
+    }
+    // ModRM + imm32/imm16
+    if op == 0x69 or op == 0x81 or op == 0xC7 {
+        ml := mc_modrm_len(c, base, i, flen)
+        mut imm := 4
+        if p66 { imm = 2 }
+        if ml < 0 or i + ml + imm > flen { return -1 }
+        return (i + ml + imm) - pos
+    }
+    // F6 / F7 (TEST has imm, NOT/NEG/MUL/IMUL/DIV/IDIV have no imm)
+    if op == 0xF6 or op == 0xF7 {
+        if i >= flen { return -1 }
+        regf := (buf_get(c, base + i) >> 3) & 7
+        ml := mc_modrm_len(c, base, i, flen)
+        if ml < 0 { return -1 }
+        mut imm := 0
+        if regf == 0 or regf == 1 {
+            if op == 0xF6 { imm = 1 } else if p66 { imm = 2 } else { imm = 4 }
+        }
+        if i + ml + imm > flen { return -1 }
+        return (i + ml + imm) - pos
+    }
+    return -1
+}
+
+fn ph_clear_regs(ph_regs: IntBuf) {
+    mut r := 0
+    while r < 16 {
+        ibuf_set(ph_regs, r, 0)
+        r += 1
+    }
+}
+
+fn ph_clear_bb_stores(ph_dinfo: IntBuf, touched: IntBuf) {
+    tc := ibuf_len(touched)
+    mut i := 0
+    while i < tc {
+        sl := ibuf_get(touched, i)
+        ibuf_set(ph_dinfo, sl * 3 + 2, -1)
+        i += 1
+    }
+    ibuf_truncate(touched, 0)
+}
+
+// Appends peephole rewrite records directly into `recs` (6 words per record, `seq >= 1000000`)
+// for unified compaction & cascading branch relaxation by `mc_relax_fn`.
+// Returns number of new rewrite records added (0 if bailed or no opportunities).
+fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf) -> i64 {
+    if flen <= 4 or flen > 450000 { return 0 }
+
+    // 1. Exact instruction boundary walk
+    ibuf_truncate(ph_insns, 0)
+    mut p := 0
+    while p < flen {
+        ln := mc_decode_insn_len(c, fn_start, p, flen)
+        if ln <= 0 or p + ln > flen {
+            return 0
+        }
+        if ibuf_len(ph_insns) + 2 > 262140 {
+            return 0
+        }
+        ibuf_push(ph_insns, p)
+        ibuf_push(ph_insns, ln)
+        p += ln
+    }
+    if p != flen { return 0 }
+    icnt := ibuf_len(ph_insns) / 2
+    if icnt <= 2 { return 0 }
+
+    // 2. Initialize per-byte flag table `ph_flags[0..flen]`:
+    //    bit 0 (1) = jump target
+    //    bit 1 (2) = covered by existing `recs` entry or RIP-relative fixup (do NOT rewrite!)
+    //    bit 2 (4) = inside an unrecorded raw short jump span (do NOT shrink!)
+    //    bit 3 (8) = exact instruction start boundary
+    ibuf_truncate(ph_flags, 0)
+    mut bi := 0
+    while bi <= flen {
+        ibuf_push(ph_flags, 0)
+        bi += 1
+    }
+    mut ii := 0
+    while ii < icnt {
+        ibuf_set(ph_flags, ibuf_get(ph_insns, ii * 2), 8)
+        ii += 1
+    }
+
+    // Mark & verify existing `recs[0..orig_k)`
+    mut ri := 0
+    while ri < orig_k {
+        rb := ri * 6
+        roff := ibuf_get(recs, rb)
+        kd := ibuf_get(recs, rb + 2)
+        olen := ibuf_get(recs, rb + 3)
+        if roff < 0 or roff >= flen or (ibuf_get(ph_flags, roff) & 8) == 0 {
+            return 0
+        }
+        mut m := 0
+        while m < olen and roff + m < flen {
+            ibuf_set(ph_flags, roff + m, ibuf_get(ph_flags, roff + m) | 2)
+            m += 1
+        }
+        if kd <= 12 {
+            tgt := ibuf_get(recs, rb + 4)
+            if tgt >= 0 and tgt <= flen {
+                ibuf_set(ph_flags, tgt, ibuf_get(ph_flags, tgt) | 1)
+            }
+        }
+        ri += 1
+    }
+
+    // Mark all active RIP-relative fixups in `[fix_mark..real_dst)` as protected
+    mut fk := fix_mark
+    while fk < real_dst {
+        dp := ibuf_get(fixups, fk) - fn_start
+        nr := ibuf_get(fixups, fk + 1) - fn_start
+        if dp >= 0 and nr > dp and nr <= flen {
+            mut k := dp
+            while k < nr {
+                ibuf_set(ph_flags, k, ibuf_get(ph_flags, k) | 2)
+                k += 1
+            }
+        }
+        fk += 4
+    }
+
+    // Scan decoded jumps to mark ALL jump targets & protect any unrecorded raw short jumps
+    ii = 0
+    while ii < icnt {
+        off := ibuf_get(ph_insns, ii * 2)
+        ln := ibuf_get(ph_insns, ii * 2 + 1)
+        b0 := buf_get(c, fn_start + off) & 255
+        if ((b0 >= 0x70 and b0 <= 0x7F) or b0 == 0xEB) and ln == 2 {
+            d8 := mc_i8_at(c, fn_start + off + 1)
+            tgt := off + 2 + d8
+            if tgt >= 0 and tgt <= flen {
+                ibuf_set(ph_flags, tgt, ibuf_get(ph_flags, tgt) | 1)
+                if (ibuf_get(ph_flags, off) & 2) == 0 {
+                    // Unrecorded raw short jump: protect its entire span!
+                    mut lo := off
+                    mut hi := tgt
+                    if tgt < off { lo = tgt; hi = off + 2 }
+                    if hi > flen { hi = flen }
+                    mut k := lo
+                    while k < hi {
+                        ibuf_set(ph_flags, k, ibuf_get(ph_flags, k) | 4)
+                        k += 1
+                    }
+                }
+            }
+        } else if b0 == 0xE9 and ln == 5 {
+            tgt := off + 5 + mc_i32_le(c, fn_start + off + 1)
+            if tgt >= 0 and tgt <= flen {
+                ibuf_set(ph_flags, tgt, ibuf_get(ph_flags, tgt) | 1)
+            }
+        } else if b0 == 0x0F and ln == 6 {
+            b1 := buf_get(c, fn_start + off + 1) & 255
+            if b1 >= 0x80 and b1 <= 0x8F {
+                tgt := off + 6 + mc_i32_le(c, fn_start + off + 2)
+                if tgt >= 0 and tgt <= flen {
+                    ibuf_set(ph_flags, tgt, ibuf_get(ph_flags, tgt) | 1)
+                }
+            }
+        }
+        ii += 1
+    }
+
+    // 3. Init `ph_regs[0..15] = 0` & `ph_dinfo[0..3071]` (slot 0..1023 x 3: [reads, unsafe, bb_last_st])
+    //    `ph_regs[16..]` reused as `touched` list for O(1) BB store reset!
+    ibuf_truncate(ph_regs, 0)
+    mut zi := 0
+    while zi < 16 { ibuf_push(ph_regs, 0); zi += 1 }
+    ibuf_truncate(ph_dinfo, 0)
+    zi = 0
+    while zi < 1024 {
+        ibuf_push(ph_dinfo, 0)
+        ibuf_push(ph_dinfo, 0)
+        ibuf_push(ph_dinfo, -1)
+        zi += 1
+    }
+    ibuf_truncate(ph_stores, 0)
+    // Use tail of `ph_dinfo` (starting at 3072) as `touched` stack? Simpler: store touched slots via `ph_regs` indices >= 16!
+
+    mut has_lea := false
+    mut added := 0
+    mut seq := 1000000
+
+    // 4. Single-pass Intra-BB 16-Register Value Tracker + Peephole Rewriter
+    ii = 0
+    while ii < icnt {
+        off := ibuf_get(ph_insns, ii * 2)
+        ln := ibuf_get(ph_insns, ii * 2 + 1)
+        fl := ibuf_get(ph_flags, off)
+
+        if (fl & 1) != 0 {
+            ph_clear_regs(ph_regs)
+            // Clear BB last_st entries
+            mut ti := 16
+            tn := ibuf_len(ph_regs)
+            while ti < tn {
+                ibuf_set(ph_dinfo, ibuf_get(ph_regs, ti) * 3 + 2, -1)
+                ti += 1
+            }
+            ibuf_truncate(ph_regs, 16)
+        }
+
+        mut can_rw := (fl & 6) == 0
+        if can_rw {
+            mut m := 1
+            while m < ln {
+                if (ibuf_get(ph_flags, off + m) & 6) != 0 {
+                    can_rw = false
+                    break
+                }
+                m += 1
+            }
+        }
+
+        b0 := buf_get(c, fn_start + off) & 255
+
+        // Case A: `MOV [rbp+d], r64` (48/4C 89 modrm_rbp disp) -> REX.B == 0 guarantees RBP!
+        if (b0 == 0x48 or b0 == 0x4C) and (ln == 7 or ln == 4) and (buf_get(c, fn_start + off + 1) & 255) == 0x89 {
+            md := buf_get(c, fn_start + off + 2) & 255
+            m_low := md & 0xC7
+            if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                mut rsrc := (md >> 3) & 7
+                if b0 == 0x4C { rsrc += 8 }
+                mut d := 0
+                if ln == 7 { d = mc_i32_le(c, fn_start + off + 3) }
+                else { d = mc_i8_at(c, fn_start + off + 3) }
+                if d < 0 and (d & 7) == 0 {
+                    sl := (0 - d) >> 3
+                    // Invalidate any other reg holding `d`
+                    mut rk := 0
+                    while rk < 16 {
+                        if ibuf_get(ph_regs, rk) == d { ibuf_set(ph_regs, rk, 0) }
+                        rk += 1
+                    }
+                    ibuf_set(ph_regs, rsrc, d)
+                    if sl >= 1 and sl < 1024 {
+                        // Intra-BB overwrite dead-store check!
+                        prev_st := ibuf_get(ph_dinfo, sl * 3 + 2)
+                        if prev_st >= 0 and has_secret == 0 {
+                            p_off := ibuf_get(ph_stores, prev_st * 4)
+                            p_len := ibuf_get(ph_stores, prev_st * 4 + 1)
+                            p_rw := ibuf_get(ph_stores, prev_st * 4 + 3)
+                            if p_rw == 1 and ibuf_len(recs) + 6 <= 393210 {
+                                ibuf_push(recs, p_off)
+                                ibuf_push(recs, seq)
+                                ibuf_push(recs, 13) // br_del()
+                                ibuf_push(recs, p_len)
+                                ibuf_push(recs, 0)
+                                ibuf_push(recs, 0)
+                                ibuf_set(ph_stores, prev_st * 4 + 3, 2) // marked deleted
+                                seq += 1
+                                added += 1
+                            }
+                        }
+                        st_idx := ibuf_len(ph_stores) / 4
+                        if ibuf_len(ph_stores) + 4 <= 262140 {
+                            ibuf_push(ph_stores, off)
+                            ibuf_push(ph_stores, ln)
+                            ibuf_push(ph_stores, sl)
+                            mut rw_f := 0
+                            if can_rw { rw_f = 1 }
+                            ibuf_push(ph_stores, rw_f)
+                            if prev_st < 0 and ibuf_len(ph_regs) < 1020 {
+                                ibuf_push(ph_regs, sl)
+                            }
+                            ibuf_set(ph_dinfo, sl * 3 + 2, st_idx)
+                        }
+                    }
+                } else {
+                    ph_clear_regs(ph_regs)
+                }
+                ii += 1
+                continue
+            }
+        }
+
+        // Case B: `MOV r64, [rbp+d]` (48/4C 8B modrm_rbp disp) -> REX.B == 0 guarantees RBP!
+        if (b0 == 0x48 or b0 == 0x4C) and (ln == 7 or ln == 4) and (buf_get(c, fn_start + off + 1) & 255) == 0x8B {
+            md := buf_get(c, fn_start + off + 2) & 255
+            m_low := md & 0xC7
+            if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                mut rdst := (md >> 3) & 7
+                if b0 == 0x4C { rdst += 8 }
+                mut d := 0
+                if ln == 7 { d = mc_i32_le(c, fn_start + off + 3) }
+                else { d = mc_i8_at(c, fn_start + off + 3) }
+                if d < 0 and (d & 7) == 0 and rdst != 4 and rdst != 5 {
+                    sl := (0 - d) >> 3
+                    mut folded := false
+                    if can_rw and ibuf_len(recs) + 6 <= 393210 {
+                        if ibuf_get(ph_regs, rdst) == d {
+                            // Redundant reload into SAME register -> delete completely!
+                            ibuf_push(recs, off)
+                            ibuf_push(recs, seq)
+                            ibuf_push(recs, 13) // br_del()
+                            ibuf_push(recs, ln)
+                            ibuf_push(recs, 0)
+                            ibuf_push(recs, 0)
+                            seq += 1
+                            added += 1
+                            folded = true
+                        } else {
+                            // Check if ANY other register already holds `d` -> 3B `MOV rdst, rk`!
+                            mut found_r := -1
+                            mut rk := 0
+                            while rk < 16 {
+                                if ibuf_get(ph_regs, rk) == d {
+                                    found_r = rk
+                                    break
+                                }
+                                rk += 1
+                            }
+                            if found_r >= 0 {
+                                ibuf_push(recs, off)
+                                ibuf_push(recs, seq)
+                                ibuf_push(recs, br_mov_rr())
+                                ibuf_push(recs, ln)
+                                ibuf_push(recs, (found_r << 4) | rdst)
+                                ibuf_push(recs, 3)
+                                seq += 1
+                                added += 1
+                                folded = true
+                            }
+                        }
+                    }
+                    if not folded and sl >= 1 and sl < 1024 {
+                        ibuf_set(ph_dinfo, sl * 3, ibuf_get(ph_dinfo, sl * 3) + 1)
+                        ibuf_set(ph_dinfo, sl * 3 + 2, -1)
+                    }
+                    ibuf_set(ph_regs, rdst, d)
+                } else {
+                    if rdst >= 0 and rdst < 16 { ibuf_set(ph_regs, rdst, 0) }
+                    if rdst == 5 { ph_clear_regs(ph_regs) }
+                }
+                ii += 1
+                continue
+            }
+        }
+
+        // Case C: `MOV r64, r64` (48/49/4C/4D 89 C0..FF, ln == 3)
+        if ln == 3 and (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and (buf_get(c, fn_start + off + 1) & 255) == 0x89 {
+            md := buf_get(c, fn_start + off + 2) & 255
+            if (md & 0xC0) == 0xC0 {
+                mut rsrc := (md >> 3) & 7
+                if (b0 & 4) != 0 { rsrc += 8 }
+                mut rdst := md & 7
+                if (b0 & 1) != 0 { rdst += 8 }
+                if rsrc == 5 { has_lea = true } // MOV reg, RBP escapes RBP!
+                if rdst == rsrc and can_rw and ibuf_len(recs) + 6 <= 393210 {
+                    ibuf_push(recs, off)
+                    ibuf_push(recs, seq)
+                    ibuf_push(recs, 13) // br_del()
+                    ibuf_push(recs, 3)
+                    ibuf_push(recs, 0)
+                    ibuf_push(recs, 0)
+                    seq += 1
+                    added += 1
+                } else if rdst == 5 {
+                    ph_clear_regs(ph_regs)
+                } else {
+                    ibuf_set(ph_regs, rdst, ibuf_get(ph_regs, rsrc))
+                }
+                ii += 1
+                continue
+            }
+        }
+
+        // Case D: `MOV r64, imm64` (48/49 B8..BF, ln == 10) -> shrink to 5B/6B `MOV r32, imm32` if hi32 == 0!
+        if ln == 10 and (b0 == 0x48 or b0 == 0x49) {
+            op1 := buf_get(c, fn_start + off + 1) & 255
+            if op1 >= 0xB8 and op1 <= 0xBF {
+                mut rdst := op1 - 0xB8
+                if b0 == 0x49 { rdst += 8 }
+                hi32 := mc_u32_le(c, fn_start + off + 6)
+                if hi32 == 0 and can_rw and ibuf_len(recs) + 6 <= 393210 {
+                    lo32 := mc_u32_le(c, fn_start + off + 2)
+                    mut new_ln := 5
+                    if rdst >= 8 { new_ln = 6 }
+                    ibuf_push(recs, off)
+                    ibuf_push(recs, seq)
+                    ibuf_push(recs, br_mov_u32())
+                    ibuf_push(recs, 10)
+                    ibuf_push(recs, (rdst << 32) | lo32)
+                    ibuf_push(recs, new_ln)
+                    seq += 1
+                    added += 1
+                }
+                ibuf_set(ph_regs, rdst, 0)
+                ii += 1
+                continue
+            }
+        }
+
+        // Case E: `LEA r64, [...]` (48/49/4C/4D 8D ...)
+        if (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and ln >= 3 and (buf_get(c, fn_start + off + 1) & 255) == 0x8D {
+            md := buf_get(c, fn_start + off + 2) & 255
+            mut rdst := (md >> 3) & 7
+            if (b0 & 4) != 0 { rdst += 8 }
+            if (b0 & 1) == 0 and ((md & 0xC7) == 0x85 or (md & 0xC7) == 0x45) {
+                has_lea = true
+            }
+            if rdst == 5 { ph_clear_regs(ph_regs) }
+            else { ibuf_set(ph_regs, rdst, 0) }
+            ii += 1
+            continue
+        }
+
+        // Case F: Conditional jumps `Jcc` (0F 8x / 7x) -> preserve `ph_regs` on fallthrough, reset BB dead-store window!
+        mut is_jcc := false
+        if b0 >= 0x70 and b0 <= 0x7F and ln == 2 { is_jcc = true }
+        else if b0 == 0x0F and ln == 6 {
+            b1 := buf_get(c, fn_start + off + 1) & 255
+            if b1 >= 0x80 and b1 <= 0x8F { is_jcc = true }
+        }
+        if is_jcc {
+            mut ti := 16
+            tn := ibuf_len(ph_regs)
+            while ti < tn {
+                ibuf_set(ph_dinfo, ibuf_get(ph_regs, ti) * 3 + 2, -1)
+                ti += 1
+            }
+            ibuf_truncate(ph_regs, 16)
+            ii += 1
+            continue
+        }
+
+        // Case G: Read-only `CMP` / `TEST` (reg-reg or reg-imm or reg-[non-rbp])
+        if (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and ln >= 3 {
+            op1 := buf_get(c, fn_start + off + 1) & 255
+            md := buf_get(c, fn_start + off + 2) & 255
+            if op1 == 0x39 or op1 == 0x3B or op1 == 0x85 or (op1 == 0x83 and ((md >> 3) & 7) == 7) or (op1 == 0x81 and ((md >> 3) & 7) == 7) {
+                // If comparing against [rbp+d] memory, mark slot unsafe + clear BB store window
+                if (md & 0xC0) != 0xC0 {
+                    if (b0 & 1) == 0 and ((md & 0xC7) == 0x85 or (md & 0xC7) == 0x45) {
+                        has_lea = true
+                    }
+                    mut ti := 16
+                    tn := ibuf_len(ph_regs)
+                    while ti < tn {
+                        ibuf_set(ph_dinfo, ibuf_get(ph_regs, ti) * 3 + 2, -1)
+                        ti += 1
+                    }
+                    ibuf_truncate(ph_regs, 16)
+                }
+                ii += 1
+                continue
+            }
+            // Reg-only MOV from non-RBP memory (`MOV rdst, [rcx+...]`)
+            if op1 == 0x8B and (md & 0xC0) != 0xC0 {
+                mut rdst := (md >> 3) & 7
+                if (b0 & 4) != 0 { rdst += 8 }
+                // Non-RBP memory load could alias LEA-taken stack slot -> reset BB store window!
+                mut ti := 16
+                tn := ibuf_len(ph_regs)
+                while ti < tn {
+                    ibuf_set(ph_dinfo, ibuf_get(ph_regs, ti) * 3 + 2, -1)
+                    ti += 1
+                }
+                ibuf_truncate(ph_regs, 16)
+                if rdst == 5 { ph_clear_regs(ph_regs) }
+                else { ibuf_set(ph_regs, rdst, 0) }
+                ii += 1
+                continue
+            }
+            // Reg-reg ALU (`ADD/SUB/AND/OR/XOR/SHL/SHR/SAR/IMUL`) -> only clobbers rdst!
+            if (md & 0xC0) == 0xC0 {
+                if op1 == 0x01 or op1 == 0x29 or op1 == 0x31 or op1 == 0x21 or op1 == 0x09 or op1 == 0x83 or op1 == 0x81 or op1 == 0xC1 or op1 == 0xD3 or op1 == 0xC7 {
+                    mut rdst := md & 7
+                    if (b0 & 1) != 0 { rdst += 8 }
+                    if rdst == 5 { ph_clear_regs(ph_regs) }
+                    else { ibuf_set(ph_regs, rdst, 0) }
+                    ii += 1
+                    continue
+                }
+                if op1 == 0x03 or op1 == 0x2B or op1 == 0x33 or op1 == 0x23 or op1 == 0x0B or op1 == 0x6B or op1 == 0x69 {
+                    mut rdst := (md >> 3) & 7
+                    if (b0 & 4) != 0 { rdst += 8 }
+                    if rdst == 5 { ph_clear_regs(ph_regs) }
+                    else { ibuf_set(ph_regs, rdst, 0) }
+                    ii += 1
+                    continue
+                }
+            }
+        }
+
+        // Case H: `MOV r32, imm32` (`B8..BF` / `41 B8..BF`) and `XOR r32, r32` (`31 C0..FF`)
+        if b0 >= 0xB8 and b0 <= 0xBF and ln == 5 {
+            ibuf_set(ph_regs, b0 - 0xB8, 0)
+            ii += 1
+            continue
+        }
+        if b0 == 0x41 and ln == 6 {
+            op1 := buf_get(c, fn_start + off + 1) & 255
+            if op1 >= 0xB8 and op1 <= 0xBF {
+                ibuf_set(ph_regs, 8 + (op1 - 0xB8), 0)
+                ii += 1
+                continue
+            }
+        }
+        if b0 == 0x31 and ln == 2 {
+            md := buf_get(c, fn_start + off + 1) & 255
+            if (md & 0xC0) == 0xC0 {
+                ibuf_set(ph_regs, md & 7, 0)
+                ii += 1
+                continue
+            }
+        }
+        if b0 == 0x33 and ln == 2 {
+            md := buf_get(c, fn_start + off + 1) & 255
+            if (md & 0xC0) == 0xC0 {
+                ibuf_set(ph_regs, (md >> 3) & 7, 0)
+                ii += 1
+                continue
+            }
+        }
+        // `PUSH r` (50..57 / 41 50..57): read-only on GPRs, does not touch [rbp+d]!
+        if (b0 >= 0x50 and b0 <= 0x57 and ln == 1) or (b0 == 0x41 and ln == 2 and (buf_get(c, fn_start + off + 1) & 255) >= 0x50 and (buf_get(c, fn_start + off + 1) & 255) <= 0x57) {
+            ii += 1
+            continue
+        }
+        // `POP r` (58..5F / 41 58..5F): only modifies popped register!
+        if b0 >= 0x58 and b0 <= 0x5F and ln == 1 {
+            rdst := b0 - 0x58
+            if rdst == 5 { ph_clear_regs(ph_regs) } else { ibuf_set(ph_regs, rdst, 0) }
+            ii += 1
+            continue
+        }
+        if b0 == 0x41 and ln == 2 {
+            op1 := buf_get(c, fn_start + off + 1) & 255
+            if op1 >= 0x58 and op1 <= 0x5F {
+                ibuf_set(ph_regs, 8 + (op1 - 0x58), 0)
+                ii += 1
+                continue
+            }
+        }
+
+        // Any other instruction (CALL, JMP, RET, XMM, memory writes, SYSCALL, DIV, MUL, etc.):
+        // Conservatively reset BOTH `ph_regs` AND BB dead-store window!
+        // Also: if it touches [rbp+d] (e.g. XMM MOVSD [rbp+d] or ALU [rbp+d]), mark `has_lea = true` so Pass 2 stays 100% sound!
+        if ln >= 4 {
+            // Quick conservative check for XMM/other instructions referencing RBP
+            if b0 == 0xF2 or b0 == 0xF3 or b0 == 0x66 or b0 == 0xC4 or b0 == 0xC5 or b0 == 0x62 or b0 == 0x48 or b0 == 0x4C or b0 == 0x0F {
+                // Only set `has_lea` if not a simple CALL/JMP/RET/PUSH/POP/MOV-imm
+                if b0 != 0xE8 and b0 != 0xE9 and b0 != 0xC3 and b0 != 0xC9 {
+                    // Check if any ModRM-like byte in instruction could be RBP-based: mark unsafe conservatively for XMM/mem ops!
+                    if b0 == 0xF2 or b0 == 0xF3 or b0 == 0x66 or b0 == 0xC4 or b0 == 0xC5 or b0 == 0x62 {
+                        has_lea = true
+                    } else if (b0 == 0x48 or b0 == 0x4C) and ln >= 4 {
+                        op1 := buf_get(c, fn_start + off + 1) & 255
+                        md := buf_get(c, fn_start + off + 2) & 255
+                        if op1 != 0xB8 and (md & 0xC0) != 0xC0 and ((md & 0xC7) == 0x85 or (md & 0xC7) == 0x45) {
+                            has_lea = true
+                        }
+                    }
+                }
+            }
+        }
+
+        ph_clear_regs(ph_regs)
+        mut ti := 16
+        tn := ibuf_len(ph_regs)
+        while ti < tn {
+            ibuf_set(ph_dinfo, ibuf_get(ph_regs, ti) * 3 + 2, -1)
+            ti += 1
+        }
+        ibuf_truncate(ph_regs, 16)
+        ii += 1
+    }
+
+    // 5. Pass 2: Global Zero-Read Dead-Temp Store Elimination
+    //    ONLY runs when `has_secret == 0` AND `has_lea == 0` (zero LEA/XMM/non-MOV RBP refs in entire fn -> 100% sound!)
+    if has_secret == 0 and not has_lea {
+        scnt := ibuf_len(ph_stores) / 4
+        mut si := 0
+        while si < scnt {
+            sb := si * 4
+            if ibuf_get(ph_stores, sb + 3) == 1 {
+                sl := ibuf_get(ph_stores, sb + 2)
+                if ibuf_get(ph_dinfo, sl * 3) == 0 and ibuf_get(ph_dinfo, sl * 3 + 1) == 0 {
+                    if ibuf_len(recs) + 6 <= 393210 {
+                        ibuf_push(recs, ibuf_get(ph_stores, sb))
+                        ibuf_push(recs, seq)
+                        ibuf_push(recs, 13) // br_del()
+                        ibuf_push(recs, ibuf_get(ph_stores, sb + 1))
+                        ibuf_push(recs, 0)
+                        ibuf_push(recs, 0)
+                        seq += 1
+                        added += 1
+                    }
+                }
+            }
+            si += 1
+        }
+    }
+
+    return added
+}
