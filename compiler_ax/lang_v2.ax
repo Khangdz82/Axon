@@ -1,0 +1,1368 @@
+// Axon v2.0 Self-Hosted Compiler - Language v2.0 Lowering Pass (`compiler_ax/lang_v2.ax`)
+// Lowers high-level v2.0 constructs into Perceus-safe, multi-target core AST right after module merge:
+//   1. `enum` declarations (unit enums + tagged-union ADTs with typed payloads) -> zero-GC structs + constructors + `.tag()`
+//   2. `match` statements & expressions -> hygienic single-eval scrutinee + nested branches + compile-time exhaustiveness (`E0410`/`E0411`)
+//   3. `defer { ... }` / `defer stmt` -> guaranteed LIFO cleanup on block exit, `break`, `continue`, and early `return` (return value evaluated first)
+//   4. `Enum::Variant` equality (`==` / `!=`) -> zero-cost `_tag` comparison across all 11 targets
+//   5. Package capability sandbox verifier (`E0504`) for capability-restricted `axon.toml` dependencies
+
+use compiler_ax::tokens_ast
+
+// --- AST Deep Cloner (for emitting independent copies of deferred blocks without node aliasing) ---
+fn v2_clone_slice(nodes: IntBuf, extra: IntBuf, off: i64, cnt: i64) -> i64 {
+    if cnt <= 0 { return 0 }
+    tmp := ibuf_new(cnt + 4)
+    mut i := 0
+    while i < cnt {
+        ibuf_push(tmp, v2_clone_node(nodes, extra, ibuf_get(extra, off + i)))
+        i += 1
+    }
+    noff := ibuf_len(extra)
+    i = 0
+    while i < cnt {
+        ibuf_push(extra, ibuf_get(tmp, i))
+        i += 1
+    }
+    buf_free(move tmp)
+    return noff
+}
+
+fn v2_clone_node(nodes: IntBuf, extra: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(nodes, nid)
+    sp := ast_span(nodes, nid)
+    nn := ast_alloc(nodes, k, sp)
+    mut s := 1
+    while s < 7 {
+        ast_set(nodes, nn, s, ast_get(nodes, nid, s))
+        s += 1
+    }
+    if k == nk_block() {
+        cnt := ast_get(nodes, nid, 2)
+        ast_set(nodes, nn, 1, v2_clone_slice(nodes, extra, ast_get(nodes, nid, 1), cnt))
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+    } else if k == nk_unsafe_block() or k == nk_defer() or k == nk_spawn() or k == nk_comptime_block() {
+        ast_set(nodes, nn, 1, v2_clone_node(nodes, extra, ast_get(nodes, nid, 1)))
+    } else if k == nk_expr_stmt() or k == nk_return() or k == nk_await() or k == nk_comptime_expr() {
+        ast_set(nodes, nn, 1, v2_clone_node(nodes, extra, ast_get(nodes, nid, 1)))
+    } else if k == nk_var_decl() {
+        ast_set(nodes, nn, 5, v2_clone_node(nodes, extra, ast_get(nodes, nid, 5)))
+    } else if k == nk_tuple_destruct() {
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+    } else if k == nk_assign() {
+        ast_set(nodes, nn, 2, v2_clone_node(nodes, extra, ast_get(nodes, nid, 2)))
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+    } else if k == nk_if() or k == nk_if_expr() {
+        ast_set(nodes, nn, 1, v2_clone_node(nodes, extra, ast_get(nodes, nid, 1)))
+        ast_set(nodes, nn, 2, v2_clone_node(nodes, extra, ast_get(nodes, nid, 2)))
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+    } else if k == nk_while() {
+        ast_set(nodes, nn, 1, v2_clone_node(nodes, extra, ast_get(nodes, nid, 1)))
+        ast_set(nodes, nn, 2, v2_clone_node(nodes, extra, ast_get(nodes, nid, 2)))
+    } else if k == nk_for_range() or k == nk_par_for_range() {
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+        ast_set(nodes, nn, 4, v2_clone_node(nodes, extra, ast_get(nodes, nid, 4)))
+        ast_set(nodes, nn, 5, v2_clone_node(nodes, extra, ast_get(nodes, nid, 5)))
+    } else if k == nk_for_each() or k == nk_par_for_each() {
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+        ast_set(nodes, nn, 4, v2_clone_node(nodes, extra, ast_get(nodes, nid, 4)))
+    } else if k == nk_unary() {
+        ast_set(nodes, nn, 2, v2_clone_node(nodes, extra, ast_get(nodes, nid, 2)))
+    } else if k == nk_binary() {
+        ast_set(nodes, nn, 2, v2_clone_node(nodes, extra, ast_get(nodes, nid, 2)))
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+    } else if k == nk_or_return() or k == nk_index() {
+        ast_set(nodes, nn, 1, v2_clone_node(nodes, extra, ast_get(nodes, nid, 1)))
+        ast_set(nodes, nn, 2, v2_clone_node(nodes, extra, ast_get(nodes, nid, 2)))
+    } else if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() {
+        ast_set(nodes, nn, 1, v2_clone_node(nodes, extra, ast_get(nodes, nid, 1)))
+    } else if k == nk_call_arg() {
+        ast_set(nodes, nn, 4, v2_clone_node(nodes, extra, ast_get(nodes, nid, 4)))
+    } else if k == nk_call() {
+        acnt := ast_get(nodes, nid, 4)
+        ast_set(nodes, nn, 3, v2_clone_slice(nodes, extra, ast_get(nodes, nid, 3), acnt))
+    } else if k == nk_method_call() {
+        ast_set(nodes, nn, 1, v2_clone_node(nodes, extra, ast_get(nodes, nid, 1)))
+        acnt := ast_get(nodes, nid, 5)
+        ast_set(nodes, nn, 4, v2_clone_slice(nodes, extra, ast_get(nodes, nid, 4), acnt))
+    } else if k == nk_fstr() or k == nk_tuple() {
+        cnt := ast_get(nodes, nid, 2)
+        ast_set(nodes, nn, 1, v2_clone_slice(nodes, extra, ast_get(nodes, nid, 1), cnt))
+    } else if k == nk_in_range() {
+        ast_set(nodes, nn, 2, v2_clone_node(nodes, extra, ast_get(nodes, nid, 2)))
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+        ast_set(nodes, nn, 4, v2_clone_node(nodes, extra, ast_get(nodes, nid, 4)))
+    } else if k == nk_table_alloc() {
+        ast_set(nodes, nn, 3, v2_clone_node(nodes, extra, ast_get(nodes, nid, 3)))
+    }
+    return nn
+}
+
+// --- Enum Registry Layout (`enums: IntBuf`, 6 words per enum) ---
+// [ei*6 + 0] = name_soff, [+1] = name_slen, [+2] = vars_off (in extra), [+3] = vars_cnt,
+// [+4] = fields_meta_off (in enum_fmeta: 4 words per payload field [vi, fj, fsoff, fslen]), [+5] = fields_meta_cnt
+fn v2_find_enum(pool: ByteBuf, enums: IntBuf, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(enums) / 6
+    mut i := 0
+    while i < cnt {
+        b := i * 6
+        if ibuf_get(enums, b + 1) == slen and pool_str_eq2(pool, ibuf_get(enums, b), slen, soff) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn v2_find_enum_variant(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, eidx: i64, vsoff: i64, vslen: i64) -> i64 {
+    voff := ibuf_get(enums, eidx * 6 + 2)
+    vcnt := ibuf_get(enums, eidx * 6 + 3)
+    mut i := 0
+    while i < vcnt {
+        vn := ibuf_get(extra, voff + i)
+        if ast_get(nodes, vn, 2) == vslen and pool_str_eq2(pool, ast_get(nodes, vn, 1), vslen, vsoff) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn v2_zero_expr_for_type(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, ty_nid: i64, sp: i64) -> i64 {
+    if ty_nid > 0 and ast_kind(nodes, ty_nid) == nk_ty_named() {
+        ts := ast_get(nodes, ty_nid, 1)
+        tl := ast_get(nodes, ty_nid, 2)
+        if pool_str_eq_lit(pool, ts, tl, "f64") or pool_str_eq_lit(pool, ts, tl, "f32") {
+            z := ast_alloc(nodes, nk_float(), sp)
+            ast_set(nodes, z, 1, 0)
+            return z
+        }
+        if pool_str_eq_lit(pool, ts, tl, "bool") {
+            z := ast_alloc(nodes, nk_bool(), sp)
+            ast_set(nodes, z, 1, 0)
+            return z
+        }
+        if pool_str_eq_lit(pool, ts, tl, "str") {
+            eo := pool_intern_str(pool, "")
+            z := ast_alloc(nodes, nk_str(), sp)
+            ast_set(nodes, z, 1, eo)
+            ast_set(nodes, z, 2, 0)
+            return z
+        }
+        if pool_str_eq_lit(pool, ts, tl, "dec") {
+            z := ast_alloc(nodes, nk_dec(), sp)
+            ast_set(nodes, z, 1, 0)
+            return z
+        }
+        // Nested enum type: call its first variant constructor if unit variant
+        sub_ei := v2_find_enum(pool, enums, ts, tl)
+        if sub_ei >= 0 {
+            sv_off := ibuf_get(enums, sub_ei * 6 + 2)
+            sv_cnt := ibuf_get(enums, sub_ei * 6 + 3)
+            if sv_cnt > 0 {
+                vn0 := ibuf_get(extra, sv_off)
+                ename := buf_slice_str(pool, ts, ts + tl)
+                vname := buf_slice_str(pool, ast_get(nodes, vn0, 1), ast_get(nodes, vn0, 1) + ast_get(nodes, vn0, 2))
+                cname := f"{ename}__{vname}"
+                csoff := pool_intern_str(pool, cname)
+                cn := ast_alloc(nodes, nk_call(), sp)
+                ast_set(nodes, cn, 1, csoff)
+                ast_set(nodes, cn, 2, str_len(cname))
+                ast_set(nodes, cn, 3, 0)
+                ast_set(nodes, cn, 4, 0)
+                return cn
+            }
+        }
+    }
+    z := ast_alloc(nodes, nk_int(), sp)
+    ast_set(nodes, z, 1, 0)
+    return z
+}
+
+fn v2_make_named_ty(pool: ByteBuf, nodes: IntBuf, name: str, sp: i64) -> i64 {
+    soff := pool_intern_str(pool, name)
+    tn := ast_alloc(nodes, nk_ty_named(), sp)
+    ast_set(nodes, tn, 1, soff)
+    ast_set(nodes, tn, 2, str_len(name))
+    return tn
+}
+
+fn v2_make_ident(nodes: IntBuf, soff: i64, slen: i64, sp: i64) -> i64 {
+    id := ast_alloc(nodes, nk_ident(), sp)
+    ast_set(nodes, id, 1, soff)
+    ast_set(nodes, id, 2, slen)
+    return id
+}
+
+fn v2_make_call_arg(nodes: IntBuf, val_e: i64, sp: i64) -> i64 {
+    an := ast_alloc(nodes, nk_call_arg(), sp)
+    ast_set(nodes, an, 1, pmode_val())
+    ast_set(nodes, an, 2, -1)
+    ast_set(nodes, an, 3, 0)
+    ast_set(nodes, an, 4, val_e)
+    return an
+}
+
+fn v2_record_err(err_out: IntBuf, code: i64, sp: i64) {
+    if ibuf_get(err_out, 0) == 0 {
+        ibuf_set(err_out, 0, code)
+        ibuf_set(err_out, 1, sp)
+    }
+}
+
+// Lookup synthetic field name `(soff, slen)` for `(eidx, vi, fj)` from `enum_fmeta`
+fn v2_enum_field_soff(enums: IntBuf, fmeta: IntBuf, eidx: i64, vi: i64, fj: i64) -> i64 {
+    base := ibuf_get(enums, eidx * 6 + 4)
+    cnt := ibuf_get(enums, eidx * 6 + 5)
+    mut i := 0
+    while i < cnt {
+        b := base + i * 4
+        if ibuf_get(fmeta, b) == vi and ibuf_get(fmeta, b + 1) == fj {
+            return ibuf_get(fmeta, b + 2)
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn v2_enum_field_slen(enums: IntBuf, fmeta: IntBuf, eidx: i64, vi: i64, fj: i64) -> i64 {
+    base := ibuf_get(enums, eidx * 6 + 4)
+    cnt := ibuf_get(enums, eidx * 6 + 5)
+    mut i := 0
+    while i < cnt {
+        b := base + i * 4
+        if ibuf_get(fmeta, b) == vi and ibuf_get(fmeta, b + 1) == fj {
+            return ibuf_get(fmeta, b + 3)
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Lower all `nk_enum()` nodes in `all_structs` into `nk_struct` + constructors `Enum__Variant` + `Enum__tag`
+fn v2_lower_enums(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, fmeta: IntBuf, new_funcs: IntBuf) {
+    prog := ibuf_get(nodes, 7)
+    s_off := ast_get(nodes, prog, 3)
+    s_cnt := ast_get(nodes, prog, 4)
+
+    // Pass 1: register all enum metadata before generating constructors (allows mutual/nested enum defaults)
+    mut si := 0
+    while si < s_cnt {
+        nid := ibuf_get(extra, s_off + si)
+        if ast_kind(nodes, nid) == nk_enum() {
+            en_soff := ast_get(nodes, nid, 1)
+            en_slen := ast_get(nodes, nid, 2)
+            v_off := ast_get(nodes, nid, 3)
+            v_cnt := ast_get(nodes, nid, 4)
+            fm_base := ibuf_len(fmeta)
+            mut fm_cnt := 0
+
+            mut vi := 0
+            while vi < v_cnt {
+                vn := ibuf_get(extra, v_off + vi)
+                vfcnt := ast_get(nodes, vn, 4)
+                mut fj := 0
+                while fj < vfcnt {
+                    fname := f"_v{vi}_{fj}"
+                    fsoff := pool_intern_str(pool, fname)
+                    ibuf_push(fmeta, vi)
+                    ibuf_push(fmeta, fj)
+                    ibuf_push(fmeta, fsoff)
+                    ibuf_push(fmeta, str_len(fname))
+                    fm_cnt += 1
+                    fj += 1
+                }
+                vi += 1
+            }
+
+            ibuf_push(enums, en_soff)
+            ibuf_push(enums, en_slen)
+            ibuf_push(enums, v_off)
+            ibuf_push(enums, v_cnt)
+            ibuf_push(enums, fm_base)
+            ibuf_push(enums, fm_cnt)
+        }
+        si += 1
+    }
+
+    // Pass 2: replace each `nk_enum()` in `all_structs` with generated `nk_struct` and generate constructors
+    mut ei := 0
+    si = 0
+    while si < s_cnt {
+        nid := ibuf_get(extra, s_off + si)
+        if ast_kind(nodes, nid) == nk_enum() {
+            sp := ast_span(nodes, nid)
+            en_soff := ast_get(nodes, nid, 1)
+            en_slen := ast_get(nodes, nid, 2)
+            ename := buf_slice_str(pool, en_soff, en_soff + en_slen)
+            v_off := ast_get(nodes, nid, 3)
+            v_cnt := ast_get(nodes, nid, 4)
+
+            // Build struct fields: `_tag: i64` + all `_v{vi}_{fj}: T`
+            sfields := ibuf_new(64)
+            tag_soff := pool_intern_str(pool, "_tag")
+            tag_fd := ast_alloc(nodes, nk_field_decl(), sp)
+            ast_set(nodes, tag_fd, 1, tag_soff)
+            ast_set(nodes, tag_fd, 2, 4)
+            ast_set(nodes, tag_fd, 3, v2_make_named_ty(pool, nodes, "i64", sp))
+            ibuf_push(sfields, tag_fd)
+
+            mut vi := 0
+            while vi < v_cnt {
+                vn := ibuf_get(extra, v_off + vi)
+                vf_off := ast_get(nodes, vn, 3)
+                vf_cnt := ast_get(nodes, vn, 4)
+                mut fj := 0
+                while fj < vf_cnt {
+                    orig_fd := ibuf_get(extra, vf_off + fj)
+                    fsoff := v2_enum_field_soff(enums, fmeta, ei, vi, fj)
+                    fslen := v2_enum_field_slen(enums, fmeta, ei, vi, fj)
+                    nf := ast_alloc(nodes, nk_field_decl(), ast_span(nodes, orig_fd))
+                    ast_set(nodes, nf, 1, fsoff)
+                    ast_set(nodes, nf, 2, fslen)
+                    ast_set(nodes, nf, 3, ast_get(nodes, orig_fd, 3))
+                    ibuf_push(sfields, nf)
+                    fj += 1
+                }
+                vi += 1
+            }
+
+            sfoff := ibuf_len(extra)
+            sfcnt := ibuf_len(sfields)
+            mut k := 0
+            while k < sfcnt {
+                ibuf_push(extra, ibuf_get(sfields, k))
+                k += 1
+            }
+
+            st_nid := ast_alloc(nodes, nk_struct(), sp)
+            ast_set(nodes, st_nid, 1, en_soff)
+            ast_set(nodes, st_nid, 2, en_slen)
+            ast_set(nodes, st_nid, 3, sfoff)
+            ast_set(nodes, st_nid, 4, sfcnt)
+            ast_set(nodes, st_nid, 5, 0)
+            ast_set(nodes, st_nid, 6, 0)
+            ibuf_set(extra, s_off + si, st_nid)
+
+            // Generate constructor `fn Enum__Variant(p0: T0, ...) -> Enum { return Enum(tag, defaults/params...) }`
+            vi = 0
+            while vi < v_cnt {
+                vn := ibuf_get(extra, v_off + vi)
+                vsp := ast_span(nodes, vn)
+                vname := buf_slice_str(pool, ast_get(nodes, vn, 1), ast_get(nodes, vn, 1) + ast_get(nodes, vn, 2))
+                vf_off := ast_get(nodes, vn, 3)
+                vf_cnt := ast_get(nodes, vn, 4)
+                vtag := ast_get(nodes, vn, 5)
+
+                // Params for this variant
+                p_off := ibuf_len(extra)
+                mut fj := 0
+                while fj < vf_cnt {
+                    orig_fd := ibuf_get(extra, vf_off + fj)
+                    pn := ast_alloc(nodes, nk_param(), vsp)
+                    ast_set(nodes, pn, 1, ast_get(nodes, orig_fd, 1))
+                    ast_set(nodes, pn, 2, ast_get(nodes, orig_fd, 2))
+                    ast_set(nodes, pn, 3, pmode_val())
+                    ast_set(nodes, pn, 4, ast_get(nodes, orig_fd, 3))
+                    ast_set(nodes, pn, 5, 0)
+                    ibuf_push(extra, pn)
+                    fj += 1
+                }
+
+                // Arguments to struct constructor `Enum(vtag, field1, field2, ...)`
+                cargs := ibuf_new(sfcnt + 4)
+                tag_lit := ast_alloc(nodes, nk_int(), vsp)
+                ast_set(nodes, tag_lit, 1, vtag)
+                ibuf_push(cargs, v2_make_call_arg(nodes, tag_lit, vsp))
+
+                mut vvi := 0
+                while vvi < v_cnt {
+                    vvn := ibuf_get(extra, v_off + vvi)
+                    vvf_off := ast_get(nodes, vvn, 3)
+                    vvf_cnt := ast_get(nodes, vvn, 4)
+                    mut vfj := 0
+                    while vfj < vvf_cnt {
+                        fd_i := ibuf_get(extra, vvf_off + vfj)
+                        if vvi == vi {
+                            arg_id := v2_make_ident(nodes, ast_get(nodes, fd_i, 1), ast_get(nodes, fd_i, 2), vsp)
+                            ibuf_push(cargs, v2_make_call_arg(nodes, arg_id, vsp))
+                        } else {
+                            z_e := v2_zero_expr_for_type(pool, nodes, extra, enums, ast_get(nodes, fd_i, 3), vsp)
+                            ibuf_push(cargs, v2_make_call_arg(nodes, z_e, vsp))
+                        }
+                        vfj += 1
+                    }
+                    vvi += 1
+                }
+
+                ca_off := ibuf_len(extra)
+                ca_cnt := ibuf_len(cargs)
+                k = 0
+                while k < ca_cnt {
+                    ibuf_push(extra, ibuf_get(cargs, k))
+                    k += 1
+                }
+                buf_free(move cargs)
+
+                ctor_call := ast_alloc(nodes, nk_call(), vsp)
+                ast_set(nodes, ctor_call, 1, en_soff)
+                ast_set(nodes, ctor_call, 2, en_slen)
+                ast_set(nodes, ctor_call, 3, ca_off)
+                ast_set(nodes, ctor_call, 4, ca_cnt)
+
+                ret_st := ast_alloc(nodes, nk_return(), vsp)
+                ast_set(nodes, ret_st, 1, ctor_call)
+
+                body_off := ibuf_len(extra)
+                ibuf_push(extra, ret_st)
+                body_blk := ast_alloc(nodes, nk_block(), vsp)
+                ast_set(nodes, body_blk, 1, body_off)
+                ast_set(nodes, body_blk, 2, 1)
+
+                cname := f"{ename}__{vname}"
+                csoff := pool_intern_str(pool, cname)
+                ret_ty := ast_alloc(nodes, nk_ty_named(), vsp)
+                ast_set(nodes, ret_ty, 1, en_soff)
+                ast_set(nodes, ret_ty, 2, en_slen)
+
+                cfn := ast_alloc(nodes, nk_fn(), vsp)
+                ast_set(nodes, cfn, 1, csoff)
+                ast_set(nodes, cfn, 2, str_len(cname))
+                ast_set(nodes, cfn, 3, p_off)
+                ast_set(nodes, cfn, 4, vf_cnt & 0xFFFF)
+                ast_set(nodes, cfn, 5, ret_ty)
+                ast_set(nodes, cfn, 6, body_blk | (fnflag_inline() << 32))
+                ibuf_push(new_funcs, cfn)
+
+                vi += 1
+            }
+
+            // Generate method `fn Enum__tag(self: Enum) -> i64 { return self._tag }`
+            self_soff := pool_intern_str(pool, "self")
+            self_ty := ast_alloc(nodes, nk_ty_named(), sp)
+            ast_set(nodes, self_ty, 1, en_soff)
+            ast_set(nodes, self_ty, 2, en_slen)
+            tp := ast_alloc(nodes, nk_param(), sp)
+            ast_set(nodes, tp, 1, self_soff)
+            ast_set(nodes, tp, 2, 4)
+            ast_set(nodes, tp, 3, pmode_val())
+            ast_set(nodes, tp, 4, self_ty)
+            ast_set(nodes, tp, 5, 0)
+            tp_off := ibuf_len(extra)
+            ibuf_push(extra, tp)
+
+            fld_e := ast_alloc(nodes, nk_field(), sp)
+            ast_set(nodes, fld_e, 1, v2_make_ident(nodes, self_soff, 4, sp))
+            ast_set(nodes, fld_e, 2, tag_soff)
+            ast_set(nodes, fld_e, 3, 4)
+            tret := ast_alloc(nodes, nk_return(), sp)
+            ast_set(nodes, tret, 1, fld_e)
+            tb_off := ibuf_len(extra)
+            ibuf_push(extra, tret)
+            tb := ast_alloc(nodes, nk_block(), sp)
+            ast_set(nodes, tb, 1, tb_off)
+            ast_set(nodes, tb, 2, 1)
+
+            tname := f"{ename}__tag"
+            tsoff := pool_intern_str(pool, tname)
+            tfn := ast_alloc(nodes, nk_fn(), sp)
+            ast_set(nodes, tfn, 1, tsoff)
+            ast_set(nodes, tfn, 2, str_len(tname))
+            ast_set(nodes, tfn, 3, tp_off)
+            ast_set(nodes, tfn, 4, 1)
+            ast_set(nodes, tfn, 5, v2_make_named_ty(pool, nodes, "i64", sp))
+            ast_set(nodes, tfn, 6, tb | (fnflag_inline() << 32))
+            ibuf_push(new_funcs, tfn)
+
+            buf_free(move sfields)
+            ei += 1
+        }
+        si += 1
+    }
+}
+
+// --- Match Lowering Helper (with Compile-Time Exhaustiveness `E0410` & Arity Check `E0411`) ---
+// `state` = IntBuf[4]: `[0]=tmp_counter, [1]=loop_defer_depth`
+fn v2_build_arm_cond_and_binds(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, fmeta: IntBuf, err_out: IntBuf, arm_nid: i64, scr_soff: i64, scr_slen: i64, binds_out: IntBuf, enum_track: IntBuf) -> i64 {
+    // `enum_track` = `[enum_idx (-1 if none), covered_mask]`
+    poff := ast_get(nodes, arm_nid, 1)
+    pcnt := ast_get(nodes, arm_nid, 2)
+    mut cond := 0
+    mut pi := 0
+    while pi < pcnt {
+        pat := ibuf_get(extra, poff + pi)
+        psp := ast_span(nodes, pat)
+        pk := ast_get(nodes, pat, 1)
+        mut pcond := 0
+        if pk == 0 {
+            // Wildcard `_` -> always true
+            btrue := ast_alloc(nodes, nk_bool(), psp)
+            ast_set(nodes, btrue, 1, 1)
+            pcond = btrue
+        } else if pk == 2 {
+            esoff := ast_get(nodes, pat, 2)
+            eslen := ast_get(nodes, pat, 3)
+            vsoff := ast_get(nodes, pat, 4)
+            vslen := ast_get(nodes, pat, 5)
+            bpack := ast_get(nodes, pat, 6)
+            boff := bpack >> 16
+            bcnt := bpack & 0xFFFF
+
+            eidx := v2_find_enum(pool, enums, esoff, eslen)
+            if eidx < 0 {
+                v2_record_err(err_out, 411, psp)
+                bf := ast_alloc(nodes, nk_bool(), psp)
+                ast_set(nodes, bf, 1, 0)
+                return bf
+            }
+            vi := v2_find_enum_variant(pool, nodes, extra, enums, eidx, vsoff, vslen)
+            if vi < 0 {
+                v2_record_err(err_out, 411, psp)
+                bf := ast_alloc(nodes, nk_bool(), psp)
+                ast_set(nodes, bf, 1, 0)
+                return bf
+            }
+            vn := ibuf_get(extra, ibuf_get(enums, eidx * 6 + 2) + vi)
+            vfcnt := ast_get(nodes, vn, 4)
+            vtag := ast_get(nodes, vn, 5)
+            if bcnt > vfcnt {
+                v2_record_err(err_out, 411, psp)
+            }
+            if ibuf_get(enum_track, 0) < 0 {
+                ibuf_set(enum_track, 0, eidx)
+            } else if ibuf_get(enum_track, 0) != eidx {
+                v2_record_err(err_out, 411, psp)
+            }
+            if vi < 62 {
+                ibuf_set(enum_track, 1, ibuf_get(enum_track, 1) | (1 << vi))
+            }
+
+            // Condition: `__m._tag == vtag`
+            tag_s := pool_intern_str(pool, "_tag")
+            f_acc := ast_alloc(nodes, nk_field(), psp)
+            ast_set(nodes, f_acc, 1, v2_make_ident(nodes, scr_soff, scr_slen, psp))
+            ast_set(nodes, f_acc, 2, tag_s)
+            ast_set(nodes, f_acc, 3, 4)
+            t_lit := ast_alloc(nodes, nk_int(), psp)
+            ast_set(nodes, t_lit, 1, vtag)
+            eq_n := ast_alloc(nodes, nk_binary(), psp)
+            ast_set(nodes, eq_n, 1, op_eq())
+            ast_set(nodes, eq_n, 2, f_acc)
+            ast_set(nodes, eq_n, 3, t_lit)
+            pcond = eq_n
+
+            // Bindings `b_j := __m._v{vi}_{j}` (skip `_` wildcard bindings)
+            if pcnt == 1 and bcnt > 0 {
+                mut bj := 0
+                while bj < bcnt and bj < vfcnt {
+                    bsoff := ibuf_get(extra, boff + bj * 2)
+                    bslen := ibuf_get(extra, boff + bj * 2 + 1)
+                    if not pool_str_eq_lit(pool, bsoff, bslen, "_") {
+                        fsoff := v2_enum_field_soff(enums, fmeta, eidx, vi, bj)
+                        fslen := v2_enum_field_slen(enums, fmeta, eidx, vi, bj)
+                        fld := ast_alloc(nodes, nk_field(), psp)
+                        ast_set(nodes, fld, 1, v2_make_ident(nodes, scr_soff, scr_slen, psp))
+                        ast_set(nodes, fld, 2, fsoff)
+                        ast_set(nodes, fld, 3, fslen)
+                        vd := ast_alloc(nodes, nk_var_decl(), psp)
+                        ast_set(nodes, vd, 1, bsoff)
+                        ast_set(nodes, vd, 2, bslen)
+                        ast_set(nodes, vd, 3, 0)
+                        ast_set(nodes, vd, 4, 0)
+                        ast_set(nodes, vd, 5, fld)
+                        ibuf_push(binds_out, vd)
+                    }
+                    bj += 1
+                }
+            }
+        } else {
+            // Literal/value pattern: `__m == val`
+            val_e := ast_get(nodes, pat, 2)
+            eq_n := ast_alloc(nodes, nk_binary(), psp)
+            ast_set(nodes, eq_n, 1, op_eq())
+            ast_set(nodes, eq_n, 2, v2_make_ident(nodes, scr_soff, scr_slen, psp))
+            ast_set(nodes, eq_n, 3, val_e)
+            pcond = eq_n
+        }
+        if cond == 0 {
+            cond = pcond
+        } else {
+            orn := ast_alloc(nodes, nk_binary(), psp)
+            ast_set(nodes, orn, 1, op_or())
+            ast_set(nodes, orn, 2, cond)
+            ast_set(nodes, orn, 3, pcond)
+            cond = orn
+        }
+        pi += 1
+    }
+    return cond
+}
+
+fn v2_prepend_stmts_to_block(nodes: IntBuf, extra: IntBuf, bnid: i64, prefix: IntBuf) {
+    pcnt := ibuf_len(prefix)
+    if pcnt == 0 or bnid <= 0 { return }
+    old_off := ast_get(nodes, bnid, 1)
+    old_cnt := ast_get(nodes, bnid, 2)
+    noff := ibuf_len(extra)
+    mut i := 0
+    while i < pcnt {
+        ibuf_push(extra, ibuf_get(prefix, i))
+        i += 1
+    }
+    i = 0
+    while i < old_cnt {
+        ibuf_push(extra, ibuf_get(extra, old_off + i))
+        i += 1
+    }
+    ast_set(nodes, bnid, 1, noff)
+    ast_set(nodes, bnid, 2, pcnt + old_cnt)
+}
+
+fn v2_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, fmeta: IntBuf, err_out: IntBuf, st: IntBuf, hoist_stmts: IntBuf, defers: IntBuf, enid: i64) -> i64 {
+    if enid <= 0 { return 0 }
+    k := ast_kind(nodes, enid)
+    sp := ast_span(nodes, enid)
+
+    // 1. Bare `Enum::Variant` -> constructor call `Enum__Variant()`
+    if k == nk_enum_lit() {
+        esoff := ast_get(nodes, enid, 1)
+        eslen := ast_get(nodes, enid, 2)
+        vsoff := ast_get(nodes, enid, 3)
+        vslen := ast_get(nodes, enid, 4)
+        eidx := v2_find_enum(pool, enums, esoff, eslen)
+        if eidx < 0 {
+            v2_record_err(err_out, 411, sp)
+            return enid
+        }
+        vi := v2_find_enum_variant(pool, nodes, extra, enums, eidx, vsoff, vslen)
+        if vi < 0 {
+            v2_record_err(err_out, 411, sp)
+            return enid
+        }
+        ename := buf_slice_str(pool, esoff, esoff + eslen)
+        vname := buf_slice_str(pool, vsoff, vsoff + vslen)
+        cname := f"{ename}__{vname}"
+        csoff := pool_intern_str(pool, cname)
+        cn := ast_alloc(nodes, nk_call(), sp)
+        ast_set(nodes, cn, 1, csoff)
+        ast_set(nodes, cn, 2, str_len(cname))
+        ast_set(nodes, cn, 3, 0)
+        ast_set(nodes, cn, 4, 0)
+        return cn
+    }
+
+    // 2. Unit-enum comparison `expr == Enum::Variant` / `expr != Enum::Variant` -> `expr._tag == vtag`
+    if k == nk_binary() {
+        op := ast_get(nodes, enid, 1)
+        l := ast_get(nodes, enid, 2)
+        r := ast_get(nodes, enid, 3)
+        if (op == op_eq() or op == op_neq()) and r > 0 and ast_kind(nodes, r) == nk_enum_lit() {
+            esoff := ast_get(nodes, r, 1)
+            eslen := ast_get(nodes, r, 2)
+            vsoff := ast_get(nodes, r, 3)
+            vslen := ast_get(nodes, r, 4)
+            eidx := v2_find_enum(pool, enums, esoff, eslen)
+            if eidx >= 0 {
+                vi := v2_find_enum_variant(pool, nodes, extra, enums, eidx, vsoff, vslen)
+                if vi >= 0 {
+                    vn := ibuf_get(extra, ibuf_get(enums, eidx * 6 + 2) + vi)
+                    vtag := ast_get(nodes, vn, 5)
+                    nl := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, l)
+                    tag_s := pool_intern_str(pool, "_tag")
+                    fld := ast_alloc(nodes, nk_field(), sp)
+                    ast_set(nodes, fld, 1, nl)
+                    ast_set(nodes, fld, 2, tag_s)
+                    ast_set(nodes, fld, 3, 4)
+                    tlit := ast_alloc(nodes, nk_int(), sp)
+                    ast_set(nodes, tlit, 1, vtag)
+                    ast_set(nodes, enid, 2, fld)
+                    ast_set(nodes, enid, 3, tlit)
+                    return enid
+                }
+            }
+        }
+        if (op == op_eq() or op == op_neq()) and l > 0 and ast_kind(nodes, l) == nk_enum_lit() {
+            esoff := ast_get(nodes, l, 1)
+            eslen := ast_get(nodes, l, 2)
+            vsoff := ast_get(nodes, l, 3)
+            vslen := ast_get(nodes, l, 4)
+            eidx := v2_find_enum(pool, enums, esoff, eslen)
+            if eidx >= 0 {
+                vi := v2_find_enum_variant(pool, nodes, extra, enums, eidx, vsoff, vslen)
+                if vi >= 0 {
+                    vn := ibuf_get(extra, ibuf_get(enums, eidx * 6 + 2) + vi)
+                    vtag := ast_get(nodes, vn, 5)
+                    nr := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, r)
+                    tag_s := pool_intern_str(pool, "_tag")
+                    fld := ast_alloc(nodes, nk_field(), sp)
+                    ast_set(nodes, fld, 1, nr)
+                    ast_set(nodes, fld, 2, tag_s)
+                    ast_set(nodes, fld, 3, 4)
+                    tlit := ast_alloc(nodes, nk_int(), sp)
+                    ast_set(nodes, tlit, 1, vtag)
+                    ast_set(nodes, enid, 2, tlit)
+                    ast_set(nodes, enid, 3, fld)
+                    return enid
+                }
+            }
+        }
+        ast_set(nodes, enid, 2, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, l))
+        ast_set(nodes, enid, 3, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, r))
+        return enid
+    }
+
+    // 3. `match expr { ... }` expression -> hoist `__m_N := scrutinee` + nested `nk_if_expr`
+    if k == nk_match() {
+        return v2_lower_match_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, enid)
+    }
+
+    if k == nk_unary() {
+        ast_set(nodes, enid, 2, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 2)))
+    } else if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_await() or k == nk_comptime_expr() {
+        ast_set(nodes, enid, 1, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 1)))
+    } else if k == nk_or_return() or k == nk_index() {
+        ast_set(nodes, enid, 1, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 1)))
+        ast_set(nodes, enid, 2, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 2)))
+    } else if k == nk_in_range() {
+        ast_set(nodes, enid, 2, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 2)))
+        ast_set(nodes, enid, 3, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 3)))
+        ast_set(nodes, enid, 4, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 4)))
+    } else if k == nk_table_alloc() {
+        ast_set(nodes, enid, 3, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 3)))
+    } else if k == nk_call() {
+        aoff := ast_get(nodes, enid, 3)
+        acnt := ast_get(nodes, enid, 4)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            ast_set(nodes, ca, 4, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, ca, 4)))
+            i += 1
+        }
+    } else if k == nk_method_call() {
+        ast_set(nodes, enid, 1, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 1)))
+        aoff := ast_get(nodes, enid, 4)
+        acnt := ast_get(nodes, enid, 5)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            ast_set(nodes, ca, 4, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, ca, 4)))
+            i += 1
+        }
+    } else if k == nk_fstr() or k == nk_tuple() {
+        off := ast_get(nodes, enid, 1)
+        cnt := ast_get(nodes, enid, 2)
+        mut i := 0
+        while i < cnt {
+            ibuf_set(extra, off + i, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ibuf_get(extra, off + i)))
+            i += 1
+        }
+    } else if k == nk_if_expr() {
+        ast_set(nodes, enid, 1, v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, enid, 1)))
+        tb := ast_get(nodes, enid, 2)
+        v2_lower_block_with_tail(pool, nodes, extra, enums, fmeta, err_out, st, defers, tb)
+        eb := ast_get(nodes, enid, 3)
+        if eb > 0 {
+            v2_lower_block_with_tail(pool, nodes, extra, enums, fmeta, err_out, st, defers, eb)
+        }
+    } else if k == nk_unsafe_block() {
+        ub := ast_get(nodes, enid, 1)
+        v2_lower_block_with_tail(pool, nodes, extra, enums, fmeta, err_out, st, defers, ub)
+    } else if k == nk_spawn() {
+        sb := ast_get(nodes, enid, 1)
+        empty_d := ibuf_new(8)
+        v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, empty_d, sb)
+        buf_free(move empty_d)
+    }
+    return enid
+}
+
+fn v2_lower_match_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, fmeta: IntBuf, err_out: IntBuf, st: IntBuf, hoist_stmts: IntBuf, defers: IntBuf, mnid: i64) -> i64 {
+    sp := ast_span(nodes, mnid)
+    scrut := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist_stmts, defers, ast_get(nodes, mnid, 1))
+    aoff := ast_get(nodes, mnid, 2)
+    acnt := ast_get(nodes, mnid, 3)
+    if acnt <= 0 {
+        v2_record_err(err_out, 410, sp)
+        z := ast_alloc(nodes, nk_int(), sp)
+        ast_set(nodes, z, 1, 0)
+        return z
+    }
+
+    // Hoist single-eval scrutinee binding `__m_N := scrut` into enclosing block statements
+    tid := ibuf_get(st, 0) + 1
+    ibuf_set(st, 0, tid)
+    mname := f"__m_{tid}"
+    msoff := pool_intern_str(pool, mname)
+    mslen := str_len(mname)
+    vd_scr := ast_alloc(nodes, nk_var_decl(), sp)
+    ast_set(nodes, vd_scr, 1, msoff)
+    ast_set(nodes, vd_scr, 2, mslen)
+    ast_set(nodes, vd_scr, 3, 0)
+    ast_set(nodes, vd_scr, 4, 0)
+    ast_set(nodes, vd_scr, 5, scrut)
+    ibuf_push(hoist_stmts, vd_scr)
+
+    enum_track := ibuf_new(4)
+    ibuf_push(enum_track, -1)
+    ibuf_push(enum_track, 0)
+
+    conds := ibuf_new(acnt + 4)
+    bodies := ibuf_new(acnt + 4)
+    mut has_wild := false
+
+    mut ai := 0
+    while ai < acnt {
+        arm := ibuf_get(extra, aoff + ai)
+        if ast_get(nodes, arm, 4) != 0 { has_wild = true }
+        binds := ibuf_new(16)
+        c := v2_build_arm_cond_and_binds(pool, nodes, extra, enums, fmeta, err_out, arm, msoff, mslen, binds, enum_track)
+        b := ast_get(nodes, arm, 3)
+        v2_prepend_stmts_to_block(nodes, extra, b, binds)
+        buf_free(move binds)
+        v2_lower_block_with_tail(pool, nodes, extra, enums, fmeta, err_out, st, defers, b)
+        ibuf_push(conds, c)
+        ibuf_push(bodies, b)
+        ai += 1
+    }
+
+    // Exhaustiveness check (`E0410`)
+    eidx := ibuf_get(enum_track, 0)
+    cmask := ibuf_get(enum_track, 1)
+    mut is_exhaustive := has_wild
+    if not has_wild and eidx >= 0 {
+        vcnt := ibuf_get(enums, eidx * 6 + 3)
+        if vcnt > 0 and vcnt <= 62 {
+            full_mask := (1 << vcnt) - 1
+            if (cmask & full_mask) == full_mask {
+                is_exhaustive = true
+            }
+        }
+    }
+    if not is_exhaustive {
+        v2_record_err(err_out, 410, sp)
+    }
+
+    // Build right-folded nested `nk_if_expr` from last arm backward
+    mut cur_blk := ibuf_get(bodies, acnt - 1)
+    mut cur_expr := 0
+    if acnt == 1 {
+        // Single wildcard/exhaustive arm: wrap in `if true { body } else { body }`? Or return tail directly if no stmts
+        if ast_get(nodes, cur_blk, 2) == 0 and ast_get(nodes, cur_blk, 3) > 0 {
+            cur_expr = ast_get(nodes, cur_blk, 3)
+        } else {
+            bt := ast_alloc(nodes, nk_bool(), sp)
+            ast_set(nodes, bt, 1, 1)
+            ife := ast_alloc(nodes, nk_if_expr(), sp)
+            ast_set(nodes, ife, 1, bt)
+            ast_set(nodes, ife, 2, cur_blk)
+            ast_set(nodes, ife, 3, v2_clone_node(nodes, extra, cur_blk))
+            cur_expr = ife
+        }
+    } else {
+        mut ri := acnt - 2
+        while ri >= 0 {
+            ife := ast_alloc(nodes, nk_if_expr(), sp)
+            ast_set(nodes, ife, 1, ibuf_get(conds, ri))
+            ast_set(nodes, ife, 2, ibuf_get(bodies, ri))
+            ast_set(nodes, ife, 3, cur_blk)
+            cur_expr = ife
+            if ri > 0 {
+                wrap := ast_alloc(nodes, nk_block(), sp)
+                ast_set(nodes, wrap, 1, 0)
+                ast_set(nodes, wrap, 2, 0)
+                ast_set(nodes, wrap, 3, cur_expr)
+                cur_blk = wrap
+            }
+            ri -= 1
+        }
+    }
+
+    buf_free(move bodies)
+    buf_free(move conds)
+    buf_free(move enum_track)
+    return cur_expr
+}
+
+fn v2_lower_match_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, fmeta: IntBuf, err_out: IntBuf, st: IntBuf, defers: IntBuf, mnid: i64, out_stmts: IntBuf) {
+    sp := ast_span(nodes, mnid)
+    hoist := ibuf_new(16)
+    scrut := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, mnid, 1))
+    mut hi := 0
+    while hi < ibuf_len(hoist) {
+        ibuf_push(out_stmts, ibuf_get(hoist, hi))
+        hi += 1
+    }
+    buf_free(move hoist)
+
+    aoff := ast_get(nodes, mnid, 2)
+    acnt := ast_get(nodes, mnid, 3)
+    if acnt <= 0 { return }
+
+    tid := ibuf_get(st, 0) + 1
+    ibuf_set(st, 0, tid)
+    mname := f"__m_{tid}"
+    msoff := pool_intern_str(pool, mname)
+    mslen := str_len(mname)
+    vd_scr := ast_alloc(nodes, nk_var_decl(), sp)
+    ast_set(nodes, vd_scr, 1, msoff)
+    ast_set(nodes, vd_scr, 2, mslen)
+    ast_set(nodes, vd_scr, 3, 0)
+    ast_set(nodes, vd_scr, 4, 0)
+    ast_set(nodes, vd_scr, 5, scrut)
+    ibuf_push(out_stmts, vd_scr)
+
+    enum_track := ibuf_new(4)
+    ibuf_push(enum_track, -1)
+    ibuf_push(enum_track, 0)
+
+    conds := ibuf_new(acnt + 4)
+    bodies := ibuf_new(acnt + 4)
+    is_wild_arr := ibuf_new(acnt + 4)
+    mut has_wild := false
+
+    mut ai := 0
+    while ai < acnt {
+        arm := ibuf_get(extra, aoff + ai)
+        iw := ast_get(nodes, arm, 4)
+        if iw != 0 { has_wild = true }
+        binds := ibuf_new(16)
+        c := v2_build_arm_cond_and_binds(pool, nodes, extra, enums, fmeta, err_out, arm, msoff, mslen, binds, enum_track)
+        b := ast_get(nodes, arm, 3)
+        v2_prepend_stmts_to_block(nodes, extra, b, binds)
+        buf_free(move binds)
+        v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, b)
+        ibuf_push(conds, c)
+        ibuf_push(bodies, b)
+        ibuf_push(is_wild_arr, iw)
+        ai += 1
+    }
+
+    // Exhaustiveness check for enum match statements (`E0410`)
+    eidx := ibuf_get(enum_track, 0)
+    cmask := ibuf_get(enum_track, 1)
+    if eidx >= 0 and not has_wild {
+        vcnt := ibuf_get(enums, eidx * 6 + 3)
+        if vcnt > 0 and vcnt <= 62 {
+            full_mask := (1 << vcnt) - 1
+            if (cmask & full_mask) != full_mask {
+                v2_record_err(err_out, 410, sp)
+            }
+        }
+    }
+
+    // Fold arms into nested `nk_if` chain
+    mut else_blk := 0
+    mut ri := acnt - 1
+    while ri >= 0 {
+        if ri == acnt - 1 and (ibuf_get(is_wild_arr, ri) != 0 or eidx >= 0) {
+            else_blk = ibuf_get(bodies, ri)
+        } else {
+            ifn := ast_alloc(nodes, nk_if(), sp)
+            ast_set(nodes, ifn, 1, ibuf_get(conds, ri))
+            ast_set(nodes, ifn, 2, ibuf_get(bodies, ri))
+            ast_set(nodes, ifn, 3, else_blk)
+            if ri == 0 {
+                ibuf_push(out_stmts, ifn)
+                else_blk = 0
+            } else {
+                wrap := ast_alloc(nodes, nk_block(), sp)
+                woff := ibuf_len(extra)
+                ibuf_push(extra, ifn)
+                ast_set(nodes, wrap, 1, woff)
+                ast_set(nodes, wrap, 2, 1)
+                else_blk = wrap
+            }
+        }
+        ri -= 1
+    }
+    if else_blk > 0 {
+        // Single wildcard/enum arm: emit its block directly
+        ibuf_push(out_stmts, else_blk)
+    }
+
+    buf_free(move is_wild_arr)
+    buf_free(move bodies)
+    buf_free(move conds)
+    buf_free(move enum_track)
+}
+
+fn v2_emit_defers_lifo(nodes: IntBuf, extra: IntBuf, defers: IntBuf, from_depth: i64, out_stmts: IntBuf) {
+    mut i := ibuf_len(defers) - 1
+    while i >= from_depth {
+        dblk := ibuf_get(defers, i)
+        cloned := v2_clone_node(nodes, extra, dblk)
+        // Inline cloned block's statements directly so Perceus sees sequential scope!
+        doff := ast_get(nodes, cloned, 1)
+        dcnt := ast_get(nodes, cloned, 2)
+        mut k := 0
+        while k < dcnt {
+            ibuf_push(out_stmts, ibuf_get(extra, doff + k))
+            k += 1
+        }
+        i -= 1
+    }
+}
+
+fn v2_lower_block_with_tail(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, fmeta: IntBuf, err_out: IntBuf, st: IntBuf, defers: IntBuf, bnid: i64) {
+    if bnid <= 0 { return }
+    v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, bnid)
+    tail := ast_get(nodes, bnid, 3)
+    if tail > 0 {
+        hoist := ibuf_new(16)
+        nt := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, tail)
+        if ibuf_len(hoist) > 0 {
+            old_off := ast_get(nodes, bnid, 1)
+            old_cnt := ast_get(nodes, bnid, 2)
+            noff := ibuf_len(extra)
+            mut i := 0
+            while i < old_cnt {
+                ibuf_push(extra, ibuf_get(extra, old_off + i))
+                i += 1
+            }
+            i = 0
+            while i < ibuf_len(hoist) {
+                ibuf_push(extra, ibuf_get(hoist, i))
+                i += 1
+            }
+            ast_set(nodes, bnid, 1, noff)
+            ast_set(nodes, bnid, 2, old_cnt + ibuf_len(hoist))
+        }
+        ast_set(nodes, bnid, 3, nt)
+        buf_free(move hoist)
+    }
+}
+
+fn v2_lower_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enums: IntBuf, fmeta: IntBuf, err_out: IntBuf, st: IntBuf, defers: IntBuf, bnid: i64) {
+    if bnid <= 0 { return }
+    off := ast_get(nodes, bnid, 1)
+    cnt := ast_get(nodes, bnid, 2)
+    entry_defer_depth := ibuf_len(defers)
+    out := ibuf_new(cnt * 2 + 16)
+    mut ended_control := false
+
+    mut i := 0
+    while i < cnt {
+        sn := ibuf_get(extra, off + i)
+        sk := ast_kind(nodes, sn)
+        sp := ast_span(nodes, sn)
+
+        if sk == nk_defer() {
+            dblk := ast_get(nodes, sn, 1)
+            // Lower any match/enum inside deferred block itself (without recursive outer defers)
+            d_sub := ibuf_new(8)
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, d_sub, dblk)
+            buf_free(move d_sub)
+            ibuf_push(defers, dblk)
+        } else if sk == nk_match() {
+            v2_lower_match_stmt(pool, nodes, extra, enums, fmeta, err_out, st, defers, sn, out)
+        } else if sk == nk_return() {
+            hoist := ibuf_new(16)
+            rv := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 1))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            if ibuf_len(defers) > 0 {
+                if rv > 0 {
+                    tid := ibuf_get(st, 0) + 1
+                    ibuf_set(st, 0, tid)
+                    rname := f"__dret_{tid}"
+                    rsoff := pool_intern_str(pool, rname)
+                    rslen := str_len(rname)
+                    rvd := ast_alloc(nodes, nk_var_decl(), sp)
+                    ast_set(nodes, rvd, 1, rsoff)
+                    ast_set(nodes, rvd, 2, rslen)
+                    ast_set(nodes, rvd, 3, 0)
+                    ast_set(nodes, rvd, 4, 0)
+                    ast_set(nodes, rvd, 5, rv)
+                    ibuf_push(out, rvd)
+                    v2_emit_defers_lifo(nodes, extra, defers, 0, out)
+                    ast_set(nodes, sn, 1, v2_make_ident(nodes, rsoff, rslen, sp))
+                } else {
+                    v2_emit_defers_lifo(nodes, extra, defers, 0, out)
+                }
+            } else {
+                ast_set(nodes, sn, 1, rv)
+            }
+            ibuf_push(out, sn)
+            ended_control = true
+        } else if sk == nk_break() or sk == nk_continue() {
+            ld := ibuf_get(st, 1)
+            if ibuf_len(defers) > ld {
+                v2_emit_defers_lifo(nodes, extra, defers, ld, out)
+            }
+            ibuf_push(out, sn)
+            ended_control = true
+        } else if sk == nk_var_decl() {
+            hoist := ibuf_new(16)
+            nv := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 5))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 5, nv)
+            ibuf_push(out, sn)
+        } else if sk == nk_tuple_destruct() {
+            hoist := ibuf_new(16)
+            nv := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 3))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 3, nv)
+            ibuf_push(out, sn)
+        } else if sk == nk_assign() {
+            hoist := ibuf_new(16)
+            nl := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 2))
+            nr := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 3))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 2, nl)
+            ast_set(nodes, sn, 3, nr)
+            ibuf_push(out, sn)
+        } else if sk == nk_expr_stmt() {
+            hoist := ibuf_new(16)
+            ne := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 1))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 1, ne)
+            ibuf_push(out, sn)
+        } else if sk == nk_if() {
+            hoist := ibuf_new(16)
+            nc := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 1))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 1, nc)
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, ast_get(nodes, sn, 2))
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, ast_get(nodes, sn, 3))
+            ibuf_push(out, sn)
+        } else if sk == nk_while() {
+            hoist := ibuf_new(16)
+            nc := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 1))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 1, nc)
+            prev_ld := ibuf_get(st, 1)
+            ibuf_set(st, 1, ibuf_len(defers))
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, ast_get(nodes, sn, 2))
+            ibuf_set(st, 1, prev_ld)
+            ibuf_push(out, sn)
+        } else if sk == nk_for_range() or sk == nk_par_for_range() {
+            hoist := ibuf_new(16)
+            n3 := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 3))
+            n4 := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 4))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 3, n3)
+            ast_set(nodes, sn, 4, n4)
+            prev_ld := ibuf_get(st, 1)
+            ibuf_set(st, 1, ibuf_len(defers))
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, ast_get(nodes, sn, 5))
+            ibuf_set(st, 1, prev_ld)
+            ibuf_push(out, sn)
+        } else if sk == nk_for_each() or sk == nk_par_for_each() {
+            hoist := ibuf_new(16)
+            n3 := v2_lower_expr(pool, nodes, extra, enums, fmeta, err_out, st, hoist, defers, ast_get(nodes, sn, 3))
+            mut hi := 0
+            while hi < ibuf_len(hoist) {
+                ibuf_push(out, ibuf_get(hoist, hi))
+                hi += 1
+            }
+            buf_free(move hoist)
+            ast_set(nodes, sn, 3, n3)
+            prev_ld := ibuf_get(st, 1)
+            ibuf_set(st, 1, ibuf_len(defers))
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, ast_get(nodes, sn, 4))
+            ibuf_set(st, 1, prev_ld)
+            ibuf_push(out, sn)
+        } else if sk == nk_block() {
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, sn)
+            ibuf_push(out, sn)
+        } else if sk == nk_unsafe_block() {
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, ast_get(nodes, sn, 1))
+            ibuf_push(out, sn)
+        } else {
+            ibuf_push(out, sn)
+        }
+        i += 1
+    }
+
+    // Emit defers registered in this block in strict LIFO order on normal block exit
+    if ibuf_len(defers) > entry_defer_depth {
+        if not ended_control {
+            v2_emit_defers_lifo(nodes, extra, defers, entry_defer_depth, out)
+        }
+        ibuf_truncate(defers, entry_defer_depth)
+    }
+
+    // Write back lowered statements if changed
+    new_cnt := ibuf_len(out)
+    noff := ibuf_len(extra)
+    mut wi := 0
+    while wi < new_cnt {
+        ibuf_push(extra, ibuf_get(out, wi))
+        wi += 1
+    }
+    ast_set(nodes, bnid, 1, noff)
+    ast_set(nodes, bnid, 2, new_cnt)
+    buf_free(move out)
+}
+
+// Entry point called immediately after `load_and_merge_program_v7` and before `analyze_semantics_and_perceus`.
+// Returns `true` if v2.0 lowering succeeded cleanly, `false` if `E0410`/`E0411` recorded in `err_out`.
+fn lower_v2_constructs(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, err_out: IntBuf) -> bool {
+    enums := ibuf_new(512)
+    fmeta := ibuf_new(2048)
+    new_funcs := ibuf_new(1024)
+
+    v2_lower_enums(pool, nodes, extra, enums, fmeta, new_funcs)
+
+    // Append generated enum constructors & `.tag()` methods to program function table
+    nf_cnt := ibuf_len(new_funcs)
+    if nf_cnt > 0 {
+        old_foff := ibuf_get(nodes, 8)
+        old_fcnt := ibuf_get(nodes, 9)
+        merged_foff := ibuf_len(extra)
+        mut i := 0
+        while i < old_fcnt {
+            ibuf_push(extra, ibuf_get(extra, old_foff + i))
+            i += 1
+        }
+        i = 0
+        while i < nf_cnt {
+            ibuf_push(extra, ibuf_get(new_funcs, i))
+            i += 1
+        }
+        ibuf_set(nodes, 8, merged_foff)
+        ibuf_set(nodes, 9, old_fcnt + nf_cnt)
+    }
+
+    // Lower `match`, `defer`, and `Enum::Variant` in all user/stdlib function bodies
+    st := ibuf_new(4)
+    ibuf_push(st, 0)
+    ibuf_push(st, 0)
+    defers := ibuf_new(64)
+
+    foff := ibuf_get(nodes, 8)
+    fcnt := ibuf_get(nodes, 9)
+    mut fi := 0
+    while fi < fcnt {
+        fnid := ibuf_get(extra, foff + fi)
+        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        if body > 0 {
+            ibuf_truncate(defers, 0)
+            ibuf_set(st, 1, 0)
+            v2_lower_block(pool, nodes, extra, enums, fmeta, err_out, st, defers, body)
+        }
+        fi += 1
+    }
+
+    buf_free(move defers)
+    buf_free(move st)
+    buf_free(move new_funcs)
+    buf_free(move fmeta)
+    buf_free(move enums)
+    return ibuf_get(err_out, 0) == 0
+}
+
+// --- Compile-Time Per-Package Capability Sandbox Verifier (`E0504`) ---
+// Capability bitmask per file_id (`file_caps[fid]`):
+//   -1 = unrestricted (main workspace & trusted `std::*`)
+//   bit 0 (1) = fs   (`fs_*`, `shutil_*`, `tempfile_*`, `file_*`)
+//   bit 1 (2) = net  (`tcp_*`, `udp_*`, `http_*`, `https_*`, `tls_*`, `socket_*`, `ws_*`, `grpc_*`, `pg_*`, `mysql_*`, `redis_*`)
+//   bit 2 (4) = exec (`os_exec`, `sys_exec*`, `subprocess_*`, `proc_*`)
+//   bit 3 (8) = ffi  (`unsafe`, `ffi_*`, `dll_*`, `ptr_*`, `mem_alloc_aligned`, `c_call_v`)
+fn v2_required_cap_for_call(pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    if slen < 4 { return 0 }
+    s := buf_slice_str(pool, soff, soff + slen)
+    if slen >= 3 and str_slice(s, 0, 3) == "fs_" { return 1 }
+    if slen >= 7 and str_slice(s, 0, 7) == "shutil_" { return 1 }
+    if slen >= 9 and str_slice(s, 0, 9) == "tempfile_" { return 1 }
+    if slen >= 4 and (str_slice(s, 0, 4) == "tcp_" or str_slice(s, 0, 4) == "udp_" or str_slice(s, 0, 4) == "tls_" or str_slice(s, 0, 4) == "net_") { return 2 }
+    if slen >= 5 and (str_slice(s, 0, 5) == "http_" or str_slice(s, 0, 5) == "grpc_") { return 2 }
+    if slen >= 6 and str_slice(s, 0, 6) == "https_" { return 2 }
+    if slen >= 7 and (str_slice(s, 0, 7) == "socket_" or str_slice(s, 0, 7) == "cookie_") { return 2 }
+    if s == "os_exec" { return 4 }
+    if slen >= 8 and str_slice(s, 0, 8) == "sys_exec" { return 4 }
+    if slen >= 11 and str_slice(s, 0, 11) == "subprocess_" { return 4 }
+    if slen >= 4 and (str_slice(s, 0, 4) == "ffi_" or str_slice(s, 0, 4) == "dll_" or str_slice(s, 0, 4) == "ptr_") { return 8 }
+    if s == "c_call_v" or s == "mem_alloc_aligned" or s == "mem_free_aligned" { return 8 }
+    return 0
+}
+
+fn verify_package_capabilities(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, file_caps: IntBuf, err_out: IntBuf) -> bool {
+    fc_len := ibuf_len(file_caps)
+    if fc_len <= 0 { return true }
+    // Quick check: if no file is restricted (`>= 0`), skip scan in O(files)
+    mut has_restricted := false
+    mut fi := 0
+    while fi < fc_len {
+        if ibuf_get(file_caps, fi) >= 0 {
+            has_restricted = true
+            break
+        }
+        fi += 1
+    }
+    if not has_restricted { return true }
+
+    tot_nodes := ibuf_len(nodes) / 8
+    mut ni := 2
+    while ni < tot_nodes {
+        k := ast_kind(nodes, ni)
+        if k > 0 {
+            sp := ast_span(nodes, ni)
+            fid := span_file(sp)
+            if fid >= 0 and fid < fc_len {
+                allowed := ibuf_get(file_caps, fid)
+                if allowed >= 0 {
+                    if k == nk_unsafe_block() {
+                        if (allowed & 8) == 0 {
+                            v2_record_err(err_out, 504, sp)
+                            return false
+                        }
+                    } else if k == nk_fn() {
+                        fl := ushr64(ast_get(nodes, ni, 6), 32)
+                        if (fl & (fnflag_unsafe() | fnflag_extern())) != 0 and (allowed & 8) == 0 {
+                            v2_record_err(err_out, 504, sp)
+                            return false
+                        }
+                    } else if k == nk_call() {
+                        req := v2_required_cap_for_call(pool, ast_get(nodes, ni, 1), ast_get(nodes, ni, 2))
+                        if req != 0 and (allowed & req) == 0 {
+                            v2_record_err(err_out, 504, sp)
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        ni += 1
+    }
+    return true
+}

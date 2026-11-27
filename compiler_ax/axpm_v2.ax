@@ -1,0 +1,456 @@
+// Axon v2.0 Self-Hosted Compiler - Capability-Sandboxed Package Manager (`axpm` v2),
+// Python Native Extension Generator (`--py-ext`) & Debug Source Map Emitter (`-g`/`--debug`)
+// (`compiler_ax/axpm_v2.ax`) - 100% Pure Axon, Zero External Dependencies.
+
+use compiler_ax::tokens_ast
+use compiler_ax::diagnostics
+use compiler_ax::pkg_mcp
+
+fn axpm_is_valid_pkg_name(name: str) -> bool {
+    n := str_len(name)
+    if n <= 0 or n > 64 { return false }
+    mut i := 0
+    while i < n {
+        b := str_byte(name, i)
+        ok := (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 45
+        if not ok { return false }
+        i += 1
+    }
+    return true
+}
+
+fn axpm_is_safe_dep_dir(p: str) -> bool {
+    n := str_len(p)
+    if n <= 0 or n >= 220 { return false }
+    b0 := str_byte(p, 0)
+    if b0 == 47 or b0 == 92 or b0 == 45 { return false }
+    mut i := 0
+    while i < n {
+        b := str_byte(p, i)
+        alnum := (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57)
+        sep := (b == 47 or b == 92 or b == 46 or b == 95 or b == 45)
+        if not alnum and not sep { return false }
+        if b == 46 and i + 1 < n and str_byte(p, i + 1) == 46 { return false }
+        i += 1
+    }
+    return true
+}
+
+// Parse capability string token `"fs"`, `"net"`, `"exec"`, `"ffi"`, `"unsafe"`, `"all"`, `"none"` -> bitmask
+fn axpm_cap_bit(tok: str) -> i64 {
+    if tok == "fs" { return 1 }
+    if tok == "net" { return 2 }
+    if tok == "exec" { return 4 }
+    if tok == "ffi" or tok == "unsafe" { return 8 }
+    if tok == "all" { return -1 }
+    return 0
+}
+
+// Parse `[dependencies]` table from `toml_buf` into `(dep_pool, dep_meta)`
+// Each entry in `dep_meta` = 5 words: `[name_soff, name_slen, path_soff, path_slen, cap_mask]`
+fn axpm_parse_deps(toml_buf: ByteBuf, dep_pool: ByteBuf, dep_meta: IntBuf) {
+    n := buf_len(toml_buf)
+    if n <= 0 { return }
+    src := buf_slice_str(toml_buf, 0, n)
+    mut in_deps := false
+    mut i := 0
+    while i < n {
+        ls := i
+        while i < n and str_byte(src, i) != 10 and str_byte(src, i) != 13 { i += 1 }
+        le := i
+        if i < n and str_byte(src, i) == 13 { i += 1 }
+        if i < n and str_byte(src, i) == 10 { i += 1 }
+
+        mut ts := ls
+        while ts < le and (str_byte(src, ts) == 32 or str_byte(src, ts) == 9) { ts += 1 }
+        if ts >= le { continue }
+        if str_byte(src, ts) == 35 { continue } // '#' comment
+
+        trimmed := str_slice(src, ts, le)
+        tlen := str_len(trimmed)
+        if str_byte(trimmed, 0) == 91 {
+            // Section header `[...]`
+            if tlen >= 14 and str_slice(trimmed, 0, 14) == "[dependencies]" {
+                in_deps = true
+            } else {
+                in_deps = false
+            }
+            continue
+        }
+        if not in_deps { continue }
+
+        // Parse `pkg_name = { path = "...", caps = [...] }`
+        mut eq_p := -1
+        mut k := 0
+        while k < tlen {
+            if str_byte(trimmed, k) == 61 { eq_p = k; break }
+            k += 1
+        }
+        if eq_p <= 0 { continue }
+        mut ne := eq_p
+        while ne > 0 and (str_byte(trimmed, ne - 1) == 32 or str_byte(trimmed, ne - 1) == 9) { ne -= 1 }
+        pkg_name := str_slice(trimmed, 0, ne)
+        if not axpm_is_valid_pkg_name(pkg_name) { continue }
+
+        rhs := str_slice(trimmed, eq_p + 1, tlen)
+        rlen := str_len(rhs)
+        // Extract `path = "..."`
+        mut dep_path := ""
+        mut rp := 0
+        while rp + 4 < rlen {
+            if str_slice(rhs, rp, rp + 4) == "path" {
+                mut p := rp + 4
+                while p < rlen and (str_byte(rhs, p) == 32 or str_byte(rhs, p) == 9) { p += 1 }
+                if p < rlen and str_byte(rhs, p) == 61 {
+                    p += 1
+                    while p < rlen and (str_byte(rhs, p) == 32 or str_byte(rhs, p) == 9) { p += 1 }
+                    if p < rlen and str_byte(rhs, p) == 34 {
+                        p += 1
+                        ps := p
+                        while p < rlen and str_byte(rhs, p) != 34 { p += 1 }
+                        dep_path = str_slice(rhs, ps, p)
+                        break
+                    }
+                }
+            }
+            rp += 1
+        }
+        if not axpm_is_safe_dep_dir(dep_path) { continue }
+
+        // Extract `caps = ["fs", "net"]` (default = 0: pure compute sandbox!)
+        mut cap_mask := 0
+        rp = 0
+        while rp + 4 < rlen {
+            if str_slice(rhs, rp, rp + 4) == "caps" {
+                mut p := rp + 4
+                while p < rlen and str_byte(rhs, p) != 91 { p += 1 } // '['
+                if p < rlen and str_byte(rhs, p) == 91 {
+                    p += 1
+                    while p < rlen and str_byte(rhs, p) != 93 { // ']'
+                        if str_byte(rhs, p) == 34 {
+                            p += 1
+                            cs := p
+                            while p < rlen and str_byte(rhs, p) != 34 { p += 1 }
+                            ctok := str_slice(rhs, cs, p)
+                            bit := axpm_cap_bit(ctok)
+                            if bit < 0 { cap_mask = -1 }
+                            else if cap_mask >= 0 { cap_mask = cap_mask | bit }
+                        }
+                        p += 1
+                    }
+                }
+                break
+            }
+            rp += 1
+        }
+
+        n_soff := pool_intern_str(dep_pool, pkg_name)
+        p_soff := pool_intern_str(dep_pool, dep_path)
+        ibuf_push(dep_meta, n_soff)
+        ibuf_push(dep_meta, str_len(pkg_name))
+        ibuf_push(dep_meta, p_soff)
+        ibuf_push(dep_meta, str_len(dep_path))
+        ibuf_push(dep_meta, cap_mask)
+    }
+}
+
+fn axpm_find_dep_idx(pool: ByteBuf, dep_pool: ByteBuf, dep_meta: IntBuf, seg0_soff: i64, seg0_slen: i64) -> i64 {
+    cnt := ibuf_len(dep_meta) / 5
+    mut i := 0
+    while i < cnt {
+        b := i * 5
+        dlen := ibuf_get(dep_meta, b + 1)
+        if dlen == seg0_slen {
+            dsoff := ibuf_get(dep_meta, b)
+            dname := buf_slice_str(dep_pool, dsoff, dsoff + dlen)
+            sname := buf_slice_str(pool, seg0_soff, seg0_soff + seg0_slen)
+            if dname == sname { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Build `<dep_root>/<seg1>/<seg2>...ax` (skipping seg0 which is the dependency package alias)
+fn axpm_build_dep_mod_path(pool: ByteBuf, extra: IntBuf, path_buf: ByteBuf, dep_root: str, sub_prefix: str, seg_off: i64, seg_cnt: i64) -> str {
+    s0 := buf_len(path_buf)
+    buf_push_str(path_buf, dep_root)
+    if str_len(dep_root) > 0 {
+        last := str_byte(dep_root, str_len(dep_root) - 1)
+        if last != 47 and last != 92 { buf_push(path_buf, 47) }
+    }
+    if str_len(sub_prefix) > 0 {
+        buf_push_str(path_buf, sub_prefix)
+    }
+    mut i := 1
+    while i < seg_cnt {
+        if i > 1 { buf_push(path_buf, 47) }
+        soff := ibuf_get(extra, seg_off + i * 2)
+        slen := ibuf_get(extra, seg_off + i * 2 + 1)
+        buf_push_str(path_buf, buf_slice_str(pool, soff, soff + slen))
+        i += 1
+    }
+    buf_push_str(path_buf, ".ax")
+    s1 := buf_len(path_buf)
+    buf_push(path_buf, 0)
+    return buf_slice_str(path_buf, s0, s1)
+}
+
+fn axpm_format_caps_display(cap_mask: i64, out: ByteBuf) -> str {
+    s0 := buf_len(out)
+    if cap_mask < 0 {
+        buf_push_str(out, "ALL (unrestricted)")
+    } else if cap_mask == 0 {
+        buf_push_str(out, "NONE (pure compute sandbox)")
+    } else {
+        mut first := true
+        if (cap_mask & 1) != 0 { buf_push_str(out, "fs"); first = false }
+        if (cap_mask & 2) != 0 { if not first { buf_push_str(out, ",") }; buf_push_str(out, "net"); first = false }
+        if (cap_mask & 4) != 0 { if not first { buf_push_str(out, ",") }; buf_push_str(out, "exec"); first = false }
+        if (cap_mask & 8) != 0 { if not first { buf_push_str(out, ",") }; buf_push_str(out, "ffi/unsafe") }
+    }
+    s1 := buf_len(out)
+    buf_push(out, 0)
+    return buf_slice_str(out, s0, s1)
+}
+
+fn axpm_cmd_add(pkg_name: str, dep_path: str, caps_csv: str) -> i32 {
+    if not axpm_is_valid_pkg_name(pkg_name) {
+        println(f"Error: invalid package name `{pkg_name}` (allowed: [a-zA-Z0-9_-])")
+        return 1
+    }
+    if not axpm_is_safe_dep_dir(dep_path) {
+        println(f"Error: invalid or unsafe dependency path `{dep_path}` (must be relative, no `..`)")
+        return 1
+    }
+
+    // Format caps TOML array safely from whitelist
+    cbuf := buf_new(128)
+    buf_push_str(cbuf, "[")
+    mut any_cap := false
+    mut ci := 0
+    clen := str_len(caps_csv)
+    while ci < clen {
+        cs := ci
+        while ci < clen and str_byte(caps_csv, ci) != 44 { ci += 1 }
+        tok := str_slice(caps_csv, cs, ci)
+        if ci < clen { ci += 1 }
+        if tok == "fs" or tok == "net" or tok == "exec" or tok == "ffi" or tok == "unsafe" or tok == "all" {
+            if any_cap { buf_push_str(cbuf, ", ") }
+            buf_push_str(cbuf, "\"")
+            buf_push_str(cbuf, tok)
+            buf_push_str(cbuf, "\"")
+            any_cap = true
+        } else if str_len(tok) > 0 and tok != "none" {
+            println(f"Error: unknown capability `{tok}` (valid: none, fs, net, exec, ffi, all)")
+            buf_free(move cbuf)
+            return 1
+        }
+    }
+    buf_push_str(cbuf, "]")
+    caps_toml := buf_slice_str(cbuf, 0, buf_len(cbuf))
+
+    existing := fs_read_file("axon.toml") or buf_new(0)
+    if buf_len(existing) == 0 {
+        println("Error: no `axon.toml` found in current directory. Run `axc init` first.")
+        buf_free(move existing)
+        buf_free(move cbuf)
+        return 1
+    }
+    ex_str := buf_slice_str(existing, 0, buf_len(existing))
+    out := buf_new(buf_len(existing) + str_len(pkg_name) + str_len(dep_path) + 256)
+    buf_push_str(out, ex_str)
+    if buf_len(existing) > 0 and buf_get(existing, buf_len(existing) - 1) != 10 {
+        buf_push(out, 10)
+    }
+    if not repl_str_contains(ex_str, "[dependencies]") {
+        buf_push_str(out, "\n[dependencies]\n")
+    }
+    buf_push_str(out, pkg_name)
+    buf_push_str(out, " = { path = \"")
+    buf_push_str(out, dep_path)
+    buf_push_str(out, "\", caps = ")
+    buf_push_str(out, caps_toml)
+    buf_push_str(out, " }\n")
+
+    w := fs_write_file("axon.toml", out) or -1
+    buf_free(move out)
+    buf_free(move existing)
+    buf_free(move cbuf)
+    if w < 0 {
+        println("Error: failed to update `axon.toml`")
+        return 1
+    }
+    println(f"[axpm v2.0.0] Added capability-sandboxed dependency `{pkg_name}` (path=`{dep_path}`, caps={caps_toml})")
+    return 0
+}
+
+fn axpm_cmd_remove(pkg_name: str) -> i32 {
+    if not axpm_is_valid_pkg_name(pkg_name) {
+        println(f"Error: invalid package name `{pkg_name}`")
+        return 1
+    }
+    existing := fs_read_file("axon.toml") or buf_new(0)
+    if buf_len(existing) == 0 {
+        println("Error: no `axon.toml` found in current directory.")
+        buf_free(move existing)
+        return 1
+    }
+    src := buf_slice_str(existing, 0, buf_len(existing))
+    n := str_len(src)
+    out := buf_new(n + 64)
+    mut removed := false
+    mut i := 0
+    while i < n {
+        ls := i
+        while i < n and str_byte(src, i) != 10 { i += 1 }
+        if i < n { i += 1 }
+        line := str_slice(src, ls, i)
+        mut skip := false
+        if str_starts_with_tok(line, pkg_name) and str_len(line) > str_len(pkg_name) {
+            nb := str_byte(line, str_len(pkg_name))
+            if nb == 32 or nb == 9 or nb == 61 {
+                skip = true
+                removed = true
+            }
+        }
+        if not skip {
+            buf_push_str(out, line)
+        }
+    }
+    if removed {
+        _w := fs_write_file("axon.toml", out) or -1
+        println(f"[axpm v2.0.0] Removed dependency `{pkg_name}` from `axon.toml`")
+    } else {
+        println(f"[axpm v2.0.0] Dependency `{pkg_name}` not found in `axon.toml`")
+    }
+    buf_free(move out)
+    buf_free(move existing)
+    return 0
+}
+
+fn axpm_print_audit_deps() {
+    tbuf := fs_read_file("axon.toml") or buf_new(0)
+    if buf_len(tbuf) == 0 {
+        println("[axpm audit] No `axon.toml` found in current directory (standalone file mode).")
+        buf_free(move tbuf)
+        return
+    }
+    dep_pool := buf_new(8192)
+    dep_meta := ibuf_new(256)
+    axpm_parse_deps(tbuf, dep_pool, dep_meta)
+    cnt := ibuf_len(dep_meta) / 5
+    println(f"[axpm audit] Inspecting {cnt} declared dependencies in `axon.toml`:")
+    disp := buf_new(1024)
+    mut i := 0
+    while i < cnt {
+        b := i * 5
+        dname := buf_slice_str(dep_pool, ibuf_get(dep_meta, b), ibuf_get(dep_meta, b) + ibuf_get(dep_meta, b + 1))
+        dpath := buf_slice_str(dep_pool, ibuf_get(dep_meta, b + 2), ibuf_get(dep_meta, b + 2) + ibuf_get(dep_meta, b + 3))
+        caps_s := axpm_format_caps_display(ibuf_get(dep_meta, b + 4), disp)
+        println(f"  - {dname} (path=`{dpath}`) | capabilities: {caps_s}")
+        i += 1
+    }
+    buf_free(move disp)
+    buf_free(move dep_meta)
+    buf_free(move dep_pool)
+    buf_free(move tbuf)
+}
+
+// --- Python Native Extension Wrapper Generator (`axc build file.ax --py-ext`) ---
+fn pyext_ctype_name(ty: i64) -> str {
+    t := ty_tag(ty)
+    if t == 1 { return "ctypes.c_int64" }
+    if t == 2 { return "ctypes.c_double" }
+    if t == 4 { return "ctypes.c_bool" }
+    if t == 6 { return "None" }
+    return "ctypes.c_int64"
+}
+
+fn pyext_emit_wrapper(pool: ByteBuf, sym: IntBuf, dll_path: str, py_path: str) -> i64 {
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    out := buf_new(32768)
+
+    // Extract basename of `dll_path`
+    dn := str_len(dll_path)
+    mut sp := dn - 1
+    while sp >= 0 and str_byte(dll_path, sp) != 47 and str_byte(dll_path, sp) != 92 { sp -= 1 }
+    dll_base := str_slice(dll_path, sp + 1, dn)
+
+    buf_push_str(out, "\"\"\"Auto-generated Axon v2.0.0 Native Python Extension Bridge (`axc build --py-ext`).\"\"\"\n")
+    buf_push_str(out, "import ctypes\nimport os\n\n")
+    buf_push_str(out, "_LIB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"")
+    diag_push_json_escaped(out, dll_base)
+    buf_push_str(out, "\")\n_lib = ctypes.CDLL(_LIB_PATH)\n\n")
+
+    mut exp_cnt := 0
+    mut fi := 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        flags := ibuf_get(sym, fo + 9)
+        if (flags & fnflag_export()) != 0 {
+            fname := buf_slice_str(pool, ibuf_get(sym, fo), ibuf_get(sym, fo) + ibuf_get(sym, fo + 1))
+            pbase := ibuf_get(sym, fo + 3)
+            pcnt := ibuf_get(sym, fo + 4)
+            rty := ibuf_get(sym, fo + 5)
+
+            buf_push_str(out, f"_lib.{fname}.argtypes = [")
+            mut pi := 0
+            while pi < pcnt {
+                if pi > 0 { buf_push_str(out, ", ") }
+                pty := ibuf_get(sym, pbase + pi * 6 + 3)
+                buf_push_str(out, pyext_ctype_name(pty))
+                pi += 1
+            }
+            buf_push_str(out, "]\n")
+            buf_push_str(out, f"_lib.{fname}.restype = {pyext_ctype_name(rty)}\n")
+            buf_push_str(out, f"{fname} = _lib.{fname}\n\n")
+            exp_cnt += 1
+        }
+        fi += 1
+    }
+
+    w := fs_write_file(py_path, out) or -1
+    buf_free(move out)
+    if w < 0 { return -1 }
+    return exp_cnt
+}
+
+// --- Debug Source-Map JSON Emitter (`-g` / `--debug` -> `<out>.axdbg.json`) ---
+fn dbg_emit_source_map_json(pool: ByteBuf, nodes: IntBuf, sym: IntBuf, files_meta: IntBuf, out_bin_path: str, dbg_path: str) -> i64 {
+    mbase := ibuf_get(sym, 33)
+    mcnt := ibuf_get(sym, 34)
+    if mcnt <= 0 { return 0 }
+    fb := ibuf_get(sym, 7)
+
+    out := buf_new(mcnt * 256 + 4096)
+    buf_push_str(out, "{\"format\":\"axon-debug-map-v2\",\"version\":\"2.0.0\",\"binary\":\"")
+    diag_push_json_escaped(out, out_bin_path)
+    buf_push_str(out, "\",\"symbols\":[")
+    mut mi := 0
+    while mi < mcnt {
+        fs := ibuf_get(sym, mbase + mi * 3)
+        fe := ibuf_get(sym, mbase + mi * 3 + 1)
+        fni := ibuf_get(sym, mbase + mi * 3 + 2)
+        fo := fb + fni * 10
+        fnid := ibuf_get(sym, fo + 2)
+        sp := ast_span(nodes, fnid)
+        fid := span_file(sp)
+        fline := span_line(sp)
+        fpath := diag_file_path(pool, files_meta, fid, out_bin_path)
+        fname := buf_slice_str(pool, ibuf_get(sym, fo), ibuf_get(sym, fo) + ibuf_get(sym, fo + 1))
+
+        if mi > 0 { buf_push_str(out, ",") }
+        buf_push_str(out, "{\"name\":\"")
+        diag_push_json_escaped(out, fname)
+        buf_push_str(out, "\",\"file\":\"")
+        diag_push_json_escaped(out, fpath)
+        buf_push_str(out, f"\",\"line\":{fline},\"offset\":{fs},\"size\":{fe - fs}}}")
+        mi += 1
+    }
+    buf_push_str(out, "]}\n")
+    w := fs_write_file(dbg_path, out) or -1
+    buf_free(move out)
+    return w
+}
