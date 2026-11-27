@@ -44,7 +44,7 @@ Axon (`.ax`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native
    - Flat early exit: `guard b != 0 else return err(400)` / `unless ready => return -1`
    - Loops: `for i in 0..n`, `for i in 1..=n`, `for i in 0..20 step 2`, `for i in 10 down 1 [step 2]`, `for i in range(a, b, s)`, `repeat n => ...`, `while cond`, `until cond`, `loop { ... }`, `par_for p in table`
 8. **List Literals, Operators & Comparisons:**
-   - List literals (Perceus auto-freed!): `nums := [10, 20, 30]` (`IntList`/`IntBuf`), `raw := b[65, 66, 67]` (`ByteList`/`ByteBuf`), `len(nums)`, `nums[i]`, `return [1, 2, 3]`
+   - List literals (Perceus auto-freed!): `nums := [10, 20, 30]` (`IntList`/`IntBuf`), `raw := ByteList[65, 66, 67]` or `raw: ByteList = [65, 66, 67]` (`ByteList`/`ByteBuf`), `len(nums)`, `nums[i]`, `return [1, 2, 3]`
    - Booleans: `and`, `or`, `not` (`true`/`false`/`True`/`False`); NEVER `&&`, `||`, `!` for booleans
    - Arithmetic & wrapping: `+`, `-`, `*`, `/`, `%`, `**`, `+%`, `-%`, `*%`; compound `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
    - Chained comparisons & ranges: `0 <= x <= 100`, `x in 1..=10`, `x not in 0..10`

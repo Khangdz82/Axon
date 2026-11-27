@@ -133,7 +133,7 @@ show `name={name}, score={score}, a={a}, b={b}`
 | `str` | `str` | Chuỗi UTF-8 bất biến | `"Axon"`, `'JSON'`, `` `Hi {x}` `` |
 | `byte` | `u8` | Byte đơn (0–255) | `65` |
 | `IntList` | `IntBuf` | Danh sách số nguyên sở hữu | `[10, 20, 30]` |
-| `ByteList` | `ByteBuf` | Bộ đệm byte sở hữu | `b[65, 66, 67]` |
+| `ByteList` | `ByteBuf` | Bộ đệm byte sở hữu | `ByteList[65, 66, 67]` |
 | `None` / `NoneType` | `void` | Không có giá trị trả về | `fn log(s: str)` |
 
 ### 2.3. Hệ cơ số & Ký hiệu số học
@@ -410,11 +410,11 @@ result := 10 |> inc |> scale(3)   // scale(inc(10), 3) = 33
 
 ## Bài 7: List Literals `[...]`, `enum`, `data`, `struct`, `impl` & `interface`
 
-### 7.1. List Literals (`[...]` và `b[...]`) — Tự động thu hồi 0-GC bởi Perceus!
+### 7.1. List Literals (`[...]` và `ByteList[...]`) — Tự động thu hồi 0-GC bởi Perceus!
 
 ```axon
-nums := [10, 20, 30, 40]      // Kiểu `IntList` (`IntBuf`), tự giải phóng khi hết scope!
-raw  := b[65, 66, 67]         // Kiểu `ByteList` (`ByteBuf`) chứa byte 'A', 'B', 'C'
+nums := [10, 20, 30, 40]          // Kiểu `IntList` (`IntBuf`), tự giải phóng khi hết scope!
+raw  := ByteList[65, 66, 67]      // Kiểu `ByteList` (`ByteBuf`) chứa byte 'A', 'B', 'C'
 
 show `len={len(nums)}, first={nums[0]}, last={nums[3]}`
 nums[1] = 25                  // Có thể gán phần tử (bounds-checked!)

@@ -128,7 +128,7 @@ show `name={name} score={score} a={a} b={b}`
 | `str` | `str` | Immutable UTF-8 string | `"Axon"`, `'JSON'`, `` `Hi {x}` `` |
 | `byte` | `u8` | Single byte | `65` |
 | `IntList` | `IntBuf` | Owned integer list | `[10, 20, 30]` |
-| `ByteList` | `ByteBuf` | Owned byte buffer | `b[65, 66, 67]` |
+| `ByteList` | `ByteBuf` | Owned byte buffer | `ByteList[65, 66, 67]` |
 | `None`/`NoneType` | `void` | Unit / no return value | `fn log(s: str)` |
 
 ### 2.3. Five Ergonomic String Forms
@@ -291,7 +291,7 @@ use std.{str, prelude}
 
 // Owned list literals (automatically freed by Perceus 0-GC!)
 nums := [10, 20, 30, 40]
-raw  := b[65, 66, 67]
+raw  := ByteList[65, 66, 67]
 show `len={len(nums)}, nums[0]={nums[0]}, raw[2]={raw[2]}`
 
 // Zero-cost compile-time `enum` (usable as type, `Status.Ok` or `Status::Ok`)
