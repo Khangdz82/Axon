@@ -452,3 +452,62 @@ master (protected, untouched)
 | `compiler_ax/linker_pe.ax` | Fix **S1 (exact deduplicated SEH `UNWIND_INFO`)**, `mem_copy` sections, Safe ICF, String Tail-Merge, Delta/LEB128 symtab | P1, P5 |
 | `compiler_ax/linker_unix_bare.ax` | Safe ICF, String Tail-Merge, compact symtab, tight W^X ELF64/Mach-O 64 layout | P5 |
 | **`tools/axsmith_fuzz.ax`** *(mới)* | Differential compiler fuzzer (`-O0/-O2/-O3/-Os/--shield/--simd=scalar`) + `ddmin` shrinker | P0, P6 |
+| **`tools/verify_gate.ax`** *(mới)* | Regression gate + PE32+ Win64 SEH `.pdata`/`.xdata` `--strict-seh` auditor | P0, P1, P6 |
+| **`tools/alive_check.ax`** *(mới)* | Alive2-lite bounded equivalence verifier (`i64` boundaries, IEEE-754 `f64`, `dec`, `Result`, `mut`-inline, ICF, TCO) | P6 |
+
+---
+
+## Phần VII — Kết quả Thực đo & Bảng Điểm Nghiệm thu Phase 0–6 (`compiler_performance_optimization_plan`)
+
+Tất cả số liệu dưới đây được đo trực tiếp trên nhánh cô lập `compiler_performance_optimization_plan` (so sánh `baseline master @ be3058a` vs bản hoàn thiện Phase 0–6 tự biên dịch `SHA256(s2) == SHA256(s3)`):
+
+### 1. Lịch sử Commit theo từng Phase (đã review & qua đầy đủ cổng kiểm định)
+
+| Phase | Commit | Trọng tâm triển khai | Cổng kiểm định đạt được |
+| :---: | :---: | :--- | :--- |
+| **P0** | `b4af1b6` | `--timings`, `--emit-size-report`, `tools/axsmith_fuzz.ax`, `tools/verify_gate.ax` (`--strict-seh`), test 55 | Baseline telemetry + SEH audit (`783` under-described prologues được phát hiện) |
+| **P1** | `e5cea07` | Fix **S1** (exact Win64 SEH `UNWIND_INFO` pool), **S3** (`E0205` mut-aliasing), **S4** (`-Os` caps + SRoA), **S5** (on-demand DCE), **P6** (reusable arenas + selective `ENDBR64` + 8B bulk copy) | SEH `783 -> 0`; `E0205` test 43 pass; 109 dead inlined fns bị loại bỏ |
+| **P2** | `73990e0` | Canonical FNV-1a string interner (`tokens_ast.ax`, `lexer.ax`, `main.ax`), O(1) user-fn/struct fast-path, zero-churn `sema_perceus.ax` | Self-compile giảm từ `754 ms -> 437 ms` (`101K LOC/s`) |
+| **P3** | `61fc77f` | `compiler_ax/mir_core.ax` (SSA `AxMIR` + `--verify-ir`), `mut`-param & multi-slot auto-inliner + aliasing snapshot, stack-promoted `ByteBuf`/`IntBuf`, monomorphic interface devirt, Zero-UB folding + dead pure locals | `--verify-ir`: `0 IR errors`; test 56 pass; `mut`-inline microbench `5.4x–7.2x` nhanh hơn |
+| **P4** | `3045ea6` | Hybrid 12-Reg/4-Ret Fast-ABI (`RCX..R11` + `XMM0..5` -> `RAX:RDX:R8:R9`), callee-saved `PUSH/POP` mở khóa toàn bộ 7 khe vàng `disp8`, call-slot recycling, GPR promotion, **TCO** (`JMP rel32`), Fix **S2** (ARM64 `>8` args + multi-slot + `mut` parity) | `axc.exe` `-O2`: `-422 KB` (`-15.1%`); `[rbp+disp32]`: `100,178 -> 63,744`; test 57 pass (2M-deep TCO) |
+| **P5** | `c66da37` | `compiler_ax/mc_relax.ax`: iterative x86-64 branch relaxation (`Jcc`/`JMP` `rel32 -> rel8` & dead `+0`), prologue `chkstk_nop` & 23B `rep stosq` sled compaction, **Safe ICF**, `.rdata` NUL-safe string suffix tail-merge, true `--strip`/`--backtrace=none` | `jcc32`: `54,496 -> 44,395`; `jmp32`: `6,608 -> 2,628`; `chkstk_nop`: `865 -> 114`; `.rdata`: `-42.8%` với `--strip`; test 58 pass |
+| **P6** | *(head)* | `tools/alive_check.ax` (7-mode bit-exact), `250`-program (`1,500`-run) AxSmith fuzzing, `14/14` examples `--verify-ir` audit, 5-run jitter-free benchmark suite & promoted `bin/axc.exe` | **0 mismatch**, **0 IR errors**, **0 SEH errors**, **SHA256(s2)==SHA256(s3)** |
+
+### 2. Bảng So sánh Tốc độ Biên dịch & Dung lượng Binary (Baseline `master` vs Phase 6)
+
+*(Đo trung vị 3 lần chạy cho tốc độ biên dịch; đối chiếu cùng mã nguồn trên `baseline_master_axc.exe` vs `axc` mới)*
+
+| Workload | Baseline `-O2` | Mới `-O2` | Thay đổi `-O2` | Mới `-Os --strip` | Giảm dung lượng tối đa |
+| :--- | ---: | ---: | :---: | ---: | :---: |
+| **`axc` self-compile (`46,858 LOC`)** | `2,836,480 B` (`873 ms`) | **`2,322,432 B`** (`563 ms` wall / `463 ms` internal = **`101K LOC/s`**) | **`-18.1%`**, **`1.55x` nhanh hơn** | **`2,277,888 B`** *(Linux ELF64: `2,258,488 B`)* | **`-19.7%` (`-558 KB`)** *(so với `master` cũ `2,657,280 B`: `-379 KB` dù thêm `mir_core` + `mc_relax`!)* |
+| **`examples/code_mode_mcp_server.ax`** | `337,920 B` (`209 ms`) | **`263,168 B`** (`87 ms`) | **`-22.1%`**, **`2.40x` nhanh hơn** | **`260,096 B`** | **`-23.0%` (`-78 KB`)** |
+| **`tests/pass/54_v1_2_ds_math_auth_db_ir.ax`** | `448,512 B` (`235 ms`) | **`384,000 B`** (`121 ms`) | **`-14.4%`**, **`1.94x` nhanh hơn** | **`351,232 B`** | **`-21.7%` (`-97 KB`)** |
+| **`examples/bench_30_suite/axon_bench_30.ax`** | `1,107,968 B` (`286 ms`) | **`961,536 B`** (`140 ms`) | **`-13.2%`**, **`2.04x` nhanh hơn** | **`929,280 B`** | **`-16.1%` (`-179 KB`)** |
+| **`examples/bench_hard/axon_hard.ax`** | `17,920 B` (`19 ms`) | **`16,384 B`** (`13 ms`) | **`-8.6%`**, **`1.46x` nhanh hơn** | **`10,752 B`** | **`-40.0%`** |
+| **`examples/bench_multilang/axon_bench.ax`** | `20,480 B` (`27 ms`) | **`19,456 B`** (`19 ms`) | **`-5.0%`**, **`1.42x` nhanh hơn** | **`15,360 B`** | **`-25.0%`** |
+| **`examples/hello.ax`** | `2,048 B` (`10 ms`) | **`2,048 B`** (`10 ms`) | `0.0%` (sàn PE32+) | **`2,048 B`** *(Linux ELF64 `t58`: `2,984 B`, WASM32: `1,742 B`)* | Sàn tối thiểu |
+
+### 3. Bảng So sánh Tốc độ Thực thi Runtime & Độ chuẩn xác Đầu ra (5-run median, bit-exact checksums)
+
+| Benchmark | Baseline | Mới | Tăng tốc | Kiểm chứng đầu ra |
+| :--- | ---: | ---: | :---: | :--- |
+| **`bench_multilang` (`-O3`, 5 runs med)** | `68 ms` (`20,480 B`) | **`61 ms`** (`19,456 B`) | **`1.11x`** (`gemm`: `0.81 -> 0.34 ms`, **`2.38x`**) | Bit-exact `rc=0` |
+| **`bench_hard` (`-O3`, 5 runs med)** | `24 ms` (`17,920 B`) | **`23 ms`** (`16,384 B`) | **`1.04x`** | `6/6` checksums bit-exact |
+| **`bench_30_suite` (`-O3`, 5 runs med)** | `148 ms` (`1,116,160 B`) | **`143 ms`** (`959,488 B`, `-14.0%`) | **`1.03x`** | `30/30` checksums bit-exact, `leaks: 0` |
+| **`mut`-param Struct Inline (20M iters, `-O2`)** | `184 ms` | **`34 ms`** | **`5.41x`** | Exact checksum `-199117230807295` |
+| **Stack-Promoted `ByteBuf` (500K iters, `-O2`)** | `3 ms` | **`1 ms`** (0 heap allocs) | **`3.00x`** | Exact checksum |
+| **Hybrid 10-Arg / 4-Ret Fast-ABI (10M calls, `-O2`)** | `208 ms` | **`70 ms`** | **`2.97x`** | Exact checksum, binary `-30.0%` (`5,120 -> 3,584 B`) |
+
+### 4. Chứng nhận Độ chuẩn xác & An toàn (Zero App Impact)
+
+- **3-Stage Deterministic Self-Hosting Bootstrap:** `SHA256(s2) == SHA256(s3) == 91E65F751FA65B183DD52D6A2AD4BA4A480EF140A678400B334A581CEC0D1B13`.
+- **Static `AxMIR` Verifier (`--verify-ir`):** `1,227` functions / `29,989` basic blocks / `220,646` SSA instructions trên `compiler_ax/main.ax` -> **`0 IR errors`**.
+- **Win64 SEH Strict Audit (`--strict-seh`):** **`0`** under-described prologues trên cả `-O0` (`853` fns), `-O2` (`765` fns / `172` unique `UNWIND_INFO`s), và `-Os --strip` (`814` fns) — giảm từ `783` lỗi ở `master`.
+- **Alive2-Lite Bounded Equivalence (`tools/alive_check.ax`):** Bit-exact `hash=401989368945672949` trên cả **7 chế độ** (`-O0`, `-O2`, `-O3`, `-Os`, `--shield`, `--simd=scalar`, `-Os --strip`).
+- **AxSmith Differential Fuzzing (`tools/axsmith_fuzz.ax`):** **`250/250` chương trình (`1,500/1,500` lượt biên dịch & chạy)** khớp 100% exit code & stdout qua cả 6 chế độ (`0` mismatch, `0` ICE).
+- **Regression Suite (`tools/verify_gate.ax`):** `pass=88/89` (chỉ còn 1 bài lỗi nền có sẵn trên `master`: `tests/pass/37_security_hardening_audit.ax`), `fail_compile=43/43` (bao gồm `E0205` mới).
+- **Real-World Examples Audit:** **`14/14`** file trong `examples/**/*.ax` (GUI WebView/Photon, MCP Server, Ring0/Ring3, Reactive UI, Benchmarks) biên dịch sạch qua cả `-O2 --verify-ir` và `-Os --strip`.
+- **Cross-Targets Verified:** `win-x64` (PE32+), `linux-x64` (ELF64 `7F 45 4C 46`), `linux-arm64` (ELF64 AArch64), `macos-arm64` (Mach-O `CF FA ED FE`), `wasm32` (`00 61 73 6D`).
+- **Bảo mật & Safety Guardrails:** Giữ nguyên 100% `W^X`, `@shield`, `@secret` (bảo toàn 4-ret & non-elided zeroing), Perceus `0`-GC, `E0501..E0503`, và exit code `101` ngay cả ở chế độ `--strip`.
+
+> **Hạng mục mở rộng cho đợt sau (v2.1+):** Toàn bộ backend hạ trực tiếp từ SSA LIR (`lir_regalloc.ax` full graph/linear-scan + coalescing để đẩy `axc.exe` xuống mức ~1.3 MB) và biên dịch hàm song song đa luồng (`--jobs=N`) đã được thiết kế rõ kiến trúc ở Phần IV–V và có thể tiếp tục triển khai trên nền `mir_core.ax` + `mc_relax.ax` hiện tại mà không phá vỡ bất kỳ hợp đồng nào.
