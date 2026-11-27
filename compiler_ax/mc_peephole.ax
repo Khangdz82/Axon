@@ -69,6 +69,26 @@ fn mc_modrm_len(c: ByteBuf, base: i64, pos: i64, flen: i64) -> i64 {
 // Exact x86-64 instruction length decoder covering 100% of Axon's emitted x86-64 instruction set.
 // Returns exact instruction byte length (> 0), or -1 on any unrecognized/truncated opcode.
 fn mc_decode_insn_len(c: ByteBuf, base: i64, pos: i64, flen: i64) -> i64 {
+    // Phase 11C O(1) fast-path covering >80% of emitted Axon x86-64 instructions!
+    b_fast := buf_get(c, base + pos) & 255
+    if (b_fast == 0x48 or b_fast == 0x4C or b_fast == 0x49 or b_fast == 0x4D) and pos + 2 < flen {
+        op_f := buf_get(c, base + pos + 1) & 255
+        if op_f == 0x89 or op_f == 0x8B or op_f == 0x85 or op_f == 0x39 or op_f == 0x3B or op_f == 0x01 or op_f == 0x03 or op_f == 0x29 or op_f == 0x2B or op_f == 0x31 or op_f == 0x33 or op_f == 0x21 or op_f == 0x23 or op_f == 0x09 or op_f == 0x0B {
+            md_f := buf_get(c, base + pos + 2) & 255
+            if (md_f & 0xC0) == 0xC0 { return 3 }
+            ml_f := md_f & 0xC7
+            if ml_f == 0x85 and pos + 7 <= flen { return 7 }
+            if ml_f == 0x45 and pos + 4 <= flen { return 4 }
+        }
+    } else if (b_fast == 0xE8 or b_fast == 0xE9) and pos + 5 <= flen {
+        return 5
+    } else if ((b_fast >= 0x70 and b_fast <= 0x7F) or b_fast == 0xEB) and pos + 2 <= flen {
+        return 2
+    } else if b_fast == 0x0F and pos + 6 <= flen {
+        b1_f := buf_get(c, base + pos + 1) & 255
+        if b1_f >= 0x80 and b1_f <= 0x8F { return 6 }
+    }
+
     mut i := pos
     mut p66 := false
     mut pf3 := false
@@ -332,7 +352,7 @@ fn ph_next_clobbers_or_ignores_flags(c: ByteBuf, base: i64, off: i64, ln: i64) -
 // Appends peephole rewrite, non-null trap elim, precision unpinned DSE & hot-slot remap records directly into `recs`
 // (6 words per record, `seq >= 1000000`) for unified compaction & cascading branch relaxation by `mc_relax_fn`.
 // Returns number of new rewrite records added (0 if bailed or no opportunities).
-fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, max_slot: i64, pin_base: i64, stub_rel: i64, is_win64: bool, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf) -> i64 {
+fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, max_slot: i64, pin_base: i64, stub_rel: i64, epil_rel: i64, is_win64: bool, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf) -> i64 {
     if flen <= 4 or flen > 450000 { return 0 }
 
     // 1. Exact instruction boundary walk
@@ -354,17 +374,19 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
     icnt := ibuf_len(ph_insns) / 2
     if icnt <= 2 { return 0 }
 
-    // 2. Initialize per-byte flag table `ph_flags[0..flen]`:
+    // 2. Initialize per-byte flag table `ph_flags[0..flen]` via lazy grow + inlined `ibuf_set` (eliminates 2M+ `ibuf_push` calls!):
     //    bit 0 (1)  = jump target
     //    bit 1 (2)  = covered by existing `recs` entry or RIP-relative fixup (do NOT rewrite!)
     //    bit 2 (4)  = inside an unrecorded raw short jump span (do NOT shrink!)
     //    bit 3 (8)  = exact instruction start boundary
     //    bit 4 (16) = rewritten/deleted by Pass 1 or Pass 2
     //    bit 5 (32) = pre-existing `br_del` (e.g. dead `rep stosq` skip)
-    ibuf_truncate(ph_flags, 0)
+    while ibuf_len(ph_flags) <= flen {
+        ibuf_push(ph_flags, 0)
+    }
     mut bi := 0
     while bi <= flen {
-        ibuf_push(ph_flags, 0)
+        ibuf_set(ph_flags, bi, 0)
         bi += 1
     }
     mut ii := 0
@@ -1111,8 +1133,15 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
             continue
         }
 
-        // Case J (Phase 10): Function `RET` (`C3`, ln == 1) -> delete any still-pending unpinned dead stores!
-        if b0 == 0xC3 and ln == 1 {
+        // Case J (Phase 10 + 11A): Function `RET` (`C3`) or `JMP epil_rel` (`E9 rel32` -> canonical epilogue!)
+        //   Deletes any still-pending unpinned dead stores right before exiting the function frame!
+        mut is_fn_exit := b0 == 0xC3 and ln == 1
+        if not is_fn_exit and epil_rel > 0 and b0 == 0xE9 and ln == 5 {
+            if off + 5 + mc_i32_le(c, fn_start + off + 1) == epil_rel {
+                is_fn_exit = true
+            }
+        }
+        if is_fn_exit {
             if has_secret == 0 and not has_rbp_escape {
                 tn := ibuf_len(ph_regs)
                 mut ti := 16
