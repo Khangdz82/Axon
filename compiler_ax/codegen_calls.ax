@@ -3213,10 +3213,22 @@ fn try_emit_intrinsic(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBu
 
     if pool_str_eq_lit(p, csoff, cslen, "buf_free") and acnt == 1 {
         ae := ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4)
+        ak := ast_kind(cg.nodes, ae)
+        if ak == nk_ident() or ak == nk_move_ident() {
+            vb := cg_var_find(p, vars, ast_get(cg.nodes, ae, 1), ast_get(cg.nodes, ae, 2))
+            if vb >= 0 {
+                v_snid := ibuf_get(vars, vb + 4)
+                if v_snid > 0 and ast_kind(cg.nodes, v_snid) == nk_var_decl() and (ast_get(cg.nodes, v_snid, 6) & 2) != 0 {
+                    // Escape-analyzed stack-allocated ByteBuf/IntBuf: zero pointer slot, skip HeapFree!
+                    mc_b2(c, 0x31, 0xC0)
+                    mc_store_rax(c, ibuf_get(vars, vb + 2), 0)
+                    return er_pack(cg_unit_slot(cg), ty_unit())
+                }
+            }
+        }
         br := emit_expr_ax(cg, vars, drops, breaks, ae)
         mc_load_rcx(c, er_slot(br), 0)
         cg_call_fn(cg, h_free_mem())
-        ak := ast_kind(cg.nodes, ae)
         if ak == nk_ident() or ak == nk_move_ident() {
             vb := cg_var_find(p, vars, ast_get(cg.nodes, ae, 1), ast_get(cg.nodes, ae, 2))
             if vb >= 0 {
@@ -3830,10 +3842,45 @@ fn try_emit_inline_call_ax(cg: CodegenCtx, ev: IntBuf, fidx: i64, ret_dst: i64) 
         di += 1
     }
 
+    // Phase 3 (Fix P3): Support inlining functions with `pmode_mut()` parameters via direct caller-slot aliasing!
+    mut has_mut_p := false
     mut pi := 0
     while pi < p_cnt {
         po := p_base + pi * 6
-        if ibuf_get(cg.sym, po + 2) != pmode_val() or (ibuf_get(ev, pi * 4) >= 0 and ibuf_get(ev, pi * 4 + 2) != 0) {
+        pm := ibuf_get(cg.sym, po + 2)
+        if pm == pmode_val() {
+            if ibuf_get(ev, pi * 4) >= 0 and ibuf_get(ev, pi * 4 + 2) != 0 {
+                return false
+            }
+        } else if pm == pmode_mut() {
+            has_mut_p = true
+            wb_s := ibuf_get(ev, pi * 4 + 2)
+            wb_sub := ibuf_get(ev, pi * 4 + 3)
+            if wb_s <= 0 {
+                return false
+            }
+            pslots_chk := ibuf_get(ev, pi * 4 + 1)
+            mut si := 0
+            while si < pslots_chk {
+                if cg_slot_reg(cg, wb_s + wb_sub + si) != 0 or cg_slot_freg(cg, wb_s + wb_sub + si) != 0 {
+                    return false
+                }
+                si += 1
+            }
+            // Double-guard against pairwise `mut`/`mut` slot overlap (on top of Sema E0205)
+            mut pj := 0
+            while pj < pi {
+                if ibuf_get(cg.sym, p_base + pj * 6 + 2) == pmode_mut() {
+                    os := ibuf_get(ev, pj * 4 + 2) + ibuf_get(ev, pj * 4 + 3)
+                    oc := ibuf_get(ev, pj * 4 + 1)
+                    ns := wb_s + wb_sub
+                    if ns < os + oc and os < ns + pslots_chk {
+                        return false
+                    }
+                }
+                pj += 1
+            }
+        } else {
             return false
         }
         pi += 1
@@ -3874,11 +3921,15 @@ fn try_emit_inline_call_ax(cg: CodegenCtx, ev: IntBuf, fidx: i64, ret_dst: i64) 
     pi = 0
     while pi < p_cnt {
         po := p_base + pi * 6
+        pm := ibuf_get(cg.sym, po + 2)
         pty := ibuf_get(cg.sym, po + 3)
         pslots := type_slots(cg.sym, pty)
         aslot := ibuf_get(ev, pi * 4)
         mut param_slot := aslot
-        if aslot == -1 {
+        if pm == pmode_mut() {
+            // Direct caller-slot aliasing: zero copy-in, zero writeback!
+            param_slot = ibuf_get(ev, pi * 4 + 2) + ibuf_get(ev, pi * 4 + 3)
+        } else if aslot == -1 {
             param_slot = cg_alloc_slots(cg, 1)
             mc_mov_rax_imm(c, ibuf_get(ev, pi * 4 + 2))
             mc_store_rax(c, param_slot, 0)
@@ -3891,6 +3942,31 @@ fn try_emit_inline_call_ax(cg: CodegenCtx, ev: IntBuf, fidx: i64, ret_dst: i64) 
         } else if aslot == -3 {
             param_slot = cg_alloc_slots(cg, 1)
             mc_store_gpreg(c, param_slot, ibuf_get(ev, pi * 4 + 2))
+        } else if has_mut_p and aslot > 0 {
+            // Snapshot any by-value arg whose slot overlaps a `mut` param (e.g. `f(mut x, x)`)!
+            mut overlaps := false
+            mut mj := 0
+            while mj < p_cnt {
+                if ibuf_get(cg.sym, p_base + mj * 6 + 2) == pmode_mut() {
+                    ms := ibuf_get(ev, mj * 4 + 2) + ibuf_get(ev, mj * 4 + 3)
+                    mc := ibuf_get(ev, mj * 4 + 1)
+                    if aslot < ms + mc and ms < aslot + pslots {
+                        overlaps = true
+                        break
+                    }
+                }
+                mj += 1
+            }
+            if overlaps {
+                snap := cg_alloc_slots(cg, pslots)
+                mut cs := 0
+                while cs < pslots {
+                    mc_load_rax(c, aslot, cs)
+                    mc_store_rax(c, snap, cs)
+                    cs += 1
+                }
+                param_slot = snap
+            }
         }
         ibuf_push(c_vars, ibuf_get(cg.sym, po))
         ibuf_push(c_vars, ibuf_get(cg.sym, po + 1))
@@ -4421,6 +4497,18 @@ fn emit_method_call_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntB
             si += 1
         }
         icnt := ibuf_len(impls) / 2
+        if icnt == 1 {
+            // Closed-World Monomorphic Interface Devirtualization: zero tag-branch, zero copy, inlineable!
+            cand_sidx := ibuf_get(impls, 0)
+            cand_fn := ibuf_get(impls, 1)
+            sty := ty_make(10, cand_sidx)
+            ibuf_set(vars, v_prev_len + 2, rslot + 1)
+            ibuf_set(vars, v_prev_len + 3, sty)
+            cr := emit_direct_fn_call(cg, vars, drops, breaks, cand_fn, full_aoff, acnt + 1)
+            ibuf_set(vars, v_prev_len + 1, 0)
+            buf_free(move impls)
+            return cr
+        }
         if icnt > 0 {
             first_fn := ibuf_get(impls, 1)
             ff_off := ibuf_get(cg.sym, 7) + first_fn * 10
