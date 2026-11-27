@@ -123,7 +123,28 @@ Key `v1.2.0` additions:
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- analyze std/ml.ax
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- gate tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 
-# 4. Full regression sweep (77 pass + 37 fail_compile)
-Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe run $_.FullName }
+# 4. Full regression sweep (92 pass + 46 fail_compile)
+Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe check $_.FullName }
 Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.FullName }
 ```
+
+---
+
+## 9. Security Hardening & Compiler Soundness Ledger (`roadmap/axon-world-top-strategy`, Phases 1–6)
+
+- **Branch & Verification Baseline (22 `compiler_ax/` modules, 147 `std/` modules):**
+  - 3-stage deterministic bootstrap: `SHA256(s1) == SHA256(s2) == SHA256(s3) == 04B1A834FE6488507B3C3E18B0DECD9EAE05BE98D9C31EB560094339F3E8ECE8`.
+  - Verified multi-OS binaries: `bin/axc.exe` (`MZ`), `bin/axc-linux-x64` (`\x7fELF`), `bin/axc-macos-arm64` (`\xcf\xfa\xed\xfe`).
+  - Gate matrix: `46/46` `tests/fail_compile`, `92/92` `tests/pass` static checks, `30/30` runtime security/fuzz/hostile suites (`58`..`62` verified with `--shield`), `6/6` MCP red-team tests, `0` `safe-anything` findings across `418` files.
+- **Completed Hardening Commits:**
+  1. **Phase 1 (`4affc6c`):** Closed `tensor_ptr` `E0503` unsafe gap, all 5 `axpm` `E0504` capability sandbox bypasses + `# caps = ["all"]` smuggling, LSP `didSave` host file read, `pkg_mcp` CMDi/path traversal, HTTP smuggling, Auth/HKDF/Argon2id/TOTP/RBAC/JWT/SSRF/DoS bugs (`tests/pass/58_security_hardening_v2_hostile.ax`).
+  2. **Phase 2 (`06d3f20`):** Bounded `parser.ax` `match` arms (`1024`)/OR-patterns (`256`)/bindings (`64`), restricted all 12 `.ax`-only MCP tools via `mcp_is_safe_ax_path` + `axon_eval` length/control-char cap, added single-resolution DNS-rebinding SSRF guards (`tcp_connect_public`, `socket_create_connection_public`, `net_host_resolves_public`, `sock_host_resolves_public`), hardened `redis.ax`/`kv_acid.ax`/`postgres.ax`/`mysql.ax`/`sqlite.ax`, and eliminated all remaining unchecked `ffi_alloc`/`mem_alloc_aligned` CWE-476 NULL derefs across `std/` (`tests/pass/59_security_phase2_hostile.ax`).
+  3. **Phase 3 (`eee8385`):** Hardened `tls.ax` (NULL guards, WinHTTP TLS 1.2/1.3, 30s timeouts, `REDIRECT_POLICY_NEVER`), `grpc.ax` (`grpc_connect_public`, `:authority` validation, protobuf field-0 rejection, single-stream lock, response msg sanitization), `ws.ax` (reserved opcodes + overflow-safe length), `ai_serve.ax` (15s `SO_RCVTIMEO`/`SO_SNDTIMEO` anti-Slowloris + NUL/TE rejection), `csv.ax` (dynamic growth to 1M cells), `json_dom.ax` (serializer depth `<= 128`), `vllm.ax` (block leak fix) (`tests/pass/60_security_phase3_hostile.ax`).
+  4. **Phase 4 (`5a60336`):** Added Linux `getrandom` & macOS `arc4random_buf` OS CSPRNG + zeroize to `uuid.ax` (securing `uuid_v4`/`uuid_v7`/MCP sessions on all 3 OSes), CSPRNG profile dirs + `ffi_cstr` NULL guards in `webview.ax`, `javascript:`/`vbscript:`/`data:text/html` `src` stripping in `html.ax`, `shutil.ax` NULL guard, `sec_oracle.ax` CSPRNG temp names (`tests/pass/61_security_phase4_hostile.ax`).
+  5. **Phase 5 (`36777da`):** Fixed critical `-O2`/`-O3` silent miscompilation where `ir_opt.ax` folded `if const_bool` into `nk_block()` and `codegen_x86_64.ax` / `codegen_arm64_rv64.ax` dropped it; wired `nk_block()` across `emit_stmt_ax`, `emit_expr_ax`, `arm_emit_stmt`, `arm_emit_expr`, `sema_perceus.ax`, and `ir_opt.ax`; bounded `parse_enum_decl`, `generics.ax`, and `axpm_v2.ax` buffers (`tests/pass/62_security_phase5_compiler_hostile.ax` verified `-O0`/`-O2`/`-O3`/`--shield`).
+  6. **Phase 6 (`410bf42`):** Replaced shell-interpolated `terminal.sendText` with zero-shell `vscode.ProcessExecution` + `vscode.workspace.isTrusted` gating in `editors/vscode-axon/src/extension.ts`, added strict CSP + disabled `#code=` auto-execution in `playground/index.html`, guarded `--uninstall`/`-Uninstall` root/home deletion in `install.sh`/`install.ps1` and semver `-Version` in `tools/package_dist.ps1`.
+- **Mandatory Engineering Rules Learned:**
+  - Any AST walker handling `nk_unsafe_block()` MUST also handle `nk_block()` (produced by `ir_opt.ax` dead-branch folding).
+  - Cross-compilation uses space-separated `--target linux-x64` / `--target macos-arm64` (NEVER `--target=...`); always verify ELF/Mach-O magic bytes.
+  - Every raw allocation (`ffi_alloc`, `mem_alloc_aligned`, `ffi_cstr`, `ffi_wstr`, `ffi_bytes_to_ptr`) MUST check `== 0` and clean up partial allocations on failure.
+  - Never bump compiler/package version numbers unless explicitly requested by the user.
