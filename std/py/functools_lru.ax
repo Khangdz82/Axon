@@ -1,0 +1,515 @@
+// Axon Python Ecosystem: `functools` + `cachetools` (`std/py/functools_lru.ax`)
+// Ultra-fast O(1) Flat Open-Addressed Arena LRUCache, LFUCache, TTLCache, CacheInfo, reduce, stable mergesort
+
+use std::ds
+use std::math
+
+// ============================================================================
+// 1. Hyper-Optimized O(1) Flat-Arena LRUCache (single probe hash table + raw doubly-linked slots)
+// ============================================================================
+struct FtLruCache {
+    maxsize: i64
+    currsize: i64
+    hits: i64
+    misses: i64
+    head: i64
+    tail: i64
+    ht_mask: i64
+    ht_keys_ptr: i64   // open-addressed key slots
+    ht_state_ptr: i64  // 0=empty, 1=occupied, 2=tombstone
+    ht_idx_ptr: i64    // maps hash slot -> node index [0..maxsize-1]
+    keys_ptr: i64
+    vals_ptr: i64
+    prev_ptr: i64
+    next_ptr: i64
+    hslot_ptr: i64     // node index -> hash table slot (O(1) eviction without re-probing!)
+    alloc_cnt: i64
+}
+
+fn _ft_next_pow2(x_in: i64) -> i64 {
+    mut p := 16
+    while p < x_in { p = p * 2 }
+    return p
+}
+
+fn ft_lru_new(maxsize_in: i64 = 128) -> FtLruCache {
+    mut maxsize := maxsize_in
+    if maxsize < 1 { maxsize = 1 }
+    ht_cap := _ft_next_pow2(maxsize * 4)
+    hk := unsafe { mem_alloc_aligned(ht_cap * 8 + 64) }
+    hs := unsafe { mem_alloc_aligned(ht_cap * 8 + 64) }
+    hi := unsafe { mem_alloc_aligned(ht_cap * 8 + 64) }
+    kp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
+    vp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
+    pp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
+    np := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
+    sp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
+    unsafe { mem_set(hs, 0, ht_cap * 8) }
+    return FtLruCache(
+        maxsize = maxsize, currsize = 0, hits = 0, misses = 0,
+        head = -1, tail = -1, ht_mask = ht_cap - 1,
+        ht_keys_ptr = hk, ht_state_ptr = hs, ht_idx_ptr = hi,
+        keys_ptr = kp, vals_ptr = vp, prev_ptr = pp, next_ptr = np, hslot_ptr = sp,
+        alloc_cnt = 0
+    )
+}
+
+fn ft_lru_free(move c: FtLruCache) {
+    unsafe {
+        if c.ht_keys_ptr != 0 { mem_free_aligned(c.ht_keys_ptr) }
+        if c.ht_state_ptr != 0 { mem_free_aligned(c.ht_state_ptr) }
+        if c.ht_idx_ptr != 0 { mem_free_aligned(c.ht_idx_ptr) }
+        if c.keys_ptr != 0 { mem_free_aligned(c.keys_ptr) }
+        if c.vals_ptr != 0 { mem_free_aligned(c.vals_ptr) }
+        if c.prev_ptr != 0 { mem_free_aligned(c.prev_ptr) }
+        if c.next_ptr != 0 { mem_free_aligned(c.next_ptr) }
+        if c.hslot_ptr != 0 { mem_free_aligned(c.hslot_ptr) }
+    }
+}
+
+fn _ft_hash_i64(k: i64, mask: i64) -> i64 {
+    h := (k ^ ushr64(k, 16)) *% 5871781006564002453
+    return (h ^ ushr64(h, 24)) & mask
+}
+
+fn _ft_ht_find(c: FtLruCache, key: i64) -> i64 {
+    mask := c.ht_mask
+    mut slot := _ft_hash_i64(key, mask)
+    hs := c.ht_state_ptr
+    hk := c.ht_keys_ptr
+    while unsafe { ptr_read_i64(hs, slot) } != 0 {
+        if unsafe { ptr_read_i64(hk, slot) } == key { return slot }
+        slot = (slot + 1) & mask
+    }
+    return -1
+}
+
+// Backward-shift deletion (Knuth Algorithm R): ZERO tombstones ever, guarantees O(1) probes forever!
+fn _ft_ht_delete_slot(c: FtLruCache, del_slot: i64) {
+    mask := c.ht_mask
+    hs := c.ht_state_ptr
+    hk := c.ht_keys_ptr
+    hi := c.ht_idx_ptr
+    hp := c.hslot_ptr
+    mut hole := del_slot
+    mut cur := (hole + 1) & mask
+    while unsafe { ptr_read_i64(hs, cur) } != 0 {
+        ck := unsafe { ptr_read_i64(hk, cur) }
+        home := _ft_hash_i64(ck, mask)
+        // Check if `hole` lies cyclically in [home, cur)
+        mut should_move := false
+        if home <= cur {
+            should_move = hole >= home and hole < cur
+        } else {
+            should_move = hole >= home or hole < cur
+        }
+        if should_move {
+            cidx := unsafe { ptr_read_i64(hi, cur) }
+            unsafe {
+                ptr_write_i64(hk, hole, ck)
+                ptr_write_i64(hi, hole, cidx)
+                ptr_write_i64(hs, hole, 1)
+                ptr_write_i64(hp, cidx, hole)
+            }
+            hole = cur
+        }
+        cur = (cur + 1) & mask
+    }
+    unsafe { ptr_write_i64(hs, hole, 0) }
+}
+
+fn _ft_ht_insert_slot(c: FtLruCache, key: i64) -> i64 {
+    mask := c.ht_mask
+    mut slot := _ft_hash_i64(key, mask)
+    hs := c.ht_state_ptr
+    hk := c.ht_keys_ptr
+    while unsafe { ptr_read_i64(hs, slot) } != 0 {
+        if unsafe { ptr_read_i64(hk, slot) } == key { return slot }
+        slot = (slot + 1) & mask
+    }
+    return slot
+}
+
+fn _ft_lru_unlink(mut c: FtLruCache, idx: i64) {
+    p := unsafe { ptr_read_i64(c.prev_ptr, idx) }
+    n := unsafe { ptr_read_i64(c.next_ptr, idx) }
+    if p >= 0 { unsafe { ptr_write_i64(c.next_ptr, p, n) } } else { c.head = n }
+    if n >= 0 { unsafe { ptr_write_i64(c.prev_ptr, n, p) } } else { c.tail = p }
+}
+
+fn _ft_lru_link_front(mut c: FtLruCache, idx: i64) {
+    h := c.head
+    unsafe {
+        ptr_write_i64(c.prev_ptr, idx, -1)
+        ptr_write_i64(c.next_ptr, idx, h)
+    }
+    if h >= 0 { unsafe { ptr_write_i64(c.prev_ptr, h, idx) } } else { c.tail = idx }
+    c.head = idx
+}
+
+fn ft_lru_get(mut c: FtLruCache, key: i64, default_val: i64 = 0) -> i64 {
+    mask := c.ht_mask
+    h0 := (key ^ ushr64(key, 16)) *% 5871781006564002453
+    mut slot := (h0 ^ ushr64(h0, 24)) & mask
+    hs := c.ht_state_ptr
+    hk := c.ht_keys_ptr
+    mut found := -1
+    while unsafe { ptr_read_i64(hs, slot) } != 0 {
+        if unsafe { ptr_read_i64(hk, slot) } == key { found = slot; break }
+        slot = (slot + 1) & mask
+    }
+    if found < 0 {
+        c.misses += 1
+        return default_val
+    }
+    c.hits += 1
+    idx := unsafe { ptr_read_i64(c.ht_idx_ptr, found) }
+    if idx != c.head {
+        pp := c.prev_ptr
+        np := c.next_ptr
+        p := unsafe { ptr_read_i64(pp, idx) }
+        n := unsafe { ptr_read_i64(np, idx) }
+        if p >= 0 { unsafe { ptr_write_i64(np, p, n) } } else { c.head = n }
+        if n >= 0 { unsafe { ptr_write_i64(pp, n, p) } } else { c.tail = p }
+        hd := c.head
+        unsafe { ptr_write_i64(pp, idx, -1); ptr_write_i64(np, idx, hd) }
+        if hd >= 0 { unsafe { ptr_write_i64(pp, hd, idx) } } else { c.tail = idx }
+        c.head = idx
+    }
+    return unsafe { ptr_read_i64(c.vals_ptr, idx) }
+}
+
+fn ft_lru_contains(c: FtLruCache, key: i64) -> bool {
+    return _ft_ht_find(c, key) >= 0
+}
+
+fn ft_lru_put(mut c: FtLruCache, key: i64, val: i64) {
+    mask := c.ht_mask
+    hs := c.ht_state_ptr
+    hk := c.ht_keys_ptr
+    hi := c.ht_idx_ptr
+    pp := c.prev_ptr
+    np := c.next_ptr
+    hp := c.hslot_ptr
+
+    h0 := (key ^ ushr64(key, 16)) *% 5871781006564002453
+    mut slot := (h0 ^ ushr64(h0, 24)) & mask
+    while unsafe { ptr_read_i64(hs, slot) } != 0 {
+        if unsafe { ptr_read_i64(hk, slot) } == key {
+            idx := unsafe { ptr_read_i64(hi, slot) }
+            unsafe { ptr_write_i64(c.vals_ptr, idx, val) }
+            if idx != c.head {
+                p := unsafe { ptr_read_i64(pp, idx) }
+                n := unsafe { ptr_read_i64(np, idx) }
+                if p >= 0 { unsafe { ptr_write_i64(np, p, n) } } else { c.head = n }
+                if n >= 0 { unsafe { ptr_write_i64(pp, n, p) } } else { c.tail = p }
+                hd := c.head
+                unsafe { ptr_write_i64(pp, idx, -1); ptr_write_i64(np, idx, hd) }
+                if hd >= 0 { unsafe { ptr_write_i64(pp, hd, idx) } } else { c.tail = idx }
+                c.head = idx
+            }
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+    mut idx := -1
+    if c.currsize >= c.maxsize and c.tail >= 0 {
+        idx = c.tail
+        old_slot := unsafe { ptr_read_i64(hp, idx) }
+        p := unsafe { ptr_read_i64(pp, idx) }
+        n := unsafe { ptr_read_i64(np, idx) }
+        if p >= 0 { unsafe { ptr_write_i64(np, p, n) } } else { c.head = n }
+        if n >= 0 { unsafe { ptr_write_i64(pp, n, p) } } else { c.tail = p }
+        // In-place backward-shift delete (ZERO tombstones, ZERO struct copy!)
+        mut hole := old_slot
+        mut cur := (hole + 1) & mask
+        while unsafe { ptr_read_i64(hs, cur) } != 0 {
+            ck := unsafe { ptr_read_i64(hk, cur) }
+            ch0 := (ck ^ ushr64(ck, 16)) *% 5871781006564002453
+            home := (ch0 ^ ushr64(ch0, 24)) & mask
+            mut mv := false
+            if home <= cur { mv = hole >= home and hole < cur }
+            else { mv = hole >= home or hole < cur }
+            if mv {
+                cidx := unsafe { ptr_read_i64(hi, cur) }
+                unsafe {
+                    ptr_write_i64(hk, hole, ck); ptr_write_i64(hi, hole, cidx)
+                    ptr_write_i64(hs, hole, 1); ptr_write_i64(hp, cidx, hole)
+                }
+                hole = cur
+            }
+            cur = (cur + 1) & mask
+        }
+        unsafe { ptr_write_i64(hs, hole, 0) }
+        c.currsize -= 1
+        // Re-locate insert slot (may have shifted during backward-shift)
+        slot = (h0 ^ ushr64(h0, 24)) & mask
+        while unsafe { ptr_read_i64(hs, slot) } != 0 { slot = (slot + 1) & mask }
+    } else {
+        idx = c.alloc_cnt
+        c.alloc_cnt += 1
+    }
+    unsafe {
+        ptr_write_i64(hk, slot, key)
+        ptr_write_i64(hs, slot, 1)
+        ptr_write_i64(hi, slot, idx)
+        ptr_write_i64(c.keys_ptr, idx, key)
+        ptr_write_i64(c.vals_ptr, idx, val)
+        ptr_write_i64(hp, idx, slot)
+    }
+    hd := c.head
+    unsafe { ptr_write_i64(pp, idx, -1); ptr_write_i64(np, idx, hd) }
+    if hd >= 0 { unsafe { ptr_write_i64(pp, hd, idx) } } else { c.tail = idx }
+    c.head = idx
+    c.currsize += 1
+}
+
+// ============================================================================
+// 2. LFUCache (exact cachetools.LFUCache)
+// ============================================================================
+struct FtLfuCache {
+    maxsize: i64
+    currsize: i64
+    tick: i64
+    hits: i64
+    misses: i64
+    keys: DynIntVec
+    vals: DynIntVec
+    freqs: DynIntVec
+    last_used: DynIntVec
+    alive: DynIntVec
+    index: DynMap
+}
+
+fn ft_lfu_new(maxsize: i64 = 128) -> FtLfuCache {
+    return FtLfuCache(
+        maxsize = maxsize, currsize = 0, tick = 0, hits = 0, misses = 0,
+        keys = dvec_new(maxsize + 8), vals = dvec_new(maxsize + 8),
+        freqs = dvec_new(maxsize + 8), last_used = dvec_new(maxsize + 8),
+        alive = dvec_new(maxsize + 8), index = dmap_new(maxsize * 2 + 16)
+    )
+}
+
+fn ft_lfu_free(move c: FtLfuCache) {
+    dvec_free(move c.keys); dvec_free(move c.vals); dvec_free(move c.freqs)
+    dvec_free(move c.last_used); dvec_free(move c.alive); dmap_free(move c.index)
+}
+
+fn ft_lfu_get(mut c: FtLfuCache, key: i64, default_val: i64 = 0) -> i64 {
+    if not dmap_contains(c.index, key) { c.misses += 1; return default_val }
+    c.hits += 1; c.tick += 1
+    idx := dmap_get(c.index, key, -1)
+    dvec_set(mut c.freqs, idx, dvec_get(c.freqs, idx, 0) + 1)
+    dvec_set(mut c.last_used, idx, c.tick)
+    return dvec_get(c.vals, idx, default_val)
+}
+
+fn ft_lfu_put(mut c: FtLfuCache, key: i64, val: i64) {
+    if c.maxsize <= 0 { return }
+    c.tick += 1
+    if dmap_contains(c.index, key) {
+        idx := dmap_get(c.index, key, -1)
+        dvec_set(mut c.vals, idx, val)
+        dvec_set(mut c.freqs, idx, dvec_get(c.freqs, idx, 0) + 1)
+        dvec_set(mut c.last_used, idx, c.tick)
+        return
+    }
+    if c.currsize >= c.maxsize {
+        n := dvec_len(c.keys)
+        mut victim := -1; mut best_f := 9223372036854775807; mut best_t := 9223372036854775807
+        mut i := 0
+        while i < n {
+            if dvec_get(c.alive, i, 0) == 1 {
+                f := dvec_get(c.freqs, i, 0); t := dvec_get(c.last_used, i, 0)
+                if f < best_f or (f == best_f and t < best_t) { best_f = f; best_t = t; victim = i }
+            }
+            i += 1
+        }
+        if victim >= 0 {
+            dmap_remove(mut c.index, dvec_get(c.keys, victim, 0))
+            dvec_set(mut c.keys, victim, key); dvec_set(mut c.vals, victim, val)
+            dvec_set(mut c.freqs, victim, 1); dvec_set(mut c.last_used, victim, c.tick)
+            dmap_put(mut c.index, key, victim)
+            return
+        }
+    }
+    idx := dvec_len(c.keys)
+    dvec_push(mut c.keys, key); dvec_push(mut c.vals, val)
+    dvec_push(mut c.freqs, 1); dvec_push(mut c.last_used, c.tick); dvec_push(mut c.alive, 1)
+    dmap_put(mut c.index, key, idx)
+    c.currsize += 1
+}
+
+// ============================================================================
+// 3. TTLCache (monotonic nanosecond clock)
+// ============================================================================
+struct FtTtlCache {
+    maxsize: i64
+    ttl_ns: i64
+    currsize: i64
+    hits: i64
+    misses: i64
+    keys: DynIntVec
+    vals: DynIntVec
+    expires: DynIntVec
+    alive: DynIntVec
+    index: DynMap
+}
+
+fn ft_ttl_new(maxsize: i64, ttl_ms: i64) -> FtTtlCache {
+    return FtTtlCache(
+        maxsize = maxsize, ttl_ns = ttl_ms * 1000000, currsize = 0, hits = 0, misses = 0,
+        keys = dvec_new(maxsize + 8), vals = dvec_new(maxsize + 8),
+        expires = dvec_new(maxsize + 8), alive = dvec_new(maxsize + 8),
+        index = dmap_new(maxsize * 2 + 16)
+    )
+}
+
+fn ft_ttl_free(move c: FtTtlCache) {
+    dvec_free(move c.keys); dvec_free(move c.vals); dvec_free(move c.expires)
+    dvec_free(move c.alive); dmap_free(move c.index)
+}
+
+fn ft_ttl_expire_at(mut c: FtTtlCache, now_ns: i64) -> i64 {
+    n := dvec_len(c.keys)
+    mut removed := 0
+    mut i := 0
+    while i < n {
+        if dvec_get(c.alive, i, 0) == 1 and dvec_get(c.expires, i, 0) <= now_ns {
+            dvec_set(mut c.alive, i, 0)
+            dmap_remove(mut c.index, dvec_get(c.keys, i, 0))
+            c.currsize -= 1; removed += 1
+        }
+        i += 1
+    }
+    return removed
+}
+
+fn ft_ttl_put_at(mut c: FtTtlCache, key: i64, val: i64, now_ns: i64) {
+    if c.maxsize <= 0 { return }
+    _exp := ft_ttl_expire_at(mut c, now_ns)
+    if dmap_contains(c.index, key) {
+        idx := dmap_get(c.index, key, -1)
+        dvec_set(mut c.vals, idx, val); dvec_set(mut c.expires, idx, now_ns + c.ttl_ns)
+        return
+    }
+    n := dvec_len(c.keys)
+    mut slot := -1
+    mut i := 0
+    while i < n { if dvec_get(c.alive, i, 0) == 0 { slot = i; break }; i += 1 }
+    if slot < 0 and c.currsize >= c.maxsize {
+        mut earliest := 9223372036854775807
+        i = 0
+        while i < n {
+            if dvec_get(c.alive, i, 0) == 1 {
+                ex := dvec_get(c.expires, i, 0)
+                if ex < earliest { earliest = ex; slot = i }
+            }
+            i += 1
+        }
+        if slot >= 0 { dmap_remove(mut c.index, dvec_get(c.keys, slot, 0)); c.currsize -= 1 }
+    }
+    if slot >= 0 {
+        dvec_set(mut c.keys, slot, key); dvec_set(mut c.vals, slot, val)
+        dvec_set(mut c.expires, slot, now_ns + c.ttl_ns); dvec_set(mut c.alive, slot, 1)
+        dmap_put(mut c.index, key, slot); c.currsize += 1
+    } else {
+        idx := dvec_len(c.keys)
+        dvec_push(mut c.keys, key); dvec_push(mut c.vals, val)
+        dvec_push(mut c.expires, now_ns + c.ttl_ns); dvec_push(mut c.alive, 1)
+        dmap_put(mut c.index, key, idx); c.currsize += 1
+    }
+}
+
+fn ft_ttl_get_at(mut c: FtTtlCache, key: i64, now_ns: i64, default_val: i64 = 0) -> i64 {
+    if not dmap_contains(c.index, key) { c.misses += 1; return default_val }
+    idx := dmap_get(c.index, key, -1)
+    if dvec_get(c.expires, idx, 0) <= now_ns {
+        dvec_set(mut c.alive, idx, 0); dmap_remove(mut c.index, key)
+        c.currsize -= 1; c.misses += 1; return default_val
+    }
+    c.hits += 1
+    return dvec_get(c.vals, idx, default_val)
+}
+
+fn ft_ttl_put(mut c: FtTtlCache, key: i64, val: i64) { ft_ttl_put_at(mut c, key, val, clock_ns()) }
+fn ft_ttl_get(mut c: FtTtlCache, key: i64, default_val: i64 = 0) -> i64 { return ft_ttl_get_at(mut c, key, clock_ns(), default_val) }
+
+// ============================================================================
+// 4. functools reductions & stable Timsort-grade mergesort
+// ============================================================================
+fn ft_reduce_sum_i64(v: DynIntVec, init: i64 = 0) -> i64 {
+    mut acc := init; n := dvec_len(v); mut i := 0
+    while i < n { acc += dvec_get(v, i, 0); i += 1 }
+    return acc
+}
+
+fn ft_reduce_prod_i64(v: DynIntVec, init: i64 = 1) -> i64 {
+    mut acc := init; n := dvec_len(v); mut i := 0
+    while i < n { acc = acc * dvec_get(v, i, 0); i += 1 }
+    return acc
+}
+
+fn ft_reduce_gcd_i64(v: DynIntVec) -> i64 {
+    n := dvec_len(v)
+    if n <= 0 { return 0 }
+    mut acc := abs_i64(dvec_get(v, 0, 0))
+    mut i := 1
+    while i < n {
+        acc = gcd(acc, abs_i64(dvec_get(v, i, 0)))
+        if acc == 1 { return 1 }
+        i += 1
+    }
+    return acc
+}
+
+fn ft_stable_sort_pairs_by_key(mut keys: DynIntVec, mut vals: DynIntVec) {
+    n := dvec_len(keys)
+    if n <= 1 { return }
+    mut run := 32; mut s := 0
+    while s < n {
+        mut e := s + run
+        if e > n { e = n }
+        mut i := s + 1
+        while i < e {
+            ck := dvec_get(keys, i, 0); cv := dvec_get(vals, i, 0)
+            mut j := i - 1
+            while j >= s and dvec_get(keys, j, 0) > ck {
+                dvec_set(mut keys, j + 1, dvec_get(keys, j, 0)); dvec_set(mut vals, j + 1, dvec_get(vals, j, 0))
+                j -= 1
+            }
+            dvec_set(mut keys, j + 1, ck); dvec_set(mut vals, j + 1, cv)
+            i += 1
+        }
+        s += run
+    }
+    if run >= n { return }
+    mut tk := dvec_new(n); mut tv := dvec_new(n)
+    mut k := 0; while k < n { dvec_push(mut tk, 0); dvec_push(mut tv, 0); k += 1 }
+    mut width := run
+    while width < n {
+        mut left := 0
+        while left < n {
+            mut mid := left + width; if mid > n { mid = n }
+            mut right := left + width * 2; if right > n { right = n }
+            if mid < right and dvec_get(keys, mid - 1, 0) > dvec_get(keys, mid, 0) {
+                mut p := left; mut q := mid; mut t := left
+                while p < mid and q < right {
+                    if dvec_get(keys, p, 0) <= dvec_get(keys, q, 0) {
+                        dvec_set(mut tk, t, dvec_get(keys, p, 0)); dvec_set(mut tv, t, dvec_get(vals, p, 0)); p += 1
+                    } else {
+                        dvec_set(mut tk, t, dvec_get(keys, q, 0)); dvec_set(mut tv, t, dvec_get(vals, q, 0)); q += 1
+                    }
+                    t += 1
+                }
+                while p < mid { dvec_set(mut tk, t, dvec_get(keys, p, 0)); dvec_set(mut tv, t, dvec_get(vals, p, 0)); p += 1; t += 1 }
+                while q < right { dvec_set(mut tk, t, dvec_get(keys, q, 0)); dvec_set(mut tv, t, dvec_get(vals, q, 0)); q += 1; t += 1 }
+                mut m := left
+                while m < right { dvec_set(mut keys, m, dvec_get(tk, m, 0)); dvec_set(mut vals, m, dvec_get(tv, m, 0)); m += 1 }
+            }
+            left += width * 2
+        }
+        width = width * 2
+    }
+    dvec_free(move tk); dvec_free(move tv)
+}

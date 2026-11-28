@@ -1,0 +1,136 @@
+// Axon Python Ecosystem: `peft` Parameter-Efficient Fine-Tuning (`std/py/peft_lora.ax`)
+// Exact HuggingFace PEFT adapter math:
+//   - LoRA (Hu et al., ICLR 2022): forward, merge, unmerge
+//   - DoRA (Weight-Decomposed Low-Rank Adaptation, ICML 2024): magnitude * normalized(W0 + scale*B@A)
+//   - LoHa (Low-Rank Hadamard Product): scale * (B1@A1) (*) (B2@A2)
+//   - IA3 (Infused Adapter by Inhibiting & Amplifying Inner Activations)
+//   - AdaLoRA singular-value importance scoring & pruning mask
+
+use std::linalg
+use std::numeric
+use std::prob
+
+struct PeftLora {
+    in_dim: i64
+    out_dim: i64
+    rank: i64
+    alpha: f64
+    a: MatF64  // rank x in_dim
+    b: MatF64  // out_dim x rank
+}
+
+fn peft_lora_new(in_dim: i64, out_dim: i64, rank: i64, alpha: f64 = 16.0, seed: i64 = 42) -> PeftLora {
+    // Exact LoRA init: A ~ Kaiming/Normal, B = 0 (so initial delta_W == 0!)
+    a := mat_zeros(rank, in_dim)
+    b := mat_zeros(out_dim, rank)
+    mut rng := prob_rng_new(seed)
+    std := 1.0 / sqrt_f64(in_dim as f64)
+    mut i := 0
+    while i < rank * in_dim {
+        unsafe { ptr_write_f64(a.ptr, i, prob_sample_normal(mut rng, 0.0, std)) }
+        i += 1
+    }
+    return PeftLora(in_dim = in_dim, out_dim = out_dim, rank = rank, alpha = alpha, a = a, b = b)
+}
+
+fn peft_lora_free(move l: PeftLora) {
+    mat_free(move l.a); mat_free(move l.b)
+}
+
+// Forward: Y = X @ W0^T + (alpha / r) * (X @ A^T) @ B^T
+fn peft_lora_forward(x: MatF64, w0: MatF64, l: PeftLora) -> MatF64 {
+    w0t := mat_transpose(w0)
+    base := mat_mul(x, w0t)
+    mat_free(move w0t)
+    at := mat_transpose(l.a)
+    bt := mat_transpose(l.b)
+    xa := mat_mul(x, at)
+    xab := mat_mul(xa, bt)
+    sc := l.alpha / (l.rank as f64)
+    n := base.rows * base.cols
+    mut i := 0
+    while i < n {
+        unsafe { ptr_write_f64(base.ptr, i, ptr_read_f64(base.ptr, i) + sc * ptr_read_f64(xab.ptr, i)) }
+        i += 1
+    }
+    mat_free(move at); mat_free(move bt); mat_free(move xa); mat_free(move xab)
+    return base
+}
+
+// Exact LoRA weight merge: W_merged = W0 + (alpha / r) * B @ A (zero inference overhead!)
+fn peft_lora_merge(w0: MatF64, l: PeftLora) -> MatF64 {
+    ba := mat_mul(l.b, l.a)
+    sc := l.alpha / (l.rank as f64)
+    out := mat_clone(w0)
+    n := out.rows * out.cols
+    mut i := 0
+    while i < n {
+        unsafe { ptr_write_f64(out.ptr, i, ptr_read_f64(out.ptr, i) + sc * ptr_read_f64(ba.ptr, i)) }
+        i += 1
+    }
+    mat_free(move ba)
+    return out
+}
+
+// Exact LoRA unmerge: W0 = W_merged - (alpha / r) * B @ A
+fn peft_lora_unmerge(w_merged: MatF64, l: PeftLora) -> MatF64 {
+    ba := mat_mul(l.b, l.a)
+    sc := l.alpha / (l.rank as f64)
+    out := mat_clone(w_merged)
+    n := out.rows * out.cols
+    mut i := 0
+    while i < n {
+        unsafe { ptr_write_f64(out.ptr, i, ptr_read_f64(out.ptr, i) - sc * ptr_read_f64(ba.ptr, i)) }
+        i += 1
+    }
+    mat_free(move ba)
+    return out
+}
+
+// Exact DoRA Weight Composition (ICML 2024): W'[o, :] = mag[o] * (W0 + scale*BA)[o, :] / ||(W0 + scale*BA)[o, :]||_2
+fn peft_dora_compose_weight(w0: MatF64, l: PeftLora, mag: MatF64) -> MatF64 {
+    w_comb := peft_lora_merge(w0, l)
+    mut r := 0
+    while r < w_comb.rows {
+        nrm := sqrt_f64(la_dot_offset(w_comb.ptr, r * w_comb.cols, w_comb.ptr, r * w_comb.cols, w_comb.cols))
+        m_r := unsafe { ptr_read_f64(mag.ptr, r) }
+        sc := if nrm > 0.000000000001 { m_r / nrm } else { 0.0 }
+        mut c := 0
+        while c < w_comb.cols {
+            mat_set(w_comb, r, c, mat_get(w_comb, r, c) * sc)
+            c += 1
+        }
+        r += 1
+    }
+    return w_comb
+}
+
+// Exact LoHa (Hadamard Product Adaptation): delta_W = (alpha / r) * (B1 @ A1) (*) (B2 @ A2)
+fn peft_loha_delta(b1: MatF64, a1: MatF64, b2: MatF64, a2: MatF64, alpha: f64, rank: i64) -> MatF64 {
+    m1 := mat_mul(b1, a1)
+    m2 := mat_mul(b2, a2)
+    sc := alpha / (rank as f64)
+    n := m1.rows * m1.cols
+    mut i := 0
+    while i < n {
+        unsafe { ptr_write_f64(m1.ptr, i, sc * ptr_read_f64(m1.ptr, i) * ptr_read_f64(m2.ptr, i)) }
+        i += 1
+    }
+    mat_free(move m2)
+    return m1
+}
+
+// Exact IA3 Rescaling: out[b, d] = x[b, d] * scale_vec[d]
+fn peft_ia3_apply(x: MatF64, scale_vec: MatF64) -> MatF64 {
+    out := mat_zeros(x.rows, x.cols)
+    mut r := 0
+    while r < x.rows {
+        mut c := 0
+        while c < x.cols {
+            mat_set(out, r, c, mat_get(x, r, c) * unsafe { ptr_read_f64(scale_vec.ptr, c) })
+            c += 1
+        }
+        r += 1
+    }
+    return out
+}

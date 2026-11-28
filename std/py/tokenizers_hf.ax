@@ -1,0 +1,336 @@
+// Axon Python Ecosystem: HuggingFace `tokenizers` (`std/py/tokenizers_hf.ax`)
+//   - WordPiece (BERT exact greedy longest-match with `##` continuation prefix & [UNK])
+//   - BPE Trainer & Pair-Merge Encoder (HuggingFace tokenizers.models.BPE)
+//   - Unigram / SentencePiece Viterbi optimal log-probability segmentation
+
+use std::ds
+use std::str
+use std::linalg
+
+// ============================================================================
+// 1. WordPiece Tokenizer (exact BERT greedy longest-match algorithm)
+// ============================================================================
+struct HfWordPiece {
+    vocab: StrMap
+    id_to_tok: StrVec
+    unk_id: i64
+    max_word_len: i64
+}
+
+fn hft_wp_new(unk_tok: str = "[UNK]") -> HfWordPiece {
+    mut v := smap_new(256)
+    mut it := svec_new(128, 2048)
+    svec_push(mut it, unk_tok)
+    smap_set_i64(mut v, unk_tok, 0)
+    return HfWordPiece(vocab = v, id_to_tok = it, unk_id = 0, max_word_len = 100)
+}
+
+fn hft_wp_free(move wp: HfWordPiece) {
+    smap_free(move wp.vocab)
+    svec_free(move wp.id_to_tok)
+}
+
+fn hft_wp_add(mut wp: HfWordPiece, tok: str) -> i64 {
+    if smap_has(wp.vocab, tok) { return smap_get_i64(wp.vocab, tok, 0) }
+    id := svec_len(wp.id_to_tok)
+    svec_push(mut wp.id_to_tok, tok)
+    smap_set_i64(mut wp.vocab, tok, id)
+    return id
+}
+
+fn hft_wp_encode_word(wp: HfWordPiece, word_in: str, mut out_ids: DynIntVec) {
+    w := str_to_lower(word_in)
+    n := str_len(w)
+    if n == 0 { return }
+    if n > wp.max_word_len { dvec_push(mut out_ids, wp.unk_id); return }
+    mut sub_ids := dvec_new(8)
+    mut start := 0
+    mut is_bad := false
+    while start < n {
+        mut end := n
+        mut found_id := -1
+        while start < end {
+            raw_sub := str_slice(w, start, end)
+            cand := if start > 0 { "##" + raw_sub } else { raw_sub }
+            if smap_has(wp.vocab, cand) {
+                found_id = smap_get_i64(wp.vocab, cand, -1)
+                break
+            }
+            end -= 1
+        }
+        if found_id < 0 { is_bad = true; break }
+        dvec_push(mut sub_ids, found_id)
+        start = end
+    }
+    if is_bad {
+        dvec_push(mut out_ids, wp.unk_id)
+    } else {
+        mut i := 0
+        while i < dvec_len(sub_ids) { dvec_push(mut out_ids, dvec_get(sub_ids, i, 0)); i += 1 }
+    }
+    dvec_free(move sub_ids)
+}
+
+fn hft_wp_encode(wp: HfWordPiece, text: str) -> DynIntVec {
+    mut out := dvec_new(32)
+    n := str_len(text)
+    mut i := 0
+    while i < n {
+        while i < n and is_ascii_ws(str_byte(text, i)) { i += 1 }
+        if i >= n { break }
+        s := i
+        while i < n and not is_ascii_ws(str_byte(text, i)) { i += 1 }
+        hft_wp_encode_word(wp, str_slice(text, s, i), mut out)
+    }
+    return out
+}
+
+// ============================================================================
+// 2. BPE Trainer & Encoder (exact Sennrich / HuggingFace BPE pair-merge priority)
+// ============================================================================
+struct HfBpe {
+    vocab: StrMap
+    id_to_tok: StrVec
+    merge_left: StrVec
+    merge_right: StrVec
+    merge_rank: StrMap // "left\tright" -> rank (0 = highest priority)
+}
+
+fn hft_bpe_free(move b: HfBpe) {
+    smap_free(move b.vocab); svec_free(move b.id_to_tok)
+    svec_free(move b.merge_left); svec_free(move b.merge_right)
+    smap_free(move b.merge_rank)
+}
+
+fn hft_bpe_train(corpus: str, num_merges: i64) -> HfBpe {
+    mut vocab := smap_new(256)
+    mut id_to_tok := svec_new(256, 4096)
+    mut ml := svec_new(num_merges + 4, num_merges * 16 + 64)
+    mut mr := svec_new(num_merges + 4, num_merges * 16 + 64)
+    mut mrank := smap_new(num_merges * 2 + 16)
+
+    // Split corpus into words, represent as flat symbol sequence separated by sentinel -1
+    mut syms := dvec_new(str_len(corpus) + 32)
+    n := str_len(corpus)
+    mut i := 0
+    while i < n {
+        c := str_byte(corpus, i)
+        if is_ascii_ws(c) {
+            dvec_push(mut syms, -1)
+        } else {
+            ch := str_slice(corpus, i, i + 1)
+            mut tid := -1
+            if smap_has(vocab, ch) { tid = smap_get_i64(vocab, ch, 0) }
+            else {
+                tid = svec_len(id_to_tok)
+                svec_push(mut id_to_tok, ch)
+                smap_set_i64(mut vocab, ch, tid)
+            }
+            dvec_push(mut syms, tid)
+        }
+        i += 1
+    }
+
+    // Iteratively merge most frequent adjacent pair
+    mut step := 0
+    while step < num_merges {
+        sl := dvec_len(syms)
+        mut pair_counts := dmap_new(512)
+        mut best_key := -1
+        mut best_cnt := 0
+        mut best_a := -1
+        mut best_b := -1
+        i = 0
+        while i + 1 < sl {
+            a := dvec_get(syms, i, -1)
+            b := dvec_get(syms, i + 1, -1)
+            if a >= 0 and b >= 0 {
+                pk := (a << 20) | b
+                nc := dmap_get(pair_counts, pk, 0) + 1
+                dmap_put(mut pair_counts, pk, nc)
+                if nc > best_cnt { best_cnt = nc; best_key = pk; best_a = a; best_b = b }
+            }
+            i += 1
+        }
+        dmap_free(move pair_counts)
+        if best_cnt < 2 or best_a < 0 { break }
+
+        sa := "" + svec_get(id_to_tok, best_a)
+        sb := "" + svec_get(id_to_tok, best_b)
+        merged := sa + sb
+        new_id := svec_len(id_to_tok)
+        svec_push(mut id_to_tok, merged)
+        smap_set_i64(mut vocab, merged, new_id)
+        svec_push(mut ml, sa); svec_push(mut mr, sb)
+        smap_set_i64(mut mrank, sa + "\t" + sb, step)
+
+        // Replace occurrences of (best_a, best_b) -> new_id in syms
+        mut nsyms := dvec_new(sl)
+        i = 0
+        while i < sl {
+            if i + 1 < sl and dvec_get(syms, i, -1) == best_a and dvec_get(syms, i + 1, -1) == best_b {
+                dvec_push(mut nsyms, new_id)
+                i += 2
+            } else {
+                dvec_push(mut nsyms, dvec_get(syms, i, -1))
+                i += 1
+            }
+        }
+        old := syms
+        syms = nsyms
+        dvec_free(move old)
+        step += 1
+    }
+    dvec_free(move syms)
+    return HfBpe(vocab = vocab, id_to_tok = id_to_tok, merge_left = ml, merge_right = mr, merge_rank = mrank)
+}
+
+fn hft_bpe_encode_word(bpe: HfBpe, word: str, mut out: DynIntVec) {
+    wl := str_len(word)
+    if wl == 0 { return }
+    mut toks := svec_new(wl + 4, wl * 4 + 16)
+    mut i := 0
+    while i < wl { svec_push(mut toks, str_slice(word, i, i + 1)); i += 1 }
+    while svec_len(toks) > 1 {
+        nt := svec_len(toks)
+        mut best_r := 999999999
+        mut best_i := -1
+        i = 0
+        while i + 1 < nt {
+            key := ("" + svec_get(toks, i)) + "\t" + ("" + svec_get(toks, i + 1))
+            if smap_has(bpe.merge_rank, key) {
+                r := smap_get_i64(bpe.merge_rank, key, 999999999)
+                if r < best_r { best_r = r; best_i = i }
+            }
+            i += 1
+        }
+        if best_i < 0 { break }
+        mut ntoks := svec_new(nt, wl * 4 + 16)
+        i = 0
+        while i < nt {
+            if i == best_i {
+                svec_push(mut ntoks, ("" + svec_get(toks, i)) + ("" + svec_get(toks, i + 1)))
+                i += 2
+            } else {
+                svec_push(mut ntoks, "" + svec_get(toks, i))
+                i += 1
+            }
+        }
+        old := toks
+        toks = ntoks
+        svec_free(move old)
+    }
+    i = 0
+    while i < svec_len(toks) {
+        t := svec_get(toks, i)
+        if smap_has(bpe.vocab, t) { dvec_push(mut out, smap_get_i64(bpe.vocab, t, 0)) }
+        else { dvec_push(mut out, -1) }
+        i += 1
+    }
+    svec_free(move toks)
+}
+
+fn hft_bpe_encode(bpe: HfBpe, text: str) -> DynIntVec {
+    mut out := dvec_new(32)
+    n := str_len(text)
+    mut i := 0
+    while i < n {
+        while i < n and is_ascii_ws(str_byte(text, i)) { i += 1 }
+        if i >= n { break }
+        s := i
+        while i < n and not is_ascii_ws(str_byte(text, i)) { i += 1 }
+        hft_bpe_encode_word(bpe, str_slice(text, s, i), mut out)
+    }
+    return out
+}
+
+// ============================================================================
+// 3. Unigram / SentencePiece Viterbi Optimal Segmentation (Kudo, ACL 2018)
+// ============================================================================
+struct HfUnigram {
+    vocab: StrMap
+    pieces: StrVec
+    logprobs_ptr: i64
+    cap: i64
+}
+
+fn hft_unigram_new(cap_in: i64 = 128) -> HfUnigram {
+    mut cap := cap_in
+    if cap < 32 { cap = 32 }
+    lp := unsafe { mem_alloc_aligned(cap * 8 + 64) }
+    return HfUnigram(vocab = smap_new(cap * 2), pieces = svec_new(cap, cap * 12), logprobs_ptr = lp, cap = cap)
+}
+
+fn hft_unigram_free(move u: HfUnigram) {
+    smap_free(move u.vocab); svec_free(move u.pieces)
+    if u.logprobs_ptr != 0 { unsafe { mem_free_aligned(u.logprobs_ptr) } }
+}
+
+fn hft_unigram_add(mut u: HfUnigram, piece: str, logprob: f64) -> i64 {
+    id := svec_len(u.pieces)
+    if id >= u.cap {
+        nc := u.cap * 2
+        np := unsafe { mem_alloc_aligned(nc * 8 + 64) }
+        unsafe { mem_copy(np, u.logprobs_ptr, u.cap * 8); mem_free_aligned(u.logprobs_ptr) }
+        u.logprobs_ptr = np; u.cap = nc
+    }
+    svec_push(mut u.pieces, piece)
+    smap_set_i64(mut u.vocab, piece, id)
+    unsafe { ptr_write_f64(u.logprobs_ptr, id, logprob) }
+    return id
+}
+
+fn hft_unigram_viterbi(u: HfUnigram, text: str) -> DynIntVec {
+    n := str_len(text)
+    best_sc := mat_new(1, n + 1, -1000000000000.0)
+    best_id := ibuf_new(n + 2)
+    best_prev := ibuf_new(n + 2)
+    mut i := 0
+    while i <= n { ibuf_push(best_id, -1); ibuf_push(best_prev, -1); i += 1 }
+    unsafe { ptr_write_f64(best_sc.ptr, 0, 0.0) }
+    i = 0
+    while i < n {
+        cur_sc := unsafe { ptr_read_f64(best_sc.ptr, i) }
+        if cur_sc <= -999999999999.0 { i += 1; continue }
+        mut matched_any := false
+        mut end := i + 1
+        mut max_e := i + 32
+        if max_e > n { max_e = n }
+        while end <= max_e {
+            sub := str_slice(text, i, end)
+            if smap_has(u.vocab, sub) {
+                pid := smap_get_i64(u.vocab, sub, -1)
+                sc := cur_sc + unsafe { ptr_read_f64(u.logprobs_ptr, pid) }
+                if sc > unsafe { ptr_read_f64(best_sc.ptr, end) } {
+                    unsafe { ptr_write_f64(best_sc.ptr, end, sc) }
+                    ibuf_set(best_id, end, pid)
+                    ibuf_set(best_prev, end, i)
+                }
+                matched_any = true
+            }
+            end += 1
+        }
+        if not matched_any {
+            // Single-byte unk fallback (-100 penalty)
+            sc := cur_sc - 100.0
+            if sc > unsafe { ptr_read_f64(best_sc.ptr, i + 1) } {
+                unsafe { ptr_write_f64(best_sc.ptr, i + 1, sc) }
+                ibuf_set(best_id, i + 1, -1)
+                ibuf_set(best_prev, i + 1, i)
+            }
+        }
+        i += 1
+    }
+    mut rev := dvec_new(n + 2)
+    mut pos := n
+    while pos > 0 {
+        dvec_push(mut rev, ibuf_get(best_id, pos))
+        pos = ibuf_get(best_prev, pos)
+        if pos < 0 { break }
+    }
+    mut out := dvec_new(dvec_len(rev))
+    mut k := dvec_len(rev) - 1
+    while k >= 0 { dvec_push(mut out, dvec_get(rev, k, -1)); k -= 1 }
+    dvec_free(move rev); mat_free(move best_sc); buf_free(move best_id); buf_free(move best_prev)
+    return out
+}

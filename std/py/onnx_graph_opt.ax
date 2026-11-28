@@ -1,0 +1,305 @@
+// Axon Python Ecosystem: `onnx` / `torch.fx` / `tvm` Graph IR, Optimizer & Runtime (`std/py/onnx_graph_opt.ax`)
+//   - Static Computation DAG IR (INPUT, CONST, MATMUL, ADD, RELU, FUSED_GEMM_BIAS, FUSED_GEMM_BIAS_RELU)
+//   - Pass 1: Dead-Code Elimination (DCE) via backward reachability from output node
+//   - Pass 2: Operator Fusion (`MatMul + Add -> FusedGemmBias`, `FusedGemmBias + ReLU -> FusedGemmBiasRelu`)
+//   - Pass 3: Liveness-Based Buffer Reuse Memory Planner (computes minimum reusable scratch slots!)
+//   - Native Inference Executor powered by hardware AVX2+FMA3 `avx_gemm_f32`!
+
+use std::ds
+use std::linalg
+use std::ai_math
+
+fn OG_OP_INPUT() -> i64           { return 0 }
+fn OG_OP_CONST() -> i64           { return 1 }
+fn OG_OP_MATMUL() -> i64          { return 2 }
+fn OG_OP_ADD() -> i64             { return 3 }
+fn OG_OP_RELU() -> i64            { return 4 }
+fn OG_OP_GEMM_BIAS() -> i64       { return 5 }
+fn OG_OP_GEMM_BIAS_RELU() -> i64  { return 6 }
+
+struct OgGraph {
+    ops: DynIntVec
+    in0: DynIntVec
+    in1: DynIntVec
+    in2: DynIntVec   // bias input for fused ops
+    rows: DynIntVec
+    cols: DynIntVec
+    alive: DynIntVec
+    slot_id: DynIntVec // assigned reusable buffer slot from liveness planner
+    data_ptrs: DynIntVec // f32 buffer for CONST / INPUT
+    output_node: i64
+    num_fused: i64
+    num_dce: i64
+    peak_slots: i64
+}
+
+fn og_graph_new() -> OgGraph {
+    return OgGraph(
+        ops = dvec_new(32), in0 = dvec_new(32), in1 = dvec_new(32), in2 = dvec_new(32),
+        rows = dvec_new(32), cols = dvec_new(32), alive = dvec_new(32), slot_id = dvec_new(32),
+        data_ptrs = dvec_new(32), output_node = -1, num_fused = 0, num_dce = 0, peak_slots = 0
+    )
+}
+
+fn og_graph_free(move g: OgGraph) {
+    n := dvec_len(g.ops)
+    mut i := 0
+    while i < n {
+        p := dvec_get(g.data_ptrs, i, 0)
+        if p != 0 { unsafe { mem_free_aligned(p) } }
+        i += 1
+    }
+    dvec_free(move g.ops); dvec_free(move g.in0); dvec_free(move g.in1); dvec_free(move g.in2)
+    dvec_free(move g.rows); dvec_free(move g.cols); dvec_free(move g.alive)
+    dvec_free(move g.slot_id); dvec_free(move g.data_ptrs)
+}
+
+fn _og_add_node(mut g: OgGraph, op: i64, a: i64, b: i64, c: i64, r: i64, col: i64, ptr: i64) -> i64 {
+    id := dvec_len(g.ops)
+    dvec_push(mut g.ops, op); dvec_push(mut g.in0, a); dvec_push(mut g.in1, b); dvec_push(mut g.in2, c)
+    dvec_push(mut g.rows, r); dvec_push(mut g.cols, col); dvec_push(mut g.alive, 1)
+    dvec_push(mut g.slot_id, -1); dvec_push(mut g.data_ptrs, ptr)
+    return id
+}
+
+fn og_add_input(mut g: OgGraph, r: i64, c: i64) -> i64 {
+    p := unsafe { mem_alloc_aligned(r * c * 4 + 64) }
+    unsafe { mem_set(p, 0, r * c * 4) }
+    return _og_add_node(mut g, OG_OP_INPUT(), -1, -1, -1, r, c, p)
+}
+
+fn og_add_const_f32(mut g: OgGraph, r: i64, c: i64, fill: f64) -> i64 {
+    p := unsafe { mem_alloc_aligned(r * c * 4 + 64) }
+    mut i := 0
+    while i < r * c { unsafe { ptr_write_f32(p, i, fill) }; i += 1 }
+    return _og_add_node(mut g, OG_OP_CONST(), -1, -1, -1, r, c, p)
+}
+
+fn og_set_input_f32(g: OgGraph, nid: i64, idx: i64, val: f64) {
+    unsafe { ptr_write_f32(dvec_get(g.data_ptrs, nid, 0), idx, val) }
+}
+
+fn og_add_matmul(mut g: OgGraph, a: i64, b: i64) -> i64 {
+    r := dvec_get(g.rows, a, 1); c := dvec_get(g.cols, b, 1)
+    return _og_add_node(mut g, OG_OP_MATMUL(), a, b, -1, r, c, 0)
+}
+
+fn og_add_bias_add(mut g: OgGraph, a: i64, bias: i64) -> i64 {
+    r := dvec_get(g.rows, a, 1); c := dvec_get(g.cols, a, 1)
+    return _og_add_node(mut g, OG_OP_ADD(), a, bias, -1, r, c, 0)
+}
+
+fn og_add_relu(mut g: OgGraph, a: i64) -> i64 {
+    r := dvec_get(g.rows, a, 1); c := dvec_get(g.cols, a, 1)
+    return _og_add_node(mut g, OG_OP_RELU(), a, -1, -1, r, c, 0)
+}
+
+// Pass 1: Operator Fusion (MatMul+Add -> GEMM_BIAS, GEMM_BIAS+ReLU -> GEMM_BIAS_RELU)
+fn og_pass_fuse(mut g: OgGraph) {
+    n := dvec_len(g.ops)
+    // Count consumer uses per node so we only fuse single-use intermediates!
+    uses := ibuf_new(n + 2)
+    mut i := 0; while i < n { ibuf_push(uses, 0); i += 1 }
+    i = 0
+    while i < n {
+        if dvec_get(g.alive, i, 0) == 1 {
+            a := dvec_get(g.in0, i, -1); b := dvec_get(g.in1, i, -1); c := dvec_get(g.in2, i, -1)
+            if a >= 0 { ibuf_set(uses, a, ibuf_get(uses, a) + 1) }
+            if b >= 0 { ibuf_set(uses, b, ibuf_get(uses, b) + 1) }
+            if c >= 0 { ibuf_set(uses, c, ibuf_get(uses, c) + 1) }
+        }
+        i += 1
+    }
+    // Pattern 1: ADD(MATMUL(X, W), B) -> GEMM_BIAS(X, W, B)
+    i = 0
+    while i < n {
+        if dvec_get(g.alive, i, 0) == 1 and dvec_get(g.ops, i, 0) == OG_OP_ADD() {
+            mm := dvec_get(g.in0, i, -1)
+            bias := dvec_get(g.in1, i, -1)
+            if mm >= 0 and dvec_get(g.ops, mm, 0) == OG_OP_MATMUL() and ibuf_get(uses, mm) == 1 {
+                dvec_set(mut g.ops, i, OG_OP_GEMM_BIAS())
+                dvec_set(mut g.in0, i, dvec_get(g.in0, mm, -1))
+                dvec_set(mut g.in1, i, dvec_get(g.in1, mm, -1))
+                dvec_set(mut g.in2, i, bias)
+                dvec_set(mut g.alive, mm, 0)
+                g.num_fused += 1
+            }
+        }
+        i += 1
+    }
+    // Pattern 2: RELU(GEMM_BIAS(X, W, B)) -> GEMM_BIAS_RELU(X, W, B)
+    i = 0
+    while i < n {
+        if dvec_get(g.alive, i, 0) == 1 and dvec_get(g.ops, i, 0) == OG_OP_RELU() {
+            gb := dvec_get(g.in0, i, -1)
+            if gb >= 0 and dvec_get(g.ops, gb, 0) == OG_OP_GEMM_BIAS() and ibuf_get(uses, gb) == 1 {
+                dvec_set(mut g.ops, i, OG_OP_GEMM_BIAS_RELU())
+                dvec_set(mut g.in0, i, dvec_get(g.in0, gb, -1))
+                dvec_set(mut g.in1, i, dvec_get(g.in1, gb, -1))
+                dvec_set(mut g.in2, i, dvec_get(g.in2, gb, -1))
+                dvec_set(mut g.alive, gb, 0)
+                g.num_fused += 1
+            }
+        }
+        i += 1
+    }
+    buf_free(move uses)
+}
+
+// Pass 2: Dead-Code Elimination via backward reachability from output_node
+fn og_pass_dce(mut g: OgGraph, out_id: i64) {
+    g.output_node = out_id
+    n := dvec_len(g.ops)
+    reach := ibuf_new(n + 2)
+    mut i := 0; while i < n { ibuf_push(reach, 0); i += 1 }
+    if out_id >= 0 and out_id < n { ibuf_set(reach, out_id, 1) }
+    i = n - 1
+    while i >= 0 {
+        if ibuf_get(reach, i) == 1 {
+            a := dvec_get(g.in0, i, -1); b := dvec_get(g.in1, i, -1); c := dvec_get(g.in2, i, -1)
+            if a >= 0 { ibuf_set(reach, a, 1) }
+            if b >= 0 { ibuf_set(reach, b, 1) }
+            if c >= 0 { ibuf_set(reach, c, 1) }
+        }
+        i -= 1
+    }
+    mut elim := 0
+    i = 0
+    while i < n {
+        if dvec_get(g.alive, i, 0) == 1 and ibuf_get(reach, i) == 0 {
+            dvec_set(mut g.alive, i, 0)
+            elim += 1
+        }
+        i += 1
+    }
+    g.num_dce += elim
+    buf_free(move reach)
+}
+
+// Pass 3: Liveness-Based Static Memory Buffer Reuse Planner (TVM/ONNXRuntime style!)
+fn og_plan_memory(mut g: OgGraph) -> i64 {
+    n := dvec_len(g.ops)
+    last_use := ibuf_new(n + 2)
+    mut i := 0; while i < n { ibuf_push(last_use, -1); i += 1 }
+    if g.output_node >= 0 { ibuf_set(last_use, g.output_node, n) }
+    i = 0
+    while i < n {
+        if dvec_get(g.alive, i, 0) == 1 {
+            a := dvec_get(g.in0, i, -1); b := dvec_get(g.in1, i, -1); c := dvec_get(g.in2, i, -1)
+            if a >= 0 { ibuf_set(last_use, a, i) }
+            if b >= 0 { ibuf_set(last_use, b, i) }
+            if c >= 0 { ibuf_set(last_use, c, i) }
+        }
+        i += 1
+    }
+    // Greedy interval coloring for computed intermediate nodes
+    slot_free_at := ibuf_new(n + 2)
+    mut num_slots := 0
+    i = 0
+    while i < n {
+        op := dvec_get(g.ops, i, 0)
+        if dvec_get(g.alive, i, 0) == 1 and op != OG_OP_INPUT() and op != OG_OP_CONST() {
+            mut chosen := -1
+            mut s := 0
+            while s < num_slots {
+                if ibuf_get(slot_free_at, s) < i { chosen = s; break }
+                s += 1
+            }
+            if chosen < 0 {
+                chosen = num_slots
+                ibuf_push(slot_free_at, -1)
+                num_slots += 1
+            }
+            dvec_set(mut g.slot_id, i, chosen)
+            ibuf_set(slot_free_at, chosen, ibuf_get(last_use, i))
+        }
+        i += 1
+    }
+    g.peak_slots = num_slots
+    buf_free(move last_use); buf_free(move slot_free_at)
+    return num_slots
+}
+
+// Native Inference Runtime executing optimized graph with hardware AVX2+FMA3 `avx_gemm_f32`!
+fn og_execute(g: OgGraph) -> MatF64 {
+    n := dvec_len(g.ops)
+    mut max_el := 1
+    mut i := 0
+    while i < n {
+        sz := dvec_get(g.rows, i, 1) * dvec_get(g.cols, i, 1)
+        if sz > max_el { max_el = sz }
+        i += 1
+    }
+    nslots := if g.peak_slots > 0 { g.peak_slots } else { 1 }
+    pool := unsafe { mem_alloc_aligned(nslots * max_el * 4 + 64) }
+    mut node_ptrs := dvec_new(n + 2)
+    i = 0
+    while i < n {
+        op := dvec_get(g.ops, i, 0)
+        if op == OG_OP_INPUT() or op == OG_OP_CONST() {
+            dvec_push(mut node_ptrs, dvec_get(g.data_ptrs, i, 0))
+        } else {
+            sl := dvec_get(g.slot_id, i, 0)
+            dvec_push(mut node_ptrs, pool + (if sl >= 0 { sl } else { 0 }) * max_el * 4)
+        }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        if dvec_get(g.alive, i, 0) == 1 {
+            op := dvec_get(g.ops, i, 0)
+            po := dvec_get(node_ptrs, i, 0)
+            r := dvec_get(g.rows, i, 1); c := dvec_get(g.cols, i, 1)
+            if op == OG_OP_MATMUL() or op == OG_OP_GEMM_BIAS() or op == OG_OP_GEMM_BIAS_RELU() {
+                a := dvec_get(g.in0, i, 0); b := dvec_get(g.in1, i, 0)
+                k := dvec_get(g.cols, a, 1)
+                unsafe { avx_gemm_f32(dvec_get(node_ptrs, a, 0), dvec_get(node_ptrs, b, 0), po, r, k, c) }
+                if op == OG_OP_GEMM_BIAS() or op == OG_OP_GEMM_BIAS_RELU() {
+                    bp := dvec_get(node_ptrs, dvec_get(g.in2, i, 0), 0)
+                    mut row := 0
+                    while row < r {
+                        mut col := 0
+                        while col < c {
+                            mut v := unsafe { ptr_read_f32(po, row * c + col) } + unsafe { ptr_read_f32(bp, col) }
+                            if op == OG_OP_GEMM_BIAS_RELU() and v < 0.0 { v = 0.0 }
+                            unsafe { ptr_write_f32(po, row * c + col, v) }
+                            col += 1
+                        }
+                        row += 1
+                    }
+                }
+            } else if op == OG_OP_ADD() {
+                pa := dvec_get(node_ptrs, dvec_get(g.in0, i, 0), 0)
+                pb := dvec_get(node_ptrs, dvec_get(g.in1, i, 0), 0)
+                mut row := 0
+                while row < r {
+                    mut col := 0
+                    while col < c {
+                        unsafe { ptr_write_f32(po, row * c + col, ptr_read_f32(pa, row * c + col) + ptr_read_f32(pb, col)) }
+                        col += 1
+                    }
+                    row += 1
+                }
+            } else if op == OG_OP_RELU() {
+                pa := dvec_get(node_ptrs, dvec_get(g.in0, i, 0), 0)
+                mut j := 0
+                while j < r * c {
+                    v := unsafe { ptr_read_f32(pa, j) }
+                    unsafe { ptr_write_f32(po, j, if v > 0.0 { v } else { 0.0 }) }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    orow := dvec_get(g.rows, g.output_node, 1); ocol := dvec_get(g.cols, g.output_node, 1)
+    out := mat_zeros(orow, ocol)
+    optr := dvec_get(node_ptrs, g.output_node, 0)
+    mut j := 0
+    while j < orow * ocol {
+        unsafe { ptr_write_f64(out.ptr, j, ptr_read_f32(optr, j)) }
+        j += 1
+    }
+    dvec_free(move node_ptrs); unsafe { mem_free_aligned(pool) }
+    return out
+}

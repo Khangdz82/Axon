@@ -1,0 +1,409 @@
+// Axon Python Ecosystem: `scipy.sparse` (`std/py/scipy_sparse.ax`)
+//   - COO -> CSR conversion (exact duplicate summing)
+//   - CSR Transpose & Gustavson O(flops) SpGEMM (`ssp_csr_matmul`)
+//   - Restarted GMRES(m) with Modified Gram-Schmidt Arnoldi & Givens rotations
+//   - Symmetric Lanczos top-k eigensolver (`ssp_lanczos_eigsh`)
+
+use std::ds
+use std::linalg
+use std::numeric
+
+struct CooMat {
+    rows: i64
+    cols: i64
+    r_idx: DynIntVec
+    c_idx: DynIntVec
+    vals_ptr: i64
+    vals_cap: i64
+}
+
+fn ssp_coo_new(rows: i64, cols: i64, cap_in: i64 = 64) -> CooMat {
+    mut cap := cap_in
+    if cap < 16 { cap = 16 }
+    vp := unsafe { mem_alloc_aligned(cap * 8 + 64) }
+    return CooMat(rows = rows, cols = cols, r_idx = dvec_new(cap), c_idx = dvec_new(cap), vals_ptr = vp, vals_cap = cap)
+}
+
+fn ssp_coo_free(move m: CooMat) {
+    dvec_free(move m.r_idx)
+    dvec_free(move m.c_idx)
+    if m.vals_ptr != 0 { unsafe { mem_free_aligned(m.vals_ptr) } }
+}
+
+fn ssp_coo_push(mut m: CooMat, r: i64, c: i64, v: f64) {
+    n := dvec_len(m.r_idx)
+    if n >= m.vals_cap {
+        nc := m.vals_cap * 2
+        np := unsafe { mem_alloc_aligned(nc * 8 + 64) }
+        unsafe { mem_copy(np, m.vals_ptr, m.vals_cap * 8); mem_free_aligned(m.vals_ptr) }
+        m.vals_ptr = np
+        m.vals_cap = nc
+    }
+    dvec_push(mut m.r_idx, r)
+    dvec_push(mut m.c_idx, c)
+    unsafe { ptr_write_f64(m.vals_ptr, n, v) }
+}
+
+// Convert COO to canonical sorted CSR summing duplicates (exact scipy.sparse.coo_matrix.tocsr())
+fn ssp_coo_to_csr(m: CooMat) -> CsrMat {
+    nnz_raw := dvec_len(m.r_idx)
+    rp := ibuf_new(m.rows + 1)
+    mut i := 0
+    while i <= m.rows { ibuf_push(rp, 0); i += 1 }
+    i = 0
+    while i < nnz_raw {
+        r := dvec_get(m.r_idx, i, 0)
+        if r >= 0 and r < m.rows { ibuf_set(rp, r + 1, ibuf_get(rp, r + 1) + 1) }
+        i += 1
+    }
+    i = 0
+    while i < m.rows {
+        ibuf_set(rp, i + 1, ibuf_get(rp, i + 1) + ibuf_get(rp, i))
+        i += 1
+    }
+    total := ibuf_get(rp, m.rows)
+    ci := ibuf_new(total + 4)
+    i = 0
+    while i < total { ibuf_push(ci, 0); i += 1 }
+    vp := unsafe { mem_alloc_aligned(total * 8 + 64) }
+    cur := ibuf_new(m.rows + 1)
+    i = 0
+    while i <= m.rows { ibuf_push(cur, ibuf_get(rp, i)); i += 1 }
+    i = 0
+    while i < nnz_raw {
+        r := dvec_get(m.r_idx, i, 0)
+        c := dvec_get(m.c_idx, i, 0)
+        if r >= 0 and r < m.rows {
+            pos := ibuf_get(cur, r)
+            ibuf_set(ci, pos, c)
+            unsafe { ptr_write_f64(vp, pos, ptr_read_f64(m.vals_ptr, i)) }
+            ibuf_set(cur, r, pos + 1)
+        }
+        i += 1
+    }
+    buf_free(move cur)
+    // Sort each row by column and merge duplicates
+    out_rp := ibuf_new(m.rows + 1)
+    ibuf_push(out_rp, 0)
+    out_ci := ibuf_new(total + 4)
+    out_vp := unsafe { mem_alloc_aligned(total * 8 + 64) }
+    mut w := 0
+    mut r := 0
+    while r < m.rows {
+        s := ibuf_get(rp, r)
+        e := ibuf_get(rp, r + 1)
+        // Insertion sort row [s, e) by col
+        mut a := s + 1
+        while a < e {
+            kc := ibuf_get(ci, a)
+            kv := unsafe { ptr_read_f64(vp, a) }
+            mut b := a - 1
+            while b >= s and ibuf_get(ci, b) > kc {
+                ibuf_set(ci, b + 1, ibuf_get(ci, b))
+                unsafe { ptr_write_f64(vp, b + 1, ptr_read_f64(vp, b)) }
+                b -= 1
+            }
+            ibuf_set(ci, b + 1, kc)
+            unsafe { ptr_write_f64(vp, b + 1, kv) }
+            a += 1
+        }
+        // Merge duplicate cols
+        mut k := s
+        while k < e {
+            col := ibuf_get(ci, k)
+            mut acc := unsafe { ptr_read_f64(vp, k) }
+            k += 1
+            while k < e and ibuf_get(ci, k) == col {
+                acc += unsafe { ptr_read_f64(vp, k) }
+                k += 1
+            }
+            if acc != 0.0 {
+                ibuf_push(out_ci, col)
+                unsafe { ptr_write_f64(out_vp, w, acc) }
+                w += 1
+            }
+        }
+        ibuf_push(out_rp, w)
+        r += 1
+    }
+    buf_free(move rp); buf_free(move ci); unsafe { mem_free_aligned(vp) }
+    return CsrMat(rows = m.rows, cols = m.cols, nnz = w, row_ptr = out_rp, col_idx = out_ci, vals_ptr = out_vp)
+}
+
+// O(nnz) exact CSR transpose
+fn ssp_csr_transpose(a: CsrMat) -> CsrMat {
+    rp := ibuf_new(a.cols + 1)
+    mut i := 0
+    while i <= a.cols { ibuf_push(rp, 0); i += 1 }
+    i = 0
+    while i < a.nnz {
+        c := ibuf_get(a.col_idx, i)
+        ibuf_set(rp, c + 1, ibuf_get(rp, c + 1) + 1)
+        i += 1
+    }
+    i = 0
+    while i < a.cols { ibuf_set(rp, i + 1, ibuf_get(rp, i + 1) + ibuf_get(rp, i)); i += 1 }
+    ci := ibuf_new(a.nnz + 4)
+    i = 0
+    while i < a.nnz { ibuf_push(ci, 0); i += 1 }
+    vp := unsafe { mem_alloc_aligned(a.nnz * 8 + 64) }
+    cur := ibuf_new(a.cols + 1)
+    i = 0
+    while i <= a.cols { ibuf_push(cur, ibuf_get(rp, i)); i += 1 }
+    mut r := 0
+    while r < a.rows {
+        mut k := ibuf_get(a.row_ptr, r)
+        e := ibuf_get(a.row_ptr, r + 1)
+        while k < e {
+            c := ibuf_get(a.col_idx, k)
+            pos := ibuf_get(cur, c)
+            ibuf_set(ci, pos, r)
+            unsafe { ptr_write_f64(vp, pos, ptr_read_f64(a.vals_ptr, k)) }
+            ibuf_set(cur, c, pos + 1)
+            k += 1
+        }
+        r += 1
+    }
+    buf_free(move cur)
+    return CsrMat(rows = a.cols, cols = a.rows, nnz = a.nnz, row_ptr = rp, col_idx = ci, vals_ptr = vp)
+}
+
+// Exact Gustavson SpGEMM: C = A @ B in O(flops) with sparse marker accumulator!
+fn ssp_csr_matmul(a: CsrMat, b: CsrMat) -> CsrMat {
+    mark := ibuf_new(b.cols + 4)
+    mut i := 0
+    while i < b.cols { ibuf_push(mark, -1); i += 1 }
+    acc := unsafe { mem_alloc_aligned(b.cols * 8 + 64) }
+    row_cols := ibuf_new(b.cols + 4)
+
+    mut out_coo := ssp_coo_new(a.rows, b.cols, a.nnz + b.nnz + 16)
+    mut r := 0
+    while r < a.rows {
+        ibuf_truncate(row_cols, 0)
+        mut ka := ibuf_get(a.row_ptr, r)
+        ea := ibuf_get(a.row_ptr, r + 1)
+        while ka < ea {
+            col_a := ibuf_get(a.col_idx, ka)
+            va := unsafe { ptr_read_f64(a.vals_ptr, ka) }
+            mut kb := ibuf_get(b.row_ptr, col_a)
+            eb := ibuf_get(b.row_ptr, col_a + 1)
+            while kb < eb {
+                col_b := ibuf_get(b.col_idx, kb)
+                vb := unsafe { ptr_read_f64(b.vals_ptr, kb) }
+                if ibuf_get(mark, col_b) != r {
+                    ibuf_set(mark, col_b, r)
+                    ibuf_push(row_cols, col_b)
+                    unsafe { ptr_write_f64(acc, col_b, va * vb) }
+                } else {
+                    unsafe { ptr_write_f64(acc, col_b, ptr_read_f64(acc, col_b) + va * vb) }
+                }
+                kb += 1
+            }
+            ka += 1
+        }
+        rc_len := ibuf_len(row_cols)
+        mut t := 0
+        while t < rc_len {
+            cb := ibuf_get(row_cols, t)
+            v := unsafe { ptr_read_f64(acc, cb) }
+            if v != 0.0 { ssp_coo_push(mut out_coo, r, cb, v) }
+            t += 1
+        }
+        r += 1
+    }
+    buf_free(move mark); buf_free(move row_cols); unsafe { mem_free_aligned(acc) }
+    res := ssp_coo_to_csr(out_coo)
+    ssp_coo_free(move out_coo)
+    return res
+}
+
+// Restarted GMRES(m) for general non-symmetric linear systems A x = b (matches scipy.sparse.linalg.gmres)
+fn ssp_gmres_solve(a: CsrMat, b: MatF64, restart_m: i64 = 20, max_restarts: i64 = 20, tol: f64 = 0.0000000001) -> MatF64 {
+    n := a.rows
+    x := mat_zeros(n, 1)
+    mut m := restart_m
+    if m > n { m = n }
+    if m < 1 { m = 1 }
+    bnorm := sqrt_f64(la_dot_offset(b.ptr, 0, b.ptr, 0, n))
+    if bnorm == 0.0 { return x }
+
+    v_mat := mat_zeros(m + 1, n) // Arnoldi basis vectors (rows)
+    h_mat := mat_zeros(m + 1, m) // Upper Hessenberg
+    cs := mat_zeros(1, m)
+    sn := mat_zeros(1, m)
+    g := mat_zeros(m + 1, 1)
+    w := mat_zeros(n, 1)
+    r := mat_zeros(n, 1)
+
+    mut cycle := 0
+    while cycle < max_restarts {
+        csr_spmv_into(a, x.ptr, r.ptr)
+        mut i := 0
+        while i < n {
+            unsafe { ptr_write_f64(r.ptr, i, ptr_read_f64(b.ptr, i) - ptr_read_f64(r.ptr, i)) }
+            i += 1
+        }
+        beta := sqrt_f64(la_dot_offset(r.ptr, 0, r.ptr, 0, n))
+        if beta / bnorm <= tol { break }
+        // v[0] = r / beta
+        inv_b := 1.0 / beta
+        i = 0
+        while i < n { unsafe { ptr_write_f64(v_mat.ptr, i, ptr_read_f64(r.ptr, i) * inv_b) }; i += 1 }
+        i = 0
+        while i <= m { unsafe { ptr_write_f64(g.ptr, i, 0.0) }; i += 1 }
+        unsafe { ptr_write_f64(g.ptr, 0, beta) }
+
+        mut k_done := 0
+        mut j := 0
+        while j < m {
+            // w = A * v[j]
+            csr_spmv_into(a, v_mat.ptr + j * n * 8, w.ptr)
+            // Modified Gram-Schmidt
+            mut k := 0
+            while k <= j {
+                hkj := la_dot_offset(w.ptr, 0, v_mat.ptr, k * n, n)
+                mat_set(h_mat, k, j, hkj)
+                i = 0
+                while i < n {
+                    unsafe { ptr_write_f64(w.ptr, i, ptr_read_f64(w.ptr, i) - hkj * ptr_read_f64(v_mat.ptr, k * n + i)) }
+                    i += 1
+                }
+                k += 1
+            }
+            h_next := sqrt_f64(la_dot_offset(w.ptr, 0, w.ptr, 0, n))
+            mat_set(h_mat, j + 1, j, h_next)
+            if h_next > 0.00000000000001 {
+                inv_h := 1.0 / h_next
+                i = 0
+                while i < n { unsafe { ptr_write_f64(v_mat.ptr, (j + 1) * n + i, ptr_read_f64(w.ptr, i) * inv_h) }; i += 1 }
+            }
+            // Apply previous Givens rotations to column j of H
+            k = 0
+            while k < j {
+                ck := unsafe { ptr_read_f64(cs.ptr, k) }
+                sk := unsafe { ptr_read_f64(sn.ptr, k) }
+                t1 := ck * mat_get(h_mat, k, j) + sk * mat_get(h_mat, k + 1, j)
+                t2 := (0.0 - sk) * mat_get(h_mat, k, j) + ck * mat_get(h_mat, k + 1, j)
+                mat_set(h_mat, k, j, t1)
+                mat_set(h_mat, k + 1, j, t2)
+                k += 1
+            }
+            // New Givens rotation eliminating H[j+1, j]
+            hjj := mat_get(h_mat, j, j)
+            hj1 := mat_get(h_mat, j + 1, j)
+            denom := sqrt_f64(hjj * hjj + hj1 * hj1)
+            mut cj := 1.0
+            mut sj := 0.0
+            if denom > 0.0 { cj = hjj / denom; sj = hj1 / denom }
+            unsafe { ptr_write_f64(cs.ptr, j, cj); ptr_write_f64(sn.ptr, j, sj) }
+            mat_set(h_mat, j, j, cj * hjj + sj * hj1)
+            mat_set(h_mat, j + 1, j, 0.0)
+            gj := unsafe { ptr_read_f64(g.ptr, j) }
+            unsafe {
+                ptr_write_f64(g.ptr, j, cj * gj)
+                ptr_write_f64(g.ptr, j + 1, (0.0 - sj) * gj)
+            }
+            k_done = j + 1
+            if abs_f64(unsafe { ptr_read_f64(g.ptr, j + 1) }) / bnorm <= tol { break }
+            j += 1
+        }
+        // Back-substitution on H[0..k_done, 0..k_done] y = g[0..k_done]
+        y := mat_zeros(k_done, 1)
+        mut bi := k_done - 1
+        while bi >= 0 {
+            mut s := unsafe { ptr_read_f64(g.ptr, bi) }
+            mut bj := bi + 1
+            while bj < k_done { s -= mat_get(h_mat, bi, bj) * unsafe { ptr_read_f64(y.ptr, bj) }; bj += 1 }
+            diag := mat_get(h_mat, bi, bi)
+            if abs_f64(diag) > 0.000000000000001 { unsafe { ptr_write_f64(y.ptr, bi, s / diag) } }
+            bi -= 1
+        }
+        // x += V[:, 0..k_done] * y
+        j = 0
+        while j < k_done {
+            yj := unsafe { ptr_read_f64(y.ptr, j) }
+            i = 0
+            while i < n {
+                unsafe { ptr_write_f64(x.ptr, i, ptr_read_f64(x.ptr, i) + yj * ptr_read_f64(v_mat.ptr, j * n + i)) }
+                i += 1
+            }
+            j += 1
+        }
+        mat_free(move y)
+        if abs_f64(unsafe { ptr_read_f64(g.ptr, k_done) }) / bnorm <= tol { break }
+        cycle += 1
+    }
+    mat_free(move v_mat); mat_free(move h_mat); mat_free(move cs); mat_free(move sn)
+    mat_free(move g); mat_free(move w); mat_free(move r)
+    return x
+}
+
+// Symmetric Lanczos tridiagonalization returning Ritz eigenvalues sorted descending (scipy.sparse.linalg.eigsh)
+fn ssp_lanczos_eigsh(a: CsrMat, m_steps_in: i64 = 16) -> MatF64 {
+    n := a.rows
+    mut m := m_steps_in
+    if m > n { m = n }
+    if m < 1 { m = 1 }
+    q := mat_zeros(m + 1, n)
+    t_mat := mat_zeros(m, m)
+    // Normalized starting vector
+    mut norm0 := 0.0
+    mut i := 0
+    while i < n {
+        v := ((i * 37 + 13) % 97) as f64 - 48.0
+        unsafe { ptr_write_f64(q.ptr, i, v) }
+        norm0 += v * v
+        i += 1
+    }
+    inv0 := 1.0 / sqrt_f64(norm0)
+    i = 0
+    while i < n { unsafe { ptr_write_f64(q.ptr, i, ptr_read_f64(q.ptr, i) * inv0) }; i += 1 }
+
+    w := mat_zeros(n, 1)
+    mut beta := 0.0
+    mut k := 0
+    while k < m {
+        csr_spmv_into(a, q.ptr + k * n * 8, w.ptr)
+        if k > 0 {
+            i = 0
+            while i < n {
+                unsafe { ptr_write_f64(w.ptr, i, ptr_read_f64(w.ptr, i) - beta * ptr_read_f64(q.ptr, (k - 1) * n + i)) }
+                i += 1
+            }
+        }
+        alpha := la_dot_offset(q.ptr, k * n, w.ptr, 0, n)
+        mat_set(t_mat, k, k, alpha)
+        i = 0
+        while i < n {
+            unsafe { ptr_write_f64(w.ptr, i, ptr_read_f64(w.ptr, i) - alpha * ptr_read_f64(q.ptr, k * n + i)) }
+            i += 1
+        }
+        // Full reorthogonalization for numerical accuracy
+        mut j := 0
+        while j <= k {
+            proj := la_dot_offset(q.ptr, j * n, w.ptr, 0, n)
+            i = 0
+            while i < n {
+                unsafe { ptr_write_f64(w.ptr, i, ptr_read_f64(w.ptr, i) - proj * ptr_read_f64(q.ptr, j * n + i)) }
+                i += 1
+            }
+            j += 1
+        }
+        beta = sqrt_f64(la_dot_offset(w.ptr, 0, w.ptr, 0, n))
+        if k + 1 < m {
+            mat_set(t_mat, k, k + 1, beta)
+            mat_set(t_mat, k + 1, k, beta)
+            if beta > 0.0000000000001 {
+                inv_b := 1.0 / beta
+                i = 0
+                while i < n { unsafe { ptr_write_f64(q.ptr, (k + 1) * n + i, ptr_read_f64(w.ptr, i) * inv_b) }; i += 1 }
+            }
+        }
+        k += 1
+    }
+    eig := eigen_sym_jacobi(t_mat, 100) or EigenResult(values = mat_zeros(1, m), vectors = mat_zeros(1, 1))
+    vals := mat_clone(eig.values)
+    mat_free(move eig.values); mat_free(move eig.vectors)
+    mat_free(move q); mat_free(move t_mat); mat_free(move w)
+    return vals
+}
