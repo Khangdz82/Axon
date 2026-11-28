@@ -34,7 +34,7 @@ fn jit_syms_cap() -> i64       { return 2048 }
 fn jit_gpus_cap() -> i64       { return 256 }
 fn jit_modcache_cap() -> i64   { return 256 }
 fn jit_err_cap() -> i64        { return 4096 }
-fn jit_max_src_bytes() -> i64  { return 16777216 } // 16 MB hard cap against integer overflow / OOM DoS
+fn jit_max_src_bytes() -> i64  { return 4194304 } // 4 MB hard cap (bounds peak compiler arena RAM <= 128 MB!)
 fn jit_max_name_len() -> i64   { return 512 }
 fn jit_max_path_len() -> i64   { return 4096 }
 
@@ -136,8 +136,11 @@ fn jit_src_has_imports(src: ByteBuf) -> bool {
     mut i := 0
     while i + 4 < n {
         b := buf_get(src, i)
-        if b == 117 and buf_get(src, i + 1) == 115 and buf_get(src, i + 2) == 101 and buf_get(src, i + 3) == 32 {
-            return true // "use "
+        if b == 117 and buf_get(src, i + 1) == 115 and buf_get(src, i + 2) == 101 {
+            b3 := buf_get(src, i + 3)
+            if b3 == 32 or b3 == 9 or b3 == 10 or b3 == 13 {
+                return true // "use<ws>"
+            }
         }
         if b == 64 and buf_get(src, i + 1) == 99 and buf_get(src, i + 2) == 73 {
             return true // "@cI" (@cImport)
@@ -508,6 +511,15 @@ fn jit_os_init() -> i64 {
     }
 }
 
+fn jit_os_free(os_tbl: i64) {
+    if os_tbl == 0 { return }
+    unsafe {
+        h := ptr_read_i64(os_tbl, 32)
+        if h != 0 { _ := dll_close(h) }
+        mem_free_aligned(os_tbl)
+    }
+}
+
 // Allocates page-aligned RW virtual memory (Step 1 of strict W^X lifecycle).
 fn jit_wx_alloc_rw(os_tbl: i64, total_bytes: i64) -> i64 {
     if os_tbl == 0 or total_bytes <= 0 { return 0 }
@@ -802,6 +814,8 @@ fn jit_load_program_from_ram(sess: i64, virt_path: str, entry_src: ByteBuf, pool
 
     arena_cap := ibuf_get(err_out, 3)
     extra_cap := ibuf_get(err_out, 4)
+    pool_cap := ibuf_get(err_out, 5)
+    nodes_cap := ibuf_get(err_out, 6)
     sandbox_on := unsafe { ptr_read_i64(sess, 32) != 0 }
 
     mut load_ok := true
@@ -888,7 +902,7 @@ fn jit_load_program_from_ram(sess: i64, virt_path: str, entry_src: ByteBuf, pool
                 }
             }
 
-            if not got_src or (arena_cap > 0 and buf_len(src_arena) + buf_len(msrc) + 64 >= arena_cap) {
+            if not got_src or (arena_cap > 0 and buf_len(src_arena) + buf_len(msrc) + 64 >= arena_cap) or (pool_cap > 0 and buf_len(pool) + buf_len(msrc) * 2 + 16384 >= pool_cap) or (nodes_cap > 0 and ibuf_len(nodes) + buf_len(msrc) * 8 + 32768 >= nodes_cap) {
                 buf_free(move msrc)
                 ibuf_set(err_out, 0, 30)
                 ibuf_set(err_out, 1, ast_span(nodes, un))
@@ -1003,7 +1017,7 @@ fn jit_load_program_from_ram(sess: i64, virt_path: str, entry_src: ByteBuf, pool
         buf_push(path_scratch, 0)
         hp2 := buf_slice_str(path_scratch, hs0, hs1)
         hsrc := fs_read_file(hp1) or (if str_len(entry_dir) > 0 { fs_read_file(hp2) or buf_new(0) } else { buf_new(0) })
-        if buf_len(hsrc) == 0 or buf_len(hsrc) > 4194304 or (arena_cap > 0 and buf_len(src_arena) + buf_len(hsrc) + 64 >= arena_cap) {
+        if buf_len(hsrc) == 0 or buf_len(hsrc) > 4194304 or (arena_cap > 0 and buf_len(src_arena) + buf_len(hsrc) + 64 >= arena_cap) or (pool_cap > 0 and buf_len(pool) + buf_len(hsrc) * 2 + 16384 >= pool_cap) or (nodes_cap > 0 and ibuf_len(nodes) + buf_len(hsrc) * 8 + 32768 >= nodes_cap) {
             buf_free(move hsrc)
             ibuf_set(err_out, 0, 30)
             ibuf_set(err_out, 1, ast_span(nodes, cin))
@@ -1294,6 +1308,10 @@ fn jit_hash_ast(h_in: i64, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, nid: i64
         h = jit_hmix(h, s1)
         return jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
     }
+    if k == nk_ty_refined() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+    }
     if k == nk_ty_tuple() {
         h = jit_hmix(h, s2)
         mut i := 0
@@ -1565,6 +1583,10 @@ fn jit_scan_deps_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
         jit_scan_deps_stmt(pool, nodes, extra, sym, dep_marks, ibuf_get(extra, off + i), depth + 1)
         i += 1
     }
+    tail := ast_get(nodes, bnid, 3)
+    if tail > 0 {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, tail, depth + 1)
+    }
 }
 
 fn jit_hash_global_schema(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf) -> i64 {
@@ -1628,10 +1650,14 @@ fn jit_is_sandbox_blocked_builtin(pool: ByteBuf, cs: i64, cl: i64, allow_gpu_ptr
     if pool_str_eq_lit(pool, cs, cl, "fs_read_file") or pool_str_eq_lit(pool, cs, cl, "fs_write_file") or pool_str_eq_lit(pool, cs, cl, "sys_fs_read") or pool_str_eq_lit(pool, cs, cl, "sys_fs_write") or pool_str_eq_lit(pool, cs, cl, "sys_net_connect") or pool_str_eq_lit(pool, cs, cl, "ambient_open") {
         return true
     }
-    if pool_str_eq_lit(pool, cs, cl, "exit_process") or pool_str_eq_lit(pool, cs, cl, "stdin_read_line") or pool_str_eq_lit(pool, cs, cl, "args_get") or pool_str_eq_lit(pool, cs, cl, "args_count") or pool_str_eq_lit(pool, cs, cl, "fn_addr") or pool_str_eq_lit(pool, cs, cl, "anti_debug_check") {
+    if pool_str_eq_lit(pool, cs, cl, "exit_process") or pool_str_eq_lit(pool, cs, cl, "stdin_read_line") or pool_str_eq_lit(pool, cs, cl, "args_get") or pool_str_eq_lit(pool, cs, cl, "args_count") or pool_str_eq_lit(pool, cs, cl, "fn_addr") or pool_str_eq_lit(pool, cs, cl, "anti_debug_check") or pool_str_eq_lit(pool, cs, cl, "sleep_ms") {
         return true
     }
     if pool_str_eq_lit(pool, cs, cl, "iocp_create") or pool_str_eq_lit(pool, cs, cl, "iocp_post") or pool_str_eq_lit(pool, cs, cl, "iocp_wait") or pool_str_eq_lit(pool, cs, cl, "iocp_close") {
+        return true
+    }
+    // Block raw-pointer/unchecked tensor & dynamic-column table intrinsics (`CWE-119`/`CWE-822` without `unsafe`)!
+    if pool_str_eq_lit(pool, cs, cl, "tensor_from_arena_2d") or pool_str_eq_lit(pool, cs, cl, "tensor_from_arena_3d") or pool_str_eq_lit(pool, cs, cl, "tensor_ptr") or pool_str_eq_lit(pool, cs, cl, "tensor_get_f32") or pool_str_eq_lit(pool, cs, cl, "tensor_set_f32") or pool_str_eq_lit(pool, cs, cl, "tensor_fill_f32") or pool_str_eq_lit(pool, cs, cl, "tensor_new_2d") or pool_str_eq_lit(pool, cs, cl, "tensor_new_3d") or pool_str_eq_lit(pool, cs, cl, "sharded_tensor_2d") or pool_str_eq_lit(pool, cs, cl, "tensor_matmul") or pool_str_eq_lit(pool, cs, cl, "all_reduce_sum") or pool_str_eq_lit(pool, cs, cl, "table_fill_f32") or pool_str_eq_lit(pool, cs, cl, "table_get_f32") {
         return true
     }
     return false
@@ -1741,6 +1767,8 @@ fn jit_sandbox_scan_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, snid: i64,
         return jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, snid, 1), allow_gpu_ptr, depth + 1)
     }
     if k == nk_var_decl() {
+        rt := jit_sandbox_scan_typespec(pool, nodes, extra, ast_get(nodes, snid, 4), allow_gpu_ptr, depth + 1)
+        if rt != 0 { return rt }
         return jit_sandbox_scan_expr(pool, nodes, extra, ast_get(nodes, snid, 5), allow_gpu_ptr, depth + 1)
     }
     if k == nk_tuple_destruct() {
@@ -1763,14 +1791,17 @@ fn jit_sandbox_scan_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, snid: i64,
         if r1 != 0 { return r1 }
         return jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, snid, 2), allow_gpu_ptr, depth + 1)
     }
-    if k == nk_for_range() or k == nk_par_for_range() {
+    if k == nk_par_for_range() or k == nk_par_for_each() {
+        return if sp != 0 { sp } else { span_pack(1, 1, 0) } // block host OS thread spawning in sandbox mode
+    }
+    if k == nk_for_range() {
         r1 := jit_sandbox_scan_expr(pool, nodes, extra, ast_get(nodes, snid, 3), allow_gpu_ptr, depth + 1)
         if r1 != 0 { return r1 }
         r2 := jit_sandbox_scan_expr(pool, nodes, extra, ast_get(nodes, snid, 4), allow_gpu_ptr, depth + 1)
         if r2 != 0 { return r2 }
         return jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, snid, 5), allow_gpu_ptr, depth + 1)
     }
-    if k == nk_for_each() or k == nk_par_for_each() {
+    if k == nk_for_each() {
         r1 := jit_sandbox_scan_expr(pool, nodes, extra, ast_get(nodes, snid, 3), allow_gpu_ptr, depth + 1)
         if r1 != 0 { return r1 }
         return jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, snid, 4), allow_gpu_ptr, depth + 1)
@@ -1804,6 +1835,32 @@ fn jit_sandbox_scan_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, bnid: i64
     return 0
 }
 
+fn jit_sandbox_scan_typespec(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, tnid: i64, allow_gpu_ptr: bool, depth: i64) -> i64 {
+    if tnid <= 0 { return 0 }
+    sp := ast_span(nodes, tnid)
+    if depth > 64 { return if sp != 0 { sp } else { span_pack(1, 1, 0) } }
+    k := ast_kind(nodes, tnid)
+    if k == nk_ty_refined() {
+        r1 := jit_sandbox_scan_typespec(pool, nodes, extra, ast_get(nodes, tnid, 1), allow_gpu_ptr, depth + 1)
+        if r1 != 0 { return r1 }
+        return jit_sandbox_scan_expr(pool, nodes, extra, ast_get(nodes, tnid, 2), allow_gpu_ptr, depth + 1)
+    }
+    if k == nk_ty_ref() or k == nk_ty_table() or k == nk_ty_result() or k == nk_ty_tainted() {
+        return jit_sandbox_scan_typespec(pool, nodes, extra, ast_get(nodes, tnid, 1), allow_gpu_ptr, depth + 1)
+    }
+    if k == nk_ty_tuple() {
+        off := ast_get(nodes, tnid, 1)
+        cnt := ast_get(nodes, tnid, 2)
+        mut i := 0
+        while i < cnt {
+            r := jit_sandbox_scan_typespec(pool, nodes, extra, ibuf_get(extra, off + i), allow_gpu_ptr, depth + 1)
+            if r != 0 { return r }
+            i += 1
+        }
+    }
+    return 0
+}
+
 fn jit_verify_sandbox_ast(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, allow_gpu_ptr: bool, err_out: IntBuf) -> bool {
     f_base := ibuf_get(sym, 7)
     f_cnt := ibuf_get(sym, 8)
@@ -1824,6 +1881,12 @@ fn jit_verify_sandbox_ast(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntB
         mut pi := 0
         while pi < pcnt {
             pn := ibuf_get(extra, pl_off + pi)
+            rt := jit_sandbox_scan_typespec(pool, nodes, extra, ast_get(nodes, pn, 4), f_allow_gpu, 0)
+            if rt != 0 {
+                ibuf_set(err_out, 0, 501)
+                ibuf_set(err_out, 1, rt)
+                return false
+            }
             rp := jit_sandbox_scan_expr(pool, nodes, extra, ast_get(nodes, pn, 5), f_allow_gpu, 0)
             if rp != 0 {
                 ibuf_set(err_out, 0, 501)
@@ -1831,6 +1894,12 @@ fn jit_verify_sandbox_ast(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntB
                 return false
             }
             pi += 1
+        }
+        rr := jit_sandbox_scan_typespec(pool, nodes, extra, ast_get(nodes, fnid, 5), f_allow_gpu, 0)
+        if rr != 0 {
+            ibuf_set(err_out, 0, 501)
+            ibuf_set(err_out, 1, rr)
+            return false
         }
         body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
         rb := jit_sandbox_scan_block(pool, nodes, extra, body, f_allow_gpu, 0)
@@ -1956,10 +2025,39 @@ fn jit_emit_init_stub(cg: CodegenCtx) -> i64 {
     return s_beg
 }
 
+// Verifies that EVERY parameter of `fni` is a pure 1-slot scalar value (`i64`/`f64`/`dec`/`bool`, non-`mut`, non-`&T`).
+// Prevents Host->JIT ABI type-confusion (`CWE-843`) where raw scalar `argv` slots would otherwise be reinterpreted
+// as `str` (ptr+len), `ByteBuf`/`IntBuf` heap headers, `&T`, or writable `mut` pointers without `unsafe`!
+fn jit_is_trampoline_safe_params(cg: CodegenCtx, fni: i64) -> bool {
+    f_off := ibuf_get(cg.sym, 7) + fni * 10
+    fnid := ibuf_get(cg.sym, f_off + 2)
+    p_base := ibuf_get(cg.sym, f_off + 3)
+    p_cnt := ibuf_get(cg.sym, f_off + 4)
+    pl_off := ast_get(cg.nodes, fnid, 3)
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        pmode := ibuf_get(cg.sym, po + 2)
+        pty := ibuf_get(cg.sym, po + 3)
+        if pmode == pmode_mut() { return false }
+        if pty != ty_int() and pty != ty_float() and pty != ty_dec() and pty != ty_bool() {
+            return false
+        }
+        pn := ibuf_get(cg.extra, pl_off + pi)
+        if typespec_has_ref(cg.nodes, cg.extra, ast_get(cg.nodes, pn, 4)) {
+            return false
+        }
+        pi += 1
+    }
+    return true
+}
+
 // Emits a bounds-checked universal JIT-ABI trampoline callable via `c_call_v(tramp, 2, [argc, argv_ptr]) -> RAX`!
-// Enforces `argc >= total_slots` and `argv_ptr != 0` (when args needed) to prevent OOB/NULL reads,
-// and dynamically sizes the return stack block for `ret_slots` to prevent stack buffer overflows on large struct returns!
+// Enforces pure-scalar parameter ABI (`CWE-843`), `argc >= total_slots`, `argv_ptr != 0`, and Win64 `h_chkstk` probes.
+// Returns `-2` if the function takes pointer/buffer/str/`mut`/`&T` parameters (still callable internally, not via raw host argv),
+// or `-1` if `frame_sz` exceeds the 256 KB stack frame limit.
 fn jit_emit_trampoline(cg: CodegenCtx, fni: i64) -> i64 {
+    if not jit_is_trampoline_safe_params(cg, fni) { return -2 }
     c := cg.code
     mc_align16(c)
     t_start := buf_len(c)
@@ -2054,6 +2152,7 @@ fn jit_emit_trampoline(cg: CodegenCtx, fni: i64) -> i64 {
 // Emits a safe, cross-platform (Win64 + SysV x86-64) C-ABI wrapper ONLY for scalar `<= 4`-arg, `<= 1`-slot-return functions.
 // Returns `-1` for incompatible signatures (e.g. >4 args or multi-slot struct returns) to eliminate `CWE-121` stack smashing!
 fn jit_emit_safe_cabi_wrapper(cg: CodegenCtx, fni: i64) -> i64 {
+    if not jit_is_trampoline_safe_params(cg, fni) { return -1 }
     f_off := ibuf_get(cg.sym, 7) + fni * 10
     p_base := ibuf_get(cg.sym, f_off + 3)
     p_cnt := ibuf_get(cg.sym, f_off + 4)
@@ -2061,13 +2160,6 @@ fn jit_emit_safe_cabi_wrapper(cg: CodegenCtx, fni: i64) -> i64 {
     fast_abi := ibuf_get(cg.sym, f_off + 8)
     if fast_abi != 1 or p_cnt > 4 or type_slots(cg.sym, ret_ty) > 1 { return -1 }
     mut pi := 0
-    while pi < p_cnt {
-        po := p_base + pi * 6
-        if ibuf_get(cg.sym, po + 2) == pmode_mut() or type_slots(cg.sym, ibuf_get(cg.sym, po + 3)) != 1 {
-            return -1
-        }
-        pi += 1
-    }
 
     c := cg.code
     osm := cg_os_mode(cg)
@@ -2283,11 +2375,11 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
         flags := ibuf_get(sym, fo + 9)
         if ibuf_get(dirty_flags, fni) == 1 and ibuf_get(live, fni) == 1 and (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 {
             tramp_off := jit_emit_trampoline(cg, fni)
-            if tramp_off < 0 {
+            if tramp_off == -1 {
                 tramp_ok = false
                 break
             }
-            cabi_off := jit_emit_safe_cabi_wrapper(cg, fni)
+            cabi_off := if tramp_off >= 0 { jit_emit_safe_cabi_wrapper(cg, fni) } else { -1 }
             direct_off := ibuf_get(cg.state, 256 + fni)
             ibuf_push(out_offsets, fni)
             ibuf_push(out_offsets, tramp_off)
@@ -2465,7 +2557,7 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
         while si < k32_cnt {
             mut fn_p := ptr_read_i64(os_tbl, si)
             if sandbox_on {
-                if si == iat_create_process_a() or si == iat_load_library_a() or si == iat_get_proc_address() or si == iat_free_library() or si == iat_create_file_a() or si == iat_read_file() or si == iat_get_file_size_ex() or si == iat_get_command_line_a() or si == iat_create_iocp() or si == iat_post_iocp() or si == iat_get_iocp() {
+                if si == iat_create_process_a() or si == iat_load_library_a() or si == iat_get_proc_address() or si == iat_free_library() or si == iat_create_file_a() or si == iat_read_file() or si == iat_get_file_size_ex() or si == iat_get_command_line_a() or si == iat_create_iocp() or si == iat_post_iocp() or si == iat_get_iocp() or si == iat_sleep() or si == iat_create_thread() or si == iat_wait_multiple() or si == iat_create_event_a() or si == iat_set_event() {
                     fn_p = 0
                 }
             }
@@ -2617,7 +2709,7 @@ fn jit_core_open(opt_level: i64 = 2) -> i64 {
     unsafe {
         sess := mem_alloc_aligned(512)
         if sess == 0 {
-            mem_free_aligned(os_tbl)
+            jit_os_free(os_tbl)
             return 0
         }
         jit_raw_zero(sess, 512)
@@ -2627,15 +2719,13 @@ fn jit_core_open(opt_level: i64 = 2) -> i64 {
         gpus := mem_alloc_aligned(jit_gpus_cap() * 80)
         mcache := mem_alloc_aligned(jit_modcache_cap() * 32)
         errb := mem_alloc_aligned(jit_err_cap())
-        sargv := mem_alloc_aligned(160)
-        if slabs == 0 or syms == 0 or gpus == 0 or mcache == 0 or errb == 0 or sargv == 0 {
+        if slabs == 0 or syms == 0 or gpus == 0 or mcache == 0 or errb == 0 {
             if slabs != 0 { mem_free_aligned(slabs) }
             if syms != 0 { mem_free_aligned(syms) }
             if gpus != 0 { mem_free_aligned(gpus) }
             if mcache != 0 { mem_free_aligned(mcache) }
             if errb != 0 { mem_free_aligned(errb) }
-            if sargv != 0 { mem_free_aligned(sargv) }
-            mem_free_aligned(os_tbl)
+            jit_os_free(os_tbl)
             mem_free_aligned(sess)
             return 0
         }
@@ -2644,7 +2734,6 @@ fn jit_core_open(opt_level: i64 = 2) -> i64 {
         jit_raw_zero(gpus, jit_gpus_cap() * 80)
         jit_raw_zero(mcache, jit_modcache_cap() * 32)
         ptr_write_u8(errb, 0, 0)
-        jit_raw_zero(sargv, 160)
 
         mut opt := opt_level
         if opt < 0 or opt > 4 { opt = 2 }
@@ -2661,7 +2750,6 @@ fn jit_core_open(opt_level: i64 = 2) -> i64 {
         ptr_write_i64(sess, 20, mcache)
         ptr_write_i64(sess, 22, jit_modcache_cap())
         ptr_write_i64(sess, 23, errb)
-        ptr_write_i64(sess, 31, sargv)
         return sess
     }
 }
@@ -2794,14 +2882,8 @@ fn jit_core_close(sess: i64) {
         if dp != 0 { mem_free_aligned(dp) }
         ep := ptr_read_i64(sess, 23)
         if ep != 0 { mem_free_aligned(ep) }
-        sa := ptr_read_i64(sess, 31)
-        if sa != 0 { mem_free_aligned(sa) }
 
-        if os_tbl != 0 {
-            k32 := ptr_read_i64(os_tbl, 32)
-            if k32 != 0 { _ := dll_close(k32) }
-            mem_free_aligned(os_tbl)
-        }
+        jit_os_free(os_tbl)
         mem_free_aligned(sess)
     }
 }
@@ -2823,21 +2905,25 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
     t0 := clock_ns()
     jit_clear_error(sess)
 
-    // Adaptive arenas: compact (sub-0.5 ms!) for standalone scenes, auto-scaled for `use std::*` / `@cImport`!
+    // Adaptive arenas with strict peak-RAM caps (prevents CWE-789 gigabyte OOM DoS on large inputs!)
     has_imp := jit_src_has_imports(entry_src)
     mut pool_cap := slen * 6 + 65536
     if pool_cap < 131072 { pool_cap = 131072 }
     if has_imp and pool_cap < 1048576 { pool_cap = 1048576 }
-    mut nodes_cap := slen * 24 + 131072
+    if pool_cap > 16777216 { pool_cap = 16777216 }
+    mut nodes_cap := slen * 16 + 131072
     if nodes_cap < 262144 { nodes_cap = 262144 }
     if has_imp and nodes_cap < 1048576 { nodes_cap = 1048576 }
+    if nodes_cap > 4194304 { nodes_cap = 4194304 }
     mut extra_cap := nodes_cap
-    mut sym_cap := slen * 8 + 65536
+    mut sym_cap := slen * 6 + 65536
     if sym_cap < 131072 { sym_cap = 131072 }
     if has_imp and sym_cap < 524288 { sym_cap = 524288 }
+    if sym_cap > 2097152 { sym_cap = 2097152 }
     mut arena_cap := slen * 4 + 65536
     if arena_cap < 131072 { arena_cap = 131072 }
     if has_imp and arena_cap < 2097152 { arena_cap = 2097152 }
+    if arena_cap > 16777216 { arena_cap = 16777216 }
 
     pool := buf_new(pool_cap)
     nodes := ibuf_new(nodes_cap)
@@ -2848,6 +2934,7 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
     err_out := ibuf_new(8)
     ibuf_push(err_out, 0); ibuf_push(err_out, 0); ibuf_push(err_out, 0)
     ibuf_push(err_out, arena_cap); ibuf_push(err_out, extra_cap)
+    ibuf_push(err_out, pool_cap); ibuf_push(err_out, nodes_cap)
 
     if not jit_load_program_from_ram(sess, virt_path, entry_src, pool, nodes, extra, files_meta, src_arena, err_out) {
         jit_set_error_diag(sess, pool, files_meta, src_arena, virt_path, ibuf_get(err_out, 0), ibuf_get(err_out, 1))
@@ -3003,6 +3090,16 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
             }
         }
         fi += 1
+    }
+
+    // Reject symbol/GPU count overflow explicitly (never silently truncate tables!)
+    if dirty_cpu + cached_cpu > unsafe { ptr_read_i64(sess, 16) } or dirty_gpu + cached_gpu > unsafe { ptr_read_i64(sess, 19) } {
+        jit_set_error_str(sess, "JIT symbol or GPU kernel table capacity exceeded")
+        buf_free(move dirty_flags); buf_free(move fn_hashes)
+        buf_free(move err_out); buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        unsafe { ptr_write_i64(sess, 3, (clock_ns() - t0) / 1000) }
+        return 0
     }
 
     // Fast Short-Circuit: 0 dirty CPU + 0 dirty GPU AND no functions/kernels were deleted -> < 0.2 ms instant cache hit!
@@ -3211,7 +3308,8 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
                             ptr_write_i64(nb, 0, np)
                             ptr_write_i64(nb, 1, fsl)
                             ptr_write_i64(nb, 2, ibuf_get(fn_hashes, fi))
-                            ptr_write_i64(nb, 3, slab_base + ibuf_get(out_offsets, found_o + 1))
+                            tramp_o := ibuf_get(out_offsets, found_o + 1)
+                            ptr_write_i64(nb, 3, if tramp_o >= 0 { slab_base + tramp_o } else { 0 })
                             cabi_o := ibuf_get(out_offsets, found_o + 2)
                             ptr_write_i64(nb, 4, if cabi_o >= 0 { slab_base + cabi_o } else { 0 })
                             ptr_write_i64(nb, 5, slab_base + ibuf_get(out_offsets, found_o + 3))
@@ -3437,7 +3535,10 @@ fn jit_core_reload_file_str(sess: i64, path: str, poll_only_if_changed: bool = f
 fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_path: str) -> i64 {
     if not jit_sess_valid(sess) { return 0 }
     slen := buf_len(entry_src)
-    if slen <= 0 or slen > jit_max_src_bytes() { return 0 }
+    if slen <= 0 or slen > jit_max_src_bytes() {
+        jit_set_error_str(sess, "JIT DLL emit received empty or oversized source (1..4 MB)")
+        return 0
+    }
     if str_len(out_path) > 0 and not jit_is_safe_rel_path(out_path) {
         jit_set_error_str(sess, f"error[E501]: JIT blocked unsafe DLL output path `{out_path}`")
         return 0
@@ -3449,23 +3550,28 @@ fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_p
     mut pool_cap := slen * 6 + 65536
     if pool_cap < 131072 { pool_cap = 131072 }
     if has_imp and pool_cap < 1048576 { pool_cap = 1048576 }
-    mut nodes_cap := slen * 24 + 131072
+    if pool_cap > 16777216 { pool_cap = 16777216 }
+    mut nodes_cap := slen * 16 + 131072
     if nodes_cap < 262144 { nodes_cap = 262144 }
     if has_imp and nodes_cap < 1048576 { nodes_cap = 1048576 }
-    mut sym_cap := slen * 8 + 65536
+    if nodes_cap > 4194304 { nodes_cap = 4194304 }
+    mut sym_cap := slen * 6 + 65536
     if sym_cap < 131072 { sym_cap = 131072 }
     if has_imp and sym_cap < 524288 { sym_cap = 524288 }
+    if sym_cap > 2097152 { sym_cap = 2097152 }
 
     pool := buf_new(pool_cap)
     nodes := ibuf_new(nodes_cap)
     extra := ibuf_new(nodes_cap)
     sym := ibuf_new(sym_cap)
     files_meta := ibuf_new(512)
-    arena_cap := if has_imp { 2097152 } else { pool_cap }
+    mut arena_cap := if has_imp { 2097152 } else { pool_cap }
+    if arena_cap > 16777216 { arena_cap = 16777216 }
     src_arena := buf_new(arena_cap)
     err_out := ibuf_new(8)
     ibuf_push(err_out, 0); ibuf_push(err_out, 0); ibuf_push(err_out, 0)
     ibuf_push(err_out, arena_cap); ibuf_push(err_out, nodes_cap)
+    ibuf_push(err_out, pool_cap); ibuf_push(err_out, nodes_cap)
 
     if not jit_load_program_from_ram(sess, virt_path, entry_src, pool, nodes, extra, files_meta, src_arena, err_out) {
         jit_set_error_diag(sess, pool, files_meta, src_arena, virt_path, ibuf_get(err_out, 0), ibuf_get(err_out, 1))
