@@ -38,6 +38,9 @@ fn resolve_lval_ax(cg: CodegenCtx, vars: IntBuf, expr_nid: i64) -> i64 {
         boff := (ushr64(blv, 32)) & 0xFFF
         bty := blv & 0xFFFFFFFF
         if ty_tag(bty) == 10 {
+            if is_std430_struct(cg.sym, ty_pay(bty)) {
+                return 0
+            }
             fsoff := ast_get(cg.nodes, expr_nid, 2)
             fslen := ast_get(cg.nodes, expr_nid, 3)
             fo := find_struct_field(cg.pool, cg.sym, ty_pay(bty), fsoff | (fslen << 32))
@@ -3676,19 +3679,253 @@ fn emit_cond_jump_false_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
     return emit_cond_branch_ax(cg, vars, drops, breaks, cond_nid, false)
 }
 
+// --- Perceus Linear `@com_interface` Null-Checked `Release()` Destructor Helpers ---
+// Drop entry encoding in `drops: IntBuf`:
+//   - `ent < 0`: secret wipe range
+//   - `ent > 0`, `(ent >> 48) == 0`: Perceus raw buffer/table `emit_free_raw_rcx` slot
+//   - `ent > 0`, `(ent >> 48) == 1`: unconditional null-checked COM `Release()` on slot `ent & 0xFFFFFF`
+//   - `ent > 0`, `(ent >> 48) == 2`: Result-guarded COM `Release()` (if `[rbp - tag_sl*8] == 0`, release `leaf_sl`)
+fn emit_com_release_slot_ax(cg: CodegenCtx, slot: i64) {
+    c := cg.code
+    if cg_is_win64(cg) {
+        mc_load_rcx(c, slot, 0)
+        mc_b3(c, 0x48, 0x85, 0xC9) // TEST RCX, RCX
+        jz_skip := mc_jcc32(c, 0x84)
+        mc_b2(c, 0x31, 0xC0)       // XOR EAX, EAX
+        mc_store_rax(c, slot, 0)   // Zero slot BEFORE Release (re-entrancy & idempotency safe!)
+        mc_b3(c, 0x48, 0x8B, 0x01) // MOV RAX, [RCX] (vtable*)
+        mc_b4(c, 0x48, 0x83, 0xEC, 32)
+        mc_b3(c, 0xFF, 0x50, 16)   // CALL QWORD PTR [RAX + 16] (slot 2 = IUnknown::Release)
+        mc_b4(c, 0x48, 0x83, 0xC4, 32)
+        mc_patch_rel32(c, jz_skip, buf_len(c))
+    } else {
+        mc_load_rdi(c, slot, 0)
+        mc_b3(c, 0x48, 0x85, 0xFF) // TEST RDI, RDI
+        jz_skip := mc_jcc32(c, 0x84)
+        mc_b2(c, 0x31, 0xC0)
+        mc_store_rax(c, slot, 0)
+        mc_b3(c, 0x48, 0x8B, 0x07) // MOV RAX, [RDI]
+        mc_b3(c, 0xFF, 0x50, 16)   // CALL QWORD PTR [RAX + 16]
+        mc_patch_rel32(c, jz_skip, buf_len(c))
+    }
+}
+
+fn emit_com_release_type_ax(cg: CodegenCtx, base_slot: i64, ty: i64) {
+    tg := ty_tag(ty)
+    pay := ty_pay(ty)
+    if tg == 11 {
+        if is_com_interface(cg.sym, pay) {
+            emit_com_release_slot_ax(cg, base_slot)
+        }
+        return
+    }
+    if tg == 10 {
+        if not struct_has_com(cg.sym, pay) { return }
+        s_off := ibuf_get(cg.sym, 3) + pay * 6
+        f_base := ibuf_get(cg.sym, s_off + 3)
+        f_cnt := ibuf_get(cg.sym, s_off + 4)
+        mut fi := f_cnt - 1
+        while fi >= 0 {
+            fo := f_base + fi * 4
+            emit_com_release_type_ax(cg, base_slot + ibuf_get(cg.sym, fo + 2), ibuf_get(cg.sym, fo + 3))
+            fi -= 1
+        }
+        return
+    }
+    if tg == 13 {
+        if not type_is_linear_com(cg.sym, pay) { return }
+        c := cg.code
+        mc_load_rax(c, base_slot, 0)
+        mc_b3(c, 0x48, 0x85, 0xC0)
+        jnz_err := mc_jcc32(c, 0x85)
+        emit_com_release_type_ax(cg, base_slot + 1, pay)
+        mc_patch_rel32(c, jnz_err, buf_len(c))
+        return
+    }
+    if tg == 14 {
+        cnt := ibuf_get(cg.sym, pay)
+        offs := ibuf_new(cnt + 2)
+        mut off := 0
+        mut i := 0
+        while i < cnt {
+            ibuf_push(offs, off)
+            off += type_slots(cg.sym, ibuf_get(cg.sym, pay + 1 + i))
+            i += 1
+        }
+        i = cnt - 1
+        while i >= 0 {
+            emit_com_release_type_ax(cg, base_slot + ibuf_get(offs, i), ibuf_get(cg.sym, pay + 1 + i))
+            i -= 1
+        }
+        buf_free(move offs)
+        return
+    }
+    if tg == 16 or tg == 22 {
+        emit_com_release_type_ax(cg, base_slot, pay)
+    }
+}
+
+fn expr_is_owned_com_temp_ax(nodes: IntBuf, enid: i64) -> bool {
+    if enid <= 0 { return false }
+    k := ast_kind(nodes, enid)
+    if k == nk_ident() {
+        return ast_get(nodes, enid, 6) == 1
+    }
+    if k == nk_move_ident() {
+        return true
+    }
+    if k == nk_field() or k == nk_tuple_idx() or k == nk_index() {
+        return expr_is_owned_com_temp_ax(nodes, ast_get(nodes, enid, 1))
+    }
+    return true
+}
+
+fn zero_com_slots_for_type(cg: CodegenCtx, base_slot: i64, ty: i64) {
+    tg := ty_tag(ty)
+    pay := ty_pay(ty)
+    if tg == 11 {
+        if is_com_interface(cg.sym, pay) {
+            mc_b2(cg.code, 0x31, 0xC0)
+            mc_store_rax(cg.code, base_slot, 0)
+        }
+        return
+    }
+    if tg == 10 {
+        if not struct_has_com(cg.sym, pay) { return }
+        s_off := ibuf_get(cg.sym, 3) + pay * 6
+        f_base := ibuf_get(cg.sym, s_off + 3)
+        f_cnt := ibuf_get(cg.sym, s_off + 4)
+        mut fi := 0
+        while fi < f_cnt {
+            fo := f_base + fi * 4
+            zero_com_slots_for_type(cg, base_slot + ibuf_get(cg.sym, fo + 2), ibuf_get(cg.sym, fo + 3))
+            fi += 1
+        }
+        return
+    }
+    if tg == 13 {
+        if type_is_linear_com(cg.sym, pay) {
+            zero_com_slots_for_type(cg, base_slot + 1, pay)
+        }
+        return
+    }
+    if tg == 14 {
+        cnt := ibuf_get(cg.sym, pay)
+        mut off := 0
+        mut i := 0
+        while i < cnt {
+            et := ibuf_get(cg.sym, pay + 1 + i)
+            zero_com_slots_for_type(cg, base_slot + off, et)
+            off += type_slots(cg.sym, et)
+            i += 1
+        }
+        return
+    }
+    if tg == 16 or tg == 22 {
+        zero_com_slots_for_type(cg, base_slot, pay)
+    }
+}
+
+fn push_com_drops_guarded(cg: CodegenCtx, drops: IntBuf, base_slot: i64, ty: i64, guard_tag_slot: i64) {
+    tg := ty_tag(ty)
+    pay := ty_pay(ty)
+    if tg == 11 {
+        if is_com_interface(cg.sym, pay) {
+            if guard_tag_slot > 0 {
+                ibuf_push(drops, (2 << 48) | ((base_slot & 0xFFFFFF) << 24) | (guard_tag_slot & 0xFFFFFF))
+            } else {
+                ibuf_push(drops, (1 << 48) | (base_slot & 0xFFFFFF))
+            }
+        }
+        return
+    }
+    if tg == 10 {
+        if not struct_has_com(cg.sym, pay) { return }
+        s_off := ibuf_get(cg.sym, 3) + pay * 6
+        f_base := ibuf_get(cg.sym, s_off + 3)
+        f_cnt := ibuf_get(cg.sym, s_off + 4)
+        mut fi := 0
+        while fi < f_cnt {
+            fo := f_base + fi * 4
+            push_com_drops_guarded(cg, drops, base_slot + ibuf_get(cg.sym, fo + 2), ibuf_get(cg.sym, fo + 3), guard_tag_slot)
+            fi += 1
+        }
+        return
+    }
+    if tg == 13 {
+        if type_is_linear_com(cg.sym, pay) {
+            push_com_drops_guarded(cg, drops, base_slot + 1, pay, base_slot)
+        }
+        return
+    }
+    if tg == 14 {
+        cnt := ibuf_get(cg.sym, pay)
+        mut off := 0
+        mut i := 0
+        while i < cnt {
+            et := ibuf_get(cg.sym, pay + 1 + i)
+            push_com_drops_guarded(cg, drops, base_slot + off, et, guard_tag_slot)
+            off += type_slots(cg.sym, et)
+            i += 1
+        }
+        return
+    }
+    if tg == 16 or tg == 22 {
+        push_com_drops_guarded(cg, drops, base_slot, pay, guard_tag_slot)
+    }
+}
+
+fn emit_com_drops_range_ax(cg: CodegenCtx, drops: IntBuf, start_idx: i64, end_idx: i64, clear_entries: bool) {
+    c := cg.code
+    mut i := end_idx - 1
+    while i >= start_idx {
+        ent := ibuf_get(drops, i)
+        if ent > 0 {
+            kind := ushr64(ent, 48)
+            if kind == 1 {
+                emit_com_release_slot_ax(cg, ent & 0xFFFFFF)
+                if clear_entries { ibuf_set(drops, i, 0) }
+            } else if kind == 2 {
+                tag_sl := ent & 0xFFFFFF
+                leaf_sl := ushr64(ent, 24) & 0xFFFFFF
+                mc_load_rax(c, tag_sl, 0)
+                mc_b3(c, 0x48, 0x85, 0xC0)
+                jnz_skip := mc_jcc32(c, 0x85)
+                emit_com_release_slot_ax(cg, leaf_sl)
+                mc_patch_rel32(c, jnz_skip, buf_len(c))
+                if clear_entries { ibuf_set(drops, i, 0) }
+            }
+        }
+        i -= 1
+    }
+}
+
 fn emit_perceus_drops_ax(cg: CodegenCtx, drops: IntBuf) {
     c := cg.code
     dcnt := ibuf_len(drops)
-    mut i := 0
-    while i < dcnt {
+    mut i := dcnt - 1
+    while i >= 0 {
         ent := ibuf_get(drops, i)
         if ent > 0 {
-            mc_load_rcx(c, ent, 0)
-            mc_b2(c, 0x31, 0xC0)
-            mc_store_rax(c, ent, 0)
-            emit_free_raw_rcx(cg)
+            kind := ushr64(ent, 48)
+            if kind == 1 {
+                emit_com_release_slot_ax(cg, ent & 0xFFFFFF)
+            } else if kind == 2 {
+                tag_sl := ent & 0xFFFFFF
+                leaf_sl := ushr64(ent, 24) & 0xFFFFFF
+                mc_load_rax(c, tag_sl, 0)
+                mc_b3(c, 0x48, 0x85, 0xC0)
+                jnz_skip := mc_jcc32(c, 0x85)
+                emit_com_release_slot_ax(cg, leaf_sl)
+                mc_patch_rel32(c, jnz_skip, buf_len(c))
+            } else {
+                mc_load_rcx(c, ent, 0)
+                mc_b2(c, 0x31, 0xC0)
+                mc_store_rax(c, ent, 0)
+                emit_free_raw_rcx(cg)
+            }
         }
-        i += 1
+        i -= 1
     }
 }
 
@@ -3793,7 +4030,18 @@ fn emit_return_from_slot_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, val_slo
     emit_writeback_mut_params_ax(cg, vars)
 
     rslots := ibuf_get(cg.state, 8)
-    if ibuf_get(cg.state, 9) == 1 {
+    if (ibuf_get(cg.state, 18) & fnflag_c_abi()) != 0 {
+        mc_load_rax(c, val_slot, 0)
+        rcabi := ibuf_get(cg.state, cg_fpromo_base(cg) + 151)
+        if rcabi == raw_f32() {
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+            mc_b4(c, 0xF2, 0x0F, 0x5A, 0xC0)
+        } else if rcabi == raw_f64() {
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+        } else if rcabi == raw_u32() {
+            mc_b2(c, 0x89, 0xC0)
+        }
+    } else if ibuf_get(cg.state, 9) == 1 {
         if rslots >= 2 {
             mc_load_rdx(c, val_slot, 1)
         }
@@ -3985,11 +4233,24 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         vb := cg_var_find(cg.pool, vars, soff, slen)
         if vb >= 0 {
             vs := ibuf_get(vars, vb + 2)
+            vty := ibuf_get(vars, vb + 3)
             pr := cg_slot_reg(cg, vs)
             if pr > 0 { mc_store_gpreg(c, vs, pr) }
             pfr := cg_slot_freg(cg, vs)
             if pfr > 0 { mc_store_freg_sd(c, vs, pfr) }
-            return er_pack(vs, ibuf_get(vars, vb + 3))
+            if (k == nk_move_ident() or ast_get(cg.nodes, enid, 6) == 1) and type_is_linear_com(cg.sym, vty) {
+                slots := type_slots(cg.sym, vty)
+                dst := cg_alloc_slots(cg, slots)
+                mut s := 0
+                while s < slots {
+                    mc_load_rax(c, vs, s)
+                    mc_store_rax(c, dst, s)
+                    s += 1
+                }
+                zero_com_slots_for_type(cg, vs, vty)
+                return er_pack(dst, vty)
+            }
+            return er_pack(vs, vty)
         }
         goff := ct_find_global_const(cg.pool, cg.sym, soff, slen)
         if goff >= 0 {
@@ -4252,7 +4513,28 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         rslot := er_slot(rr)
         rty := er_ty(rr)
 
-        // Hardware 128-bit `XMM` SIMD operators for `vec3`, `vec4`, and `mat4`
+        // Hardware 128-bit `XMM` SIMD operators for `vec2`, `vec3`, `vec4`, and `mat4`
+        if lty == ty_vec2() {
+            dst := cg_alloc_slots(cg, 1)
+            if rty == ty_vec2() {
+                mc_load_rax(c, lslot, 0)
+                mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0) // MOVQ XMM0, RAX
+                mc_load_rax(c, rslot, 0)
+                mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8) // MOVQ XMM1, RAX
+            } else {
+                mc_f64_slot_to_f32_eax(c, rslot)
+                mc_b3(c, 0x0F, 0x28, 0xC8)
+                mc_b4(c, 0x0F, 0xC6, 0xC9, 0x00)
+                mc_load_rax(c, lslot, 0)
+                mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+            }
+            if op == op_add() { mc_b3(c, 0x0F, 0x58, 0xC1) }
+            else if op == op_sub() { mc_b3(c, 0x0F, 0x5C, 0xC1) }
+            else { mc_b3(c, 0x0F, 0x59, 0xC1) }
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0)
+            mc_store_rax(c, dst, 0)
+            return er_pack(dst, ty_vec2())
+        }
         if lty == ty_vec3() or lty == ty_vec4() {
             dst := cg_alloc_slots(cg, 2)
             if rty == lty {
@@ -4482,7 +4764,8 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         return er_pack(dst, target_ty)
     }
     if k == nk_field() {
-        br := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 1))
+        base_e := ast_get(cg.nodes, enid, 1)
+        br := emit_expr_ax(cg, vars, drops, breaks, base_e)
         bslot := er_slot(br)
         bty := er_ty(br)
         fsoff := ast_get(cg.nodes, enid, 2)
@@ -4506,7 +4789,7 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
                 return er_pack(dst, ty_int())
             }
         }
-        if bty == ty_vec3() or bty == ty_vec4() or bty == ty_quat() {
+        if bty == ty_vec2() or bty == ty_vec3() or bty == ty_vec4() or bty == ty_quat() {
             dst := cg_alloc_slots(cg, 1)
             if pool_str_eq_lit(cg.pool, fsoff, fslen, "x") {
                 mc_load_rax(c, bslot, 0)
@@ -4526,17 +4809,46 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
             return er_pack(dst, ty_float())
         }
         if ty_tag(bty) == 10 {
-            fo := find_struct_field(cg.pool, cg.sym, ty_pay(bty), fsoff | (fslen << 32))
+            sidx := ty_pay(bty)
+            if is_std430_struct(cg.sym, sidx) {
+                fidx := find_struct_col_idx(cg.pool, cg.sym, sidx, fsoff | (fslen << 32))
+                if fidx >= 0 {
+                    tslots := type_slots(cg.sym, bty)
+                    base_disp := 0 - ((bslot + tslots - 1) * 8)
+                    flo := std430_field_base(cg.sym, sidx) + fidx * 5
+                    fo := ibuf_get(cg.sym, ibuf_get(cg.sym, 3) + sidx * 6 + 3) + fidx * 4
+                    f_ty := ibuf_get(cg.sym, fo + 3)
+                    dst := mc_emit_std430_load_val(cg, base_disp + ibuf_get(cg.sym, flo), ibuf_get(cg.sym, flo + 3), ibuf_get(cg.sym, flo + 4), f_ty)
+                    return er_pack(dst, f_ty)
+                }
+            }
+            fo := find_struct_field(cg.pool, cg.sym, sidx, fsoff | (fslen << 32))
             if fo >= 0 {
                 f_off := ibuf_get(cg.sym, fo + 2)
                 f_ty := ibuf_get(cg.sym, fo + 3)
+                if struct_has_com(cg.sym, sidx) and expr_is_owned_com_temp_ax(cg.nodes, base_e) {
+                    f_slots := type_slots(cg.sym, f_ty)
+                    dst := cg_alloc_slots(cg, f_slots)
+                    mut cs := 0
+                    while cs < f_slots {
+                        mc_load_rax(c, bslot + f_off, cs)
+                        mc_store_rax(c, dst, cs)
+                        cs += 1
+                    }
+                    if type_is_linear_com(cg.sym, f_ty) {
+                        zero_com_slots_for_type(cg, bslot + f_off, f_ty)
+                    }
+                    emit_com_release_type_ax(cg, bslot, bty)
+                    return er_pack(dst, f_ty)
+                }
                 return er_pack(bslot + f_off, f_ty)
             }
         }
         return er_pack(bslot, ty_int())
     }
     if k == nk_tuple_idx() {
-        br := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 1))
+        base_e := ast_get(cg.nodes, enid, 1)
+        br := emit_expr_ax(cg, vars, drops, breaks, base_e)
         bslot := er_slot(br)
         bty := er_ty(br)
         idx := ast_get(cg.nodes, enid, 2)
@@ -4549,6 +4861,20 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
                 et := ibuf_get(cg.sym, doff + 1 + i)
                 ecnt := type_slots(cg.sym, et)
                 if i == idx {
+                    if type_is_linear_com(cg.sym, bty) and expr_is_owned_com_temp_ax(cg.nodes, base_e) {
+                        dst := cg_alloc_slots(cg, ecnt)
+                        mut cs := 0
+                        while cs < ecnt {
+                            mc_load_rax(c, bslot + off, cs)
+                            mc_store_rax(c, dst, cs)
+                            cs += 1
+                        }
+                        if type_is_linear_com(cg.sym, et) {
+                            zero_com_slots_for_type(cg, bslot + off, et)
+                        }
+                        emit_com_release_type_ax(cg, bslot, bty)
+                        return er_pack(dst, et)
+                    }
                     return er_pack(bslot + off, et)
                 }
                 off += ecnt
@@ -4565,6 +4891,58 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         tty := er_ty(tr)
         islot := er_slot(ir)
         dst := cg_alloc_slots(cg, 1)
+        if ty_tag(tty) == 26 {
+            ad := ty_pay(tty)
+            erk := ibuf_get(cg.sym, ad)
+            acnt_arr := ibuf_get(cg.sym, ad + 2)
+            estride := ibuf_get(cg.sym, ad + 3)
+            esem := ibuf_get(cg.sym, ad + 5)
+            aslots := type_slots(cg.sym, tty)
+            abase_disp := 0 - ((tslot + aslots - 1) * 8)
+            mc_lea_rbp_disp_r8(c, abase_disp)
+            mc_load_rcx(c, islot, 0)
+            mc_mov_rax_imm(c, acnt_arr)
+            mc_b3(c, 0x48, 0x39, 0xC1) // CMP RCX, RAX
+            cg_jmp_fn(cg, 0x83, h_sec_trap())
+            mc_mov_rax_imm(c, estride)
+            mc_b4(c, 0x48, 0x0F, 0xAF, 0xC1) // IMUL RAX, RCX
+            mc_b3(c, 0x49, 0x01, 0xC0)       // ADD R8, RAX
+            if erk == raw_f32() {
+                mc_b4(c, 0xF3, 0x41, 0x0F, 0x5A); mc_b1(c, 0x00)
+                mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0)
+                mc_store_rax(c, dst, 0)
+            } else if erk == raw_i32() {
+                mc_b3(c, 0x49, 0x63, 0x00)
+                mc_store_rax(c, dst, 0)
+            } else if erk == raw_u32() {
+                mc_b3(c, 0x41, 0x8B, 0x00)
+                mc_store_rax(c, dst, 0)
+            } else if erk == raw_i16() {
+                mc_b4(c, 0x49, 0x0F, 0xBF, 0x00)
+                mc_store_rax(c, dst, 0)
+            } else if erk == raw_u16() {
+                mc_b4(c, 0x49, 0x0F, 0xB7, 0x00)
+                mc_store_rax(c, dst, 0)
+            } else if erk == raw_i8() {
+                mc_b4(c, 0x49, 0x0F, 0xBE, 0x00)
+                mc_store_rax(c, dst, 0)
+            } else if erk == raw_u8() {
+                mc_b4(c, 0x49, 0x0F, 0xB6, 0x00)
+                mc_store_rax(c, dst, 0)
+            } else if erk == raw_vec3() or erk == raw_vec4() or erk == raw_quat() {
+                dst2 := cg_alloc_slots(cg, 2)
+                mc_b3(c, 0x49, 0x8B, 0x00)
+                mc_store_rax(c, dst2, 0)
+                if erk == raw_vec3() { mc_b4(c, 0x41, 0x8B, 0x40, 0x08) }
+                else { mc_b4(c, 0x49, 0x8B, 0x40, 0x08) }
+                mc_store_rax(c, dst2, 1)
+                return er_pack(dst2, esem)
+            } else {
+                mc_b3(c, 0x49, 0x8B, 0x00)
+                mc_store_rax(c, dst, 0)
+            }
+            return er_pack(dst, esem)
+        }
         if tty == ty_intbuf() {
             mc_load_r8(c, tslot, 0)
             mc_b3(c, 0x4D, 0x85, 0xC0)
@@ -5298,6 +5676,10 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
         emit_block_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1))
         return
     }
+    if k == nk_block() {
+        emit_block_ax(cg, vars, drops, breaks, snid)
+        return
+    }
 
     if k == nk_var_decl() {
         vsoff := ast_get(cg.nodes, snid, 1)
@@ -5725,7 +6107,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             ibuf_set(cg.sym, 13, ty_nid)
             final_ty = resolve_typespec(cg.pool, cg.nodes, cg.extra, cg.sym)
         }
-        if ty_tag(final_ty) == 11 and ty_tag(inferred_ty) == 10 {
+        if ty_tag(final_ty) == 11 and ty_tag(inferred_ty) == 10 and not is_com_interface(cg.sym, ty_pay(final_ty)) {
             p_slots := type_slots(cg.sym, final_ty)
             s_slots := type_slots(cg.sym, inferred_ty)
             packed := cg_alloc_slots(cg, p_slots)
@@ -5742,8 +6124,11 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             init_slot = packed
         }
         slots := type_slots(cg.sym, final_ty)
+        is_std430_var := ty_tag(final_ty) == 10 and is_std430_struct(cg.sym, ty_pay(final_ty))
         mut dst_slot := 0
-        if ibuf_len(drops) == saved_drops {
+        if is_std430_var {
+            dst_slot = cg_alloc_slots_aligned(cg, slots, std430_struct_align(cg.sym, ty_pay(final_ty)))
+        } else if ibuf_len(drops) == saved_drops {
             dst_slot = saved_slot + 1
             next_s := saved_slot + slots
             ibuf_set(cg.state, 4, next_s)
@@ -5766,7 +6151,9 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
         ibuf_push(vars, dst_slot)
         ibuf_push(vars, final_ty)
         ibuf_push(vars, snid)
-        if need_drop == 1 {
+        if type_is_linear_com(cg.sym, final_ty) {
+            push_com_drops_guarded(cg, drops, dst_slot, final_ty, 0)
+        } else if need_drop == 1 {
             ibuf_push(drops, dst_slot)
         } else if ibuf_get(cg.state, 22) == 0 and (final_ty == ty_int() or final_ty == ty_bool()) {
             pr_f := find_promo_reg_by_name(cg, vsoff, vslen)
@@ -5822,6 +6209,9 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             ibuf_push(vars, vslot)
             ibuf_push(vars, ety)
             ibuf_push(vars, snid)
+            if type_is_linear_com(cg.sym, ety) {
+                push_com_drops_guarded(cg, drops, vslot, ety, 0)
+            }
             i += 1
         }
         return
@@ -5833,6 +6223,34 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
         aop := ast_get(cg.nodes, snid, 1)
         tgt := ast_get(cg.nodes, snid, 2)
         rhs := ast_get(cg.nodes, snid, 3)
+        if ast_kind(cg.nodes, tgt) == nk_field() {
+            out4_s := ibuf_new(4)
+            ibuf_push(out4_s, 0); ibuf_push(out4_s, 0); ibuf_push(out4_s, 0); ibuf_push(out4_s, 0)
+            if resolve_std430_lval_disp(cg, vars, tgt, out4_s) {
+                f_disp := ibuf_get(out4_s, 0)
+                f_rk := ibuf_get(out4_s, 1)
+                f_rpay := ibuf_get(out4_s, 2)
+                f_ty := ibuf_get(out4_s, 3)
+                buf_free(move out4_s)
+                rr_s := emit_expr_ax(cg, vars, drops, breaks, rhs)
+                if aop == aop_eq() {
+                    mc_emit_std430_store_val(cg, f_disp, f_rk, f_rpay, er_slot(rr_s))
+                } else {
+                    old_s := mc_emit_std430_load_val(cg, f_disp, f_rk, f_rpay, f_ty)
+                    mut bop := op_add()
+                    if aop == aop_sub() { bop = op_sub() }
+                    else if aop == aop_mul() { bop = op_mul() }
+                    else if aop == aop_div() { bop = op_div() }
+                    else if aop == aop_mod() { bop = op_mod() }
+                    else if aop == aop_pow() { bop = op_pow() }
+                    res_s := emit_scalar_binop_ax(cg, bop, old_s, 0, er_slot(rr_s), 0, f_ty)
+                    mc_emit_std430_store_val(cg, f_disp, f_rk, f_rpay, res_s)
+                }
+                if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
+                return
+            }
+            buf_free(move out4_s)
+        }
         lv := resolve_lval_ax(cg, vars, tgt)
         if lv != 0 {
             bslot := ushr64(lv, 44)
@@ -6177,6 +6595,9 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             rslot := er_slot(rr)
             slots := type_slots(cg.sym, lty)
             if aop == aop_eq() {
+                if type_is_linear_com(cg.sym, lty) {
+                    emit_com_release_type_ax(cg, bslot + sub_off, lty)
+                }
                 mut s := 0
                 while s < slots {
                     mc_load_rax(c, rslot, s)
@@ -6254,6 +6675,54 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                     return
                 }
             }
+            out4_arr := ibuf_new(4)
+            ibuf_push(out4_arr, 0); ibuf_push(out4_arr, 0); ibuf_push(out4_arr, 0); ibuf_push(out4_arr, 0)
+            if resolve_std430_lval_disp(cg, vars, b_nid, out4_arr) and ibuf_get(out4_arr, 1) == raw_array() {
+                ad := ibuf_get(out4_arr, 2)
+                abase_disp := ibuf_get(out4_arr, 0)
+                buf_free(move out4_arr)
+                ir_a := emit_expr_ax(cg, vars, drops, breaks, idx_nid)
+                rr_a := emit_expr_ax(cg, vars, drops, breaks, rhs)
+                erk := ibuf_get(cg.sym, ad)
+                acnt_arr := ibuf_get(cg.sym, ad + 2)
+                estride := ibuf_get(cg.sym, ad + 3)
+                mc_lea_rbp_disp_r8(c, abase_disp)
+                mc_load_rcx(c, er_slot(ir_a), 0)
+                mc_mov_rax_imm(c, acnt_arr)
+                mc_b3(c, 0x48, 0x39, 0xC1)
+                cg_jmp_fn(cg, 0x83, h_sec_trap())
+                mc_mov_rax_imm(c, estride)
+                mc_b4(c, 0x48, 0x0F, 0xAF, 0xC1)
+                mc_b3(c, 0x49, 0x01, 0xC0)
+                rslot_a := er_slot(rr_a)
+                if erk == raw_f32() {
+                    mc_load_rax(c, rslot_a, 0)
+                    mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+                    mc_b4(c, 0xF2, 0x0F, 0x5A, 0xC0)
+                    mc_b4(c, 0xF3, 0x41, 0x0F, 0x11); mc_b1(c, 0x00)
+                } else if erk == raw_i32() or erk == raw_u32() {
+                    mc_load_rax(c, rslot_a, 0)
+                    mc_b3(c, 0x41, 0x89, 0x00)
+                } else if erk == raw_i16() or erk == raw_u16() {
+                    mc_load_rax(c, rslot_a, 0)
+                    mc_b4(c, 0x66, 0x41, 0x89, 0x00)
+                } else if erk == raw_i8() or erk == raw_u8() {
+                    mc_load_rax(c, rslot_a, 0)
+                    mc_b3(c, 0x41, 0x88, 0x00)
+                } else if erk == raw_vec3() {
+                    mc_load_rax(c, rslot_a, 0); mc_b3(c, 0x49, 0x89, 0x00)
+                    mc_load_rax(c, rslot_a, 1); mc_b4(c, 0x41, 0x89, 0x40, 0x08)
+                } else if erk == raw_vec4() or erk == raw_quat() {
+                    mc_load_rax(c, rslot_a, 0); mc_b3(c, 0x49, 0x89, 0x00)
+                    mc_load_rax(c, rslot_a, 1); mc_b4(c, 0x49, 0x89, 0x40, 0x08)
+                } else {
+                    mc_load_rax(c, rslot_a, 0)
+                    mc_b3(c, 0x49, 0x89, 0x00)
+                }
+                if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
+                return
+            }
+            buf_free(move out4_arr)
             tr := emit_expr_ax(cg, vars, drops, breaks, b_nid)
             ir := emit_expr_ax(cg, vars, drops, breaks, idx_nid)
             rr := emit_expr_ax(cg, vars, drops, breaks, rhs)
@@ -6261,6 +6730,38 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             tty := er_ty(tr)
             islot := er_slot(ir)
             rslot := er_slot(rr)
+            if ty_tag(tty) == 26 {
+                ad := ty_pay(tty)
+                erk := ibuf_get(cg.sym, ad)
+                acnt_arr := ibuf_get(cg.sym, ad + 2)
+                estride := ibuf_get(cg.sym, ad + 3)
+                aslots := type_slots(cg.sym, tty)
+                abase_disp := 0 - ((tslot + aslots - 1) * 8)
+                mc_lea_rbp_disp_r8(c, abase_disp)
+                mc_load_rcx(c, islot, 0)
+                mc_mov_rax_imm(c, acnt_arr)
+                mc_b3(c, 0x48, 0x39, 0xC1)
+                cg_jmp_fn(cg, 0x83, h_sec_trap())
+                mc_mov_rax_imm(c, estride)
+                mc_b4(c, 0x48, 0x0F, 0xAF, 0xC1)
+                mc_b3(c, 0x49, 0x01, 0xC0)
+                if erk == raw_f32() {
+                    mc_load_rax(c, rslot, 0)
+                    mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+                    mc_b4(c, 0xF2, 0x0F, 0x5A, 0xC0)
+                    mc_b4(c, 0xF3, 0x41, 0x0F, 0x11); mc_b1(c, 0x00)
+                } else if erk == raw_i32() or erk == raw_u32() {
+                    mc_load_rax(c, rslot, 0); mc_b3(c, 0x41, 0x89, 0x00)
+                } else if erk == raw_i16() or erk == raw_u16() {
+                    mc_load_rax(c, rslot, 0); mc_b4(c, 0x66, 0x41, 0x89, 0x00)
+                } else if erk == raw_i8() or erk == raw_u8() {
+                    mc_load_rax(c, rslot, 0); mc_b3(c, 0x41, 0x88, 0x00)
+                } else {
+                    mc_load_rax(c, rslot, 0); mc_b3(c, 0x49, 0x89, 0x00)
+                }
+                if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
+                return
+            }
             if tty == ty_intbuf() {
                 mc_load_r8(c, tslot, 0)
                 mc_b3(c, 0x4D, 0x85, 0xC0)
@@ -6321,12 +6822,13 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
         if eb <= 0 and ast_kind(cg.nodes, tb) == nk_block() and ast_get(cg.nodes, tb, 2) == 1 {
             st0 := ibuf_get(cg.extra, ast_get(cg.nodes, tb, 1))
             stk0 := ast_kind(cg.nodes, st0)
-            if stk0 == nk_break() {
+            ldm_if := ibuf_get(cg.state, cg_fpromo_base(cg) + 150)
+            if stk0 == nk_break() and ibuf_len(drops) <= ldm_if {
                 jtrue := emit_cond_branch_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true)
                 ibuf_push(breaks, jtrue)
                 return
             }
-            if stk0 == nk_continue() {
+            if stk0 == nk_continue() and ibuf_len(drops) <= ldm_if {
                 ctgt := ibuf_get(cg.state, 10)
                 if ctgt == -2 {
                     jtrue := emit_cond_branch_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true)
@@ -6437,7 +6939,10 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             jze0 := emit_cond_jump_false_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1))
             ibuf_set(cg.state, 10, lt0)
             ibuf_set(cg.state, 11, bm0)
+            prev_ldm0 := ibuf_get(cg.state, cg_fpromo_base(cg) + 150)
+            ibuf_set(cg.state, cg_fpromo_base(cg) + 150, ibuf_len(drops))
             emit_block_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 2))
+            ibuf_set(cg.state, cg_fpromo_base(cg) + 150, prev_ldm0)
             jbt0 := mc_jmp32(c)
             mc_patch_rel32(c, jbt0, lt0)
             mc_patch_rel32(c, jze0, buf_len(c))
@@ -6774,7 +7279,10 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                 did_rce_f = true
             }
         }
+        prev_ldm_f := ibuf_get(cg.state, fb_h + 150)
+        ibuf_set(cg.state, fb_h + 150, ibuf_len(drops))
         emit_block_ax(cg, vars, drops, breaks, body_nid)
+        ibuf_set(cg.state, fb_h + 150, prev_ldm_f)
         if did_rce_f {
             ibuf_set(cg.state, fb_h + 140, prev_rce_iv_f)
             ibuf_set(cg.state, fb_h + 141, prev_rce_b1_f)
@@ -6857,7 +7365,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
     if k == nk_return() {
         rv := ast_get(cg.nodes, snid, 1)
         if rv > 0 {
-            if ibuf_get(cg.state, 22) == 0 and ibuf_get(cg.state, 9) == 1 and ibuf_get(cg.state, 8) == 1 and ibuf_len(drops) == 0 {
+            if ibuf_get(cg.state, 22) == 0 and ibuf_get(cg.state, 9) == 1 and ibuf_get(cg.state, 8) == 1 and ibuf_len(drops) == 0 and (ibuf_get(cg.state, 18) & fnflag_c_abi()) == 0 {
                 if pure_i64_ty_ax(cg, vars, rv) != 0 {
                     emit_int_expr_to_rax(cg, vars, drops, breaks, rv)
                     emit_restore_callee_regs_ax(cg)
@@ -6890,12 +7398,20 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
     }
 
     if k == nk_break() {
+        ldm := ibuf_get(cg.state, cg_fpromo_base(cg) + 150)
+        if ibuf_len(drops) > ldm {
+            emit_com_drops_range_ax(cg, drops, ldm, ibuf_len(drops), false)
+        }
         bpos := mc_jmp32(c)
         ibuf_push(breaks, bpos)
         return
     }
 
     if k == nk_continue() {
+        ldm := ibuf_get(cg.state, cg_fpromo_base(cg) + 150)
+        if ibuf_len(drops) > ldm {
+            emit_com_drops_range_ax(cg, drops, ldm, ibuf_len(drops), false)
+        }
         ctgt := ibuf_get(cg.state, 10)
         if ctgt == -2 {
             cpos := mc_jmp32(c)
@@ -6910,7 +7426,13 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
     if k == nk_expr_stmt() {
         saved_slot := ibuf_get(cg.state, 4)
         saved_drops := ibuf_len(drops)
-        emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1))
+        expr_nid := ast_get(cg.nodes, snid, 1)
+        er := emit_expr_ax(cg, vars, drops, breaks, expr_nid)
+        if type_is_linear_com(cg.sym, er_ty(er)) {
+            if expr_is_owned_com_temp_ax(cg.nodes, expr_nid) {
+                emit_com_release_type_ax(cg, er_slot(er), er_ty(er))
+            }
+        }
         if ibuf_len(drops) == saved_drops {
             ibuf_set(cg.state, 4, saved_slot)
         }
@@ -7345,6 +7867,9 @@ fn emit_block_slice_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntB
             }
             i += 1
         }
+    }
+    if ibuf_len(drops) > saved_drops {
+        emit_com_drops_range_ax(cg, drops, saved_drops, ibuf_len(drops), true)
     }
     end_vcnt := ibuf_len(vars) / 5
     mut vi := saved_vcnt
@@ -9779,7 +10304,10 @@ fn emit_while_core_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBu
     body_pos := buf_len(c)
     ibuf_set(cg.state, 10, -2) // forward `continue` mode via negative offsets in `breaks`
     ibuf_set(cg.state, 11, bmark)
+    prev_ldm_w := ibuf_get(cg.state, fb_h + 150)
+    ibuf_set(cg.state, fb_h + 150, ibuf_len(drops))
     emit_block_ax(cg, vars, drops, breaks, wbody)
+    ibuf_set(cg.state, fb_h + 150, prev_ldm_w)
     if did_rce_w {
         ibuf_set(cg.state, fb_h + 140, prev_rce_iv_w)
         ibuf_set(cg.state, fb_h + 141, prev_rce_b1_w)
@@ -10317,7 +10845,18 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
     mc_b3(c, 0x48, 0x29, 0xC4)
 
     ibuf_set(cg.state, 21, 0)
-    scan_promo_vars_ax(cg, p_base, p_cnt, body_nid)
+    ibuf_set(cg.state, cg_fpromo_base(cg) + 150, 0)
+    is_c_abi_fn := (fn_flags & fnflag_c_abi()) != 0
+    if is_c_abi_fn {
+        ibuf_set(cg.state, 98, 0)
+        ibuf_set(cg.state, 161, 0)
+        ibuf_set(cg.state, 97, 1)
+        rcabi_fn := cabi_kind_from_typespec(cg.pool, cg.nodes, cg.extra, cg.sym, ast_get(cg.nodes, fnid, 5))
+        ibuf_set(cg.state, cg_fpromo_base(cg) + 151, rcabi_fn)
+    } else {
+        ibuf_set(cg.state, cg_fpromo_base(cg) + 151, 0)
+        scan_promo_vars_ax(cg, p_base, p_cnt, body_nid)
+    }
     promo_mask := ibuf_get(cg.state, 98)
     if promo_mask != 0 {
         max_r := cg_max_gpr(cg)
@@ -10364,12 +10903,103 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
     drops := ibuf_new(16384)
     breaks := ibuf_new(4096)
 
-    if fast_abi == 1 {
+    if is_c_abi_fn {
+        pl_off_c := ast_get(cg.nodes, fnid, 3)
+        mut gp_c := 0
+        mut fp_c := 0
+        mut ovf_c := 0
         mut pi := 0
         while pi < p_cnt {
             po := p_base + pi * 6
             pn_soff := ibuf_get(cg.sym, po)
             pn_slen := ibuf_get(cg.sym, po + 1)
+            pty := ibuf_get(cg.sym, po + 3)
+            pslot := cg_alloc_slots(cg, type_slots(cg.sym, pty))
+            pn := ibuf_get(cg.extra, pl_off_c + pi)
+            pcabi := cabi_kind_from_typespec(cg.pool, cg.nodes, cg.extra, cg.sym, ast_get(cg.nodes, pn, 4))
+            if cg_is_win64(cg) {
+                if pi < 4 {
+                    if pcabi == raw_f32() {
+                        mc_b4(c, 0xF3, 0x0F, 0x5A, 0xC0 | (pi << 3) | pi)
+                        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0 | (pi << 3))
+                    } else if pcabi == raw_f64() {
+                        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0 | (pi << 3))
+                    } else {
+                        if pi == 0 { mc_b3(c, 0x48, 0x89, 0xC8) }
+                        else if pi == 1 { mc_b3(c, 0x48, 0x89, 0xD0) }
+                        else if pi == 2 { mc_b3(c, 0x4C, 0x89, 0xC0) }
+                        else { mc_b3(c, 0x4C, 0x89, 0xC8) }
+                        if pcabi == raw_i32() { mc_b3(c, 0x48, 0x63, 0xC0) }
+                        else if pcabi == raw_u32() { mc_b2(c, 0x89, 0xC0) }
+                        else if pcabi == raw_i16() { mc_b4(c, 0x48, 0x0F, 0xBF, 0xC0) }
+                        else if pcabi == raw_u16() { mc_b4(c, 0x48, 0x0F, 0xB7, 0xC0) }
+                        else if pcabi == raw_i8() { mc_b4(c, 0x48, 0x0F, 0xBE, 0xC0) }
+                        else if pcabi == raw_u8() or pcabi == raw_bool() { mc_b4(c, 0x48, 0x0F, 0xB6, 0xC0) }
+                    }
+                } else {
+                    disp_c := 48 + (pi - 4) * 8
+                    if pcabi == raw_f32() { mc_load_f32_disp_rax(c, disp_c) }
+                    else if pcabi == raw_i32() { mc_load_i32_disp_rax(c, disp_c) }
+                    else if pcabi == raw_u32() { mc_load_u32_disp_rax(c, disp_c) }
+                    else if pcabi == raw_i16() { mc_load_i16_disp_rax(c, disp_c) }
+                    else if pcabi == raw_u16() { mc_load_u16_disp_rax(c, disp_c) }
+                    else if pcabi == raw_i8() { mc_load_i8_disp_rax(c, disp_c) }
+                    else if pcabi == raw_u8() or pcabi == raw_bool() { mc_load_u8_disp_rax(c, disp_c) }
+                    else { mc_load_rax_disp(c, disp_c) }
+                }
+            } else {
+                if pcabi == raw_f32() or pcabi == raw_f64() {
+                    if fp_c < 8 {
+                        if pcabi == raw_f32() {
+                            mc_b4(c, 0xF3, 0x0F, 0x5A, 0xC0 | (fp_c << 3) | fp_c)
+                        }
+                        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0 | (fp_c << 3))
+                        fp_c += 1
+                    } else {
+                        disp_c := 16 + ovf_c * 8
+                        if pcabi == raw_f32() { mc_load_f32_disp_rax(c, disp_c) }
+                        else { mc_load_rax_disp(c, disp_c) }
+                        ovf_c += 1
+                    }
+                } else {
+                    if gp_c < 6 {
+                        if gp_c == 0 { mc_b3(c, 0x48, 0x89, 0xF8) }
+                        else if gp_c == 1 { mc_b3(c, 0x48, 0x89, 0xF0) }
+                        else if gp_c == 2 { mc_b3(c, 0x48, 0x89, 0xD0) }
+                        else if gp_c == 3 { mc_b3(c, 0x48, 0x89, 0xC8) }
+                        else if gp_c == 4 { mc_b3(c, 0x4C, 0x89, 0xC0) }
+                        else { mc_b3(c, 0x4C, 0x89, 0xC8) }
+                        if pcabi == raw_i32() { mc_b3(c, 0x48, 0x63, 0xC0) }
+                        else if pcabi == raw_u32() { mc_b2(c, 0x89, 0xC0) }
+                        else if pcabi == raw_i16() { mc_b4(c, 0x48, 0x0F, 0xBF, 0xC0) }
+                        else if pcabi == raw_u16() { mc_b4(c, 0x48, 0x0F, 0xB7, 0xC0) }
+                        else if pcabi == raw_i8() { mc_b4(c, 0x48, 0x0F, 0xBE, 0xC0) }
+                        else if pcabi == raw_u8() or pcabi == raw_bool() { mc_b4(c, 0x48, 0x0F, 0xB6, 0xC0) }
+                        gp_c += 1
+                    } else {
+                        disp_c := 16 + ovf_c * 8
+                        if pcabi == raw_i32() { mc_load_i32_disp_rax(c, disp_c) }
+                        else if pcabi == raw_u32() { mc_load_u32_disp_rax(c, disp_c) }
+                        else { mc_load_rax_disp(c, disp_c) }
+                        ovf_c += 1
+                    }
+                }
+            }
+            mc_store_rax(c, pslot, 0)
+            ibuf_push(vars, pn_soff)
+            ibuf_push(vars, pn_slen)
+            ibuf_push(vars, pslot)
+            ibuf_push(vars, pty)
+            ibuf_push(vars, 0)
+            pi += 1
+        }
+    } else if fast_abi == 1 {
+        mut pi := 0
+        while pi < p_cnt {
+            po := p_base + pi * 6
+            pn_soff := ibuf_get(cg.sym, po)
+            pn_slen := ibuf_get(cg.sym, po + 1)
+            pm := ibuf_get(cg.sym, po + 2)
             pty := ibuf_get(cg.sym, po + 3)
             pslots := type_slots(cg.sym, pty)
             arg_off := ibuf_get(cg.sym, po + 4)
@@ -10396,6 +11026,9 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
             ibuf_push(vars, pslot)
             ibuf_push(vars, pty)
             ibuf_push(vars, 0)
+            if type_is_linear_com(cg.sym, pty) and (pm & pmode_ref()) == 0 and (pm & 3) != pmode_mut() {
+                push_com_drops_guarded(cg, drops, pslot, pty, 0)
+            }
             if pslots == 1 and pty == ty_float() {
                 fr_p := find_promo_freg_by_name(cg, pn_soff, pn_slen)
                 if fr_p > 0 {
@@ -10418,10 +11051,16 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
             po := p_base + pi * 6
             pn_soff := ibuf_get(cg.sym, po)
             pn_slen := ibuf_get(cg.sym, po + 1)
+            pm := ibuf_get(cg.sym, po + 2)
             pty := ibuf_get(cg.sym, po + 3)
             pslots := type_slots(cg.sym, pty)
             arg_off := ibuf_get(cg.sym, po + 4)
-            lslot := cg_alloc_slots(cg, pslots)
+            mut lslot := 0
+            if ty_tag(pty) == 10 and is_std430_struct(cg.sym, ty_pay(pty)) {
+                lslot = cg_alloc_slots_aligned(cg, pslots, std430_struct_align(cg.sym, ty_pay(pty)))
+            } else {
+                lslot = cg_alloc_slots(cg, pslots)
+            }
             mc_load_r8(c, ab_slot, 0)
             mut s := 0
             while s < pslots {
@@ -10439,6 +11078,9 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
             ibuf_push(vars, lslot)
             ibuf_push(vars, pty)
             ibuf_push(vars, 0)
+            if type_is_linear_com(cg.sym, pty) and (pm & pmode_ref()) == 0 and (pm & 3) != pmode_mut() {
+                push_com_drops_guarded(cg, drops, lslot, pty, 0)
+            }
             pi += 1
         }
     }
@@ -10499,10 +11141,10 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
         }
     }
 
-    // Zero non-parameter stack slots ONLY when function AST may produce Perceus drops/secrets!
+    // Zero non-parameter stack slots ONLY when function AST may produce Perceus drops/secrets/COM drops!
     param_end_slot := ibuf_get(cg.state, 14)
     ibuf_set(cg.state, 21, cg_alloc_slots(cg, 1))
-    need_zero_slots := ibuf_get(cg.state, 97) != 0
+    need_zero_slots := ibuf_get(cg.state, 97) != 0 or ibuf_get(cg.sym, 6) > 0
     mut zero_start_pos := 0
     mut zero_disp_pos := 0
     mut zero_cnt_pos := 0
@@ -10809,7 +11451,7 @@ fn scan_calls_expr_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
         cl := ast_get(nodes, enid, 2)
         aoff := ast_get(nodes, enid, 3)
         acnt := ast_get(nodes, enid, 4)
-        if pool_str_eq_lit(pool, cs, cl, "fn_addr") and acnt == 1 {
+        if (pool_str_eq_lit(pool, cs, cl, "fn_addr") or pool_str_eq_lit(pool, cs, cl, "c_fn_addr")) and acnt == 1 {
             ae0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
             if ae0 > 0 and ast_kind(nodes, ae0) == nk_ident() {
                 tfidx := find_fn_idx(pool, sym, ast_get(nodes, ae0, 1), ast_get(nodes, ae0, 2))
@@ -10920,7 +11562,7 @@ fn mark_reachable_fns_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBu
         if pool_str_eq_lit(pool, ibuf_get(sym, fo), ibuf_get(sym, fo + 1), "main") {
             main_idx = i
         }
-        if (flags & fnflag_export()) != 0 {
+        if (flags & (fnflag_export() | fnflag_c_abi())) != 0 {
             enqueue_live_fn_ax(live, queue, i)
         }
         if test_mode and (flags & fnflag_test()) != 0 {
