@@ -4,14 +4,15 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `v1.2.x` (`master`) | Yes |
+| `v2.0.x` (`master`) | Yes |
+| `v1.2.x` | Security fixes only |
 | `< v1.2.0` | No |
 
 ## Reporting a Vulnerability
 
 **Please do not report security vulnerabilities through public GitHub Issues.**
 
-If you discover a security issue in the Axon compiler (`compiler_ax/`), `--shield` runtime protections, capability/taint analysis (`E0501`–`E0503`), or standard library modules (`std/`):
+If you discover a security issue in the Axon compiler (`compiler_ax/`), `--shield` runtime protections, capability/taint analysis (`E0501`–`E0504`), `axpm` dependency sandboxing, or standard library modules (`std/`):
 
 1. Open a **private Security Advisory** directly on GitHub:
    `https://github.com/Khangdz82/Axon/security/advisories/new`

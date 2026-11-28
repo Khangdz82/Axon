@@ -208,6 +208,88 @@ fn _sock_resolve_ipv4_u32(api: SockApi, host: str) -> i64 ! i64 {
     return ok(ip_u32)
 }
 
+// Fail-closed post-resolution IPv4 SSRF check (CWE-918 DNS-rebinding defense)
+fn sock_is_public_ipv4_u32(ip_u32: i64) -> bool {
+    o0 := ip_u32 & 255
+    o1 := (ip_u32 >> 8) & 255
+    o2 := (ip_u32 >> 16) & 255
+    if o0 == 0 or o0 == 10 or o0 == 127 { return false }
+    if o0 == 169 and o1 == 254 { return false }
+    if o0 == 192 and o1 == 168 { return false }
+    if o0 == 172 and o1 >= 16 and o1 <= 31 { return false }
+    if o0 == 100 and o1 >= 64 and o1 <= 127 { return false }
+    if o0 == 192 and o1 == 0 and (o2 == 0 or o2 == 2) { return false }
+    if o0 == 198 and (o1 == 18 or o1 == 19) { return false }
+    if o0 == 198 and o1 == 51 and o2 == 100 { return false }
+    if o0 == 203 and o1 == 0 and o2 == 113 { return false }
+    if o0 >= 224 { return false }
+    return true
+}
+
+// Resolves host via `getaddrinfo` and verifies EVERY returned A-record is strictly public IPv4 (zero DNS rebinding!)
+fn _sock_resolve_ipv4_public_u32(api: SockApi, host: str) -> i64 ! i64 {
+    hn := str_len(host)
+    if hn == 0 or hn > 255 { return err(-3) }
+    mut i := 0
+    while i < hn {
+        if str_byte(host, i) == 0 { return err(-3) }
+        i += 1
+    }
+    lit := _sock_parse_ipv4(host) or -1
+    if lit >= 0 {
+        if not sock_is_public_ipv4_u32(lit) { return err(-403) }
+        return ok(lit)
+    }
+    if api.fn_getaddrinfo == 0 or api.fn_freeaddrinfo == 0 { return err(-4) }
+
+    hints := ffi_alloc(64)
+    res_box := ffi_alloc(16)
+    chost := ffi_cstr(host)
+    if hints == 0 or res_box == 0 or chost == 0 {
+        ffi_free(hints); ffi_free(res_box); ffi_free(chost)
+        return err(-5)
+    }
+    ffi_write_u32_le(hints, 4, 2) // ai_family = AF_INET
+    rc := ffi_sext32(ffi_call4(api.fn_getaddrinfo, chost, 0, hints, res_box))
+    ffi_free(chost)
+    ffi_free(hints)
+    if rc != 0 {
+        ffi_free(res_box)
+        return err(-6)
+    }
+    ai_head := ffi_read_i64(res_box, 0)
+    ffi_free(res_box)
+    if ai_head == 0 { return err(-6) }
+
+    mut cur := ai_head
+    mut first_ip := -1
+    mut all_pub := true
+    mut guard := 0
+    while cur != 0 and guard < 64 {
+        guard += 1
+        sa := if api.is_win { ffi_read_i64(cur, 4) } else { ffi_read_i64(cur, 3) }
+        if sa != 0 {
+            ip_v := ffi_read_u32_le(sa, 4)
+            if not sock_is_public_ipv4_u32(ip_v) {
+                all_pub = false
+                break
+            }
+            if first_ip < 0 { first_ip = ip_v }
+        }
+        cur = ffi_read_i64(cur, 5) // ai_next at offset 40 on Win64 & SysV x86_64
+    }
+    _ := ffi_call1(api.fn_freeaddrinfo, ai_head)
+    if not all_pub { return err(-403) }
+    if first_ip < 0 { return err(-6) }
+    return ok(first_ip)
+}
+
+fn sock_host_resolves_public(host: str) -> bool {
+    api := sock_init() or return false
+    _ := _sock_resolve_ipv4_public_u32(api, host) or return false
+    return true
+}
+
 fn sock_getaddrinfo_ipv4(host: str) -> str ! i64 {
     api := sock_init() or return
     ip := _sock_resolve_ipv4_u32(api, host) or return
@@ -526,10 +608,8 @@ fn socket_accept(s: Socket) -> Socket ! i64 {
     return ok(Socket(fd = cfd, family = s.family, stype = s.stype, is_open = true, api = s.api))
 }
 
-// Connect with exact millisecond timeout using non-blocking connect + poll + SO_ERROR verification.
-fn socket_connect(s: Socket, host: str, port: i64, timeout_ms: i64 = -1) -> bool {
-    if not s.is_open or port <= 0 or port > 65535 { return false }
-    ip_u32 := _sock_resolve_ipv4_u32(s.api, host) or return false
+// Connect to a pre-resolved IPv4 address (helper shared by `socket_connect` & SSRF-pinned `socket_connect_public`)
+fn _socket_connect_ip4(s: Socket, ip_u32: i64, port: i64, timeout_ms: i64 = -1) -> bool {
     sa := _sock_make_addr4(ip_u32, port)
     if sa == 0 { return false }
     if timeout_ms <= 0 {
@@ -548,7 +628,6 @@ fn socket_connect(s: Socket, host: str, port: i64, timeout_ms: i64 = -1) -> bool
     _ := socket_set_blocking(s, true)
     if ev <= 0 or (ev & poll_err()) != 0 { return false }
     if (ev & poll_write()) == 0 { return false }
-    // Confirm connection succeeded via SO_ERROR
     if s.api.fn_getsockopt != 0 {
         ebox := ffi_alloc(8)
         lbox := ffi_alloc(8)
@@ -565,6 +644,31 @@ fn socket_connect(s: Socket, host: str, port: i64, timeout_ms: i64 = -1) -> bool
         }
     }
     return true
+}
+
+// Connect with exact millisecond timeout using non-blocking connect + poll + SO_ERROR verification.
+fn socket_connect(s: Socket, host: str, port: i64, timeout_ms: i64 = -1) -> bool {
+    if not s.is_open or port <= 0 or port > 65535 { return false }
+    ip_u32 := _sock_resolve_ipv4_u32(s.api, host) or return false
+    return _socket_connect_ip4(s, ip_u32, port, timeout_ms)
+}
+
+// SSRF-safe public connection: resolves once, verifies all DNS A-records are public IPv4, connects to pinned IP.
+fn socket_create_connection_public(host: str, port: i64, timeout_ms: i64 = 10000) -> Socket ! i64 {
+    if port <= 0 or port > 65535 { return err(-400) }
+    mut s := socket_new(af_inet(), sock_stream()) or return
+    ip_u32 := _sock_resolve_ipv4_public_u32(s.api, host) or -1
+    if ip_u32 < 0 {
+        socket_close(mut s)
+        return err(-403)
+    }
+    if not _socket_connect_ip4(s, ip_u32, port, timeout_ms) {
+        socket_close(mut s)
+        return err(-21)
+    }
+    if timeout_ms > 0 { _ := socket_set_timeout_ms(s, timeout_ms) }
+    _ := socket_set_nodelay(s, true)
+    return ok(s)
 }
 
 // Python `socket.create_connection((host, port), timeout)`

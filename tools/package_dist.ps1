@@ -1,11 +1,17 @@
 # Packaging script for Axon Ultra-Lightweight Toolchain Distribution
-param([ValidateSet("win-x64", "linux-x64", "macos-arm64")][string]$Target = "win-x64")
+param(
+    [ValidateSet("win-x64", "linux-x64", "macos-arm64")][string]$Target = "win-x64",
+    [string]$Version = "2.0.0"
+)
 $ErrorActionPreference = "Stop"
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$') {
+    throw "Invalid Version format: $Version"
+}
 
 $ProjectRoot = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
 $DistDir = Join-Path $ProjectRoot "dist"
 $TempStage = Join-Path $DistDir "stage_axon_$Target"
-$ZipOut = Join-Path $DistDir "axon-v1.2.0-$Target.zip"
+$ZipOut = Join-Path $DistDir "axon-v$Version-$Target.zip"
 
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 Remove-Item -LiteralPath $TempStage -Recurse -Force -ErrorAction SilentlyContinue
@@ -34,7 +40,7 @@ try {
 
     Compress-Archive -Path "$TempStage\*" -DestinationPath $ZipOut -CompressionLevel Optimal
     $ZipKB = [math]::Round((Get-Item -LiteralPath $ZipOut).Length / 1KB, 1)
-    $Hash = (Get-FileHash -LiteralPath $ZipOut -Algorithm SHA256).Hash
+    $Hash = (Get-FileHash -LiteralPath $ZipOut -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "[+] Packaged $ZipOut ($ZipKB KB, SHA256=$Hash)" -ForegroundColor Green
 } finally {
     Remove-Item -LiteralPath $TempStage -Recurse -Force -ErrorAction SilentlyContinue

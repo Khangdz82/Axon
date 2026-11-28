@@ -200,13 +200,11 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- bench path/to/ported.ax
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- speedup "<legacy_cmd>" path/to/ported.ax 5
 
-# 4. Full regression sweep (95+ pass + 42+ fail_compile + WASM32)
-Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe run $_.FullName }
-Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.FullName }
+# 4. Full regression sweep (`verify_gate` + `Alive2-lite` + `AxSmith` + `--strict-seh`)
+.\bin\axc.exe run tools/verify_gate.ax -- --axc=bin/axc.exe --strict-seh
+.\bin\axc.exe run tools/alive_check.ax
+.\bin\axc.exe run tools/axsmith_fuzz.ax -- --axc=bin/axc.exe --count=100
 ```
-
-> **Known Baseline Note:** `axc test tests/pass/37_security_hardening_audit.ax` fails `test_tls_crlf_injection_and_port_validation` (L75) when live network WinHTTP TLS 1.3 returns 200 (pre-existing on `master` `be3058a`); `axc run tests/pass/37_security_hardening_audit.ax` and all other `32/33` `@test` suites pass.
-
 
 ---
 
@@ -217,3 +215,19 @@ Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.
 - **`PassMode::Indirect` (`pmode_indir() = 4`):** `scan_promo_vars_ax` tags indirect struct params with `ok = 3` and promotes only into callee-saved GPRs; `emit_direct_fn_call` snapshots mutable local struct/value args if a later argument can mutate them.
 - **`op_or()` vs Error-Union Unwrap:** Always guard boolean `op_or()` short-circuiting with `is_definitely_bool_expr_ax(cg, vars, lhs)`.
 - **Per-function `cg.state[fb + 140..149]`:** `140=rce_iv`, `141=rce_bsl`, `142=rce_k_bound`, `143=nonneg_iv_sl`, `144=safe_ovf`, `145=has_drops/has_secret` (disables DSE & coloring when `has_secret != 0`), `146=stub_rel`/`far_traps`, `147=epil_rel`, `148=iv_bound_sl`, `149=iv_bound_cls`.
+
+---
+
+## Security Hardening & Compiler Soundness Ledger (`roadmap/axon-world-top-strategy`, Phases 1–6)
+
+- **Hardening Summary (`compiler_ax/` & `std/`):**
+  1. **Phase 1 (`4affc6c`):** Closed `tensor_ptr` `E0503` unsafe gap, all 5 `axpm` `E0504` capability sandbox bypasses + `# caps = ["all"]` smuggling, LSP `didSave` host file read, `pkg_mcp` CMDi/path traversal, HTTP smuggling, Auth/HKDF/Argon2id/TOTP/RBAC/JWT/SSRF/DoS bugs (`tests/pass/58_security_hardening_v2_hostile.ax`).
+  2. **Phase 2 (`06d3f20`):** Bounded `parser.ax` `match` arms (`1024`)/OR-patterns (`256`)/bindings (`64`), restricted all 12 `.ax`-only MCP tools via `mcp_is_safe_ax_path` + `axon_eval` length/control-char cap, added single-resolution DNS-rebinding SSRF guards (`tcp_connect_public`, `socket_create_connection_public`, `net_host_resolves_public`, `sock_host_resolves_public`), hardened `redis.ax`/`kv_acid.ax`/`postgres.ax`/`mysql.ax`/`sqlite.ax`, and eliminated remaining unchecked `ffi_alloc`/`mem_alloc_aligned` CWE-476 NULL derefs across `std/` (`tests/pass/59_security_phase2_hostile.ax`).
+  3. **Phase 3 (`eee8385`):** Hardened `tls.ax` (NULL guards, WinHTTP TLS 1.2/1.3, 30s timeouts, `REDIRECT_POLICY_NEVER`), `grpc.ax` (`grpc_connect_public`, `:authority` validation, protobuf field-0 rejection, single-stream lock, response msg sanitization), `ws.ax` (reserved opcodes + overflow-safe length), `ai_serve.ax` (15s `SO_RCVTIMEO`/`SO_SNDTIMEO` anti-Slowloris + NUL/TE rejection), `csv.ax` (dynamic growth to 1M cells), `json_dom.ax` (serializer depth `<= 128`), `vllm.ax` (block leak fix) (`tests/pass/60_security_phase3_hostile.ax`).
+  4. **Phase 4 (`5a60336`):** Added Linux `getrandom` & macOS `arc4random_buf` OS CSPRNG + zeroize to `uuid.ax` (`uuid_v4`/`uuid_v7`/MCP sessions), CSPRNG profile dirs + `ffi_cstr` NULL guards in `webview.ax`, `javascript:`/`vbscript:`/`data:text/html` `src` stripping in `html.ax`, `shutil.ax` NULL guard, `sec_oracle.ax` CSPRNG temp names (`tests/pass/61_security_phase4_hostile.ax`).
+  5. **Phase 5 (`36777da`):** Fixed `-O2`/`-O3` miscompilation where `ir_opt.ax` folded `if const_bool` into `nk_block()` and `codegen_x86_64.ax` / `codegen_arm64_rv64.ax` dropped it; wired `nk_block()` across `emit_stmt_ax`, `emit_expr_ax`, `arm_emit_stmt`, `arm_emit_expr`, `sema_perceus.ax`, and `ir_opt.ax`; bounded `parse_enum_decl`, `generics.ax`, and `axpm_v2.ax` buffers (`tests/pass/62_security_phase5_compiler_hostile.ax`).
+  6. **Phase 6 (`410bf42`):** Replaced shell-interpolated `terminal.sendText` with zero-shell `vscode.ProcessExecution` + `vscode.workspace.isTrusted` gating in `editors/vscode-axon/src/extension.ts`, added strict CSP + disabled `#code=` auto-execution in `playground/index.html`, guarded `--uninstall`/`-Uninstall` root/home deletion in `install.sh`/`install.ps1` and semver `-Version` in `tools/package_dist.ps1`.
+- **Mandatory Engineering Rules:**
+  - Any AST walker handling `nk_unsafe_block()` MUST also handle `nk_block()` (produced by `ir_opt.ax` dead-branch folding).
+  - Cross-compilation uses space-separated `--target linux-x64` / `--target macos-arm64` (never `--target=...`).
+  - Every raw allocation (`ffi_alloc`, `mem_alloc_aligned`, `ffi_cstr`, `ffi_wstr`, `ffi_bytes_to_ptr`) MUST check `== 0` and clean up partial allocations on failure.

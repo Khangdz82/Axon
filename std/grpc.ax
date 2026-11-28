@@ -152,6 +152,7 @@ fn pb_decode(src: ByteBuf) -> PbParsed {
         }
         fn_id := ushr64(tag, 3)
         wt := tag & 7
+        if fn_id <= 0 { break }
         if wt == 0 {
             mut v := 0
             if pos < n {
@@ -560,8 +561,34 @@ struct GrpcIncoming {
     payload: ByteBuf
 }
 
-fn grpc_connect(host: str, port: i64) -> GrpcChannel ! i64 {
-    sock := tcp_connect(host, port) or return
+fn _grpc_is_safe_host(h: str) -> bool {
+    n := str_len(h)
+    if n <= 0 or n > 255 { return false }
+    mut i := 0
+    while i < n {
+        b := str_byte(h, i)
+        if b <= 32 or b >= 127 or b == 47 or b == 92 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _grpc_sanitize_msg(m: str) -> str {
+    n := str_len(m)
+    if n <= 0 { return "" }
+    lim := if n > 4096 { 4096 } else { n }
+    out := buf_new(lim + 4)
+    mut i := 0
+    while i < lim {
+        b := str_byte(m, i)
+        if b >= 32 and b < 127 { buf_push(out, b) }
+        else { buf_push(out, 32) }
+        i += 1
+    }
+    return buf_to_owned_str(move out)
+}
+
+fn _grpc_connect_with_sock(sock: TcpStream, host: str, port: i64) -> GrpcChannel ! i64 {
     _ := tcp_set_nodelay(sock, true)
     _ := tcp_set_timeout_ms(sock, 30000)
     // Send HTTP/2 client connection preface + empty SETTINGS frame
@@ -574,6 +601,19 @@ fn grpc_connect(host: str, port: i64) -> GrpcChannel ! i64 {
     buf_free(move sf)
     if r1 < 0 { tcp_close(sock); return err(-511) }
     return ok(GrpcChannel(sock = sock, authority = f"{host}:{port}", next_stream_id = 1))
+}
+
+fn grpc_connect(host: str, port: i64) -> GrpcChannel ! i64 {
+    if port < 1 or port > 65535 or not _grpc_is_safe_host(host) { return err(-515) }
+    sock := tcp_connect(host, port) or return
+    return _grpc_connect_with_sock(sock, host, port)
+}
+
+// SSRF-safe gRPC client connect (single-resolution DNS-rebinding guard via tcp_connect_public)
+fn grpc_connect_public(host: str, port: i64) -> GrpcChannel ! i64 {
+    if port < 1 or port > 65535 or not _grpc_is_safe_host(host) { return err(-515) }
+    sock := tcp_connect_public(host, port) or return
+    return _grpc_connect_with_sock(sock, host, port)
 }
 
 fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) -> GrpcResponse ! i64 {
@@ -676,6 +716,7 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
     buf_free(move sf)
 
     mut req_sid := 1
+    mut got_headers := false
     mut mpath := ""
     max_req_msg := 4194304 // 4 MB gRPC request cap
     mut req_cap := 4096
@@ -694,11 +735,17 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
         } else if fr.ftype == h2_frame_headers() {
             // Client-initiated streams are odd & non-zero (RFC 9113 §5.1.1); only the first stream is served
             if fr.stream_id == 0 or (fr.stream_id & 1) == 0 { buf_free(move fr.payload); break }
-            req_sid = fr.stream_id
-            mp := hpack_find_header(fr.payload, ":path")
-            if str_len(mp) > 0 { mpath = "" + mp }
+            if not got_headers {
+                got_headers = true
+                req_sid = fr.stream_id
+                mp := hpack_find_header(fr.payload, ":path")
+                if str_len(mp) > 0 { mpath = "" + mp }
+            } else if fr.stream_id != req_sid {
+                buf_free(move fr.payload)
+                continue
+            }
             if (fr.flags & h2_flag_end_stream()) != 0 { buf_free(move fr.payload); break }
-        } else if fr.ftype == h2_frame_data() and fr.stream_id == req_sid {
+        } else if fr.ftype == h2_frame_data() and got_headers and fr.stream_id == req_sid {
             pl := buf_len(fr.payload)
             cur_l := buf_len(req_raw)
             if cur_l + pl > max_req_msg { buf_free(move fr.payload); break }
@@ -735,7 +782,8 @@ fn grpc_server_reply(inc: GrpcIncoming, resp_pb: ByteBuf, grpc_status: i64 = 0, 
         buf_free(move eb)
         return false
     }
-    hblk := hpack_encode_grpc_response(grpc_status, grpc_msg)
+    safe_msg := _grpc_sanitize_msg(grpc_msg)
+    hblk := hpack_encode_grpc_response(grpc_status, safe_msg)
     hf := h2_encode_frame(h2_frame_headers(), h2_flag_end_headers(), inc.stream_id, hblk)
     buf_free(move hblk)
     ok1 := (tcp_send_bytes(inc.sock, hf) or -1) >= 0
