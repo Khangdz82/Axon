@@ -21,10 +21,181 @@ struct DomTree {
     dynamic_buf: ByteBuf
     dyn_cap: i64
     placeholders: IntBuf // triples [node_idx, ph_start, ph_len] (keeps placeholder separate from typed value!)
+    id_map: IntBuf       // O(1) open-addressed FNV-1a ID hash table: pairs [hash, node_idx]
+    id_map_mask: i64     // buckets - 1 (power of 2)
+    id_map_count: i64    // number of active ID entries
     extracted_css: str
     extracted_js: str
     root_idx: i64
     count: i64
+}
+
+@inline
+fn _dom_hash_str(s: str) -> i64 {
+    n := str_len(s)
+    mut h := 1469598103934665603
+    mut i := 0
+    while i < n {
+        h = (h ^ str_byte(s, i)) *% 1099511628211
+        i += 1
+    }
+    h = h & 0x7FFFFFFFFFFFFFFF
+    return if h == 0 { 1 } else { h }
+}
+
+@inline
+fn _dom_hash_slot(tree: DomTree, node_idx: i64, off_slot: i64) -> i64 {
+    base := node_idx * 16
+    l := ibuf_get(tree.nodes, base + off_slot + 1)
+    if l <= 0 { return 0 }
+    st := ibuf_get(tree.nodes, base + off_slot)
+    mut h := 1469598103934665603
+    mut i := 0
+    if st >= 0 {
+        while i < l {
+            h = (h ^ str_byte(tree.raw_html, st + i)) *% 1099511628211
+            i += 1
+        }
+    } else {
+        off := (0 - st) - 1
+        while i < l {
+            h = (h ^ buf_get(tree.dynamic_buf, off + i)) *% 1099511628211
+            i += 1
+        }
+    }
+    h = h & 0x7FFFFFFFFFFFFFFF
+    return if h == 0 { 1 } else { h }
+}
+
+// Zero-allocation byte-for-byte comparison between a DOM node slot and a target string
+@inline
+fn _dom_slot_eq_str(tree: DomTree, node_idx: i64, off_slot: i64, target: str) -> bool {
+    tlen := str_len(target)
+    base := node_idx * 16
+    l := ibuf_get(tree.nodes, base + off_slot + 1)
+    if l != tlen { return false }
+    if l == 0 { return true }
+    st := ibuf_get(tree.nodes, base + off_slot)
+    mut i := 0
+    if st >= 0 {
+        while i < l {
+            if str_byte(tree.raw_html, st + i) != str_byte(target, i) { return false }
+            i += 1
+        }
+    } else {
+        off := (0 - st) - 1
+        while i < l {
+            if buf_get(tree.dynamic_buf, off + i) != str_byte(target, i) { return false }
+            i += 1
+        }
+    }
+    return true
+}
+
+@inline
+fn _dom_slots_eq(tree: DomTree, a_idx: i64, b_idx: i64, off_slot: i64) -> bool {
+    la := ibuf_get(tree.nodes, a_idx * 16 + off_slot + 1)
+    lb := ibuf_get(tree.nodes, b_idx * 16 + off_slot + 1)
+    if la != lb { return false }
+    if la == 0 { return true }
+    sa := ibuf_get(tree.nodes, a_idx * 16 + off_slot)
+    sb := ibuf_get(tree.nodes, b_idx * 16 + off_slot)
+    mut i := 0
+    while i < la {
+        ba := if sa >= 0 { str_byte(tree.raw_html, sa + i) } else { buf_get(tree.dynamic_buf, (0 - sa) - 1 + i) }
+        bb := if sb >= 0 { str_byte(tree.raw_html, sb + i) } else { buf_get(tree.dynamic_buf, (0 - sb) - 1 + i) }
+        if ba != bb { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _dom_id_map_grow(mut tree: DomTree) {
+    old_buckets := tree.id_map_mask + 1
+    // Count truly live IDs first (ignoring detached or reused nodes whose ID hash changed!)
+    mut live_cnt := 0
+    mut ci := 0
+    while ci < old_buckets {
+        oh := ibuf_get(tree.id_map, ci * 2)
+        if oh != 0 {
+            onid := ibuf_get(tree.id_map, ci * 2 + 1)
+            if onid >= 0 and onid < tree.count and ibuf_get(tree.nodes, onid * 16 + 13) != 0 and _dom_hash_slot(tree, onid, 2) == oh {
+                live_cnt += 1
+            }
+        }
+        ci += 1
+    }
+    // Compact at SAME bucket size when mostly ghosts (constant steady-state RAM across 100k innerHTML loops!)
+    mut new_buckets := if live_cnt * 10 < old_buckets * 4 { old_buckets } else { old_buckets * 2 }
+    if new_buckets > 65536 { new_buckets = 65536 }
+    new_mask := new_buckets - 1
+    mut nm := ibuf_new(new_buckets * 2)
+    mut zi := 0
+    total := new_buckets * 2
+    while zi < total {
+        ibuf_push(nm, 0)
+        zi += 1
+    }
+    mut active := 0
+    mut i := 0
+    while i < old_buckets {
+        oh := ibuf_get(tree.id_map, i * 2)
+        if oh != 0 {
+            onid := ibuf_get(tree.id_map, i * 2 + 1)
+            if onid >= 0 and onid < tree.count and ibuf_get(tree.nodes, onid * 16 + 13) != 0 and _dom_hash_slot(tree, onid, 2) == oh {
+                mut slot := oh & new_mask
+                mut steps := 0
+                while steps < new_buckets {
+                    sh := ibuf_get(nm, slot * 2)
+                    if sh == 0 {
+                        ibuf_set(nm, slot * 2, oh)
+                        ibuf_set(nm, slot * 2 + 1, onid)
+                        active += 1
+                        break
+                    }
+                    slot = (slot + 1) & new_mask
+                    steps += 1
+                }
+            }
+        }
+        i += 1
+    }
+    buf_free(move tree.id_map)
+    tree.id_map = nm
+    tree.id_map_mask = new_mask
+    tree.id_map_count = active
+}
+
+fn _dom_id_map_put(mut tree: DomTree, node_idx: i64) {
+    if node_idx < 0 or node_idx >= tree.count { return }
+    h := _dom_hash_slot(tree, node_idx, 2)
+    if h == 0 { return }
+    buckets := tree.id_map_mask + 1
+    if (tree.id_map_count + 1) * 10 >= buckets * 7 {
+        _dom_id_map_grow(mut tree)
+    }
+    mask := tree.id_map_mask
+    cap_b := mask + 1
+    mut slot := h & mask
+    mut steps := 0
+    while steps < cap_b {
+        sh := ibuf_get(tree.id_map, slot * 2)
+        if sh == 0 {
+            ibuf_set(tree.id_map, slot * 2, h)
+            ibuf_set(tree.id_map, slot * 2 + 1, node_idx)
+            tree.id_map_count += 1
+            return
+        }
+        if sh == h {
+            prev := ibuf_get(tree.id_map, slot * 2 + 1)
+            if prev < 0 or prev >= tree.count or ibuf_get(tree.nodes, prev * 16 + 13) == 0 or _dom_hash_slot(tree, prev, 2) != sh or _dom_slots_eq(tree, prev, node_idx, 2) {
+                ibuf_set(tree.id_map, slot * 2 + 1, node_idx)
+                return
+            }
+        }
+        slot = (slot + 1) & mask
+        steps += 1
+    }
 }
 
 fn dom_tree_new(html: str) -> DomTree {
@@ -34,6 +205,12 @@ fn dom_tree_new(html: str) -> DomTree {
     nb := ibuf_new(ncap)
     db := buf_new(256)
     ph := ibuf_new(256)
+    mut im := ibuf_new(128) // 64 buckets * 2 = 1 KB initial O(1) ID index
+    mut zi := 0
+    while zi < 128 {
+        ibuf_push(im, 0)
+        zi += 1
+    }
     return DomTree(
         raw_html = html,
         nodes = nb,
@@ -41,6 +218,9 @@ fn dom_tree_new(html: str) -> DomTree {
         dynamic_buf = db,
         dyn_cap = 256,
         placeholders = ph,
+        id_map = im,
+        id_map_mask = 63,
+        id_map_count = 0,
         extracted_css = "",
         extracted_js = "",
         root_idx = -1,
@@ -52,6 +232,7 @@ fn dom_tree_free(move tree: DomTree) {
     buf_free(move tree.nodes)
     buf_free(move tree.dynamic_buf)
     buf_free(move tree.placeholders)
+    buf_free(move tree.id_map)
 }
 
 fn dom_get_placeholder(tree: DomTree, node_idx: i64) -> str {
@@ -225,6 +406,8 @@ fn dom_get_onclick(tree: DomTree, node_idx: i64) -> str {
 
 fn _dom_copy_dyn_entry(old_db: ByteBuf, new_db: ByteBuf, st: i64, ln: i64) -> i64 {
     old_off := (0 - st) - 1
+    old_len := buf_len(old_db)
+    if old_off < 0 or ln <= 0 or old_off + ln > old_len { return 0 }
     buf_push(new_db, ln & 0xFF)
     buf_push(new_db, (ln >> 8) & 0xFF)
     buf_push(new_db, (ln >> 16) & 0xFF)
@@ -268,14 +451,17 @@ fn dom_compact_dyn_buf(mut tree: DomTree, add_len: i64) {
         pi += 3
     }
 
+    // Security (CWE-400/CWE-190): cap compacted dynamic arena at 64 MB to prevent OOM or integer overflow
     needed := live_bytes + 4 + add_len
+    mut target_cap := if needed > 33554432 { needed + 4096 } else { needed * 2 }
+    if target_cap > 67108864 { target_cap = 67108864 }
     mut new_cap := tree.dyn_cap
     if new_cap < 4096 { new_cap = 4096 }
-    if needed * 2 > new_cap {
-        while new_cap < needed * 2 {
-            new_cap = new_cap * 2
-        }
+    while new_cap < target_cap and new_cap < 33554432 {
+        new_cap = new_cap * 2
     }
+    if new_cap < needed { new_cap = needed }
+    if new_cap > 67108864 { new_cap = 67108864 }
 
     new_db := buf_new(new_cap)
     i = 0
@@ -319,6 +505,7 @@ fn dom_compact_dyn_buf(mut tree: DomTree, add_len: i64) {
 fn dom_set_dyn_slot(mut tree: DomTree, node_idx: i64, off_slot: i64, new_val: str) {
     if node_idx < 0 or node_idx >= tree.count { return }
     n := str_len(new_val)
+    if n > 16777216 { return }
     base := node_idx * 16
     if n <= 0 {
         ibuf_set(tree.nodes, base + off_slot, 0)
@@ -326,42 +513,59 @@ fn dom_set_dyn_slot(mut tree: DomTree, node_idx: i64, off_slot: i64, new_val: st
         return
     }
     old_st := ibuf_get(tree.nodes, base + off_slot)
+    db_len := buf_len(tree.dynamic_buf)
 
     if old_st < 0 {
         actual_off := (0 - old_st) - 1
-        slot_cap := buf_get(tree.dynamic_buf, actual_off - 4) | (buf_get(tree.dynamic_buf, actual_off - 3) << 8) | (buf_get(tree.dynamic_buf, actual_off - 2) << 16) | (buf_get(tree.dynamic_buf, actual_off - 1) << 24)
-        if n <= slot_cap {
-            mut i := 0
-            while i < n {
-                buf_set(tree.dynamic_buf, actual_off + i, str_byte(new_val, i))
-                i += 1
+        if actual_off >= 4 and actual_off <= db_len {
+            slot_cap := buf_get(tree.dynamic_buf, actual_off - 4) | (buf_get(tree.dynamic_buf, actual_off - 3) << 8) | (buf_get(tree.dynamic_buf, actual_off - 2) << 16) | (buf_get(tree.dynamic_buf, actual_off - 1) << 24)
+            if n <= slot_cap and actual_off + n <= db_len {
+                mut i := 0
+                while i < n {
+                    buf_set(tree.dynamic_buf, actual_off + i, str_byte(new_val, i))
+                    i += 1
+                }
+                ibuf_set(tree.nodes, base + off_slot + 1, n)
+                return
             }
-            ibuf_set(tree.nodes, base + off_slot + 1, n)
-            return
         }
     }
 
+    // Geometric 2x slot headroom (min 32B): cuts streaming reallocations from O(N) to O(log N)!
+    mut alloc_cap := n * 2
+    if alloc_cap < 32 { alloc_cap = 32 }
+    if alloc_cap > 4194304 { alloc_cap = n }
     mut val_src := new_val
-    if buf_len(tree.dynamic_buf) + 4 + n > tree.dyn_cap {
-        // Materialize in case new_val is a zero-copy slice of dynamic_buf before compaction
+    if buf_len(tree.dynamic_buf) + 4 + alloc_cap > tree.dyn_cap {
         val_src = "" + new_val
         ibuf_set(tree.nodes, base + off_slot, 0)
         ibuf_set(tree.nodes, base + off_slot + 1, 0)
         if n <= 0 { return }
-        dom_compact_dyn_buf(mut tree, n)
+        dom_compact_dyn_buf(mut tree, alloc_cap)
+        if buf_len(tree.dynamic_buf) + 4 + alloc_cap > tree.dyn_cap {
+            if buf_len(tree.dynamic_buf) + 4 + n <= tree.dyn_cap {
+                alloc_cap = n
+            } else {
+                return
+            }
+        }
     } else {
         ibuf_set(tree.nodes, base + off_slot, 0)
         ibuf_set(tree.nodes, base + off_slot + 1, 0)
         if n <= 0 { return }
     }
-    buf_push(tree.dynamic_buf, n & 0xFF)
-    buf_push(tree.dynamic_buf, (n >> 8) & 0xFF)
-    buf_push(tree.dynamic_buf, (n >> 16) & 0xFF)
-    buf_push(tree.dynamic_buf, (n >> 24) & 0xFF)
+    buf_push(tree.dynamic_buf, alloc_cap & 0xFF)
+    buf_push(tree.dynamic_buf, (alloc_cap >> 8) & 0xFF)
+    buf_push(tree.dynamic_buf, (alloc_cap >> 16) & 0xFF)
+    buf_push(tree.dynamic_buf, (alloc_cap >> 24) & 0xFF)
     offset := buf_len(tree.dynamic_buf)
     mut i := 0
     while i < n {
         buf_push(tree.dynamic_buf, str_byte(val_src, i))
+        i += 1
+    }
+    while i < alloc_cap {
+        buf_push(tree.dynamic_buf, 0)
         i += 1
     }
     ibuf_set(tree.nodes, base + off_slot, 0 - (offset + 1))
@@ -370,6 +574,93 @@ fn dom_set_dyn_slot(mut tree: DomTree, node_idx: i64, off_slot: i64, new_val: st
 
 fn dom_set_text(mut tree: DomTree, node_idx: i64, new_text: str) {
     dom_set_dyn_slot(mut tree, node_idx, 8, new_text)
+}
+
+// O(1) amortized in-place text append for high-frequency AI/log streaming (ZERO O(N^2) string concat!).
+// Optional `max_bytes > 0` enforces a rolling UTF-8-safe window so infinite streams never leak RAM.
+fn dom_append_text(mut tree: DomTree, node_idx: i64, chunk: str, max_bytes: i64 = 0) -> bool {
+    if node_idx < 0 or node_idx >= tree.count { return false }
+    clen := str_len(chunk)
+    if clen <= 0 { return false }
+    base := node_idx * 16
+    old_st := ibuf_get(tree.nodes, base + 8)
+    old_len := ibuf_get(tree.nodes, base + 9)
+    new_len := old_len + clen
+
+    if clen > 16777216 { return false }
+    db_len := buf_len(tree.dynamic_buf)
+    if old_st < 0 and (max_bytes <= 0 or new_len <= max_bytes) {
+        actual_off := (0 - old_st) - 1
+        if actual_off >= 4 and actual_off + new_len <= db_len {
+            slot_cap := buf_get(tree.dynamic_buf, actual_off - 4) | (buf_get(tree.dynamic_buf, actual_off - 3) << 8) | (buf_get(tree.dynamic_buf, actual_off - 2) << 16) | (buf_get(tree.dynamic_buf, actual_off - 1) << 24)
+            if new_len <= slot_cap {
+                mut i := 0
+                while i < clen {
+                    buf_set(tree.dynamic_buf, actual_off + old_len + i, str_byte(chunk, i))
+                    i += 1
+                }
+                ibuf_set(tree.nodes, base + 9, new_len)
+                return true
+            }
+        }
+    }
+
+    // Rolling-window trim when stream exceeds `max_bytes` (reads raw bytes -> never double-decodes HTML entities!)
+    if max_bytes > 0 and new_len > max_bytes {
+        mut cur := ""
+        if old_len > 0 {
+            if old_st >= 0 { cur = str_slice(tree.raw_html, old_st, old_st + old_len) }
+            else { cur = buf_slice_str(tree.dynamic_buf, (0 - old_st) - 1, (0 - old_st) - 1 + old_len) }
+        }
+        cur_n := str_len(cur)
+        if clen >= max_bytes {
+            mut cut := clen - max_bytes
+            while cut < clen and (str_byte(chunk, cut) & 0xC0) == 0x80 { cut += 1 }
+            dom_set_dyn_slot(mut tree, node_idx, 8, str_slice(chunk, cut, clen))
+            return true
+        }
+        keep_target := (max_bytes * 3) / 4
+        mut keep_old := keep_target - clen
+        if keep_old < 0 { keep_old = 0 }
+        if keep_old > cur_n { keep_old = cur_n }
+        mut start_old := cur_n - keep_old
+        // Prefer cutting right after a newline if one appears within 128 bytes, else clean UTF-8 boundary
+        mut nl_pos := -1
+        mut scan := start_old
+        scan_end := if start_old + 128 < cur_n { start_old + 128 } else { cur_n }
+        while scan < scan_end {
+            if str_byte(cur, scan) == 10 { nl_pos = scan + 1; break }
+            scan += 1
+        }
+        if nl_pos > 0 and nl_pos <= cur_n {
+            start_old = nl_pos
+        } else {
+            while start_old < cur_n and (str_byte(cur, start_old) & 0xC0) == 0x80 { start_old += 1 }
+        }
+        kept_len := cur_n - start_old
+        mut merged := buf_new(kept_len + clen + 16)
+        mut k := start_old
+        while k < cur_n { buf_push(merged, str_byte(cur, k)); k += 1 }
+        buf_push_str(merged, chunk)
+        dom_set_dyn_slot(mut tree, node_idx, 8, buf_to_owned_str(move merged))
+        return true
+    }
+
+    // Geometric growth path (runs only O(log N) times across an entire stream!)
+    mut old_bytes := buf_new(old_len + clen + 16)
+    if old_len > 0 {
+        if old_st >= 0 {
+            mut j := 0
+            while j < old_len { buf_push(old_bytes, str_byte(tree.raw_html, old_st + j)); j += 1 }
+        } else {
+            actual_off := (0 - old_st) - 1
+            mut j := 0
+            while j < old_len { buf_push(old_bytes, buf_get(tree.dynamic_buf, actual_off + j)); j += 1 }
+        }
+    }
+    buf_push_str(old_bytes, chunk)
+    dom_set_dyn_slot(mut tree, node_idx, 8, buf_to_owned_str(move old_bytes))
+    return true
 }
 
 fn dom_set_class(mut tree: DomTree, node_idx: i64, new_class: str) {
@@ -862,6 +1153,7 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
             }
             node_idx := html_alloc_node(mut tree, tag_st, tag_l, id_st, id_l, cls_st, cls_l, st_st, st_l, val_st, val_l, cur_parent, 1, clk_st, clk_l)
             tree.count += 1
+            if id_l > 0 { _dom_id_map_put(mut tree, node_idx) }
             if is_chk {
                 dom_set_placeholder(mut tree, node_idx, "__type:checkbox")
                 dom_set_text(mut tree, node_idx, if is_checked { "1" } else { "0" })
@@ -1262,7 +1554,10 @@ fn dom_parse_fragment_into(mut tree: DomTree, parent_idx: i64, frag_in: str) -> 
             nid := _dom_alloc_dynamic_node(mut tree, cur_parent, 1, mut reuse_cursor)
             if nid < 0 { break }
             dom_set_dyn_slot(mut tree, nid, 0, tag_raw)
-            if str_len(id_v) > 0 { dom_set_dyn_slot(mut tree, nid, 2, id_v) }
+            if str_len(id_v) > 0 {
+                dom_set_dyn_slot(mut tree, nid, 2, id_v)
+                _dom_id_map_put(mut tree, nid)
+            }
             if str_len(cls_v) > 0 { dom_set_dyn_slot(mut tree, nid, 4, cls_v) }
             if str_len(sty_v) > 0 { dom_set_dyn_slot(mut tree, nid, 6, sty_v) }
             if str_len(val_v) > 0 { dom_set_dyn_slot(mut tree, nid, 8, val_v) }
@@ -1330,25 +1625,31 @@ fn dom_parse_fragment_into(mut tree: DomTree, parent_idx: i64, frag_in: str) -> 
 fn dom_find_by_id(tree: DomTree, id: str) -> i64 {
     id_len := str_len(id)
     if id_len == 0 { return -1 }
-    id0 := str_byte(id, 0)
-    mut i := 0
-    while i < tree.count {
-        base := i * 16
-        if ibuf_get(tree.nodes, base + 13) != 0 {
-            l := ibuf_get(tree.nodes, base + 3)
-            if l == id_len {
-                st := ibuf_get(tree.nodes, base + 2)
-                if st >= 0 {
-                    if str_byte(tree.raw_html, st) == id0 and str_eq(str_slice(tree.raw_html, st, st + l), id) {
-                        return i
-                    }
-                } else {
-                    off := (0 - st) - 1
-                    if buf_get(tree.dynamic_buf, off) == id0 and str_eq(buf_slice_str(tree.dynamic_buf, off, off + l), id) {
-                        return i
-                    }
+    // O(1) zero-allocation hash table probe
+    mask := tree.id_map_mask
+    if mask > 0 and ibuf_len(tree.id_map) >= (mask + 1) * 2 {
+        h := _dom_hash_str(id)
+        mut slot := h & mask
+        cap_b := mask + 1
+        mut steps := 0
+        while steps < cap_b {
+            sh := ibuf_get(tree.id_map, slot * 2)
+            if sh == 0 { return -1 }
+            if sh == h {
+                nid := ibuf_get(tree.id_map, slot * 2 + 1)
+                if nid >= 0 and nid < tree.count and ibuf_get(tree.nodes, nid * 16 + 13) != 0 {
+                    if _dom_slot_eq_str(tree, nid, 2, id) { return nid }
                 }
             }
+            slot = (slot + 1) & mask
+            steps += 1
+        }
+    }
+    // Zero-alloc linear fallback (only if map saturated at >45k IDs)
+    mut i := 0
+    while i < tree.count {
+        if ibuf_get(tree.nodes, i * 16 + 13) != 0 and _dom_slot_eq_str(tree, i, 2, id) {
+            return i
         }
         i += 1
     }
