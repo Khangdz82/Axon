@@ -1,0 +1,491 @@
+// Axon v1.3.0 Cache-Coalesced Flat HashMap (`SwissMap`) + AVX2 32-Way SIMD `SwissStrMap` (`std/swiss_map.ax`)
+//   - `SwissMap` (`i64 -> i64`): single-cache-line 16-byte `(key, val)` slots + Fibonacci hash + backward-shift
+//     deletion (0 tombstones, 0 separate ctrl cache miss, supports ALL 2^64 keys including 0 & INT64_MIN!)
+//   - `SwissStrMap` (`str -> i64`): AVX2 32-way SIMD SwissTable (`simd_eq_mask32` + `ctz64`) + WyHash + byte arena!
+
+@inline
+fn swm_hash64(k: i64) -> i64 {
+    s1 := (0x9E3779B9 << 32) | 0x7F4A7C15
+    return (k ^ ushr64(k, 32)) *% s1
+}
+
+fn swm_hash_bytes(ptr: i64, n: i64) -> i64 {
+    s1 := (0x9E3779B9 << 32) | 0x7F4A7C15
+    s2 := (0xBF58476D << 32) | 0x1CE4E5B9
+    mut h := s1 ^ (n *% s2)
+    unsafe {
+        mut i := 0
+        while i + 8 <= n {
+            w := ptr_read_i64(ptr + i, 0)
+            x := (h ^ w) *% s1
+            h = x ^ mulhi_u64(x, s2)
+            i += 8
+        }
+        mut tail := 0
+        mut sh := 0
+        while i < n {
+            tail = tail | (ptr_read_u8(ptr, i) << sh)
+            sh += 8
+            i += 1
+        }
+        if sh > 0 {
+            x := (h ^ tail) *% s1
+            h = x ^ mulhi_u64(x, s2)
+        }
+    }
+    return h
+}
+
+struct SwissMap {
+    hdr: i64
+}
+
+fn swm_round_cap(hint: i64) -> i64 {
+    mut c := 32
+    want := if hint < 16 { 32 } else { (hint * 8) / 5 + 1 }
+    while c < want and c < 134217728 { c = c << 1 }
+    return c
+}
+
+unsafe fn _swm_fill_empty(slots: i64, cap: i64) {
+    sent := 1 << 63
+    mut i := 0
+    while i < cap {
+        ptr_write_i64(slots, i << 1, sent)
+        i += 1
+    }
+}
+
+fn swm_new(cap_hint: i64 = 64) -> SwissMap {
+    c := swm_round_cap(cap_hint)
+    unsafe {
+        hdr := mem_alloc_aligned(64)
+        slots := mem_alloc_raw(c << 4)
+        if hdr == 0 or slots == 0 {
+            if hdr != 0 { mem_free_aligned(hdr) }
+            if slots != 0 { mem_free_aligned(slots) }
+            return SwissMap(hdr = 0)
+        }
+        _swm_fill_empty(slots, c)
+        ptr_write_i64(hdr, 0, slots)
+        ptr_write_i64(hdr, 1, c - 1)
+        ptr_write_i64(hdr, 2, 0)
+        ptr_write_i64(hdr, 3, (c * 5) / 8)
+        ptr_write_i64(hdr, 4, 0)
+        ptr_write_i64(hdr, 5, 0)
+        return SwissMap(hdr = hdr)
+    }
+}
+
+fn swm_free(move m: SwissMap) {
+    if m.hdr == 0 { return }
+    unsafe {
+        slots := ptr_read_i64(m.hdr, 0)
+        if slots != 0 { mem_free_aligned(slots) }
+        mem_free_aligned(m.hdr)
+    }
+}
+
+@inline
+fn swm_len(m: SwissMap) -> i64 {
+    if m.hdr == 0 { return 0 }
+    return unsafe { ptr_read_i64(m.hdr, 2) }
+}
+
+fn swm_clear(mut m: SwissMap) {
+    if m.hdr == 0 { return }
+    unsafe {
+        slots := ptr_read_i64(m.hdr, 0)
+        c := ptr_read_i64(m.hdr, 1) + 1
+        _swm_fill_empty(slots, c)
+        ptr_write_i64(m.hdr, 2, 0)
+        ptr_write_i64(m.hdr, 4, 0)
+    }
+}
+
+fn _swm_rehash_hdr(hdr: i64, new_cap: i64) {
+    unsafe {
+        n_slots := mem_alloc_raw(new_cap << 4)
+        if n_slots == 0 { return }
+        _swm_fill_empty(n_slots, new_cap)
+        n_mask := new_cap - 1
+        old_slots := ptr_read_i64(hdr, 0)
+        old_cap := ptr_read_i64(hdr, 1) + 1
+        sent := 1 << 63
+        s1 := (0x9E3779B9 << 32) | 0x7F4A7C15
+        mut i := 0
+        while i < old_cap {
+            k := ptr_read_i64(old_slots, i << 1)
+            if k != sent {
+                v := ptr_read_i64(old_slots, (i << 1) + 1)
+                mut idx := ushr64((k ^ ushr64(k, 32)) *% s1, 32) & n_mask
+                while ptr_read_i64(n_slots, idx << 1) != sent {
+                    idx = (idx + 1) & n_mask
+                }
+                ptr_write_i64(n_slots, idx << 1, k)
+                ptr_write_i64(n_slots, (idx << 1) + 1, v)
+            }
+            i += 1
+        }
+        mem_free_aligned(old_slots)
+        ptr_write_i64(hdr, 0, n_slots)
+        ptr_write_i64(hdr, 1, n_mask)
+        ptr_write_i64(hdr, 3, (new_cap * 5) / 8)
+    }
+}
+
+@inline
+fn swm_get(m: SwissMap, key: i64, default_val: i64 = 0) -> i64 {
+    hdr := m.hdr
+    if hdr == 0 { return default_val }
+    sent := 1 << 63
+    unsafe {
+        if key == sent {
+            return if ptr_read_i64(hdr, 4) != 0 { ptr_read_i64(hdr, 5) } else { default_val }
+        }
+        slots := ptr_read_i64(hdr, 0)
+        mask := ptr_read_i64(hdr, 1)
+        mut idx := ushr64((key ^ ushr64(key, 32)) *% ((0x9E3779B9 << 32) | 0x7F4A7C15), 32) & mask
+        while true {
+            k := ptr_read_i64(slots, idx << 1)
+            if k == key { return ptr_read_i64(slots, (idx << 1) + 1) }
+            if k == sent { return default_val }
+            idx = (idx + 1) & mask
+        }
+    }
+    return default_val
+}
+
+@inline
+fn swm_contains(m: SwissMap, key: i64) -> bool {
+    hdr := m.hdr
+    if hdr == 0 { return false }
+    sent := 1 << 63
+    unsafe {
+        if key == sent { return ptr_read_i64(hdr, 4) != 0 }
+        slots := ptr_read_i64(hdr, 0)
+        mask := ptr_read_i64(hdr, 1)
+        mut idx := ushr64((key ^ ushr64(key, 32)) *% ((0x9E3779B9 << 32) | 0x7F4A7C15), 32) & mask
+        while true {
+            k := ptr_read_i64(slots, idx << 1)
+            if k == key { return true }
+            if k == sent { return false }
+            idx = (idx + 1) & mask
+        }
+    }
+    return false
+}
+
+fn swm_put_hdr(hdr: i64, key: i64, val: i64) -> bool {
+    if hdr == 0 { return false }
+    sent := 1 << 63
+    unsafe {
+        if key == sent {
+            was_new := ptr_read_i64(hdr, 4) == 0
+            ptr_write_i64(hdr, 4, 1)
+            ptr_write_i64(hdr, 5, val)
+            if was_new { ptr_write_i64(hdr, 2, ptr_read_i64(hdr, 2) + 1) }
+            return was_new
+        }
+        if ptr_read_i64(hdr, 2) >= ptr_read_i64(hdr, 3) {
+            _swm_rehash_hdr(hdr, (ptr_read_i64(hdr, 1) + 1) << 1)
+        }
+        slots := ptr_read_i64(hdr, 0)
+        mask := ptr_read_i64(hdr, 1)
+        mut idx := ushr64((key ^ ushr64(key, 32)) *% ((0x9E3779B9 << 32) | 0x7F4A7C15), 32) & mask
+        while true {
+            k := ptr_read_i64(slots, idx << 1)
+            if k == key {
+                ptr_write_i64(slots, (idx << 1) + 1, val)
+                return false
+            }
+            if k == sent {
+                ptr_write_i64(slots, idx << 1, key)
+                ptr_write_i64(slots, (idx << 1) + 1, val)
+                ptr_write_i64(hdr, 2, ptr_read_i64(hdr, 2) + 1)
+                return true
+            }
+            idx = (idx + 1) & mask
+        }
+    }
+    return false
+}
+
+fn swm_put(mut m: SwissMap, key: i64, val: i64) -> bool {
+    return swm_put_hdr(m.hdr, key, val)
+}
+
+fn swm_remove_hdr(hdr: i64, key: i64) -> bool {
+    if hdr == 0 { return false }
+    sent := 1 << 63
+    unsafe {
+        if key == sent {
+            if ptr_read_i64(hdr, 4) == 0 { return false }
+            ptr_write_i64(hdr, 4, 0)
+            ptr_write_i64(hdr, 2, ptr_read_i64(hdr, 2) - 1)
+            return true
+        }
+        slots := ptr_read_i64(hdr, 0)
+        mask := ptr_read_i64(hdr, 1)
+        s1 := (0x9E3779B9 << 32) | 0x7F4A7C15
+        mut idx := ushr64((key ^ ushr64(key, 32)) *% s1, 32) & mask
+        while true {
+            k := ptr_read_i64(slots, idx << 1)
+            if k == sent { return false }
+            if k == key {
+                mut hole := idx
+                mut cur := (idx + 1) & mask
+                while true {
+                    ck := ptr_read_i64(slots, cur << 1)
+                    if ck == sent { break }
+                    home := ushr64((ck ^ ushr64(ck, 32)) *% s1, 32) & mask
+                    dist_cur := (cur - home) & mask
+                    dist_hole := (hole - home) & mask
+                    if dist_hole < dist_cur {
+                        ptr_write_i64(slots, hole << 1, ck)
+                        ptr_write_i64(slots, (hole << 1) + 1, ptr_read_i64(slots, (cur << 1) + 1))
+                        hole = cur
+                    }
+                    cur = (cur + 1) & mask
+                }
+                ptr_write_i64(slots, hole << 1, sent)
+                ptr_write_i64(hdr, 2, ptr_read_i64(hdr, 2) - 1)
+                return true
+            }
+            idx = (idx + 1) & mask
+        }
+    }
+    return false
+}
+
+fn swm_remove(mut m: SwissMap, key: i64) -> bool {
+    return swm_remove_hdr(m.hdr, key)
+}
+
+@inline
+unsafe fn _swm_set_ctrl(ctrl: i64, mask: i64, idx: i64, tag: i64) {
+    ptr_write_u8(ctrl, idx, tag)
+    if idx < 32 { ptr_write_u8(ctrl, idx + mask + 1, tag) }
+}
+
+struct SwissSet { map: SwissMap }
+fn sws_new(cap_hint: i64 = 64) -> SwissSet { return SwissSet(map = swm_new(cap_hint)) }
+fn sws_free(move s: SwissSet) { swm_free(move s.map) }
+fn sws_len(s: SwissSet) -> i64 { return swm_len(s.map) }
+fn sws_insert(mut s: SwissSet, key: i64) -> bool { return swm_put(mut s.map, key, 1) }
+fn sws_contains(s: SwissSet, key: i64) -> bool { return swm_contains(s.map, key) }
+fn sws_remove(mut s: SwissSet, key: i64) -> bool { return swm_remove(mut s.map, key) }
+
+// --- AVX2 32-Way `SwissStrMap` (`str -> i64` with flat byte arena + WyHash) ---
+
+struct SwissStrMap {
+    ctrl: i64
+    slots: i64
+    mask: i64
+    len: i64
+    growth: i64
+    arena: i64
+    arena_len: i64
+    arena_cap: i64
+}
+
+fn swsm_new(cap_hint: i64 = 64) -> SwissStrMap {
+    c := swm_round_cap(cap_hint)
+    acap := if c * 32 < 4096 { 4096 } else { c * 32 }
+    unsafe {
+        ctrl := mem_alloc_raw(c + 32)
+        slots := mem_alloc_raw(c * 32)
+        arena := mem_alloc_raw(acap)
+        if ctrl == 0 or slots == 0 or arena == 0 {
+            if ctrl != 0 { mem_free_aligned(ctrl) }
+            if slots != 0 { mem_free_aligned(slots) }
+            if arena != 0 { mem_free_aligned(arena) }
+            return SwissStrMap(ctrl = 0, slots = 0, mask = 0, len = 0, growth = 0, arena = 0, arena_len = 0, arena_cap = 0)
+        }
+        mem_set(ctrl, 128, c + 32)
+        return SwissStrMap(ctrl = ctrl, slots = slots, mask = c - 1, len = 0, growth = (c * 7) / 8, arena = arena, arena_len = 0, arena_cap = acap)
+    }
+}
+
+fn swsm_free(move m: SwissStrMap) {
+    unsafe {
+        if m.ctrl != 0 { mem_free_aligned(m.ctrl) }
+        if m.slots != 0 { mem_free_aligned(m.slots) }
+        if m.arena != 0 { mem_free_aligned(m.arena) }
+    }
+}
+
+fn swsm_len(m: SwissStrMap) -> i64 { return m.len }
+
+unsafe fn _swsm_bytes_eq(a: i64, b: i64, n: i64) -> bool {
+    mut i := 0
+    while i + 8 <= n {
+        if ptr_read_i64(a + i, 0) != ptr_read_i64(b + i, 0) { return false }
+        i += 8
+    }
+    while i < n {
+        if ptr_read_u8(a, i) != ptr_read_u8(b, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _swsm_arena_append(mut m: SwissStrMap, src_ptr: i64, slen: i64) -> i64 {
+    unsafe {
+        if m.arena_len + slen + 1 > m.arena_cap {
+            mut ncap := m.arena_cap * 2
+            while ncap < m.arena_len + slen + 1 { ncap = ncap * 2 }
+            na := mem_alloc_raw(ncap)
+            if na == 0 { return -1 }
+            if m.arena_len > 0 { _ := mem_copy(na, m.arena, m.arena_len) }
+            mem_free_aligned(m.arena)
+            m.arena = na
+            m.arena_cap = ncap
+        }
+        off := m.arena_len
+        if slen > 0 { _ := mem_copy(m.arena + off, src_ptr, slen) }
+        ptr_write_u8(m.arena, off + slen, 0)
+        m.arena_len = off + slen + 1
+        return off
+    }
+}
+
+fn _swsm_rehash(mut m: SwissStrMap, new_cap: i64) {
+    unsafe {
+        n_ctrl := mem_alloc_raw(new_cap + 32)
+        n_slots := mem_alloc_raw(new_cap * 32)
+        if n_ctrl == 0 or n_slots == 0 {
+            if n_ctrl != 0 { mem_free_aligned(n_ctrl) }
+            if n_slots != 0 { mem_free_aligned(n_slots) }
+            return
+        }
+        mem_set(n_ctrl, 128, new_cap + 32)
+        n_mask := new_cap - 1
+        old_ctrl := m.ctrl
+        old_slots := m.slots
+        old_cap := m.mask + 1
+        mut i := 0
+        while i < old_cap {
+            tag := ptr_read_u8(old_ctrl, i)
+            if (tag & 128) == 0 {
+                h := ptr_read_i64(old_slots, i * 4)
+                aoff := ptr_read_i64(old_slots, i * 4 + 1)
+                slen := ptr_read_i64(old_slots, i * 4 + 2)
+                val := ptr_read_i64(old_slots, i * 4 + 3)
+                h2 := ushr64(h, 57) & 127
+                mut pos := h & n_mask
+                mut step := 0
+                while true {
+                    em := simd_highbit_mask32(n_ctrl + pos)
+                    if em != 0 {
+                        dst := (pos + ctz64(em)) & n_mask
+                        _swm_set_ctrl(n_ctrl, n_mask, dst, h2)
+                        ptr_write_i64(n_slots, dst * 4, h)
+                        ptr_write_i64(n_slots, dst * 4 + 1, aoff)
+                        ptr_write_i64(n_slots, dst * 4 + 2, slen)
+                        ptr_write_i64(n_slots, dst * 4 + 3, val)
+                        break
+                    }
+                    step += 32
+                    pos = (pos + step) & n_mask
+                }
+            }
+            i += 1
+        }
+        mem_free_aligned(old_ctrl)
+        mem_free_aligned(old_slots)
+        m.ctrl = n_ctrl
+        m.slots = n_slots
+        m.mask = n_mask
+        m.growth = (new_cap * 7) / 8 - m.len
+    }
+}
+
+fn swsm_get(m: SwissStrMap, key: str, default_val: i64 = 0) -> i64 {
+    ctrl := m.ctrl
+    if ctrl == 0 { return default_val }
+    klen := str_len(key)
+    unsafe {
+        kptr := c_str_ptr(key)
+        h := swm_hash_bytes(kptr, klen)
+        h2 := ushr64(h, 57) & 127
+        mask := m.mask
+        slots := m.slots
+        arena := m.arena
+        mut pos := h & mask
+        mut step := 0
+        while true {
+            mut match_m := simd_eq_mask32(ctrl + pos, h2)
+            while match_m != 0 {
+                idx := (pos + ctz64(match_m)) & mask
+                if ptr_read_i64(slots, idx * 4) == h and ptr_read_i64(slots, idx * 4 + 2) == klen {
+                    aoff := ptr_read_i64(slots, idx * 4 + 1)
+                    if _swsm_bytes_eq(arena + aoff, kptr, klen) {
+                        return ptr_read_i64(slots, idx * 4 + 3)
+                    }
+                }
+                match_m = match_m & (match_m - 1)
+            }
+            if simd_eq_mask32(ctrl + pos, 128) != 0 {
+                return default_val
+            }
+            step += 32
+            pos = (pos + step) & mask
+        }
+    }
+    return default_val
+}
+
+fn swsm_put(mut m: SwissStrMap, key: str, val: i64) -> bool {
+    if m.ctrl == 0 { return false }
+    if m.growth <= 0 {
+        _swsm_rehash(mut m, (m.mask + 1) << 1)
+    }
+    klen := str_len(key)
+    unsafe {
+        kptr := c_str_ptr(key)
+        h := swm_hash_bytes(kptr, klen)
+        h2 := ushr64(h, 57) & 127
+        ctrl := m.ctrl
+        slots := m.slots
+        mask := m.mask
+        arena := m.arena
+        mut pos := h & mask
+        mut step := 0
+        mut first_free := -1
+        while true {
+            mut match_m := simd_eq_mask32(ctrl + pos, h2)
+            while match_m != 0 {
+                idx := (pos + ctz64(match_m)) & mask
+                if ptr_read_i64(slots, idx * 4) == h and ptr_read_i64(slots, idx * 4 + 2) == klen {
+                    aoff := ptr_read_i64(slots, idx * 4 + 1)
+                    if _swsm_bytes_eq(arena + aoff, kptr, klen) {
+                        ptr_write_i64(slots, idx * 4 + 3, val)
+                        return false
+                    }
+                }
+                match_m = match_m & (match_m - 1)
+            }
+            if first_free < 0 {
+                avail := simd_highbit_mask32(ctrl + pos)
+                if avail != 0 { first_free = (pos + ctz64(avail)) & mask }
+            }
+            if simd_eq_mask32(ctrl + pos, 128) != 0 {
+                aoff := _swsm_arena_append(mut m, kptr, klen)
+                if aoff < 0 { return false }
+                was_empty := ptr_read_u8(m.ctrl, first_free) == 128
+                _swm_set_ctrl(m.ctrl, m.mask, first_free, h2)
+                ptr_write_i64(m.slots, first_free * 4, h)
+                ptr_write_i64(m.slots, first_free * 4 + 1, aoff)
+                ptr_write_i64(m.slots, first_free * 4 + 2, klen)
+                ptr_write_i64(m.slots, first_free * 4 + 3, val)
+                m.len += 1
+                if was_empty { m.growth -= 1 }
+                return true
+            }
+            step += 32
+            pos = (pos + step) & mask
+        }
+    }
+    return false
+}
