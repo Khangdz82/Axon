@@ -1,8 +1,10 @@
 // Axon v7.0 Lock-Free Cache-Line Padded SPSC Ring Buffer (`std/ringbuf.ax`)
-// Designed for sub-microsecond HFT / audio / telemetry pipelines:
+// Designed for sub-microsecond HFT / real-time audio (`@extern_callback(audio)`) / OS event pipelines:
 //   - Head (`idx 0`, byte `0`) and Tail (`idx 8`, byte `64`) sit on separate 64-byte L1 cache lines
 //     to eliminate false sharing between producer and consumer cores.
-//   - `spsc_try_push`, `spsc_try_pop`, and `spsc_len` are statically verified `@no_alloc`.
+//   - Immutable metadata (`[2]=mask`, `[3]=cap`, `[4]=magic`) enables zero-alloc `spsc_from_ptr(user_data)`
+//     reconstruction inside C-to-Axon `@extern_callback(audio)` / WASAPI / CoreAudio / 120 Hz OS callbacks.
+//   - `spsc_try_push`, `spsc_try_pop`, `spsc_len`, `spsc_as_ptr`, `spsc_from_ptr` are statically verified `@no_alloc`.
 
 struct SpscRing {
     base_ptr: i64
@@ -10,9 +12,12 @@ struct SpscRing {
     cap: i64
 }
 
+fn _spsc_magic() -> i64 { return 0x5350534352494E47 } // "SPSCRING"
+
 fn spsc_new(pow2_cap: i64) -> SpscRing {
     unsafe {
     mut want := pow2_cap
+    if want < 16 { want = 16 }
     if want > 16777216 { want = 16777216 }
     mut c := 16
     while c < want {
@@ -22,35 +27,68 @@ fn spsc_new(pow2_cap: i64) -> SpscRing {
     total_bytes := (16 + c) * 8
     ptr := mem_alloc_aligned(total_bytes)
     if ptr == 0 { return SpscRing(base_ptr = 0, mask = 0, cap = 0) }
-    atomic_store_i64(ptr, 0, 0) // cache line 0: head (write index) + [1]=cached_tail
+    atomic_store_i64(ptr, 0, 0) // cache line 0: [0]=head (write index), [1]=cached_tail, [2]=mask, [3]=cap, [4]=magic
     ptr_write_i64(ptr, 1, 0)
-    atomic_store_i64(ptr, 8, 0) // cache line 1: tail (read index) + [9]=cached_head
+    ptr_write_i64(ptr, 2, c - 1)
+    ptr_write_i64(ptr, 3, c)
+    ptr_write_i64(ptr, 4, _spsc_magic())
+    atomic_store_i64(ptr, 8, 0) // cache line 1: [8]=tail (read index), [9]=cached_head
     ptr_write_i64(ptr, 9, 0)
     return SpscRing(base_ptr = ptr, mask = c - 1, cap = c)
+    }
+}
+
+// Returns raw handle pointer for passing as C `void* user_data` / CoreAudio `inRefCon` to `@extern_callback(audio)`.
+@inline
+@no_alloc
+fn spsc_as_ptr(r: SpscRing) -> i64 {
+    return r.base_ptr
+}
+
+// Zero-alloc lock-free view reconstruction from raw `user_data` pointer inside `@extern_callback(audio)`.
+// Rejects NULL, low guard-page (<4096), negative/kernel-space, and unaligned pointers; validates magic & pow2 cap.
+@inline
+@no_alloc
+fn spsc_from_ptr(base_ptr: i64) -> SpscRing {
+    if base_ptr < 4096 or (base_ptr & 7) != 0 {
+        return SpscRing(base_ptr = 0, mask = 0, cap = 0)
+    }
+    unsafe {
+        magic := ptr_read_i64(base_ptr, 4)
+        if magic != _spsc_magic() {
+            return SpscRing(base_ptr = 0, mask = 0, cap = 0)
+        }
+        m := ptr_read_i64(base_ptr, 2)
+        c := ptr_read_i64(base_ptr, 3)
+        if c < 16 or c > 16777216 or (c & (c - 1)) != 0 or m != (c - 1) {
+            return SpscRing(base_ptr = 0, mask = 0, cap = 0)
+        }
+        return SpscRing(base_ptr = base_ptr, mask = m, cap = c)
     }
 }
 
 @inline
 @no_alloc
 fn spsc_len(r: SpscRing) -> i64 {
-    if r.base_ptr == 0 { return 0 }
+    if r.base_ptr < 4096 or r.cap <= 0 { return 0 }
     unsafe {
         h := atomic_load_i64(r.base_ptr, 0)
         t := atomic_load_i64(r.base_ptr, 8)
-        return h - t
+        return h -% t
     }
 }
 
 @inline
 @no_alloc
 fn spsc_try_push(r: SpscRing, val: i64) -> bool {
+    if r.base_ptr < 4096 or r.cap <= 0 { return false }
     unsafe {
     h := ptr_read_i64(r.base_ptr, 0)
     mut t := ptr_read_i64(r.base_ptr, 1)
-    if (h - t) >= r.cap {
+    if (h -% t) >= r.cap {
         t = atomic_load_i64(r.base_ptr, 8)
         ptr_write_i64(r.base_ptr, 1, t)
-        if (h - t) >= r.cap {
+        if (h -% t) >= r.cap {
             return false
         }
     }
@@ -63,6 +101,7 @@ fn spsc_try_push(r: SpscRing, val: i64) -> bool {
 @inline
 @no_alloc
 fn spsc_try_pop(r: SpscRing) -> i64 ! i64 {
+    if r.base_ptr < 4096 or r.cap <= 0 { return err(2) }
     unsafe {
     t := ptr_read_i64(r.base_ptr, 8)
     mut h := ptr_read_i64(r.base_ptr, 9)
@@ -82,6 +121,8 @@ fn spsc_try_pop(r: SpscRing) -> i64 ! i64 {
 fn spsc_free(move r: SpscRing) {
     unsafe {
     if r.base_ptr != 0 {
+        // Poison magic header before free so stale `spsc_from_ptr` fails closed if observed
+        ptr_write_i64(r.base_ptr, 4, 0)
         mem_free_aligned(r.base_ptr)
     }
     }
