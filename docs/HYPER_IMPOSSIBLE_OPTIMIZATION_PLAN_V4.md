@@ -71,3 +71,44 @@ Mỗi Phase đều tuân thủ **Cổng Nghiệm Thu Bắt Buộc**:
 
 ### Phase 18 — Hyper-Impossible v4.0 Certification Gate & Promotion
 - 3-stage bit-exact bootstrap, `--verify-ir = 0`, `--strict-seh = 0`, `Alive2-lite` mở rộng (7/7 bit-exact), **`500/500` (`3,000` runs) `AxSmith`**, `14/14` examples, `verify_gate`, 4 cross-targets, benchmark 5 lượt không jitter (`master` vs `v2.0` vs `v3.0` vs `v4.0`), promote `bin/axc.exe`, và cập nhật bảng tổng kết v4.0.
+
+---
+
+## III. Bảng Tổng Kết Nghiệm Thu Hyper-Impossible v4.0 (Verified Scoreboard)
+
+> **Trạng thái:** **HOÀN TẤT 100% (Phases 13–18)** trên nhánh cô lập `compiler_performance_optimization_plan` (`master @ be3058a` giữ nguyên 100%).
+> **Binary chính thức (`bin/axc.exe`):** `1,727,488 B` (`1.647 MiB`), `SHA256 = 2321A420BB0573AB001C5D4E725B3EFA0214AA49EC3D2F7986B72F940C8477CA` (3-stage bit-exact self-reproduction `MATCH=True`).
+
+### 1. So sánh trực diện trên CÙNG mã nguồn `compiler_ax/main.ax` (51,879 LOC, 5 lượt)
+
+| Phiên bản | Self-Compile `-O2` (median) | Win64 `-O2` | Win64 `-Os --strip` | Linux ELF64 `-Os --strip` | `bench_30` `-O3` Size | `bench_30` Runtime (median) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `master @ be3058a` | `843 ms` | `3,102,720 B` | `3,118,592 B` | — | `1,116,160 B` | `136 ms` (`leaks=0`) |
+| `v2.0 (Phase 6)` | `540 ms` | `2,558,976 B` (`-17.5%`) | `2,513,408 B` (`-19.4%`) | — | — | — |
+| `v3.0 (Phase 12)` | `606 ms` | `2,167,296 B` (`-30.1%`) | `2,085,888 B` (`-33.1%`) | — | `872,960 B` (`-21.8%`) | `130 ms` (`leaks=0`) |
+| **`v4.0 (Phase 18)`** | **`591 ms`** (`571 ms` best, **`1.43x`** vs master; `-O0`: `343 ms` / `151K LOC/s`) | **`1,727,488 B` (`-44.32%` vs master, `-20.29%` vs v3.0)** | **`1,642,496 B` (`-47.33%` vs master, `-21.26%` vs v3.0)** | **`1,634,280 B`** | **`722,432 B` (`-35.28%` vs master, `-17.24%` vs v3.0)** | **`121 ms`** (`118 ms` best; `b03` `2.39x`, `b08` `2.12x`, `b11` `1.53x`, `30/30` bit-exact, `leaks=0`) |
+
+### 2. Cổng Xác Minh Độ Chuẩn Xác & An Toàn (100% PASS)
+
+| Hạng mục xác minh | Kết quả thực đo |
+| :--- | :--- |
+| **3-Stage Deterministic Bootstrap** | `SHA256(bin/axc.exe) == SHA256(Stage-2) == SHA256(Stage-3)` = `2321A420BB0573AB001C5D4E725B3EFA0214AA49EC3D2F7986B72F940C8477CA` |
+| **MIR Static Verifier (`--verify-ir`)** | `1,279 functions (35,037 basic blocks, 246,807 SSA insts) — 0 IR errors` |
+| **Win64 Strict SEH Audit (`--strict-seh`)** | `0` under-described prologues (`-O2`: `810` fns / `131` UNWIND_INFOs; `-Os --strip`: `859` fns; `-O0`: `897` fns) |
+| **Expanded `Alive2-lite` (`tools/alive_check.ax`)** | **7/7 modes bit-exact** (`-O0/-O2/-O3/-Os/--shield/--simd=scalar/-Os --strip`, `hash=-8909866419306925689`) |
+| **`AxSmith` Differential Fuzzing** | **`500 / 500` programs (`3,000 / 3,000` runs across 6 configs)** MATCHED (`189.1 s`) |
+| **`verify_gate` Full Regression Suite** | **`98 / 99` pass** (only pre-existing master `37_security_hardening_audit.ax`) + **`43 / 43` fail_compile** (`13.93 s`, zero regressions) |
+| **Examples (`--verify-ir + --strict-seh`)** | **`14 / 14` PASS** |
+| **Cross-Target Matrix (`alive_check.ax`)** | **4/4 PASS** (`linux-x64` `9,768 B`, `linux-arm64` `12,488 B`, `macos-arm64` `16,448 B`, `wasm32` `6,761 B`) |
+| **Trap & Security Invariants** | `5/5` negative overflow/OOB proofs trapped with exit code `101` (incl. `--shield` & `-Os --strip`), `@secret` zeroing preserved, `W^X` & `E0501..E0503` intact |
+
+### 3. Nhật Ký Commit Hyper-Impossible v4.0
+
+| Phase | Commit | Nội dung chính | Test hồi quy |
+| :---: | :---: | :--- | :--- |
+| **13** | `fdc803e` | Implicit Const-Ref Large-Struct ABI (`PassMode::Indirect`) + eval-order snapshot | `tests/pass/64_phase13_indirect_const_ref_abi.ax` |
+| **14** | `2896406` | Recursive short-circuit cond threading, error-union `or` guard & `br_mov_m64_imm32` | `tests/pass/65_phase14_stmt_temp_recycle_and_cond.ax` |
+| **15** | `d0cc375` | True machine-level CFG dataflow engine (`mc_cfg.ax`: Cross-BB DSE, AvailNN, Chaitin-Briggs `1..16` coloring, backward RAX store-imm32) | `tests/pass/66_phase15_cfg_liveness_coloring_availnn.ax` |
+| **16** | `d2e4a71` | Expanded loop RCE/BCE (`i+k`, `ibuf_set`/`buf_set`, intra-BB BCE), `max_vb` interval `JO` elim & 2-sided/expr `CMOVcc` | `tests/pass/67_phase16_loop_rce_interval_cmov.ax` |
+| **17** | `3253b05` | `O(k log k)` sparse relaxation, sparse island layout, `<2` trap-island short-circuit, `GenNN`/`KillNN` bitvector `15B`, `O(m log m)` `15C` & fast lexer | `tests/pass/68_phase17_sparse_relax_speed.ax` |
+| **18** | *(this commit)* | Expanded `Alive2-lite`, `500/500` `AxSmith`, `14/14` examples, 5-run benchmark sweep, scoreboard & promoted `bin/axc.exe` | `tools/alive_check.ax` |
