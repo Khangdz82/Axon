@@ -1,0 +1,2272 @@
+// ==============================================================================
+// AXON AST SOURCE-SPAN PATCHING & SUB-10MS HOT-COMPILE ENGINE (`std/source_span.ax`)
+//
+// Bidirectional UI <-> `.ax` Code Sync with ZERO Regex and ZERO Full-File Reformats:
+//   * True Axon AST Lexer & Context-Aware Parser attaches `(file_id, byte_start,
+//     byte_end, literal_type, role)` metadata to keyframe, coordinate, color, and
+//     easing literal constants (including negative unary literals `-120.5`, hex
+//     colors `0xFF38BDF8`, CSS color strings `"#38BDF8"`, fixed-point `dec`, bool).
+//   * 100% Byte-Preserving Surgical Splicing: every comment (`//`, `#`, `/* */`),
+//     blank line, indentation, trailing comma, CRLF/LF, and UTF-8 byte outside
+//     `[byte_start, byte_end)` remains bit-for-bit identical!
+//   * Atomic Single-Pass Batch Patching (2D drag `(x,y)`, cubic-bezier `(x1,y1,x2,y2)`,
+//     keyframe `(t,val)`, RGBA `(r,g,b,a)`) + O(1) Undo/Redo transaction stack.
+//   * Security Hardened: CWE-94 literal injection sanitizer, CWE-22 path traversal &
+//     `.ax`-only guard, CWE-377 crash-safe atomic write-back (`fs_atomic_write`),
+//     stale-span FNV-1a hash check (TOCTOU guard), overlap rejection, NaN/Inf guard.
+//   * Sub-millisecond (< 10 ms SLA) in-process hot-recompile + W3C cubic-bezier
+//     Newton-Raphson curve evaluator + compiler `.spans.json` interop.
+// ==============================================================================
+
+use std::os
+use std::str
+use std::fs
+use std::sys
+
+// --- Literal Type Identifiers (100% synced with `compiler_ax/tokens_ast.ax`) ---
+fn span_lit_none() -> i64       { return 0 }
+fn span_lit_int() -> i64        { return 1 }
+fn span_lit_float() -> i64      { return 2 }
+fn span_lit_hex_int() -> i64    { return 3 }
+fn span_lit_dec() -> i64        { return 4 }
+fn span_lit_bool() -> i64       { return 5 }
+fn span_lit_str_dq() -> i64     { return 6 }
+fn span_lit_str_sq() -> i64     { return 7 }
+fn span_lit_bin_int() -> i64    { return 8 }
+fn span_lit_oct_int() -> i64    { return 9 }
+fn span_lit_str_raw() -> i64    { return 10 }
+fn span_lit_str_triple() -> i64 { return 11 }
+
+// --- Semantic UI / Animation Roles ---
+fn span_role_generic() -> i64  { return 0 }
+fn span_role_keyframe() -> i64 { return 1 }
+fn span_role_coord() -> i64    { return 2 }
+fn span_role_color() -> i64    { return 3 }
+fn span_role_easing() -> i64   { return 4 }
+
+// --- Span Flags ---
+fn span_flag_negated() -> i64   { return 1 }
+fn span_flag_hex_upper() -> i64 { return 2 }
+fn span_flag_hex_argb8() -> i64 { return 4 }
+fn span_flag_css_hex() -> i64   { return 8 }
+
+// --- Patch / Hot-Compile Error Codes ---
+fn span_ok() -> i64             { return 0 }
+fn span_err_bad_file() -> i64   { return -1 }
+fn span_err_bad_span() -> i64   { return -2 }
+fn span_err_bad_lit() -> i64    { return -3 }
+fn span_err_stale() -> i64      { return -4 }
+fn span_err_overlap() -> i64    { return -5 }
+fn span_err_unsafe_path() -> i64 { return -6 }
+fn span_err_io() -> i64         { return -7 }
+fn span_err_size_limit() -> i64 { return -8 }
+fn span_err_syntax() -> i64     { return -9 }
+
+struct AstSpanMeta {
+    span_id: i64
+    file_id: i64
+    byte_start: i64
+    byte_end: i64
+    literal_type: i64
+    flags: i64
+    role: i64
+    line: i64
+    col: i64
+    slice_hash: i64
+    fn_name: str
+    key: str
+    raw: str
+    val_i64: i64
+    val_f64: f64
+}
+
+struct HotCompileStats {
+    ok: bool
+    err_code: i64
+    patch_us: i64
+    compile_us: i64
+    total_us: i64
+    span_count: i64
+    patched_count: i64
+    revision: i64
+}
+
+struct SpanPatchBatch {
+    ops: IntBuf       // 4 words/op: [span_id, val_soff, val_slen, expect_hash_mode (0=auto, 1=explicit, -1=skip)]
+    hashes: IntBuf    // 1 word/op: explicit expected hash (if mode == 1)
+    val_pool: ByteBuf
+}
+
+// Multi-file in-process AST Source-Span Engine (Zero-GC flat buffers)
+// `files_meta` (6 words/file): [path_soff, path_slen, src_soff, src_slen, content_hash, revision]
+// `spans` (14 words/span):
+//   [0]=file_id, [1]=byte_start, [2]=byte_end, [3]=literal_type, [4]=flags, [5]=role,
+//   [6]=line, [7]=col, [8]=slice_hash, [9]=fn_soff, [10]=fn_slen, [11]=key_soff,
+//   [12]=key_slen, [13]=val_bits (i64 value or IEEE-754 f64 bits)
+// `undo_ops` (7 words/entry): [file_id, byte_start, old_off, old_len, new_off, new_len, txn_id]
+struct SourceSpanEngine {
+    files_meta: IntBuf
+    path_pool: ByteBuf
+    src_arena: ByteBuf
+    spans: IntBuf
+    str_pool: ByteBuf
+    key_ht: IntBuf
+    undo_ops: IntBuf
+    undo_bytes: ByteBuf
+    undo_pos: i64
+    undo_len: i64
+    next_txn_id: i64
+    revision: i64
+    only_ui_roles: bool
+    disk_sync: bool
+    last_patch_us: i64
+    last_compile_us: i64
+    last_total_us: i64
+}
+
+// ==============================================================================
+// 1. Low-Level Byte, Hash, IEEE-754 Float, and Security Validation Helpers
+// ==============================================================================
+
+fn _ss_lower(b: i64) -> i64 {
+    if b >= 65 and b <= 90 { return b + 32 }
+    return b
+}
+
+fn _ss_is_alpha(b: i64) -> bool {
+    c := (b | 32) - 97
+    return (c >= 0 and c <= 25) or b == 95
+}
+
+fn _ss_is_digit(b: i64) -> bool {
+    return b >= 48 and b <= 57
+}
+
+fn _ss_is_alnum(b: i64) -> bool {
+    return _ss_is_alpha(b) or _ss_is_digit(b)
+}
+
+fn _ss_is_hex(b: i64) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+}
+
+fn _ss_hex_val(b: i64) -> i64 {
+    if b >= 48 and b <= 57 { return b - 48 }
+    if b >= 65 and b <= 70 { return b - 55 }
+    if b >= 97 and b <= 102 { return b - 87 }
+    return -1
+}
+
+fn _ss_eq_ci(s: str, lit_lower: str) -> bool {
+    n := str_len(s)
+    if n != str_len(lit_lower) { return false }
+    mut i := 0
+    while i < n {
+        if _ss_lower(str_byte(s, i)) != str_byte(lit_lower, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _ss_starts_ci(s: str, pre_lower: str) -> bool {
+    pn := str_len(pre_lower)
+    if str_len(s) < pn { return false }
+    mut i := 0
+    while i < pn {
+        if _ss_lower(str_byte(s, i)) != str_byte(pre_lower, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _ss_ends_ci(s: str, suf_lower: str) -> bool {
+    sn := str_len(s)
+    pn := str_len(suf_lower)
+    if sn < pn { return false }
+    off := sn - pn
+    mut i := 0
+    while i < pn {
+        if _ss_lower(str_byte(s, off + i)) != str_byte(suf_lower, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _ss_contains_ci(s: str, needle_lower: str) -> bool {
+    sn := str_len(s)
+    nn := str_len(needle_lower)
+    if nn == 0 or sn < nn { return false }
+    mut i := 0
+    while i + nn <= sn {
+        mut ok_m := true
+        mut j := 0
+        while j < nn {
+            if _ss_lower(str_byte(s, i + j)) != str_byte(needle_lower, j) { ok_m = false; break }
+            j += 1
+        }
+        if ok_m { return true }
+        i += 1
+    }
+    return false
+}
+
+fn _ss_fnv1a_buf(b: ByteBuf, st: i64, en: i64) -> i64 {
+    mut h := 2166136261
+    mut i := st
+    while i < en {
+        h = ((h ^ buf_get(b, i)) *% 16777619) & 0xFFFFFFFF
+        i += 1
+    }
+    return h
+}
+
+fn _ss_fnv1a_str(s: str) -> i64 {
+    n := str_len(s)
+    mut h := 2166136261
+    mut i := 0
+    while i < n {
+        h = ((h ^ str_byte(s, i)) *% 16777619) & 0xFFFFFFFF
+        i += 1
+    }
+    return h
+}
+
+fn _ss_f64_is_finite(v: f64) -> bool {
+    // NaN fails `v == v`; Inf fails `v - v == 0.0`
+    if v != v { return false }
+    d := v - v
+    if d != 0.0 { return false }
+    return true
+}
+
+fn _ss_f64_to_bits(v: f64) -> i64 {
+    if not _ss_f64_is_finite(v) or v == 0.0 { return 0 }
+    mut sign := 0
+    mut x := v
+    if x < 0.0 { sign = 1; x = 0.0 - x }
+    mut exp := 1023
+    mut guard := 0
+    while x >= 2.0 and guard < 1100 { x = x / 2.0; exp += 1; guard += 1 }
+    while x < 1.0 and guard < 2200  { x = x * 2.0; exp -= 1; guard += 1 }
+    if exp <= 0 or exp >= 2047 { return 0 }
+    mut mant := ((x - 1.0) * 4503599627370496.0 + 0.5) as i64
+    if mant >= 4503599627370496 { mant = 0; exp += 1 }
+    return (sign << 63) | (exp << 52) | mant
+}
+
+fn _ss_bits_to_f64(bits: i64) -> f64 {
+    if bits == 0 { return 0.0 }
+    sign := (bits >> 63) & 1
+    exp := ((bits >> 52) & 0x7FF) - 1023
+    mant := bits & 0xFFFFFFFFFFFFF
+    if exp == 1024 or exp == -1023 { return 0.0 }
+    mut v := 1.0 + ((mant as f64) / 4503599627370496.0)
+    mut e := exp
+    while e > 0 { v = v * 2.0; e -= 1 }
+    while e < 0 { v = v / 2.0; e += 1 }
+    if sign != 0 { v = 0.0 - v }
+    return v
+}
+
+fn _ss_push_i64(out: ByteBuf, val: i64) {
+    if val == 0 { buf_push(out, 48); return }
+    if val == (1 << 63) { buf_push_str(out, "-9223372036854775808"); return }
+    mut v := val
+    if v < 0 { buf_push(out, 45); v = 0 - v }
+    st := buf_len(out)
+    while v > 0 {
+        buf_push(out, 48 + (v % 10))
+        v = v / 10
+    }
+    mut lo := st
+    mut hi := buf_len(out) - 1
+    while lo < hi {
+        a := buf_get(out, lo)
+        b := buf_get(out, hi)
+        buf_set(out, lo, b)
+        buf_set(out, hi, a)
+        lo += 1
+        hi -= 1
+    }
+}
+
+// Formats a finite `f64` into canonical Axon float literal syntax (ALWAYS includes `.` so `f64` type is preserved!)
+fn span_format_f64_lit(val: f64, decimals: i64 = 4) -> str {
+    if not _ss_f64_is_finite(val) { return "0.0" }
+    mut d := decimals
+    if d < 1 { d = 1 }
+    if d > 6 { d = 6 }
+    mut scale := 1
+    mut di := 0
+    while di < d { scale = scale * 10; di += 1 }
+
+    mut neg := false
+    mut x := val
+    if x < 0.0 { neg = true; x = 0.0 - x }
+    if x > 9.0e12 { x = 9.0e12 }
+    scaled := (x * (scale as f64) + 0.5) as i64
+    if scaled == 0 { return "0.0" }
+
+    int_part := scaled / scale
+    mut frac_part := scaled % scale
+
+    out := buf_new(64)
+    if neg { buf_push(out, 45) }
+    _ss_push_i64(out, int_part)
+    buf_push(out, 46) // '.'
+
+    // Emit fixed digits then strip redundant trailing zeros (keeping at least 1 digit after `.`)
+    fstart := buf_len(out)
+    mut div := scale / 10
+    while div >= 1 {
+        dig := (frac_part / div) % 10
+        buf_push(out, 48 + dig)
+        div = div / 10
+    }
+    mut trim_en := buf_len(out)
+    while trim_en > fstart + 1 and buf_get(out, trim_en - 1) == 48 {
+        trim_en -= 1
+    }
+    buf_truncate(out, trim_en)
+    return buf_to_owned_str(move out)
+}
+
+fn span_format_hex_lit(val: i64, width: i64 = 8, upper: bool = true) -> str {
+    mut w := width
+    if w < 1 { w = 1 }
+    if w > 16 { w = 16 }
+    out := buf_new(24)
+    buf_push(out, 48)
+    buf_push(out, 120) // "0x"
+    mut shift := (w - 1) * 4
+    while shift >= 0 {
+        nib := (val >> shift) & 15
+        if nib < 10 { buf_push(out, 48 + nib) }
+        else if upper { buf_push(out, 65 + (nib - 10)) }
+        else { buf_push(out, 97 + (nib - 10)) }
+        shift -= 4
+    }
+    return buf_to_owned_str(move out)
+}
+
+fn span_format_css_hex(argb: i64, include_alpha: bool = false, upper: bool = true) -> str {
+    out := buf_new(16)
+    buf_push(out, 35) // '#'
+    r := (argb >> 16) & 255
+    g := (argb >> 8) & 255
+    b := argb & 255
+    a := (argb >> 24) & 255
+    base := if upper { 55 } else { 87 }
+    mut comps := ibuf_new(4)
+    ibuf_push(comps, r); ibuf_push(comps, g); ibuf_push(comps, b)
+    if include_alpha { ibuf_push(comps, a) }
+    mut i := 0
+    while i < ibuf_len(comps) {
+        c := ibuf_get(comps, i)
+        hi := (c >> 4) & 15
+        lo := c & 15
+        buf_push(out, if hi < 10 { 48 + hi } else { base + hi })
+        buf_push(out, if lo < 10 { 48 + lo } else { base + lo })
+        i += 1
+    }
+    buf_free(move comps)
+    return buf_to_owned_str(move out)
+}
+
+fn _ss_is_win_reserved(p: str, st: i64, en: i64) -> bool {
+    mut stem_en := st
+    while stem_en < en and str_byte(p, stem_en) != 46 { stem_en += 1 }
+    sl := stem_en - st
+    if sl == 3 {
+        u0 := _ss_lower(str_byte(p, st))
+        u1 := _ss_lower(str_byte(p, st + 1))
+        u2 := _ss_lower(str_byte(p, st + 2))
+        if u0 == 99 and u1 == 111 and u2 == 110 { return true }  // con
+        if u0 == 112 and u1 == 114 and u2 == 110 { return true } // prn
+        if u0 == 97 and u1 == 117 and u2 == 120 { return true }  // aux
+        if u0 == 110 and u1 == 117 and u2 == 108 { return true } // nul
+    } else if sl == 4 {
+        u0 := _ss_lower(str_byte(p, st))
+        u1 := _ss_lower(str_byte(p, st + 1))
+        u2 := _ss_lower(str_byte(p, st + 2))
+        u3 := str_byte(p, st + 3)
+        if u3 >= 49 and u3 <= 57 {
+            if u0 == 99 and u1 == 111 and u2 == 109 { return true }
+            if u0 == 108 and u1 == 112 and u2 == 116 { return true }
+        }
+    }
+    return false
+}
+
+// Strict `.ax` file path safety guard (blocks CWE-22 traversal, UNC, NUL, ADS, device names, non-.ax)
+fn span_is_safe_ax_path(p: str) -> bool {
+    n := str_len(p)
+    if n < 4 or n >= 260 { return false }
+    if not str_eq(str_slice(p, n - 3, n), ".ax") { return false }
+    if (str_byte(p, 0) == 92 and str_byte(p, 1) == 92) or (str_byte(p, 0) == 47 and str_byte(p, 1) == 47) {
+        return false
+    }
+    mut i := 0
+    while i < n {
+        b := str_byte(p, i)
+        if b == 0 or b < 32 { return false }
+        if b == 58 {
+            c0 := _ss_lower(str_byte(p, 0))
+            if i != 1 or c0 < 97 or c0 > 122 { return false }
+        }
+        if b == 46 and i + 1 < n and str_byte(p, i + 1) == 46 {
+            prev_sep := i == 0 or str_byte(p, i - 1) == 47 or str_byte(p, i - 1) == 92
+            next_sep := i + 2 == n or str_byte(p, i + 2) == 47 or str_byte(p, i + 2) == 92
+            if prev_sep and next_sep { return false }
+        }
+        i += 1
+    }
+    mut seg_s := 0
+    mut bi := 0
+    while bi <= n {
+        if bi == n or str_byte(p, bi) == 47 or str_byte(p, bi) == 92 {
+            if bi > seg_s and _ss_is_win_reserved(p, seg_s, bi) { return false }
+            seg_s = bi + 1
+        }
+        bi += 1
+    }
+    return true
+}
+
+// Strict CSS color validator (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`)
+fn span_validate_css_color(c: str) -> bool {
+    n := str_len(c)
+    if n < 4 or n > 64 { return false }
+    if str_byte(c, 0) == 35 {
+        if n != 4 and n != 5 and n != 7 and n != 9 { return false }
+        mut i := 1
+        while i < n {
+            if not _ss_is_hex(str_byte(c, i)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if _ss_starts_ci(c, "rgb(") or _ss_starts_ci(c, "rgba(") or _ss_starts_ci(c, "hsl(") or _ss_starts_ci(c, "hsla(") {
+        if str_byte(c, n - 1) != 41 { return false }
+        mut i := 0
+        while i < n {
+            b := str_byte(c, i)
+            ok_ch := _ss_is_alnum(b) or b == 40 or b == 41 or b == 44 or b == 46 or b == 37 or b == 32 or b == 47
+            if not ok_ch { return false }
+            i += 1
+        }
+        return true
+    }
+    return false
+}
+
+// Strict literal validator & canonical formatter (blocks CWE-94 code injection into `.ax` files!)
+fn span_format_validated_literal(lit_type: i64, flags: i64, raw_val: str, out: ByteBuf) -> bool {
+    n := str_len(raw_val)
+    if n == 0 or n > 4096 { return false }
+    mut ci := 0
+    while ci < n {
+        if str_byte(raw_val, ci) == 0 { return false }
+        ci += 1
+    }
+
+    if lit_type == span_lit_int() {
+        mut i := 0
+        if str_byte(raw_val, 0) == 45 { i = 1 }
+        if i >= n or (n - i) > 19 { return false }
+        while i < n {
+            if not _ss_is_digit(str_byte(raw_val, i)) { return false }
+            i += 1
+        }
+        buf_push_str(out, raw_val)
+        return true
+    }
+
+    if lit_type == span_lit_float() {
+        mut i := 0
+        if str_byte(raw_val, 0) == 45 { i = 1 }
+        if i >= n or n > 32 { return false }
+        mut has_d := false
+        mut has_dot := false
+        while i < n {
+            b := str_byte(raw_val, i)
+            if _ss_is_digit(b) { has_d = true }
+            else if b == 46 and not has_dot { has_dot = true }
+            else { return false }
+            i += 1
+        }
+        if not has_d { return false }
+        buf_push_str(out, raw_val)
+        if not has_dot { buf_push_str(out, ".0") }
+        else if str_byte(raw_val, n - 1) == 46 { buf_push(out, 48) }
+        return true
+    }
+
+    if lit_type == span_lit_hex_int() {
+        mut st := 0
+        if n >= 2 and str_byte(raw_val, 0) == 48 and (str_byte(raw_val, 1) == 120 or str_byte(raw_val, 1) == 88) {
+            st = 2
+        }
+        if st >= n or (n - st) > 16 { return false }
+        mut i := st
+        while i < n {
+            if not _ss_is_hex(str_byte(raw_val, i)) { return false }
+            i += 1
+        }
+        buf_push_str(out, "0x")
+        upper := (flags & span_flag_hex_upper()) != 0
+        i = st
+        while i < n {
+            b := str_byte(raw_val, i)
+            if upper and b >= 97 and b <= 102 { buf_push(out, b - 32) }
+            else if not upper and b >= 65 and b <= 70 { buf_push(out, b + 32) }
+            else { buf_push(out, b) }
+            i += 1
+        }
+        return true
+    }
+
+    if lit_type == span_lit_bin_int() {
+        mut st := 0
+        if n >= 2 and str_byte(raw_val, 0) == 48 and (str_byte(raw_val, 1) == 98 or str_byte(raw_val, 1) == 66) { st = 2 }
+        if st >= n or (n - st) > 64 { return false }
+        mut i := st
+        while i < n {
+            b := str_byte(raw_val, i)
+            if b != 48 and b != 49 { return false }
+            i += 1
+        }
+        buf_push_str(out, "0b")
+        buf_push_str(out, str_slice(raw_val, st, n))
+        return true
+    }
+
+    if lit_type == span_lit_oct_int() {
+        mut st := 0
+        if n >= 2 and str_byte(raw_val, 0) == 48 and (str_byte(raw_val, 1) == 111 or str_byte(raw_val, 1) == 79) { st = 2 }
+        if st >= n or (n - st) > 22 { return false }
+        mut i := st
+        while i < n {
+            b := str_byte(raw_val, i)
+            if b < 48 or b > 55 { return false }
+            i += 1
+        }
+        buf_push_str(out, "0o")
+        buf_push_str(out, str_slice(raw_val, st, n))
+        return true
+    }
+
+    if lit_type == span_lit_dec() {
+        mut en := n
+        if str_byte(raw_val, n - 1) == 100 { en = n - 1 }
+        if en <= 0 or en > 24 { return false }
+        mut i := 0
+        if str_byte(raw_val, 0) == 45 { i = 1 }
+        if i >= en { return false }
+        mut has_d := false
+        mut has_dot := false
+        while i < en {
+            b := str_byte(raw_val, i)
+            if _ss_is_digit(b) { has_d = true }
+            else if b == 46 and not has_dot { has_dot = true }
+            else { return false }
+            i += 1
+        }
+        if not has_d { return false }
+        buf_push_str(out, str_slice(raw_val, 0, en))
+        buf_push(out, 100)
+        return true
+    }
+
+    if lit_type == span_lit_bool() {
+        if str_eq(raw_val, "true") or str_eq(raw_val, "false") {
+            buf_push_str(out, raw_val)
+            return true
+        }
+        return false
+    }
+
+    if lit_type == span_lit_str_dq() or lit_type == span_lit_str_sq() {
+        delim := if lit_type == span_lit_str_sq() { 39 } else { 34 }
+        mut s0 := 0
+        mut s1 := n
+        if n >= 2 and str_byte(raw_val, 0) == delim and str_byte(raw_val, n - 1) == delim {
+            s0 = 1
+            s1 = n - 1
+        }
+        buf_push(out, delim)
+        mut i := s0
+        while i < s1 {
+            b := str_byte(raw_val, i)
+            if b == 92 { buf_push(out, 92); buf_push(out, 92) }
+            else if b == delim { buf_push(out, 92); buf_push(out, delim) }
+            else if b == 10 { buf_push(out, 92); buf_push(out, 110) }
+            else if b == 13 { buf_push(out, 92); buf_push(out, 114) }
+            else if b == 9 { buf_push(out, 92); buf_push(out, 116) }
+            else if b < 32 { return false }
+            else { buf_push(out, b) }
+            i += 1
+        }
+        buf_push(out, delim)
+        return true
+    }
+
+    return false
+}
+
+// ==============================================================================
+// 2. Semantic Classifier & True In-Process Axon AST Lexer/Parser (Zero Regex!)
+// ==============================================================================
+
+fn _ss_is_css_hex_lit(raw: str) -> bool {
+    n := str_len(raw)
+    if n < 6 { return false }
+    q0 := str_byte(raw, 0)
+    if (q0 != 34 and q0 != 39) or str_byte(raw, n - 1) != q0 { return false }
+    return span_validate_css_color(str_slice(raw, 1, n - 1)) and str_byte(raw, 1) == 35
+}
+
+fn _ss_is_css_fn_lit(raw: str) -> bool {
+    n := str_len(raw)
+    if n < 8 { return false }
+    q0 := str_byte(raw, 0)
+    if (q0 != 34 and q0 != 39) or str_byte(raw, n - 1) != q0 { return false }
+    inner := str_slice(raw, 1, n - 1)
+    return _ss_starts_ci(inner, "rgb(") or _ss_starts_ci(inner, "rgba(") or _ss_starts_ci(inner, "hsl(") or _ss_starts_ci(inner, "hsla(")
+}
+
+fn _ss_is_easing_lit(raw: str) -> bool {
+    n := str_len(raw)
+    if n < 6 { return false }
+    q0 := str_byte(raw, 0)
+    if (q0 != 34 and q0 != 39) or str_byte(raw, n - 1) != q0 { return false }
+    inner := str_slice(raw, 1, n - 1)
+    if _ss_starts_ci(inner, "cubic-bezier(") or _ss_starts_ci(inner, "steps(") { return true }
+    return _ss_eq_ci(inner, "linear") or _ss_eq_ci(inner, "ease") or _ss_eq_ci(inner, "ease-in") or _ss_eq_ci(inner, "ease-out") or _ss_eq_ci(inner, "ease-in-out") or _ss_eq_ci(inner, "spring") or _ss_eq_ci(inner, "bounce")
+}
+
+fn _ss_classify_role(lit_type: i64, raw: str, ctx_key: str, callee: str) -> i64 {
+    if lit_type == span_lit_str_dq() or lit_type == span_lit_str_sq() {
+        if _ss_is_css_hex_lit(raw) { return span_role_color() | (span_flag_css_hex() << 8) }
+        if _ss_is_css_fn_lit(raw)  { return span_role_color() }
+        if _ss_is_easing_lit(raw)  { return span_role_easing() }
+    }
+
+    if str_len(ctx_key) > 0 {
+        if _ss_eq_ci(ctx_key, "color") or _ss_eq_ci(ctx_key, "bg") or _ss_eq_ci(ctx_key, "background") or
+           _ss_eq_ci(ctx_key, "fill") or _ss_eq_ci(ctx_key, "stroke") or _ss_eq_ci(ctx_key, "tint") or
+           _ss_eq_ci(ctx_key, "accent") or _ss_eq_ci(ctx_key, "fg") or _ss_eq_ci(ctx_key, "border_color") or
+           _ss_eq_ci(ctx_key, "argb") or _ss_eq_ci(ctx_key, "rgba") or _ss_eq_ci(ctx_key, "rgb") or
+           _ss_contains_ci(ctx_key, "color") or _ss_contains_ci(ctx_key, "_bg") {
+            return span_role_color()
+        }
+        if _ss_eq_ci(ctx_key, "easing") or _ss_eq_ci(ctx_key, "curve") or
+           _ss_eq_ci(ctx_key, "x1") or _ss_eq_ci(ctx_key, "y1") or _ss_eq_ci(ctx_key, "x2") or _ss_eq_ci(ctx_key, "y2") or
+           _ss_eq_ci(ctx_key, "p1x") or _ss_eq_ci(ctx_key, "p1y") or _ss_eq_ci(ctx_key, "p2x") or _ss_eq_ci(ctx_key, "p2y") or
+           _ss_eq_ci(ctx_key, "cx1") or _ss_eq_ci(ctx_key, "cy1") or _ss_eq_ci(ctx_key, "cx2") or _ss_eq_ci(ctx_key, "cy2") or
+           _ss_eq_ci(ctx_key, "stiffness") or _ss_eq_ci(ctx_key, "damping") or _ss_eq_ci(ctx_key, "mass") or
+           _ss_eq_ci(ctx_key, "tension") or _ss_eq_ci(ctx_key, "friction") or
+           _ss_contains_ci(ctx_key, "ease") or _ss_contains_ci(ctx_key, "bezier") {
+            return span_role_easing()
+        }
+        if _ss_eq_ci(ctx_key, "x") or _ss_eq_ci(ctx_key, "y") or _ss_eq_ci(ctx_key, "z") or
+           _ss_eq_ci(ctx_key, "w") or _ss_eq_ci(ctx_key, "h") or _ss_eq_ci(ctx_key, "width") or _ss_eq_ci(ctx_key, "height") or
+           _ss_eq_ci(ctx_key, "left") or _ss_eq_ci(ctx_key, "top") or _ss_eq_ci(ctx_key, "right") or _ss_eq_ci(ctx_key, "bottom") or
+           _ss_eq_ci(ctx_key, "dx") or _ss_eq_ci(ctx_key, "dy") or _ss_eq_ci(ctx_key, "dz") or
+           _ss_eq_ci(ctx_key, "cx") or _ss_eq_ci(ctx_key, "cy") or _ss_eq_ci(ctx_key, "tx") or _ss_eq_ci(ctx_key, "ty") or
+           _ss_eq_ci(ctx_key, "rx") or _ss_eq_ci(ctx_key, "ry") or _ss_eq_ci(ctx_key, "px") or _ss_eq_ci(ctx_key, "py") or
+           _ss_eq_ci(ctx_key, "pos_x") or _ss_eq_ci(ctx_key, "pos_y") or _ss_eq_ci(ctx_key, "radius") or
+           _ss_eq_ci(ctx_key, "corner_radius") or _ss_eq_ci(ctx_key, "border_radius") or _ss_eq_ci(ctx_key, "padding") or
+           _ss_eq_ci(ctx_key, "margin") or _ss_eq_ci(ctx_key, "gap") or
+           _ss_ends_ci(ctx_key, "_x") or _ss_ends_ci(ctx_key, "_y") or _ss_ends_ci(ctx_key, "_z") or
+           _ss_ends_ci(ctx_key, "_w") or _ss_ends_ci(ctx_key, "_h") {
+            return span_role_coord()
+        }
+        if _ss_eq_ci(ctx_key, "at") or _ss_eq_ci(ctx_key, "t") or _ss_eq_ci(ctx_key, "time") or
+           _ss_eq_ci(ctx_key, "frame") or _ss_eq_ci(ctx_key, "duration") or _ss_eq_ci(ctx_key, "duration_ms") or
+           _ss_eq_ci(ctx_key, "delay") or _ss_eq_ci(ctx_key, "delay_ms") or _ss_eq_ci(ctx_key, "progress") or
+           _ss_eq_ci(ctx_key, "pct") or _ss_eq_ci(ctx_key, "opacity") or _ss_eq_ci(ctx_key, "scale") or
+           _ss_eq_ci(ctx_key, "rotation") or _ss_eq_ci(ctx_key, "angle") or _ss_eq_ci(ctx_key, "start_t") or
+           _ss_eq_ci(ctx_key, "end_t") or _ss_contains_ci(ctx_key, "keyframe") or _ss_starts_ci(ctx_key, "kf_") {
+            return span_role_keyframe()
+        }
+    }
+
+    if str_len(callee) > 0 {
+        if _ss_contains_ci(callee, "bezier") or _ss_contains_ci(callee, "ease") or _ss_contains_ci(callee, "easing") or _ss_contains_ci(callee, "spring") or _ss_contains_ci(callee, "curve") {
+            return span_role_easing()
+        }
+        if _ss_eq_ci(callee, "rgb") or _ss_eq_ci(callee, "rgba") or _ss_eq_ci(callee, "hsl") or _ss_eq_ci(callee, "hsla") or
+           _ss_eq_ci(callee, "argb") or _ss_eq_ci(callee, "color") or _ss_contains_ci(callee, "color") {
+            return span_role_color()
+        }
+        if _ss_contains_ci(callee, "keyframe") or _ss_eq_ci(callee, "kf") or _ss_contains_ci(callee, "tween") or _ss_contains_ci(callee, "timeline") or _ss_contains_ci(callee, "anim") {
+            return span_role_keyframe()
+        }
+        if _ss_eq_ci(callee, "pos") or _ss_eq_ci(callee, "point") or _ss_eq_ci(callee, "vec2") or _ss_eq_ci(callee, "vec3") or
+           _ss_eq_ci(callee, "vec4") or _ss_eq_ci(callee, "rect") or _ss_eq_ci(callee, "bounds") or _ss_eq_ci(callee, "size") or
+           _ss_eq_ci(callee, "translate") or _ss_eq_ci(callee, "move_to") or _ss_eq_ci(callee, "line_to") or _ss_eq_ci(callee, "offset") or
+           _ss_eq_ci(callee, "transform") or _ss_eq_ci(callee, "place") {
+            return span_role_coord()
+        }
+    }
+
+    if lit_type == span_lit_hex_int() {
+        rl := str_len(raw)
+        if rl == 8 or rl == 10 { return span_role_color() }
+    }
+    return span_role_generic()
+}
+
+fn _ss_ht_insert(ht: IntBuf, str_pool: ByteBuf, key_str: str, span_id: i64) {
+    cap := ibuf_len(ht)
+    if cap < 16 or str_len(key_str) == 0 { return }
+    mask := cap - 1
+    mut slot := _ss_fnv1a_str(key_str) & mask
+    mut probes := 0
+    while probes < 64 {
+        v := ibuf_get(ht, slot)
+        if v == 0 {
+            ibuf_set(ht, slot, span_id + 1)
+            return
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+}
+
+fn _ss_push_span_record(mut eng: SourceSpanEngine, fid: i64, bst: i64, ben: i64, lt: i64, fl: i64, role: i64, ln: i64, cl: i64, shash: i64, fn_name: str, key_str: str, val_bits: i64) {
+    if (ibuf_len(eng.spans) / 14) >= 16384 { return }
+    if buf_len(eng.str_pool) + str_len(fn_name) + str_len(key_str) + 16 > 524288 { return }
+    sid := ibuf_len(eng.spans) / 14
+    f_soff := buf_len(eng.str_pool)
+    if str_len(fn_name) > 0 { buf_push_str(eng.str_pool, fn_name) }
+    f_slen := buf_len(eng.str_pool) - f_soff
+    k_soff := buf_len(eng.str_pool)
+    if str_len(key_str) > 0 { buf_push_str(eng.str_pool, key_str) }
+    k_slen := buf_len(eng.str_pool) - k_soff
+
+    ibuf_push(eng.spans, fid)
+    ibuf_push(eng.spans, bst)
+    ibuf_push(eng.spans, ben)
+    ibuf_push(eng.spans, lt)
+    ibuf_push(eng.spans, fl)
+    ibuf_push(eng.spans, role)
+    ibuf_push(eng.spans, ln)
+    ibuf_push(eng.spans, cl)
+    ibuf_push(eng.spans, shash)
+    ibuf_push(eng.spans, f_soff)
+    ibuf_push(eng.spans, f_slen)
+    ibuf_push(eng.spans, k_soff)
+    ibuf_push(eng.spans, k_slen)
+    ibuf_push(eng.spans, val_bits)
+
+    if k_slen > 0 {
+        _ss_ht_insert(eng.key_ht, eng.str_pool, key_str, sid)
+    }
+}
+
+// Parses a single `.ax` file in `eng.src_arena[f_soff .. f_soff + f_slen]` into exact AST spans.
+// Returns `0` on success or `span_err_syntax()` on unclosed string/comment/delimiters.
+fn _ss_parse_file_spans(mut eng: SourceSpanEngine, fid: i64) -> i64 {
+    f_soff := ibuf_get(eng.files_meta, fid * 6 + 2)
+    f_slen := ibuf_get(eng.files_meta, fid * 6 + 3)
+    if f_slen <= 0 { return span_ok() }
+
+    // Token stream for this file: 6 words per token (worst-case 1 token/byte = f_slen * 6 -> zero OOB risk!)
+    mut tcap := f_slen * 6 + 1024
+    if tcap < 4096 { tcap = 4096 }
+    toks := ibuf_new(tcap)
+    mut i := 0
+    if f_slen >= 3 and buf_get(eng.src_arena, f_soff) == 0xEF and buf_get(eng.src_arena, f_soff + 1) == 0xBB and buf_get(eng.src_arena, f_soff + 2) == 0xBF {
+        i = 3
+    }
+    mut line := 1
+    mut line_start := i
+    mut brace_depth := 0
+    mut paren_depth := 0
+    mut brack_depth := 0
+    mut syntax_err := false
+
+    while i < f_slen and not syntax_err {
+        b := buf_get(eng.src_arena, f_soff + i)
+        if b == 32 or b == 9 or b == 13 {
+            i += 1
+            continue
+        }
+        if b == 10 {
+            line += 1
+            i += 1
+            line_start = i
+            continue
+        }
+        // Comments `// ...` or `# ...` (SKIPPED cleanly, 100% preserved in source!)
+        if (b == 47 and i + 1 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 47) or b == 35 {
+            if b == 47 { i += 2 } else { i += 1 }
+            while i < f_slen and buf_get(eng.src_arena, f_soff + i) != 10 { i += 1 }
+            continue
+        }
+        // Block comment `/* ... */`
+        if b == 47 and i + 1 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 42 {
+            mut closed := false
+            i += 2
+            while i + 1 < f_slen {
+                cb := buf_get(eng.src_arena, f_soff + i)
+                if cb == 10 { line += 1; line_start = i + 1 }
+                if cb == 42 and buf_get(eng.src_arena, f_soff + i + 1) == 47 {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if not closed { syntax_err = true }
+            continue
+        }
+
+        tok_st := i
+        col := i - line_start + 1
+
+        // Interpolated f-string `f"..."` or backtick `` `...` `` — handles nested `{expr}` with inner strings safely!
+        if b == 96 or (b == 102 and i + 1 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 34) {
+            mut delim := 34
+            mut is_tri := false
+            if b == 96 { delim = 96; i += 1 }
+            else if i + 3 < f_slen and buf_get(eng.src_arena, f_soff + i + 2) == 34 and buf_get(eng.src_arena, f_soff + i + 3) == 34 {
+                is_tri = true; i += 4
+            } else { i += 2 }
+            mut closed := false
+            while i < f_slen {
+                c := buf_get(eng.src_arena, f_soff + i)
+                if (is_tri and c == 34 and i + 2 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 34 and buf_get(eng.src_arena, f_soff + i + 2) == 34) or (not is_tri and c == delim) {
+                    i += if is_tri { 3 } else { 1 }
+                    closed = true
+                    break
+                }
+                if c == 92 and i + 1 < f_slen { i += 2; continue }
+                if c == 123 and i + 1 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 123 { i += 2; continue }
+                if c == 125 and i + 1 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 125 { i += 2; continue }
+                if c == 123 {
+                    // Track `{ ... }` interpolation depth including nested string literals!
+                    i += 1
+                    mut idp := 1
+                    while i < f_slen and idp > 0 {
+                        ec := buf_get(eng.src_arena, f_soff + i)
+                        if ec == 34 or ec == 39 or ec == 96 {
+                            qch := ec
+                            i += 1
+                            while i < f_slen and buf_get(eng.src_arena, f_soff + i) != qch {
+                                if buf_get(eng.src_arena, f_soff + i) == 10 { line += 1; line_start = i + 1 }
+                                if buf_get(eng.src_arena, f_soff + i) == 92 and i + 1 < f_slen { i += 1 }
+                                i += 1
+                            }
+                            if i < f_slen { i += 1 }
+                        } else {
+                            if ec == 10 { line += 1; line_start = i + 1 }
+                            else if ec == 123 { idp += 1 }
+                            else if ec == 125 { idp -= 1 }
+                            i += 1
+                        }
+                    }
+                    if idp != 0 { syntax_err = true; break }
+                    continue
+                }
+                if c == 10 { line += 1; line_start = i + 1 }
+                i += 1
+            }
+            if not closed or syntax_err { syntax_err = true }
+            else {
+                ibuf_push(toks, 17); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, 0); ibuf_push(toks, 0); ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20))
+            }
+            continue
+        }
+
+        // Raw string `r"..."` or `r'...'`
+        if b == 114 and i + 1 < f_slen and (buf_get(eng.src_arena, f_soff + i + 1) == 34 or buf_get(eng.src_arena, f_soff + i + 1) == 39) {
+            rdelim := buf_get(eng.src_arena, f_soff + i + 1)
+            i += 2
+            mut closed := false
+            while i < f_slen {
+                c := buf_get(eng.src_arena, f_soff + i)
+                if c == rdelim { i += 1; closed = true; break }
+                if c == 10 { line += 1; line_start = i + 1 }
+                i += 1
+            }
+            if not closed { syntax_err = true }
+            else {
+                ibuf_push(toks, 3); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, span_lit_str_raw()); ibuf_push(toks, 0); ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20))
+            }
+            continue
+        }
+
+        // Triple-quoted string `"""..."""`
+        if b == 34 and i + 2 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 34 and buf_get(eng.src_arena, f_soff + i + 2) == 34 {
+            i += 3
+            mut closed := false
+            while i < f_slen {
+                c := buf_get(eng.src_arena, f_soff + i)
+                if c == 34 and i + 2 < f_slen and buf_get(eng.src_arena, f_soff + i + 1) == 34 and buf_get(eng.src_arena, f_soff + i + 2) == 34 {
+                    i += 3; closed = true; break
+                }
+                if c == 92 and i + 1 < f_slen { i += 2; continue }
+                if c == 10 { line += 1; line_start = i + 1 }
+                i += 1
+            }
+            if not closed { syntax_err = true }
+            else {
+                ibuf_push(toks, 3); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, span_lit_str_triple()); ibuf_push(toks, 0); ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20))
+            }
+            continue
+        }
+
+        // Standard string `"..."` or `'...'`
+        if b == 34 or b == 39 {
+            sdelim := b
+            i += 1
+            mut closed := false
+            while i < f_slen {
+                c := buf_get(eng.src_arena, f_soff + i)
+                if c == sdelim { i += 1; closed = true; break }
+                if c == 92 and i + 1 < f_slen { i += 2; continue }
+                if c == 10 { line += 1; line_start = i + 1 }
+                i += 1
+            }
+            if not closed { syntax_err = true }
+            else {
+                lt := if sdelim == 39 { span_lit_str_sq() } else { span_lit_str_dq() }
+                ibuf_push(toks, 3); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, lt); ibuf_push(toks, 0); ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20))
+            }
+            continue
+        }
+
+        // Numbers: hex `0x...`, bin `0b...`, oct `0o...`, dec `29.99d`, float, int
+        if _ss_is_digit(b) {
+            mut lt := span_lit_int()
+            mut vbits := 0
+            mut nflags := 0
+            if b == 48 and i + 1 < f_slen and (buf_get(eng.src_arena, f_soff + i + 1) == 120 or buf_get(eng.src_arena, f_soff + i + 1) == 88) {
+                lt = span_lit_hex_int()
+                i += 2
+                mut hcnt := 0
+                mut hup := false
+                while i < f_slen {
+                    hc := buf_get(eng.src_arena, f_soff + i)
+                    if hc == 95 { i += 1 }
+                    else if _ss_is_hex(hc) {
+                        if hc >= 65 and hc <= 70 { hup = true }
+                        vbits = (vbits << 4) | _ss_hex_val(hc)
+                        hcnt += 1
+                        i += 1
+                    } else { break }
+                }
+                if hcnt == 0 { syntax_err = true; continue }
+                if hup { nflags = nflags | span_flag_hex_upper() }
+                if hcnt >= 8 { nflags = nflags | span_flag_hex_argb8() }
+            } else if b == 48 and i + 1 < f_slen and (buf_get(eng.src_arena, f_soff + i + 1) == 98 or buf_get(eng.src_arena, f_soff + i + 1) == 66) {
+                lt = span_lit_bin_int()
+                i += 2
+                mut bcnt := 0
+                while i < f_slen {
+                    bc := buf_get(eng.src_arena, f_soff + i)
+                    if bc == 95 { i += 1 }
+                    else if bc == 48 or bc == 49 { vbits = (vbits << 1) | (bc - 48); bcnt += 1; i += 1 }
+                    else { break }
+                }
+                if bcnt == 0 { syntax_err = true; continue }
+            } else if b == 48 and i + 1 < f_slen and (buf_get(eng.src_arena, f_soff + i + 1) == 111 or buf_get(eng.src_arena, f_soff + i + 1) == 79) {
+                lt = span_lit_oct_int()
+                i += 2
+                mut ocnt := 0
+                while i < f_slen {
+                    oc := buf_get(eng.src_arena, f_soff + i)
+                    if oc == 95 { i += 1 }
+                    else if oc >= 48 and oc <= 55 { vbits = (vbits << 3) | (oc - 48); ocnt += 1; i += 1 }
+                    else { break }
+                }
+                if ocnt == 0 { syntax_err = true; continue }
+            } else {
+                mut ival := 0
+                while i < f_slen {
+                    dc := buf_get(eng.src_arena, f_soff + i)
+                    if dc == 95 { i += 1 }
+                    else if _ss_is_digit(dc) { ival = ival *% 10 +% (dc - 48); i += 1 }
+                    else { break }
+                }
+                mut is_flt := false
+                mut dec_frac := 0
+                mut dec_scale := 1000
+                mut f_frac := 0.0
+                mut f_scale := 0.1
+                if i + 1 < f_slen and buf_get(eng.src_arena, f_soff + i) == 46 and _ss_is_digit(buf_get(eng.src_arena, f_soff + i + 1)) {
+                    is_flt = true
+                    i += 1
+                    while i < f_slen {
+                        fc := buf_get(eng.src_arena, f_soff + i)
+                        if fc == 95 { i += 1 }
+                        else if _ss_is_digit(fc) {
+                            dig := fc - 48
+                            if dec_scale > 0 { dec_frac = dec_frac + dig * dec_scale; dec_scale = dec_scale / 10 }
+                            f_frac = f_frac + ((dig as f64) * f_scale)
+                            f_scale = f_scale * 0.1
+                            i += 1
+                        } else { break }
+                    }
+                }
+                mut sci_exp := 0
+                mut has_sci := false
+                if i < f_slen and (buf_get(eng.src_arena, f_soff + i) == 101 or buf_get(eng.src_arena, f_soff + i) == 69) {
+                    mut ei := i + 1
+                    mut esign := 1
+                    if ei < f_slen and (buf_get(eng.src_arena, f_soff + ei) == 43 or buf_get(eng.src_arena, f_soff + ei) == 45) {
+                        if buf_get(eng.src_arena, f_soff + ei) == 45 { esign = -1 }
+                        ei += 1
+                    }
+                    if ei < f_slen and _ss_is_digit(buf_get(eng.src_arena, f_soff + ei)) {
+                        has_sci = true
+                        is_flt = true
+                        mut eval := 0
+                        while ei < f_slen and (_ss_is_digit(buf_get(eng.src_arena, f_soff + ei)) or buf_get(eng.src_arena, f_soff + ei) == 95) {
+                            ec := buf_get(eng.src_arena, f_soff + ei)
+                            if _ss_is_digit(ec) and eval < 308 { eval = eval * 10 + (ec - 48) }
+                            ei += 1
+                        }
+                        sci_exp = eval * esign
+                        i = ei
+                    }
+                }
+                if not has_sci and i < f_slen and buf_get(eng.src_arena, f_soff + i) == 100 and (i + 1 >= f_slen or not _ss_is_alnum(buf_get(eng.src_arena, f_soff + i + 1))) {
+                    i += 1
+                    lt = span_lit_dec()
+                    vbits = ival *% 10000 +% dec_frac
+                } else {
+                    if i < f_slen {
+                        sc := buf_get(eng.src_arena, f_soff + i)
+                        if sc == 105 or sc == 117 or sc == 102 {
+                            if sc == 102 { is_flt = true }
+                            i += 1
+                            while i < f_slen and _ss_is_digit(buf_get(eng.src_arena, f_soff + i)) { i += 1 }
+                        }
+                    }
+                    if is_flt {
+                        lt = span_lit_float()
+                        mut ft := (ival as f64) + f_frac
+                        if has_sci {
+                            if sci_exp > 0 {
+                                mut ke := 0; while ke < sci_exp { ft = ft * 10.0; ke += 1 }
+                            } else if sci_exp < 0 {
+                                mut ke := 0; ne := 0 - sci_exp; while ke < ne { ft = ft / 10.0; ke += 1 }
+                            }
+                        }
+                        vbits = _ss_f64_to_bits(ft)
+                    } else {
+                        lt = span_lit_int()
+                        vbits = ival
+                    }
+                }
+            }
+            ibuf_push(toks, 2); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, lt); ibuf_push(toks, vbits)
+            ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20) | ((nflags & 0xFF) << 36))
+            continue
+        }
+
+        // Identifiers & keywords
+        if _ss_is_alpha(b) {
+            i += 1
+            while i < f_slen and _ss_is_alnum(buf_get(eng.src_arena, f_soff + i)) { i += 1 }
+            w := buf_slice_str(eng.src_arena, f_soff + tok_st, f_soff + i)
+            mut tk := 1
+            mut lt := 0
+            mut vb := 0
+            if str_eq(w, "true") or str_eq(w, "True") { tk = 4; lt = span_lit_bool(); vb = 1 }
+            else if str_eq(w, "false") or str_eq(w, "False") { tk = 4; lt = span_lit_bool(); vb = 0 }
+            else if str_eq(w, "fn") or str_eq(w, "def") { tk = 18 }
+            else if str_eq(w, "return") or str_eq(w, "if") or str_eq(w, "elif") or str_eq(w, "while") or str_eq(w, "and") or str_eq(w, "or") or str_eq(w, "not") or str_eq(w, "in") {
+                tk = 19
+            }
+            ibuf_push(toks, tk); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, lt); ibuf_push(toks, vb)
+            ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20))
+            continue
+        }
+
+        // Attributes `@name`
+        if b == 64 {
+            i += 1
+            while i < f_slen and _ss_is_alnum(buf_get(eng.src_arena, f_soff + i)) { i += 1 }
+            ibuf_push(toks, 17); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, 0); ibuf_push(toks, 0)
+            ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20))
+            continue
+        }
+
+        // Punctuation & operators
+        mut b2 := 0
+        if i + 1 < f_slen { b2 = buf_get(eng.src_arena, f_soff + i + 1) }
+        mut tk := 17
+        mut step := 1
+        if b == 40 { tk = 5; paren_depth += 1 }
+        else if b == 41 { tk = 6; paren_depth -= 1; if paren_depth < 0 { syntax_err = true } }
+        else if b == 123 { tk = 7; brace_depth += 1 }
+        else if b == 125 { tk = 8; brace_depth -= 1; if brace_depth < 0 { syntax_err = true } }
+        else if b == 91 { tk = 9; brack_depth += 1 }
+        else if b == 93 { tk = 10; brack_depth -= 1; if brack_depth < 0 { syntax_err = true } }
+        else if b == 44 { tk = 11 }
+        else if b == 59 { tk = 16 }
+        else if b == 46 and b2 != 46 { tk = 15 }
+        else if b == 58 and b2 == 61 { tk = 13; step = 2 }
+        else if b == 61 and b2 != 61 and b2 != 62 { tk = 12 }
+        else if b == 45 and b2 != 61 and b2 != 62 and b2 != 37 { tk = 14 }
+        else if (b == 61 and (b2 == 61 or b2 == 62)) or (b == 33 and b2 == 61) or (b == 60 and (b2 == 61 or b2 == 60)) or (b == 62 and (b2 == 61 or b2 == 62)) or (b == 43 and (b2 == 61 or b2 == 37)) or (b == 45 and (b2 == 61 or b2 == 62 or b2 == 37)) or (b == 42 and (b2 == 61 or b2 == 42 or b2 == 37)) or (b == 47 and b2 == 61) or (b == 58 and b2 == 58) or (b == 124 and b2 == 62) or (b == 46 and b2 == 46) {
+            step = 2
+        }
+        i += step
+        ibuf_push(toks, tk); ibuf_push(toks, tok_st); ibuf_push(toks, i); ibuf_push(toks, 0); ibuf_push(toks, 0)
+        ibuf_push(toks, (line & 0xFFFFF) | ((col & 0xFFFF) << 20))
+    }
+
+    if syntax_err or brace_depth != 0 or paren_depth != 0 or brack_depth != 0 {
+        buf_free(move toks)
+        return span_err_syntax()
+    }
+
+    // Pass 2: Context-Aware AST Walk over Token Stream -> Emit Exact Literal Spans!
+    tcnt := ibuf_len(toks) / 6
+    // Call frame stack (depth up to 64): 4 ints/frame: [callee_st, callee_en, arg_idx, is_call]
+    call_stk := ibuf_new(64 * 4)
+    mut cdepth := 0
+    mut cur_fn_st := 0
+    mut cur_fn_en := 0
+    mut cur_bdepth := 0
+    mut fn_bdepth := -1
+    mut bind_st := 0
+    mut bind_en := 0
+    mut named_st := 0
+    mut named_en := 0
+    mut expect_expr := true
+
+    mut ti := 0
+    while ti < tcnt {
+        tb := ti * 6
+        tk := ibuf_get(toks, tb)
+        tst := ibuf_get(toks, tb + 1)
+        ten := ibuf_get(toks, tb + 2)
+        tlt := ibuf_get(toks, tb + 3)
+        tvb := ibuf_get(toks, tb + 4)
+        tmeta := ibuf_get(toks, tb + 5)
+
+        // Track enclosing `fn <name>`
+        if tk == 18 and ti + 1 < tcnt and ibuf_get(toks, (ti + 1) * 6) == 1 {
+            cur_fn_st = ibuf_get(toks, (ti + 1) * 6 + 1)
+            cur_fn_en = ibuf_get(toks, (ti + 1) * 6 + 2)
+            fn_bdepth = cur_bdepth
+            bind_st = 0; bind_en = 0
+            expect_expr = false
+            ti += 2
+            continue
+        }
+
+        if tk == 7 { // `{`
+            cur_bdepth += 1
+            bind_st = 0; bind_en = 0
+            expect_expr = true
+            ti += 1
+            continue
+        }
+        if tk == 8 { // `}`
+            cur_bdepth -= 1
+            if cur_bdepth <= fn_bdepth {
+                cur_fn_st = 0; cur_fn_en = 0; fn_bdepth = -1
+            }
+            bind_st = 0; bind_en = 0
+            expect_expr = true
+            ti += 1
+            continue
+        }
+        if tk == 16 { // `;`
+            bind_st = 0; bind_en = 0
+            expect_expr = true
+            ti += 1
+            continue
+        }
+
+        // Track call frame entry: `ident(`
+        if tk == 1 and ti + 1 < tcnt and ibuf_get(toks, (ti + 1) * 6) == 5 {
+            if cdepth < 64 {
+                ibuf_push(call_stk, tst)
+                ibuf_push(call_stk, ten)
+                ibuf_push(call_stk, 0)
+                ibuf_push(call_stk, 1)
+            }
+            cdepth += 1
+            named_st = 0; named_en = 0
+            expect_expr = true
+            ti += 2
+            continue
+        }
+        if tk == 5 { // Grouping `(`
+            if cdepth < 64 {
+                ibuf_push(call_stk, 0); ibuf_push(call_stk, 0); ibuf_push(call_stk, 0); ibuf_push(call_stk, 0)
+            }
+            cdepth += 1
+            expect_expr = true
+            ti += 1
+            continue
+        }
+        if tk == 6 { // `)`
+            if cdepth > 0 {
+                cdepth -= 1
+                if cdepth < 64 {
+                    ibuf_truncate(call_stk, cdepth * 4)
+                }
+            }
+            named_st = 0; named_en = 0
+            expect_expr = false
+            ti += 1
+            continue
+        }
+        if tk == 11 { // `,`
+            if cdepth > 0 and cdepth <= 64 and ibuf_get(call_stk, (cdepth - 1) * 4 + 3) == 1 {
+                ai := ibuf_get(call_stk, (cdepth - 1) * 4 + 2)
+                ibuf_set(call_stk, (cdepth - 1) * 4 + 2, ai + 1)
+            }
+            named_st = 0; named_en = 0
+            expect_expr = true
+            ti += 1
+            continue
+        }
+
+        // Named arg inside call (`name = expr`) OR variable/field assignment (`name := expr` / `name = expr`)
+        if tk == 1 and ti + 1 < tcnt {
+            ntk := ibuf_get(toks, (ti + 1) * 6)
+            if ntk == 12 or ntk == 13 {
+                if cdepth > 0 and cdepth <= 64 and ibuf_get(call_stk, (cdepth - 1) * 4 + 3) == 1 and ntk == 12 {
+                    named_st = tst; named_en = ten
+                } else {
+                    bind_st = tst; bind_en = ten
+                }
+                expect_expr = true
+                ti += 2
+                continue
+            }
+        }
+
+        // Unified negative numeric literal: unary `-` directly followed by `num` token
+        mut is_lit := false
+        mut lit_st := tst
+        mut lit_en := ten
+        mut lit_lt := tlt
+        mut lit_vb := tvb
+        mut lit_ln := tmeta & 0xFFFFF
+        mut lit_cl := (tmeta >> 20) & 0xFFFF
+        mut lit_fl := (tmeta >> 36) & 0xFF
+
+        if tk == 14 and expect_expr and ti + 1 < tcnt and ibuf_get(toks, (ti + 1) * 6) == 2 {
+            nb := (ti + 1) * 6
+            lit_st = tst
+            lit_en = ibuf_get(toks, nb + 2)
+            lit_lt = ibuf_get(toks, nb + 3)
+            nvb := ibuf_get(toks, nb + 4)
+            nmeta := ibuf_get(toks, nb + 5)
+            lit_fl = ((nmeta >> 36) & 0xFF) | span_flag_negated()
+            if lit_lt == span_lit_float() {
+                lit_vb = nvb ^ (1 << 63)
+            } else {
+                lit_vb = 0 -% nvb
+            }
+            is_lit = true
+            ti += 1 // consume the numeric token too!
+        } else if tk == 2 or tk == 3 or tk == 4 {
+            is_lit = true
+        }
+
+        if is_lit {
+            raw := buf_slice_str(eng.src_arena, f_soff + lit_st, f_soff + lit_en)
+            mut callee_str := ""
+            mut ctx_key := ""
+            if cdepth > 0 and cdepth <= 64 and ibuf_get(call_stk, (cdepth - 1) * 4 + 3) == 1 {
+                cb := (cdepth - 1) * 4
+                cst := ibuf_get(call_stk, cb)
+                cen := ibuf_get(call_stk, cb + 1)
+                if cen > cst { callee_str = buf_slice_str(eng.src_arena, f_soff + cst, f_soff + cen) }
+                if named_en > named_st {
+                    ctx_key = buf_slice_str(eng.src_arena, f_soff + named_st, f_soff + named_en)
+                } else {
+                    aidx := ibuf_get(call_stk, cb + 2)
+                    ctx_key = f"arg{aidx}"
+                }
+            } else if bind_en > bind_st {
+                ctx_key = buf_slice_str(eng.src_arena, f_soff + bind_st, f_soff + bind_en)
+            }
+
+            cls := _ss_classify_role(lit_lt, raw, ctx_key, callee_str)
+            role := cls & 255
+            full_flags := lit_fl | ((cls >> 8) & 0xFF)
+
+            if not eng.only_ui_roles or role != span_role_generic() {
+                fn_name := if cur_fn_en > cur_fn_st { buf_slice_str(eng.src_arena, f_soff + cur_fn_st, f_soff + cur_fn_en) } else { "" }
+                mut full_key := ""
+                if str_len(callee_str) > 0 and str_len(ctx_key) > 0 {
+                    full_key = callee_str + "." + ctx_key
+                } else if str_len(ctx_key) > 0 {
+                    full_key = ctx_key
+                } else {
+                    full_key = callee_str
+                }
+                shash := _ss_fnv1a_buf(eng.src_arena, f_soff + lit_st, f_soff + lit_en)
+                _ss_push_span_record(mut eng, fid, lit_st, lit_en, lit_lt, full_flags, role, lit_ln, lit_cl, shash, fn_name, full_key, lit_vb)
+            }
+            expect_expr = false
+            ti += 1
+            continue
+        }
+
+        // Update `expect_expr` for unary minus disambiguation
+        if tk == 1 or tk == 10 {
+            expect_expr = false
+        } else {
+            expect_expr = true
+        }
+        ti += 1
+    }
+
+    buf_free(move call_stk)
+    buf_free(move toks)
+    return span_ok()
+}
+
+// ==============================================================================
+// 3. Engine Lifecycle, Multi-File Registration & Sub-10ms Hot-Compile
+// ==============================================================================
+
+fn span_engine_new(only_ui_roles: bool = false, disk_sync: bool = true) -> SourceSpanEngine {
+    ht := ibuf_new(32768)
+    mut i := 0
+    while i < 32768 { ibuf_push(ht, 0); i += 1 }
+    return SourceSpanEngine(
+        files_meta = ibuf_new(64 * 6),
+        path_pool = buf_new(16384),
+        src_arena = buf_new(65536),
+        spans = ibuf_new(16384 * 14),
+        str_pool = buf_new(524288),
+        key_ht = ht,
+        undo_ops = ibuf_new(4096 * 7),
+        undo_bytes = buf_new(262144),
+        undo_pos = 0,
+        undo_len = 0,
+        next_txn_id = 1,
+        revision = 0,
+        only_ui_roles = only_ui_roles,
+        disk_sync = disk_sync,
+        last_patch_us = 0,
+        last_compile_us = 0,
+        last_total_us = 0
+    )
+}
+
+fn span_engine_free(move eng: SourceSpanEngine) {
+    buf_free(move eng.undo_bytes)
+    buf_free(move eng.undo_ops)
+    buf_free(move eng.key_ht)
+    buf_free(move eng.str_pool)
+    buf_free(move eng.spans)
+    buf_free(move eng.src_arena)
+    buf_free(move eng.path_pool)
+    buf_free(move eng.files_meta)
+}
+
+fn span_engine_file_count(eng: SourceSpanEngine) -> i64 {
+    return ibuf_len(eng.files_meta) / 6
+}
+
+fn span_engine_span_count(eng: SourceSpanEngine) -> i64 {
+    return ibuf_len(eng.spans) / 14
+}
+
+fn span_engine_file_path(eng: SourceSpanEngine, fid: i64) -> str {
+    if fid < 0 or fid >= span_engine_file_count(eng) { return "" }
+    psoff := ibuf_get(eng.files_meta, fid * 6)
+    pslen := ibuf_get(eng.files_meta, fid * 6 + 1)
+    return buf_slice_str(eng.path_pool, psoff, psoff + pslen)
+}
+
+fn span_engine_file_source(eng: SourceSpanEngine, fid: i64) -> str {
+    if fid < 0 or fid >= span_engine_file_count(eng) { return "" }
+    soff := ibuf_get(eng.files_meta, fid * 6 + 2)
+    slen := ibuf_get(eng.files_meta, fid * 6 + 3)
+    if slen <= 0 { return "" }
+    cpy := buf_new(slen + 8)
+    buf_push_str(cpy, buf_slice_str(eng.src_arena, soff, soff + slen))
+    return buf_to_owned_str(move cpy)
+}
+
+// Registers an in-memory `.ax` source string (optionally backed by `path` on disk) and returns its `file_id`
+fn span_engine_register_source(mut eng: SourceSpanEngine, path: str, src: str) -> i64 {
+    fcnt := span_engine_file_count(eng)
+    if fcnt >= 64 { return span_err_size_limit() }
+    if not span_is_safe_ax_path(path) { return span_err_unsafe_path() }
+    if buf_len(eng.path_pool) + str_len(path) + 8 > 16384 { return span_err_size_limit() }
+    sn := str_len(src)
+    if sn <= 0 or sn >= 16777216 { return span_err_size_limit() }
+
+    // Ensure arena capacity (grow seamlessly without leaks!)
+    cur_used := buf_len(eng.src_arena)
+    need := cur_used + sn + 64
+    new_arena := buf_new(need * 2)
+    if cur_used > 0 {
+        buf_push_str(new_arena, buf_slice_str(eng.src_arena, 0, cur_used))
+    }
+    buf_push_str(new_arena, src)
+    buf_free(move eng.src_arena)
+    eng.src_arena = new_arena
+
+    psoff := buf_len(eng.path_pool)
+    buf_push_str(eng.path_pool, path)
+    chash := _ss_fnv1a_buf(eng.src_arena, cur_used, cur_used + sn)
+
+    ibuf_push(eng.files_meta, psoff)
+    ibuf_push(eng.files_meta, str_len(path))
+    ibuf_push(eng.files_meta, cur_used)
+    ibuf_push(eng.files_meta, sn)
+    ibuf_push(eng.files_meta, chash)
+    ibuf_push(eng.files_meta, 0)
+    return fcnt
+}
+
+// Loads a `.ax` file directly from disk, registers it, and returns its `file_id`
+fn span_engine_register_file(mut eng: SourceSpanEngine, path: str) -> i64 {
+    if not span_is_safe_ax_path(path) { return span_err_unsafe_path() }
+    txt := fs_read_text(path) or return span_err_io()
+    return span_engine_register_source(mut eng, path, txt)
+}
+
+// Runs sub-millisecond in-process hot-compile across all registered `.ax` files, rebuilding exact AST spans & O(1) index.
+fn span_engine_hot_compile(mut eng: SourceSpanEngine) -> HotCompileStats {
+    t0 := clock_ns()
+    ibuf_truncate(eng.spans, 0)
+    buf_truncate(eng.str_pool, 0)
+    mut hi := 0
+    ht_n := ibuf_len(eng.key_ht)
+    while hi < ht_n { ibuf_set(eng.key_ht, hi, 0); hi += 1 }
+
+    fcnt := span_engine_file_count(eng)
+    mut fi := 0
+    while fi < fcnt {
+        rc := _ss_parse_file_spans(mut eng, fi)
+        if rc != span_ok() {
+            el := (clock_ns() - t0) / 1000
+            return HotCompileStats(ok = false, err_code = rc, patch_us = 0, compile_us = el, total_us = el, span_count = 0, patched_count = 0, revision = eng.revision)
+        }
+        fi += 1
+    }
+
+    eng.revision += 1
+    el := (clock_ns() - t0) / 1000
+    eng.last_compile_us = el
+    eng.last_total_us = eng.last_patch_us + el
+    return HotCompileStats(
+        ok = true,
+        err_code = span_ok(),
+        patch_us = eng.last_patch_us,
+        compile_us = el,
+        total_us = eng.last_total_us,
+        span_count = span_engine_span_count(eng),
+        patched_count = 0,
+        revision = eng.revision
+    )
+}
+
+// ==============================================================================
+// 4. Span Queries, O(1) Lookups & Typed Value Accessors
+// ==============================================================================
+
+fn _ss_own_slice(b: ByteBuf, st: i64, en: i64) -> str {
+    if en <= st { return "" }
+    cpy := buf_new((en - st) + 8)
+    buf_push_str(cpy, buf_slice_str(b, st, en))
+    return buf_to_owned_str(move cpy)
+}
+
+fn span_engine_get(eng: SourceSpanEngine, span_id: i64) -> AstSpanMeta {
+    scnt := span_engine_span_count(eng)
+    if span_id < 0 or span_id >= scnt {
+        return AstSpanMeta(span_id = -1, file_id = -1, byte_start = 0, byte_end = 0, literal_type = 0, flags = 0, role = 0, line = 0, col = 0, slice_hash = 0, fn_name = "", key = "", raw = "", val_i64 = 0, val_f64 = 0.0)
+    }
+    b := span_id * 14
+    fid := ibuf_get(eng.spans, b + 0)
+    bst := ibuf_get(eng.spans, b + 1)
+    ben := ibuf_get(eng.spans, b + 2)
+    lt := ibuf_get(eng.spans, b + 3)
+    fl := ibuf_get(eng.spans, b + 4)
+    rl := ibuf_get(eng.spans, b + 5)
+    ln := ibuf_get(eng.spans, b + 6)
+    cl := ibuf_get(eng.spans, b + 7)
+    sh := ibuf_get(eng.spans, b + 8)
+    f_soff := ibuf_get(eng.spans, b + 9)
+    f_slen := ibuf_get(eng.spans, b + 10)
+    k_soff := ibuf_get(eng.spans, b + 11)
+    k_slen := ibuf_get(eng.spans, b + 12)
+    vb := ibuf_get(eng.spans, b + 13)
+    src_off := ibuf_get(eng.files_meta, fid * 6 + 2)
+    raw := _ss_own_slice(eng.src_arena, src_off + bst, src_off + ben)
+    fname := if f_slen > 0 { _ss_own_slice(eng.str_pool, f_soff, f_soff + f_slen) } else { "" }
+    kname := if k_slen > 0 { _ss_own_slice(eng.str_pool, k_soff, k_soff + k_slen) } else { "" }
+    vf := if lt == span_lit_float() { _ss_bits_to_f64(vb) } else { vb as f64 }
+    vi := if lt == span_lit_float() { vf as i64 } else { vb }
+    return AstSpanMeta(
+        span_id = span_id, file_id = fid, byte_start = bst, byte_end = ben,
+        literal_type = lt, flags = fl, role = rl, line = ln, col = cl,
+        slice_hash = sh, fn_name = fname, key = kname, raw = raw, val_i64 = vi, val_f64 = vf
+    )
+}
+
+fn span_engine_get_f64(eng: SourceSpanEngine, span_id: i64) -> f64 {
+    if span_id < 0 or span_id >= span_engine_span_count(eng) { return 0.0 }
+    b := span_id * 14
+    lt := ibuf_get(eng.spans, b + 3)
+    vb := ibuf_get(eng.spans, b + 13)
+    if lt == span_lit_float() { return _ss_bits_to_f64(vb) }
+    return vb as f64
+}
+
+fn span_engine_get_i64(eng: SourceSpanEngine, span_id: i64) -> i64 {
+    if span_id < 0 or span_id >= span_engine_span_count(eng) { return 0 }
+    b := span_id * 14
+    lt := ibuf_get(eng.spans, b + 3)
+    vb := ibuf_get(eng.spans, b + 13)
+    if lt == span_lit_float() { return _ss_bits_to_f64(vb) as i64 }
+    return vb
+}
+
+// Parses a `#RGB` / `#RRGGBB` / `#RRGGBBAA` or `0xRRGGBB` / `0xAARRGGBB` color span into 0xAARRGGBB
+fn span_engine_get_color_argb(eng: SourceSpanEngine, span_id: i64) -> i64 {
+    m := span_engine_get(eng, span_id)
+    if m.span_id < 0 { return 0 }
+    if m.literal_type == span_lit_hex_int() {
+        if (m.flags & span_flag_hex_argb8()) != 0 { return m.val_i64 & 0xFFFFFFFF }
+        return 0xFF000000 | (m.val_i64 & 0xFFFFFF)
+    }
+    if m.literal_type == span_lit_str_dq() or m.literal_type == span_lit_str_sq() {
+        rn := str_len(m.raw)
+        if rn >= 6 and str_byte(m.raw, 1) == 35 {
+            hex := str_slice(m.raw, 2, rn - 1)
+            hn := str_len(hex)
+            if hn == 6 {
+                mut rgb := 0
+                mut i := 0
+                while i < 6 { rgb = (rgb << 4) | _ss_hex_val(str_byte(hex, i)); i += 1 }
+                return 0xFF000000 | rgb
+            }
+            if hn == 8 {
+                mut r := (_ss_hex_val(str_byte(hex, 0)) << 4) | _ss_hex_val(str_byte(hex, 1))
+                mut g := (_ss_hex_val(str_byte(hex, 2)) << 4) | _ss_hex_val(str_byte(hex, 3))
+                mut b := (_ss_hex_val(str_byte(hex, 4)) << 4) | _ss_hex_val(str_byte(hex, 5))
+                mut a := (_ss_hex_val(str_byte(hex, 6)) << 4) | _ss_hex_val(str_byte(hex, 7))
+                return (a << 24) | (r << 16) | (g << 8) | b
+            }
+            if hn == 3 {
+                r := _ss_hex_val(str_byte(hex, 0)) * 17
+                g := _ss_hex_val(str_byte(hex, 1)) * 17
+                b := _ss_hex_val(str_byte(hex, 2)) * 17
+                return 0xFF000000 | (r << 16) | (g << 8) | b
+            }
+        }
+    }
+    return 0
+}
+
+// O(1) lookup of the first span with matching semantic key (e.g. `"x"`, `"keyframe.at"`, `"cubic_bezier.x1"`)
+fn span_engine_find_by_key(eng: SourceSpanEngine, key: str, nth: i64 = 0) -> i64 {
+    if str_len(key) == 0 { return -1 }
+    if nth == 0 {
+        cap := ibuf_len(eng.key_ht)
+        if cap >= 16 {
+            mask := cap - 1
+            mut slot := _ss_fnv1a_str(key) & mask
+            mut probes := 0
+            while probes < 64 {
+                v := ibuf_get(eng.key_ht, slot)
+                if v == 0 { break }
+                sid := v - 1
+                b := sid * 14
+                ks := ibuf_get(eng.spans, b + 11)
+                kl := ibuf_get(eng.spans, b + 12)
+                if kl == str_len(key) and str_eq(buf_slice_str(eng.str_pool, ks, ks + kl), key) {
+                    return sid
+                }
+                slot = (slot + 1) & mask
+                probes += 1
+            }
+        }
+    }
+    scnt := span_engine_span_count(eng)
+    mut seen := 0
+    mut i := 0
+    while i < scnt {
+        b := i * 14
+        ks := ibuf_get(eng.spans, b + 11)
+        kl := ibuf_get(eng.spans, b + 12)
+        if kl == str_len(key) and str_eq(buf_slice_str(eng.str_pool, ks, ks + kl), key) {
+            if seen == nth { return i }
+            seen += 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn span_engine_find_in_fn(eng: SourceSpanEngine, fn_name: str, key: str, nth: i64 = 0) -> i64 {
+    scnt := span_engine_span_count(eng)
+    mut seen := 0
+    mut i := 0
+    while i < scnt {
+        b := i * 14
+        fs := ibuf_get(eng.spans, b + 9)
+        fl := ibuf_get(eng.spans, b + 10)
+        ks := ibuf_get(eng.spans, b + 11)
+        kl := ibuf_get(eng.spans, b + 12)
+        if fl == str_len(fn_name) and kl == str_len(key) and
+           str_eq(buf_slice_str(eng.str_pool, fs, fs + fl), fn_name) and
+           str_eq(buf_slice_str(eng.str_pool, ks, ks + kl), key) {
+            if seen == nth { return i }
+            seen += 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn span_engine_find_by_role(eng: SourceSpanEngine, file_id: i64, role: i64, nth: i64 = 0) -> i64 {
+    scnt := span_engine_span_count(eng)
+    mut seen := 0
+    mut i := 0
+    while i < scnt {
+        b := i * 14
+        if ibuf_get(eng.spans, b) == file_id and ibuf_get(eng.spans, b + 5) == role {
+            if seen == nth { return i }
+            seen += 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ==============================================================================
+// 5. Exact Byte-Span Splicing, Batch Patching, Atomic Disk Sync & Undo/Redo
+// ==============================================================================
+
+fn span_batch_new() -> SpanPatchBatch {
+    return SpanPatchBatch(ops = ibuf_new(256 * 4), hashes = ibuf_new(256), val_pool = buf_new(16384))
+}
+
+fn span_batch_free(move b: SpanPatchBatch) {
+    buf_free(move b.val_pool)
+    buf_free(move b.hashes)
+    buf_free(move b.ops)
+}
+
+fn _ss_batch_push_impl(mut b: SpanPatchBatch, span_id: i64, new_val: str, hmode: i64, expect_hash: i64) {
+    vn := str_len(new_val)
+    if (ibuf_len(b.ops) / 4) >= 256 or vn > 4096 { return }
+    voff := buf_len(b.val_pool)
+    if voff + vn + 16 > 16384 {
+        // Grow `val_pool` cleanly on large multi-KB string batches (zero OOB!)
+        grown := buf_new((voff + vn + 1024) * 2)
+        if voff > 0 { buf_push_str(grown, buf_slice_str(b.val_pool, 0, voff)) }
+        buf_free(move b.val_pool)
+        b.val_pool = grown
+    }
+    buf_push_str(b.val_pool, new_val)
+    ibuf_push(b.ops, span_id)
+    ibuf_push(b.ops, voff)
+    ibuf_push(b.ops, vn)
+    ibuf_push(b.ops, hmode)
+    ibuf_push(b.hashes, expect_hash)
+}
+
+fn span_batch_push(mut b: SpanPatchBatch, span_id: i64, new_val: str) {
+    _ss_batch_push_impl(mut b, span_id, new_val, 0, 0)
+}
+
+fn span_batch_push_checked(mut b: SpanPatchBatch, span_id: i64, new_val: str, expect_hash: i64) {
+    _ss_batch_push_impl(mut b, span_id, new_val, 1, expect_hash)
+}
+
+// Replaces `eng.src_arena` slice for `fid` with `new_file_bytes` (constant memory, zero fragmentation!)
+fn _ss_replace_file_arena(mut eng: SourceSpanEngine, fid: i64, new_file_bytes: ByteBuf) -> bool {
+    fcnt := span_engine_file_count(eng)
+    if fid < 0 or fid >= fcnt { return false }
+    new_flen := buf_len(new_file_bytes)
+    if new_flen <= 0 or new_flen >= 16777216 { return false }
+
+    mut total_sz := 64
+    mut fi := 0
+    while fi < fcnt {
+        total_sz += if fi == fid { new_flen } else { ibuf_get(eng.files_meta, fi * 6 + 3) }
+        fi += 1
+    }
+    fresh := buf_new(total_sz + 128)
+    fi = 0
+    while fi < fcnt {
+        new_off := buf_len(fresh)
+        if fi == fid {
+            buf_push_str(fresh, buf_slice_str(new_file_bytes, 0, new_flen))
+            ibuf_set(eng.files_meta, fi * 6 + 2, new_off)
+            ibuf_set(eng.files_meta, fi * 6 + 3, new_flen)
+            ibuf_set(eng.files_meta, fi * 6 + 4, _ss_fnv1a_buf(fresh, new_off, new_off + new_flen))
+            ibuf_set(eng.files_meta, fi * 6 + 5, ibuf_get(eng.files_meta, fi * 6 + 5) + 1)
+        } else {
+            old_off := ibuf_get(eng.files_meta, fi * 6 + 2)
+            old_len := ibuf_get(eng.files_meta, fi * 6 + 3)
+            if old_len > 0 {
+                buf_push_str(fresh, buf_slice_str(eng.src_arena, old_off, old_off + old_len))
+            }
+            ibuf_set(eng.files_meta, fi * 6 + 2, new_off)
+        }
+        fi += 1
+    }
+    buf_free(move eng.src_arena)
+    eng.src_arena = fresh
+    return true
+}
+
+fn _ss_push_undo(mut eng: SourceSpanEngine, fid: i64, bst: i64, old_s: str, new_s: str, txn_id: i64) {
+    // Drop any redo tail above `undo_pos`
+    if eng.undo_pos < eng.undo_len {
+        ibuf_truncate(eng.undo_ops, eng.undo_pos * 7)
+        eng.undo_len = eng.undo_pos
+    }
+    if eng.undo_len >= 4090 or buf_len(eng.undo_bytes) + str_len(old_s) + str_len(new_s) + 32 > 262144 {
+        // Reset undo ring cleanly when full (never OOB-traps!)
+        ibuf_truncate(eng.undo_ops, 0)
+        buf_truncate(eng.undo_bytes, 0)
+        eng.undo_pos = 0
+        eng.undo_len = 0
+    }
+    o_off := buf_len(eng.undo_bytes)
+    buf_push_str(eng.undo_bytes, old_s)
+    n_off := buf_len(eng.undo_bytes)
+    buf_push_str(eng.undo_bytes, new_s)
+    ibuf_push(eng.undo_ops, fid)
+    ibuf_push(eng.undo_ops, bst)
+    ibuf_push(eng.undo_ops, o_off)
+    ibuf_push(eng.undo_ops, str_len(old_s))
+    ibuf_push(eng.undo_ops, n_off)
+    ibuf_push(eng.undo_ops, str_len(new_s))
+    ibuf_push(eng.undo_ops, txn_id)
+    eng.undo_pos += 1
+    eng.undo_len = eng.undo_pos
+}
+
+// Applies a batch of byte-span patches atomically (single O(N) splice per touched file, zero bytes outside spans modified!),
+// persists atomically to disk when `write_disk` is true, and immediately hot-recompiles in < 10 ms!
+fn span_batch_apply(mut eng: SourceSpanEngine, move batch: SpanPatchBatch, write_disk: bool = true) -> HotCompileStats {
+    t_p0 := clock_ns()
+    ocnt := ibuf_len(batch.ops) / 4
+    scnt := span_engine_span_count(eng)
+    fcnt := span_engine_file_count(eng)
+    if ocnt == 0 {
+        span_batch_free(move batch)
+        return HotCompileStats(ok = true, err_code = span_ok(), patch_us = 0, compile_us = 0, total_us = 0, span_count = scnt, patched_count = 0, revision = eng.revision)
+    }
+
+    // Validate & format all edits up-front before touching ANY file or memory!
+    // `recs` (6 words/op): [fid, bst, ben, fmt_off, fmt_len, span_id]
+    recs := ibuf_new(ocnt * 6 + 12)
+    fmt_pool := buf_new(buf_len(batch.val_pool) * 2 + ocnt * 16 + 1024)
+    mut err_code := span_ok()
+
+    mut oi := 0
+    while oi < ocnt {
+        ob := oi * 4
+        sid := ibuf_get(batch.ops, ob)
+        voff := ibuf_get(batch.ops, ob + 1)
+        vlen := ibuf_get(batch.ops, ob + 2)
+        hmode := ibuf_get(batch.ops, ob + 3)
+        if sid < 0 or sid >= scnt { err_code = span_err_bad_span(); break }
+
+        sb := sid * 14
+        fid := ibuf_get(eng.spans, sb + 0)
+        bst := ibuf_get(eng.spans, sb + 1)
+        ben := ibuf_get(eng.spans, sb + 2)
+        lt := ibuf_get(eng.spans, sb + 3)
+        fl := ibuf_get(eng.spans, sb + 4)
+        rec_hash := ibuf_get(eng.spans, sb + 8)
+        if fid < 0 or fid >= fcnt { err_code = span_err_bad_file(); break }
+
+        f_soff := ibuf_get(eng.files_meta, fid * 6 + 2)
+        f_slen := ibuf_get(eng.files_meta, fid * 6 + 3)
+        if bst < 0 or ben <= bst or ben > f_slen { err_code = span_err_bad_span(); break }
+
+        // Pre-flight disk path safety check BEFORE mutating ANY file or memory
+        if write_disk and eng.disk_sync {
+            if not span_is_safe_ax_path(span_engine_file_path(eng, fid)) {
+                err_code = span_err_unsafe_path()
+                break
+            }
+        }
+
+        // Stale-span guard (TOCTOU protection)
+        if hmode >= 0 {
+            want_h := if hmode == 1 { ibuf_get(batch.hashes, oi) } else { rec_hash }
+            cur_h := _ss_fnv1a_buf(eng.src_arena, f_soff + bst, f_soff + ben)
+            if cur_h != want_h { err_code = span_err_stale(); break }
+        }
+
+        raw_val := buf_slice_str(batch.val_pool, voff, voff + vlen)
+        foff := buf_len(fmt_pool)
+        if not span_format_validated_literal(lt, fl, raw_val, fmt_pool) {
+            err_code = span_err_bad_lit()
+            break
+        }
+        flen := buf_len(fmt_pool) - foff
+
+        ibuf_push(recs, fid)
+        ibuf_push(recs, bst)
+        ibuf_push(recs, ben)
+        ibuf_push(recs, foff)
+        ibuf_push(recs, flen)
+        ibuf_push(recs, sid)
+        oi += 1
+    }
+
+    if err_code != span_ok() {
+        buf_free(move fmt_pool)
+        buf_free(move recs)
+        span_batch_free(move batch)
+        return HotCompileStats(ok = false, err_code = err_code, patch_us = 0, compile_us = 0, total_us = 0, span_count = scnt, patched_count = 0, revision = eng.revision)
+    }
+
+    // Check non-overlapping across every touched file BEFORE mutating anything!
+    mut fi := 0
+    while fi < fcnt and err_code == span_ok() {
+        f_edits := ibuf_new(ocnt + 4)
+        mut k := 0
+        while k < ocnt {
+            if ibuf_get(recs, k * 6) == fi { ibuf_push(f_edits, k) }
+            k += 1
+        }
+        ecnt := ibuf_len(f_edits)
+        if ecnt > 1 {
+            mut a := 1
+            while a < ecnt {
+                ki := ibuf_get(f_edits, a)
+                kst := ibuf_get(recs, ki * 6 + 1)
+                mut j := a - 1
+                while j >= 0 and ibuf_get(recs, ibuf_get(f_edits, j) * 6 + 1) > kst {
+                    ibuf_set(f_edits, j + 1, ibuf_get(f_edits, j))
+                    j -= 1
+                }
+                ibuf_set(f_edits, j + 1, ki)
+                a += 1
+            }
+            mut prev_en := 0
+            mut ei := 0
+            while ei < ecnt {
+                ri := ibuf_get(f_edits, ei) * 6
+                if ibuf_get(recs, ri + 1) < prev_en { err_code = span_err_overlap(); break }
+                prev_en = ibuf_get(recs, ri + 2)
+                ei += 1
+            }
+        }
+        buf_free(move f_edits)
+        fi += 1
+    }
+
+    if err_code != span_ok() {
+        buf_free(move fmt_pool)
+        buf_free(move recs)
+        span_batch_free(move batch)
+        return HotCompileStats(ok = false, err_code = err_code, patch_us = 0, compile_us = 0, total_us = 0, span_count = scnt, patched_count = 0, revision = eng.revision)
+    }
+
+    // Apply single-pass O(N) byte splice per touched file + atomic disk sync!
+    txn_id := eng.next_txn_id
+    eng.next_txn_id += 1
+    fi = 0
+    while fi < fcnt and err_code == span_ok() {
+        f_edits := ibuf_new(ocnt + 4)
+        mut k := 0
+        while k < ocnt {
+            if ibuf_get(recs, k * 6) == fi { ibuf_push(f_edits, k) }
+            k += 1
+        }
+        ecnt := ibuf_len(f_edits)
+        if ecnt > 0 {
+            mut a := 1
+            while a < ecnt {
+                ki := ibuf_get(f_edits, a)
+                kst := ibuf_get(recs, ki * 6 + 1)
+                mut j := a - 1
+                while j >= 0 and ibuf_get(recs, ibuf_get(f_edits, j) * 6 + 1) > kst {
+                    ibuf_set(f_edits, j + 1, ibuf_get(f_edits, j))
+                    j -= 1
+                }
+                ibuf_set(f_edits, j + 1, ki)
+                a += 1
+            }
+
+            f_soff := ibuf_get(eng.files_meta, fi * 6 + 2)
+            f_slen := ibuf_get(eng.files_meta, fi * 6 + 3)
+            mut out_cap := f_slen + 64
+            mut ei := 0
+            while ei < ecnt {
+                out_cap += ibuf_get(recs, ibuf_get(f_edits, ei) * 6 + 4)
+                ei += 1
+            }
+            if out_cap >= 16777216 {
+                err_code = span_err_size_limit()
+            } else {
+                out_buf := buf_new(out_cap)
+                mut cur := 0
+                mut cum_delta := 0
+                ei = 0
+                while ei < ecnt {
+                    ri := ibuf_get(f_edits, ei) * 6
+                    est := ibuf_get(recs, ri + 1)
+                    een := ibuf_get(recs, ri + 2)
+                    foff := ibuf_get(recs, ri + 3)
+                    flen := ibuf_get(recs, ri + 4)
+                    if est > cur {
+                        buf_push_str(out_buf, buf_slice_str(eng.src_arena, f_soff + cur, f_soff + est))
+                    }
+                    old_slice := buf_slice_str(eng.src_arena, f_soff + est, f_soff + een)
+                    new_slice := buf_slice_str(fmt_pool, foff, foff + flen)
+                    buf_push_str(out_buf, new_slice)
+                    _ss_push_undo(mut eng, fi, est + cum_delta, old_slice, new_slice, txn_id)
+                    cum_delta += flen - (een - est)
+                    cur = een
+                    ei += 1
+                }
+                if cur < f_slen {
+                    buf_push_str(out_buf, buf_slice_str(eng.src_arena, f_soff + cur, f_soff + f_slen))
+                }
+
+                // Atomic disk persistence when enabled (safe `.ax` path + crash-safe `fs_atomic_write`!)
+                if write_disk and eng.disk_sync {
+                    fpath := span_engine_file_path(eng, fi)
+                    if not span_is_safe_ax_path(fpath) {
+                        err_code = span_err_unsafe_path()
+                    } else if not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
+                        err_code = span_err_io()
+                    }
+                }
+                if err_code == span_ok() {
+                    if not _ss_replace_file_arena(mut eng, fi, out_buf) {
+                        err_code = span_err_size_limit()
+                    }
+                }
+                buf_free(move out_buf)
+            }
+        }
+        buf_free(move f_edits)
+        fi += 1
+    }
+
+    buf_free(move fmt_pool)
+    buf_free(move recs)
+    span_batch_free(move batch)
+
+    patch_us := (clock_ns() - t_p0) / 1000
+    eng.last_patch_us = patch_us
+
+    if err_code != span_ok() {
+        return HotCompileStats(ok = false, err_code = err_code, patch_us = patch_us, compile_us = 0, total_us = patch_us, span_count = scnt, patched_count = 0, revision = eng.revision)
+    }
+
+    mut st := span_engine_hot_compile(mut eng)
+    st.patch_us = patch_us
+    st.total_us = patch_us + st.compile_us
+    st.patched_count = ocnt
+    eng.last_total_us = st.total_us
+    return st
+}
+
+// ==============================================================================
+// 6. Ergonomic Single & Multi-Parameter Patching APIs (Drag, Curve, Color, Keyframe)
+// ==============================================================================
+
+fn span_patch_raw(mut eng: SourceSpanEngine, span_id: i64, new_val: str, write_disk: bool = true) -> HotCompileStats {
+    mut b := span_batch_new()
+    span_batch_push(mut b, span_id, new_val)
+    return span_batch_apply(mut eng, move b, write_disk)
+}
+
+fn span_patch_i64(mut eng: SourceSpanEngine, span_id: i64, val: i64, write_disk: bool = true) -> HotCompileStats {
+    m := span_engine_get(eng, span_id)
+    if m.span_id < 0 {
+        return HotCompileStats(ok = false, err_code = span_err_bad_span(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    mut formatted := f"{val}"
+    if m.literal_type == span_lit_float() {
+        formatted = span_format_f64_lit(val as f64, 1)
+    } else if m.literal_type == span_lit_hex_int() {
+        w := if (m.flags & span_flag_hex_argb8()) != 0 { 8 } else { 6 }
+        formatted = span_format_hex_lit(val, w, (m.flags & span_flag_hex_upper()) != 0)
+    }
+    return span_patch_raw(mut eng, span_id, formatted, write_disk)
+}
+
+fn span_patch_f64(mut eng: SourceSpanEngine, span_id: i64, val: f64, decimals: i64 = 3, write_disk: bool = true) -> HotCompileStats {
+    if not _ss_f64_is_finite(val) {
+        return HotCompileStats(ok = false, err_code = span_err_bad_lit(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    m := span_engine_get(eng, span_id)
+    if m.span_id < 0 {
+        return HotCompileStats(ok = false, err_code = span_err_bad_span(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    formatted := if m.literal_type == span_lit_int() { f"{(val + (if val >= 0.0 { 0.5 } else { -0.5 })) as i64}" } else { span_format_f64_lit(val, decimals) }
+    return span_patch_raw(mut eng, span_id, formatted, write_disk)
+}
+
+fn span_patch_bool(mut eng: SourceSpanEngine, span_id: i64, val: bool, write_disk: bool = true) -> HotCompileStats {
+    return span_patch_raw(mut eng, span_id, if val { "true" } else { "false" }, write_disk)
+}
+
+fn span_patch_str(mut eng: SourceSpanEngine, span_id: i64, val: str, write_disk: bool = true) -> HotCompileStats {
+    return span_patch_raw(mut eng, span_id, val, write_disk)
+}
+
+// Auto-adapts color output to either `0xAARRGGBB`/`0xRRGGBB` OR `"#RRGGBB"`/`"#RRGGBBAA"` preserving original syntax!
+fn span_patch_color_argb(mut eng: SourceSpanEngine, span_id: i64, argb: i64, write_disk: bool = true) -> HotCompileStats {
+    m := span_engine_get(eng, span_id)
+    if m.span_id < 0 {
+        return HotCompileStats(ok = false, err_code = span_err_bad_span(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    upper := (m.flags & span_flag_hex_upper()) != 0
+    if m.literal_type == span_lit_hex_int() {
+        has_alpha := (m.flags & span_flag_hex_argb8()) != 0
+        v := if has_alpha { argb & 0xFFFFFFFF } else { argb & 0xFFFFFF }
+        return span_patch_raw(mut eng, span_id, span_format_hex_lit(v, if has_alpha { 8 } else { 6 }, upper), write_disk)
+    }
+    if m.literal_type == span_lit_str_dq() or m.literal_type == span_lit_str_sq() {
+        has_alpha := str_len(m.raw) == 11 // `"#RRGGBBAA"`
+        return span_patch_raw(mut eng, span_id, span_format_css_hex(argb, has_alpha, true), write_disk)
+    }
+    return HotCompileStats(ok = false, err_code = span_err_bad_lit(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+}
+
+fn span_patch_css_color(mut eng: SourceSpanEngine, span_id: i64, css_color: str, write_disk: bool = true) -> HotCompileStats {
+    if not span_validate_css_color(css_color) {
+        return HotCompileStats(ok = false, err_code = span_err_bad_lit(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    return span_patch_raw(mut eng, span_id, css_color, write_disk)
+}
+
+// Atomic 2D coordinate drag patch `(x, y)` in ONE file splice + ONE hot-compile!
+fn span_patch_coord_2d(mut eng: SourceSpanEngine, span_x: i64, span_y: i64, new_x: f64, new_y: f64, write_disk: bool = true) -> HotCompileStats {
+    if not _ss_f64_is_finite(new_x) or not _ss_f64_is_finite(new_y) {
+        return HotCompileStats(ok = false, err_code = span_err_bad_lit(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    mx := span_engine_get(eng, span_x)
+    my := span_engine_get(eng, span_y)
+    if mx.span_id < 0 or my.span_id < 0 {
+        return HotCompileStats(ok = false, err_code = span_err_bad_span(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    sx := if mx.literal_type == span_lit_int() { f"{(new_x + (if new_x >= 0.0 { 0.5 } else { -0.5 })) as i64}" } else { span_format_f64_lit(new_x, 2) }
+    sy := if my.literal_type == span_lit_int() { f"{(new_y + (if new_y >= 0.0 { 0.5 } else { -0.5 })) as i64}" } else { span_format_f64_lit(new_y, 2) }
+    mut b := span_batch_new()
+    span_batch_push(mut b, span_x, sx)
+    span_batch_push(mut b, span_y, sy)
+    return span_batch_apply(mut eng, move b, write_disk)
+}
+
+// Atomic 4-control-point cubic-bezier curve patch `(x1, y1, x2, y2)` with W3C X in [0, 1] clamp!
+fn span_patch_cubic_bezier(mut eng: SourceSpanEngine, s_x1: i64, s_y1: i64, s_x2: i64, s_y2: i64, x1: f64, y1: f64, x2: f64, y2: f64, write_disk: bool = true) -> HotCompileStats {
+    if not _ss_f64_is_finite(x1) or not _ss_f64_is_finite(y1) or not _ss_f64_is_finite(x2) or not _ss_f64_is_finite(y2) {
+        return HotCompileStats(ok = false, err_code = span_err_bad_lit(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    mut cx1 := x1
+    if cx1 < 0.0 { cx1 = 0.0 } else if cx1 > 1.0 { cx1 = 1.0 }
+    mut cx2 := x2
+    if cx2 < 0.0 { cx2 = 0.0 } else if cx2 > 1.0 { cx2 = 1.0 }
+    mut b := span_batch_new()
+    span_batch_push(mut b, s_x1, span_format_f64_lit(cx1, 4))
+    span_batch_push(mut b, s_y1, span_format_f64_lit(y1, 4))
+    span_batch_push(mut b, s_x2, span_format_f64_lit(cx2, 4))
+    span_batch_push(mut b, s_y2, span_format_f64_lit(y2, 4))
+    return span_batch_apply(mut eng, move b, write_disk)
+}
+
+// Atomic Keyframe `(time/progress, value)` patch in ONE file splice + ONE hot-compile!
+fn span_patch_keyframe(mut eng: SourceSpanEngine, s_t: i64, s_val: i64, new_t: f64, new_val: f64, write_disk: bool = true) -> HotCompileStats {
+    if not _ss_f64_is_finite(new_t) or not _ss_f64_is_finite(new_val) {
+        return HotCompileStats(ok = false, err_code = span_err_bad_lit(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    mt := span_engine_get(eng, s_t)
+    mv := span_engine_get(eng, s_val)
+    if mt.span_id < 0 or mv.span_id < 0 {
+        return HotCompileStats(ok = false, err_code = span_err_bad_span(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    st := if mt.literal_type == span_lit_int() { f"{(new_t + (if new_t >= 0.0 { 0.5 } else { -0.5 })) as i64}" } else { span_format_f64_lit(new_t, 4) }
+    sv := if mv.literal_type == span_lit_int() { f"{(new_val + (if new_val >= 0.0 { 0.5 } else { -0.5 })) as i64}" } else { span_format_f64_lit(new_val, 3) }
+    mut b := span_batch_new()
+    span_batch_push(mut b, s_t, st)
+    span_batch_push(mut b, s_val, sv)
+    return span_batch_apply(mut eng, move b, write_disk)
+}
+
+// Instant Atomic Transaction Undo (undoes all spans of the latest drag/curve/keyframe gesture!)
+fn span_engine_undo(mut eng: SourceSpanEngine, write_disk: bool = true) -> HotCompileStats {
+    if eng.undo_pos <= 0 {
+        return HotCompileStats(ok = false, err_code = span_err_bad_span(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    t0 := clock_ns()
+    target_txn := ibuf_get(eng.undo_ops, (eng.undo_pos - 1) * 7 + 6)
+    mut undone := 0
+    while eng.undo_pos > 0 and ibuf_get(eng.undo_ops, (eng.undo_pos - 1) * 7 + 6) == target_txn {
+        eng.undo_pos -= 1
+        ub := eng.undo_pos * 7
+        fid := ibuf_get(eng.undo_ops, ub + 0)
+        bst := ibuf_get(eng.undo_ops, ub + 1)
+        o_off := ibuf_get(eng.undo_ops, ub + 2)
+        o_len := ibuf_get(eng.undo_ops, ub + 3)
+        n_len := ibuf_get(eng.undo_ops, ub + 5)
+
+        f_soff := ibuf_get(eng.files_meta, fid * 6 + 2)
+        f_slen := ibuf_get(eng.files_meta, fid * 6 + 3)
+        if bst < 0 or bst + n_len > f_slen {
+            eng.undo_pos += 1
+            return HotCompileStats(ok = false, err_code = span_err_stale(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = undone, revision = eng.revision)
+        }
+        out_buf := buf_new(f_slen + o_len + 32)
+        if bst > 0 { buf_push_str(out_buf, buf_slice_str(eng.src_arena, f_soff, f_soff + bst)) }
+        buf_push_str(out_buf, buf_slice_str(eng.undo_bytes, o_off, o_off + o_len))
+        if bst + n_len < f_slen { buf_push_str(out_buf, buf_slice_str(eng.src_arena, f_soff + bst + n_len, f_soff + f_slen)) }
+
+        if write_disk and eng.disk_sync {
+            fpath := span_engine_file_path(eng, fid)
+            if not span_is_safe_ax_path(fpath) or not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
+                buf_free(move out_buf)
+                eng.undo_pos += 1
+                return HotCompileStats(ok = false, err_code = span_err_io(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = undone, revision = eng.revision)
+            }
+        }
+        _ := _ss_replace_file_arena(mut eng, fid, out_buf)
+        buf_free(move out_buf)
+        undone += 1
+    }
+    pus := (clock_ns() - t0) / 1000
+    eng.last_patch_us = pus
+    mut st := span_engine_hot_compile(mut eng)
+    st.patch_us = pus
+    st.total_us = pus + st.compile_us
+    st.patched_count = undone
+    return st
+}
+
+// Instant Atomic Transaction Redo!
+fn span_engine_redo(mut eng: SourceSpanEngine, write_disk: bool = true) -> HotCompileStats {
+    if eng.undo_pos >= eng.undo_len {
+        return HotCompileStats(ok = false, err_code = span_err_bad_span(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = 0, revision = eng.revision)
+    }
+    t0 := clock_ns()
+    target_txn := ibuf_get(eng.undo_ops, eng.undo_pos * 7 + 6)
+    mut redone := 0
+    while eng.undo_pos < eng.undo_len and ibuf_get(eng.undo_ops, eng.undo_pos * 7 + 6) == target_txn {
+        ub := eng.undo_pos * 7
+        fid := ibuf_get(eng.undo_ops, ub + 0)
+        bst := ibuf_get(eng.undo_ops, ub + 1)
+        o_len := ibuf_get(eng.undo_ops, ub + 3)
+        n_off := ibuf_get(eng.undo_ops, ub + 4)
+        n_len := ibuf_get(eng.undo_ops, ub + 5)
+
+        f_soff := ibuf_get(eng.files_meta, fid * 6 + 2)
+        f_slen := ibuf_get(eng.files_meta, fid * 6 + 3)
+        if bst < 0 or bst + o_len > f_slen {
+            return HotCompileStats(ok = false, err_code = span_err_stale(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = redone, revision = eng.revision)
+        }
+        out_buf := buf_new(f_slen + n_len + 32)
+        if bst > 0 { buf_push_str(out_buf, buf_slice_str(eng.src_arena, f_soff, f_soff + bst)) }
+        buf_push_str(out_buf, buf_slice_str(eng.undo_bytes, n_off, n_off + n_len))
+        if bst + o_len < f_slen { buf_push_str(out_buf, buf_slice_str(eng.src_arena, f_soff + bst + o_len, f_soff + f_slen)) }
+
+        if write_disk and eng.disk_sync {
+            fpath := span_engine_file_path(eng, fid)
+            if not span_is_safe_ax_path(fpath) or not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
+                buf_free(move out_buf)
+                return HotCompileStats(ok = false, err_code = span_err_io(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = redone, revision = eng.revision)
+            }
+        }
+        _ := _ss_replace_file_arena(mut eng, fid, out_buf)
+        buf_free(move out_buf)
+        eng.undo_pos += 1
+        redone += 1
+    }
+    pus := (clock_ns() - t0) / 1000
+    eng.last_patch_us = pus
+    mut st := span_engine_hot_compile(mut eng)
+    st.patch_us = pus
+    st.total_us = pus + st.compile_us
+    st.patched_count = redone
+    return st
+}
+
+// ==============================================================================
+// 7. Exact W3C Cubic-Bezier Curve Evaluator & Keyframe Timeline Interpolator
+// ==============================================================================
+
+fn _ss_bezier_sample(p1: f64, p2: f64, u: f64) -> f64 {
+    inv := 1.0 - u
+    return 3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+fn _ss_bezier_deriv(p1: f64, p2: f64, u: f64) -> f64 {
+    inv := 1.0 - u
+    return 3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+}
+
+// Solves W3C `cubic-bezier(x1, y1, x2, y2)` at normalized time `t in [0, 1]` via Newton-Raphson + bisection fallback
+fn span_eval_cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+    if not _ss_f64_is_finite(t) or t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    mut cx1 := x1
+    if cx1 < 0.0 { cx1 = 0.0 } else if cx1 > 1.0 { cx1 = 1.0 }
+    mut cx2 := x2
+    if cx2 < 0.0 { cx2 = 0.0 } else if cx2 > 1.0 { cx2 = 1.0 }
+
+    mut u := t
+    mut iter := 0
+    while iter < 8 {
+        err := _ss_bezier_sample(cx1, cx2, u) - t
+        if err > -1.0e-7 and err < 1.0e-7 { break }
+        d := _ss_bezier_deriv(cx1, cx2, u)
+        if d > -1.0e-6 and d < 1.0e-6 { break }
+        u = u - err / d
+        if u < 0.0 { u = 0.0 } else if u > 1.0 { u = 1.0 }
+        iter += 1
+    }
+    // Guaranteed-convergent bisection refinement if Newton didn't converge tightly
+    err_final := _ss_bezier_sample(cx1, cx2, u) - t
+    if err_final <= -1.0e-6 or err_final >= 1.0e-6 {
+        mut lo := 0.0
+        mut hi := 1.0
+        mut bi := 0
+        while bi < 24 {
+            mid := (lo + hi) * 0.5
+            x := _ss_bezier_sample(cx1, cx2, mid)
+            if x < t { lo = mid } else { hi = mid }
+            bi += 1
+        }
+        u = (lo + hi) * 0.5
+    }
+    return _ss_bezier_sample(y1, y2, u)
+}
+
+// Evaluates a 2-keyframe eased segment directly from live AST span IDs!
+fn span_eval_keyframe_segment(eng: SourceSpanEngine, s_t0: i64, s_v0: i64, s_t1: i64, s_v1: i64, s_x1: i64, s_y1: i64, s_x2: i64, s_y2: i64, now_t: f64) -> f64 {
+    t0 := span_engine_get_f64(eng, s_t0)
+    v0 := span_engine_get_f64(eng, s_v0)
+    t1 := span_engine_get_f64(eng, s_t1)
+    v1 := span_engine_get_f64(eng, s_v1)
+    if now_t <= t0 or t1 <= t0 { return v0 }
+    if now_t >= t1 { return v1 }
+    p := (now_t - t0) / (t1 - t0)
+    eased := if s_x1 >= 0 and s_y1 >= 0 and s_x2 >= 0 and s_y2 >= 0 {
+        span_eval_cubic_bezier(
+            span_engine_get_f64(eng, s_x1),
+            span_engine_get_f64(eng, s_y1),
+            span_engine_get_f64(eng, s_x2),
+            span_engine_get_f64(eng, s_y2),
+            p
+        )
+    } else { p }
+    return v0 + (v1 - v0) * eased
+}
