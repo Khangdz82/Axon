@@ -23,6 +23,9 @@ use std::ui_render
 use std::ui_js
 use std::ui_signal
 use std::gui
+use std::ui_3d
+use std::ui_svg
+use std::ui_aot
 use std::ffi
 use std::sync
 
@@ -102,6 +105,19 @@ struct LuminaApp {
     stream_chunks: i64        // Total stream chunks ingested
     coalesced_skips: i64      // Redundant GPU repaints/relayouts coalesced automatically
     in_auto_pump: bool        // Re-entrancy guard for automatic anti-freeze pump
+    animated: bool            // True when 3D viewports or CSS animations require continuous VSync cadence
+    drag_x: i64               // Previous mouse X during drag (for 3D OrbitControls)
+    drag_y: i64               // Previous mouse Y during drag (for 3D OrbitControls)
+    dragging_3d: bool         // Active mouse drag state for 3D OrbitControls
+}
+
+// Damped Harmonic Spring (Framer Motion / Apple SwiftUI physics micro-interactions!)
+struct LuminaSpring {
+    value: f64
+    target: f64
+    velocity: f64
+    stiffness: f64
+    damping: f64
 }
 
 // Thread-safe non-blocking byte ring channel for zero-freeze background thread -> UI streaming!
@@ -879,7 +895,8 @@ fn _lumina_empty_d2d() -> PhotonD2D {
         dpi = 96, gdiplus = 0, gdip_tok = 0,
         img_entries = ibuf_new(1), img_count = 0,
         color_lut = ibuf_new(1), blt_args = ibuf_new(1), aa_mode = -1,
-        last_brush_col = -1, layer_pool = ibuf_new(1), layer_depth = 0
+        last_brush_col = -1, layer_pool = ibuf_new(1), layer_depth = 0, surf_entries = ibuf_new(1), surf_count = 0,
+        trans_entries = ibuf_new(1), trans_count = 0, has_active_trans = false
     )
 }
 
@@ -897,7 +914,8 @@ fn lumina_app(title: str, width_in: i64, height_in: i64, html_code: str, theme_i
     if height < 64 { height = 64 }
     if height > 16384 { height = 16384 }
     t0 := clock_ns()
-    compiled_html := lumina_precompile_html(html_code)
+    safe_html := if str_len(html_code) > 16777216 { "<div id=\"root\"></div>" } else { html_code }
+    compiled_html := lumina_precompile_html(safe_html)
     mut ui_doc := ui_window_html(title, width, height, compiled_html)
     mut saved_extra := ""
     if not str_contains(ui_doc.css_src, "--lm-bg") {
@@ -910,6 +928,8 @@ fn lumina_app(title: str, width_in: i64, height_in: i64, html_code: str, theme_i
             saved_extra = str_slice(ui_doc.css_src, mk + 12, str_len(ui_doc.css_src))
         }
     }
+    // Theme-true Tailwind `dark:` mode (theme_id == 1 is Daylight Light -> dark_mode = false!)
+    ui_set_dark_mode(mut ui_doc, theme_id != 1)
     elapsed := (clock_ns() - t0) / 1000
     return LuminaApp(
         ui = ui_doc,
@@ -938,7 +958,11 @@ fn lumina_app(title: str, width_in: i64, height_in: i64, html_code: str, theme_i
         autoscroll_id = "",
         stream_chunks = 0,
         coalesced_skips = 0,
-        in_auto_pump = false
+        in_auto_pump = false,
+        animated = ui_has_animated_nodes(ui_doc),
+        drag_x = -1,
+        drag_y = -1,
+        dragging_3d = false
     )
 }
 
@@ -965,7 +989,40 @@ fn lumina_open(mut app: LuminaApp, visible: bool = true) -> bool {
     app.d2d = new_d2d
     app.opened = true
     app.dirty = true
+    // Phase 3A: Auto-load all `@font-face` custom `.ttf`/`.otf` web fonts declared in CSS!
+    mut fi := 0
+    while fi < app.ui.sheet.font_count {
+        b := fi * 4
+        s_st := ibuf_get(app.ui.sheet.fonts, b + 2)
+        s_l := ibuf_get(app.ui.sheet.fonts, b + 3)
+        if s_l > 0 {
+            _ := gui_load_private_font(app.win, str_slice(app.ui.sheet.css_text, s_st, s_st + s_l))
+        }
+        fi += 1
+    }
     return true
+}
+
+// Loads a process-private `.ttf`/`.otf` font dynamically at runtime (`@font-face` parity)
+fn lumina_load_font(app: LuminaApp, ttf_path: str) -> bool {
+    if not app.opened { return false }
+    return gui_load_private_font(app.win, ttf_path)
+}
+
+// Instant Zero-Parse Hydration from an AOT-Compiled `AXWB` Binary Web Bundle (`std::ui_aot`)
+fn lumina_from_bundle(title: str, width: i64, height: i64, bundle: ByteBuf, theme_id: i64 = 0) -> LuminaApp ! i64 {
+    (ok_b, h_str, c_str, j_str) := ui_aot_unpack_bundle(bundle)
+    if not ok_b { return err(-1) }
+    mut app := lumina_app(title, width, height, h_str, theme_id)
+    if str_len(c_str) > 0 {
+        app.extra_css = app.extra_css + "\n" + c_str
+        merged := lumina_theme_css(app.theme_id) + app.extra_css
+        ui_set_css(mut app.ui, merged)
+    }
+    if str_len(j_str) > 0 {
+        _ := lumina_eval_es6(mut app, j_str)
+    }
+    return ok(app)
 }
 
 // Hot-swaps desktop theme LIVE at runtime (updates CSS variables, rebuilds O(1) StyleCache & syncs OS titlebar!)
@@ -974,6 +1031,7 @@ fn lumina_set_theme(mut app: LuminaApp, theme_id_in: i64) -> bool {
     app.theme_id = theme_id
     th := lumina_theme_spec(theme_id)
     new_css := lumina_theme_css(theme_id) + app.extra_css
+    app.ui.sheet.dark_mode = th.is_dark
     ui_set_css(mut app.ui, new_css)
     if app.opened and app.win.is_open {
         gui_set_window_theme(app.win, th.is_dark, th.dwm_caption_bgr, th.dwm_border_bgr)
@@ -1019,7 +1077,8 @@ fn lumina_step(mut app: LuminaApp, wait_idle: bool = true) -> bool {
         app.urgent_present = true
     }
 
-    dpi_cur := if app.d2d.ok and app.d2d.dpi > 0 { app.d2d.dpi } else { 96 }
+    mut dpi_cur := if app.d2d.ok and app.d2d.dpi > 0 { app.d2d.dpi } else { 96 }
+    if dpi_cur < 48 { dpi_cur = 48 } else if dpi_cur > 480 { dpi_cur = 480 }
     dip_w := (app.win.width * 96) / dpi_cur
     dip_h := (app.win.height * 96) / dpi_cur
     mut layout_changed := false
@@ -1040,6 +1099,18 @@ fn lumina_step(mut app: LuminaApp, wait_idle: bool = true) -> bool {
 
     mx := (app.win.mouse_x * 96) / dpi_cur
     my := (app.win.mouse_y * 96) / dpi_cur
+    app.ui.mouse_x = mx
+    app.ui.mouse_y = my
+    if app.animated {
+        app.ui.anim_time_ms = (clock_ns() / 1000000) & 0x7FFFFFFF
+        app.dirty = true
+    }
+    if app.ui.vm.timer_count > 0 {
+        t_now := (clock_ns() / 1000000) & 0x7FFFFFFF
+        if ui_tick_js_timers(mut app.ui, t_now) {
+            app.dirty = true
+        }
+    }
 
     if app.win.scroll_delta != 0 {
         if app.ui.layout_dirty or app.ui.style_dirty { _ := ui_flush_layout(mut app.ui) }
@@ -1083,6 +1154,10 @@ fn lumina_step(mut app: LuminaApp, wait_idle: bool = true) -> bool {
         app.last_mx = mx
         app.last_my = my
         app.hovered = ui_hit_test(app.ui, mx, my)
+        if app.hovered >= 0 and app.ui.styles.valid and style_cache_tilt_3d(app.ui.styles, app.hovered) {
+            app.dirty = true
+            app.urgent_present = true
+        }
         if app.hovered != app.prev_hover {
             new_hr := if app.hovered >= 0 { _gui_chain_has_hover(app.ui, app.hovered) } else { false }
             if app.prev_hover_reactive or new_hr {
@@ -1151,7 +1226,7 @@ fn lumina_step(mut app: LuminaApp, wait_idle: bool = true) -> bool {
             ft1 := clock_ns()
             app.last_frame_us = (ft1 - ft0) / 1000
             app.last_present_us = ft1 / 1000
-            app.dirty = false
+            app.dirty = app.d2d.has_active_trans
             app.pending_present = false
             app.urgent_present = false
         } else {
@@ -1171,7 +1246,7 @@ fn lumina_step(mut app: LuminaApp, wait_idle: bool = true) -> bool {
             if f_cur != 0 and f_ws != 0 { _ := ffi_call3(f_ws, ffi_call0(f_cur), -1, -1) }
             app.trimmed = true
         }
-        if app.pending_present {
+        if app.pending_present or app.animated {
             // Coalesced stream tokens waiting: sleep only until the exact next VSync deadline (1..8ms),
             // waking instantly on any OS mouse/keyboard input — 0% CPU spin, 0 stuck trailing tokens!
             now_us2 := clock_ns() / 1000
@@ -1663,7 +1738,7 @@ fn lumina_msgbox(title: str, text: str, flags: i64 = 0) -> i64 {
 // Live Performance & Resource Telemetry
 fn lumina_metrics(app: LuminaApp) -> LuminaMetrics {
     dom_bytes := app.ui.tree.nodes_cap * 8 + app.ui.tree.dyn_cap + (app.ui.tree.id_map_mask + 1) * 16 + str_len(app.ui.html_src)
-    sc_bytes := app.ui.styles.cap * 73 * 8
+    sc_bytes := app.ui.styles.cap * style_cache_stride() * 8
     layout_bytes := app.ui.layout.cap * 32
     js_bytes := 68 * 1024
     est_kb := (dom_bytes + sc_bytes + layout_bytes + js_bytes) / 1024 + (if app.d2d.ok { 3800 } else { 512 })
@@ -1693,4 +1768,270 @@ fn lumina_close(move app: LuminaApp) {
         buf_free(move app.win.char_queue)
     }
     ui_app_free(move app.ui)
+}
+
+// ==============================================================================
+// 7. LUMINA v2: REAL-TIME 3D ENGINE INTEGRATION, SPRING PHYSICS & COMPLEX WEB UI KIT
+//    (Replicates Apple, Linear, Stripe, Vercel, Spline & Three.js Web UIs 100% natively!)
+// ==============================================================================
+
+// Enables/disables continuous 60-120 FPS animation cadence (auto-enabled by 3D bindings & CSS `animate-*`)
+fn lumina_set_animated(mut app: LuminaApp, enabled: bool) {
+    app.animated = enabled
+}
+
+// Binds a live `Scene3D` (or any BGRA pixel surface) to `<canvas id="elem_id">`
+fn lumina_bind_3d(mut app: LuminaApp, elem_id: str, scene: Scene3D) {
+    ui_bind_surface(mut app.ui, elem_id, scene.color_ptr, scene.width, scene.height, scene.rev)
+    app.animated = true
+    app.dirty = true
+}
+
+// Advances 3D animations, renders a fresh PBR frame, and syncs it zero-copy into `<canvas id="elem_id">`
+fn lumina_sync_3d(mut app: LuminaApp, elem_id: str, mut scene: Scene3D, dt_sec: f64 = 0.016) {
+    scene3d_tick(mut scene, dt_sec)
+    scene3d_render(mut scene)
+    ui_bind_surface(mut app.ui, elem_id, scene.color_ptr, scene.width, scene.height, scene.rev)
+    app.dirty = true
+}
+
+// Wires live mouse drag -> OrbitControls, scroll -> zoom, and click -> 3D ray picking for `<canvas id="elem_id">`
+// Returns picked `mesh_id` (>= 0) on click inside the viewport, or -1 otherwise
+fn lumina_handle_3d_input(mut app: LuminaApp, elem_id: str, mut scene: Scene3D) -> i64 {
+    nid := dom_find_by_id(app.ui.tree, elem_id)
+    if nid < 0 { return -1 }
+    bx := layout_get_x(app.ui.layout, nid)
+    by := layout_get_y(app.ui.layout, nid) - app.ui.scroll_y
+    bw := layout_get_w(app.ui.layout, nid)
+    bh := layout_get_h(app.ui.layout, nid)
+    if bw <= 0 or bh <= 0 { return -1 }
+    mx := app.ui.mouse_x
+    my := app.ui.mouse_y
+    inside := mx >= bx and mx < bx + bw and my >= by and my < by + bh
+    mut picked := -1
+
+    if inside and app.win.clicked_down {
+        app.dragging_3d = true
+        app.drag_x = mx
+        app.drag_y = my
+        lx := ((mx - bx) * scene.width) / bw
+        ly := ((my - by) * scene.height) / bh
+        picked = scene3d_pick(scene, lx, ly)
+    }
+    if app.win.mouse_down and app.dragging_3d {
+        dx := mx - app.drag_x
+        dy := my - app.drag_y
+        if dx != 0 or dy != 0 {
+            scene3d_orbit_drag(mut scene, dx as f64, dy as f64)
+            app.drag_x = mx
+            app.drag_y = my
+            app.dirty = true
+        }
+    } else if not app.win.mouse_down {
+        app.dragging_3d = false
+    }
+    if inside and app.win.scroll_delta != 0 {
+        scene3d_orbit_zoom(mut scene, (app.win.scroll_delta as f64) / 120.0)
+        app.dirty = true
+    }
+    return picked
+}
+
+// --- Physics Spring Engine (Framer Motion / SwiftUI feel) ---
+fn lumina_spring_new(initial: f64, stiffness: f64 = 180.0, damping: f64 = 18.0) -> LuminaSpring {
+    return LuminaSpring(value = initial, target = initial, velocity = 0.0, stiffness = stiffness, damping = damping)
+}
+
+fn lumina_spring_set(mut sp: LuminaSpring, target: f64) {
+    sp.target = target
+}
+
+fn lumina_spring_step(mut sp: LuminaSpring, dt_in: f64) -> f64 {
+    mut dt := dt_in
+    if dt < 0.001 { dt = 0.001 }
+    if dt > 0.05 { dt = 0.05 }
+    force := (sp.target - sp.value) * sp.stiffness
+    drag := sp.velocity * sp.damping
+    acc := force - drag
+    sp.velocity = sp.velocity + acc * dt
+    sp.value = sp.value + sp.velocity * dt
+    return sp.value
+}
+
+// --- Flagship Complex Modern Web UI & 3D Component Builders (XSS-Safe) ---
+
+// Executes full ES6+ JS (Objects, Arrays, Arrow fns, DOM, Timers/rAF, HTML5 Canvas2D `ctx.*`)
+fn lumina_eval_es6(mut app: LuminaApp, code: str) -> JsVal {
+    rv := ui_eval_es6(mut app.ui, code)
+    if app.ui.vm.timer_count > 0 or app.ui.vm.has_c2d { app.animated = true }
+    app.dirty = true
+    return rv
+}
+
+// Live interactive 3D WebGL-grade `<canvas>` viewport with glass frame
+fn lumina_viewport_3d(id: str, height_px: i64 = 380, extra_cls: str = "") -> str {
+    mut h := height_px
+    if h < 120 { h = 120 }
+    if h > 2048 { h = 2048 }
+    eid := _lumina_escape_attr_dq(id)
+    cls := if str_len(extra_cls) > 0 { " " + _lumina_escape_attr_dq(extra_cls) } else { "" }
+    return "<canvas id=\"" + eid + "\" class=\"w-full rounded-2xl border border-zinc-800 shadow-2xl cursor-grab" + cls + "\" style=\"height:" + str_from_i64(h) + "px\"></canvas>"
+}
+
+// Sticky glassmorphic floating pill navigation bar (Apple / Linear / Vercel style)
+fn lumina_floating_navbar(brand: str, links_html: str, cta_html: str = "") -> str {
+    mut out := "<header class=\"sticky top-0 z-50 w-full px-6 py-3 flex items-center justify-between backdrop-blur-xl border-b border-zinc-800\" style=\"background:rgba(9,10,18,0.82);box-shadow:inset 0 -1px 0 rgba(255,255,255,0.06)\">"
+    out = out + "<div class=\"flex items-center gap-3\"><div class=\"w-3 h-3 rounded-full bg-indigo-500 animate-pulse\"></div><span class=\"text-base font-bold text-white\">" + lumina_escape(brand) + "</span></div>"
+    out = out + "<nav class=\"flex items-center gap-6\">" + links_html + "</nav>"
+    if str_len(cta_html) > 0 {
+        out = out + "<div class=\"flex items-center gap-3\">" + cta_html + "</div>"
+    }
+    out = out + "</header>"
+    return out
+}
+
+// Apple / Spline Split Hero Section with Gradient Headline + Live Interactive 3D Viewport
+fn lumina_hero_3d(badge: str, headline: str, subhead: str, cta_html: str, canvas_id: str, canvas_h: i64 = 380) -> str {
+    mut out := "<section class=\"w-full px-8 py-10 grid grid-cols-2 gap-8 items-center bg-mesh rounded-3xl border border-zinc-800\" style=\"box-shadow:inset 0 1px 0 rgba(255,255,255,0.1)\">"
+    out = out + "<div class=\"flex flex-col gap-5\">"
+    if str_len(badge) > 0 {
+        out = out + "<div class=\"w-auto inline px-3 py-1 rounded-full text-xs font-semibold text-indigo-300 border border-indigo-500/40\" style=\"background:rgba(99,102,241,0.14)\">" + lumina_escape(badge) + "</div>"
+    }
+    out = out + "<h1 class=\"text-4xl font-bold bg-gradient-to-r from-white via-indigo-200 to-sky-400 bg-clip-text\">" + lumina_escape(headline) + "</h1>"
+    out = out + "<p class=\"text-sm text-zinc-400 leading-relaxed\">" + lumina_escape(subhead) + "</p>"
+    out = out + "<div class=\"flex items-center gap-3 pt-2\">" + cta_html + "</div>"
+    out = out + "</div>"
+    out = out + "<div class=\"flex flex-col gap-2\">" + lumina_viewport_3d(canvas_id, canvas_h) + "<div class=\"text-xs text-zinc-500 text-center\">Drag to orbit 3D &middot; Scroll to zoom &middot; Click mesh to inspect</div></div>"
+    out = out + "</section>"
+    return out
+}
+
+// Apple / Linear Bento Grid & Interactive 3D-Tilt Bento Tile
+fn lumina_bento_grid(cols: i64, gap_px: i64, tiles_html: str) -> str {
+    mut c := cols
+    if c < 1 { c = 1 } else if c > 6 { c = 6 }
+    mut g := gap_px
+    if g < 0 { g = 16 }
+    return "<div class=\"grid grid-cols-" + str_from_i64(c) + " w-full\" style=\"gap:" + str_from_i64(g) + "px\">" + tiles_html + "</div>"
+}
+
+fn lumina_bento_tile(title: str, desc: str, body_html: str, col_span: i64 = 1, accent_hex: str = "#6366F1", tilt: bool = true) -> str {
+    safe_acc := _lumina_sanitize_css_color(accent_hex, "#6366F1")
+    mut span_cls := ""
+    if col_span == 2 { span_cls = " col-span-2" }
+    else if col_span == 3 { span_cls = " col-span-3" }
+    else if col_span < 0 { span_cls = " col-span-full" }
+    tilt_cls := if tilt { " tilt-3d hover:border-indigo-500/50" } else { "" }
+    mut out := "<div class=\"p-6 rounded-2xl border border-zinc-800 backdrop-blur-lg flex flex-col gap-3" + span_cls + tilt_cls + "\" style=\"background:radial-gradient(circle at 15% 0%, " + safe_acc + "28, rgba(17,18,28,0.86) 65%);box-shadow:inset 0 1px 0 rgba(255,255,255,0.12)\">"
+    out = out + "<div class=\"text-base font-bold text-white\">" + lumina_escape(title) + "</div>"
+    if str_len(desc) > 0 {
+        out = out + "<div class=\"text-xs text-zinc-400\">" + lumina_escape(desc) + "</div>"
+    }
+    out = out + body_html + "</div>"
+    return out
+}
+
+// Interactive Cursor-Tracking 3D Perspective Tilt Glass Card
+fn lumina_tilt_card(title: str, body_html: str, accent_hex: str = "#38BDF8", id: str = "") -> str {
+    safe_acc := _lumina_sanitize_css_color(accent_hex, "#38BDF8")
+    id_a := if str_len(id) > 0 { " id=\"" + _lumina_escape_attr_dq(id) + "\"" } else { "" }
+    mut out := "<div" + id_a + " class=\"tilt-3d p-6 rounded-2xl border border-zinc-700/70 backdrop-blur-xl shadow-xl flex flex-col gap-3\" style=\"background:radial-gradient(circle at 20% 0%, " + safe_acc + "33, rgba(15,17,28,0.88) 70%);box-shadow:inset 0 1px 0 rgba(255,255,255,0.16)\">"
+    if str_len(title) > 0 {
+        out = out + "<div class=\"text-sm font-bold text-white\">" + lumina_escape(title) + "</div>"
+    }
+    out = out + body_html + "</div>"
+    return out
+}
+
+// Stripe / Vercel Highlighted SaaS Pricing Card
+fn lumina_pricing_card(tier: str, price: str, period: str, desc: str, features_pipe: str, cta_id: str, cta_label: str, featured: bool = false, onclick_js: str = "") -> str {
+    card_cls := if featured {
+        "tilt-3d p-6 rounded-2xl border-2 border-indigo-500 flex flex-col gap-4 shadow-2xl"
+    } else {
+        "tilt-3d p-6 rounded-2xl border border-zinc-800 flex flex-col gap-4 shadow-lg"
+    }
+    card_bg := if featured {
+        "background:radial-gradient(circle at 50% 0%, rgba(99,102,241,0.28), rgba(15,17,28,0.94) 72%);box-shadow:inset 0 1px 0 rgba(255,255,255,0.18)"
+    } else {
+        "background:rgba(15,17,28,0.85);box-shadow:inset 0 1px 0 rgba(255,255,255,0.08)"
+    }
+    mut out := "<div class=\"" + card_cls + "\" style=\"" + card_bg + "\">"
+    out = out + "<div class=\"flex items-center justify-between\"><span class=\"text-sm font-bold text-white\">" + lumina_escape(tier) + "</span>"
+    if featured { out = out + lumina_badge("POPULAR", "primary") }
+    out = out + "</div>"
+    out = out + "<div class=\"flex items-end gap-1\"><span class=\"text-3xl font-bold text-white\">" + lumina_escape(price) + "</span><span class=\"text-xs text-zinc-400\">" + lumina_escape(period) + "</span></div>"
+    if str_len(desc) > 0 { out = out + "<div class=\"text-xs text-zinc-400\">" + lumina_escape(desc) + "</div>" }
+    out = out + "<div class=\"flex flex-col gap-2 py-2\">"
+    // Split pipe-delimited features
+    fn_n := str_len(features_pipe)
+    mut fi := 0
+    while fi <= fn_n {
+        mut fj := fi
+        while fj < fn_n and str_byte(features_pipe, fj) != 124 { fj += 1 }
+        feat := str_trim(str_slice(features_pipe, fi, fj))
+        if str_len(feat) > 0 {
+            out = out + "<div class=\"flex items-center gap-2 text-xs text-zinc-300\"><span class=\"text-emerald-400 font-bold\">&check;</span><span>" + lumina_escape(feat) + "</span></div>"
+        }
+        if fj >= fn_n { break }
+        fi = fj + 1
+    }
+    out = out + "</div>"
+    out = out + lumina_button(cta_id, cta_label, if featured { "primary" } else { "secondary" }, onclick_js)
+    out = out + "</div>"
+    return out
+}
+
+// Arbitrary Inline SVG Vector Element (uses `std::ui_svg` infinite-DPI GPU PathGeometry renderer!)
+fn lumina_svg_inline(viewbox: str, inner_svg: str, cls: str = "w-6 h-6 text-indigo-400") -> str {
+    return "<svg viewBox=\"" + _lumina_escape_attr_dq(viewbox) + "\" class=\"" + _lumina_escape_attr_dq(cls) + "\">" + inner_svg + "</svg>"
+}
+
+// Vector SVG Area + Line Sparkline Chart (zero external chart lib — crisp infinite-DPI!)
+fn lumina_sparkline_svg(values_csv: str, stroke_hex: str = "#38BDF8", fill_hex: str = "#38BDF828", w: i64 = 240, h: i64 = 64) -> str {
+    safe_st := _lumina_sanitize_css_color(stroke_hex, "#38BDF8")
+    safe_fl := _lumina_sanitize_css_color(fill_hex, "#38BDF8")
+    mut vals := ibuf_new(64)
+    n := str_len(values_csv)
+    mut i := 0
+    mut min_v := 999999999
+    mut max_v := -999999999
+    while i <= n and ibuf_len(vals) < 64 {
+        mut j := i
+        while j < n and str_byte(values_csv, j) != 44 { j += 1 }
+        tok := str_trim(str_slice(values_csv, i, j))
+        if str_len(tok) > 0 {
+            v := parse_i64(tok) or 0
+            ibuf_push(vals, v)
+            if v < min_v { min_v = v }
+            if v > max_v { max_v = v }
+        }
+        if j >= n { break }
+        i = j + 1
+    }
+    cnt := ibuf_len(vals)
+    if cnt < 2 {
+        buf_free(move vals)
+        return "<svg viewBox=\"0 0 100 32\" class=\"w-full\" style=\"height:" + str_from_i64(h) + "px\"><line x1=\"0\" y1=\"16\" x2=\"100\" y2=\"16\" stroke=\"" + safe_st + "\" stroke-width=\"2\"/></svg>"
+    }
+    span := if max_v > min_v { max_v - min_v } else { 1 }
+    mut d_line := ""
+    mut d_area := ""
+    mut k := 0
+    while k < cnt {
+        px := (k * 100) / (cnt - 1)
+        py := 28 - ((ibuf_get(vals, k) - min_v) * 24) / span
+        pt := str_from_i64(px) + " " + str_from_i64(py)
+        if k == 0 {
+            d_line = "M " + pt
+            d_area = "M 0 32 L " + pt
+        } else {
+            d_line = d_line + " L " + pt
+            d_area = d_area + " L " + pt
+        }
+        k += 1
+    }
+    d_area = d_area + " L 100 32 Z"
+    buf_free(move vals)
+    inner := "<path d=\"" + d_area + "\" fill=\"" + safe_fl + "\" stroke=\"none\"/><path d=\"" + d_line + "\" fill=\"none\" stroke=\"" + safe_st + "\" stroke-width=\"2\"/>"
+    return "<svg viewBox=\"0 0 100 32\" class=\"w-full\" style=\"width:" + str_from_i64(w) + "px;height:" + str_from_i64(h) + "px\">" + inner + "</svg>"
 }
