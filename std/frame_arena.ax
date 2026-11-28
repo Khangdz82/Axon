@@ -1,0 +1,911 @@
+// Axon Standard Library: Per-Frame Scratch Arena (`std/frame_arena.ax`)
+// 100% Pure Axon, Zero-GC, Zero External Toolchains.
+//
+// Purpose:
+//   Bump-pointer scratch allocator bound to a single frame lifetime for 250-300+ fps
+//   offline/realtime rendering (draw command lists, subdivided Bezier paths, spatial tile grids,
+//   temporary buffers & strings). Eliminates per-object Perceus free/dec-ref overhead by reclaiming
+//   all per-frame temporaries in O(1) (1 CPU store instruction `MOV QWORD PTR [state], 0`).
+//
+// Memory & Security Design:
+//   Single contiguous 64-byte-aligned backing allocation (`raw_block = mem_alloc_aligned(cap + 128)`):
+//     [raw + 0]  = offset (i64)       -- hot bump cursor (1-instruction reset target!)
+//     [raw + 8]  = cap_bytes (i64)    -- usable payload capacity in bytes (capped at 1 GB)
+//     [raw + 16] = epoch (i64)        -- monotonic frame generation (>= 1; reset_count = epoch - 1)
+//     [raw + 24] = high_water (i64)   -- peak bytes used across all frames
+//     [raw + 32] = alloc_count (i64)  -- cumulative allocations served
+//     [raw + 40] = magic (i64)        -- `ARENA_MAGIC` (located at `[base_ptr - 24]` so accidental
+//                                        `h_free_mem(base_ptr)` NEVER matches `live_flag == 1`!)
+//     [raw + 48] = flags (i64)        -- reserved (0)
+//     [raw + 56] = canary (i64)       -- `ARENA_CANARY` integrity guard
+//     [raw + 64 .. raw + 64 + cap)    -- 64-byte-aligned scratch region (`base_ptr = raw + 64`)
+//
+//   Security guarantees:
+//     - CWE-190: Overflow-proof capacity, alignment, and element-count arithmetic.
+//     - CWE-416: Epoch/generation validation on `FrameSlice*` and `FrameMark` blocks Use-After-Reset
+//                and Use-After-Free deterministically.
+//     - CWE-763: Every `frame_arena_buf`/`frame_arena_ibuf` carries a 64B guard prefix with
+//                `[ptr - 24] = ARENA_BUF_MAGIC != 1`, neutralizing accidental `buf_free(move b)`.
+//     - CWE-200: `frame_arena_reset_secure` zeroes used scratch bytes before resetting cursor.
+
+@no_alloc
+fn _fa_magic() -> i64     { return 0x4152454E415F4652 } // "ARENA_FR" (!= 1)
+@no_alloc
+fn _fa_buf_magic() -> i64 { return 0x4152454E41425546 } // "ARENABUF" (!= 1)
+@no_alloc
+fn _fa_canary() -> i64    { return 0x5343524154434821 } // "SCRATCH!"
+@no_alloc
+fn _fa_max_cap() -> i64   { return 1073741824 }         // 1 GiB hard cap
+
+// --- 1. Core `FrameArena` Value Handle (3 slots -> fits in 3 Fast-ABI registers) ---
+
+struct FrameArena {
+    base_ptr: i64   // 64B-aligned usable scratch base (`state_ptr + 64`), or `0` if invalid/OOM
+    cap_bytes: i64  // usable scratch capacity in bytes (cached in-register)
+    state_ptr: i64  // points directly to `[0] = offset` (1-instruction reset target)
+}
+
+// Allocates a single contiguous 64-byte-aligned per-frame scratch arena.
+// Rejects negative capacities and capacities > 1 GiB cleanly (returns `base_ptr == 0`).
+fn frame_arena_new(cap_bytes: i64) -> FrameArena {
+    unsafe {
+        if cap_bytes < 0 or cap_bytes > _fa_max_cap() {
+            return FrameArena(base_ptr = 0, cap_bytes = 0, state_ptr = 0)
+        }
+        mut cap := cap_bytes
+        if cap < 4096 { cap = 4096 }
+        // Round usable capacity up to a 64-byte cache-line multiple (overflow-safe since cap <= 1 GiB)
+        cap = (cap + 63) & (0 - 64)
+        raw := mem_alloc_aligned(cap + 128)
+        if raw == 0 {
+            return FrameArena(base_ptr = 0, cap_bytes = 0, state_ptr = 0)
+        }
+        ptr_write_i64(raw, 0, 0)              // offset = 0
+        ptr_write_i64(raw, 1, cap)            // cap_bytes
+        ptr_write_i64(raw, 2, 1)              // epoch = 1 (0 is permanently invalid)
+        ptr_write_i64(raw, 3, 0)              // high_water = 0
+        ptr_write_i64(raw, 4, 0)              // alloc_count = 0
+        ptr_write_i64(raw, 5, _fa_magic())    // [raw + 40] == [base_ptr - 24] != 1!
+        ptr_write_i64(raw, 6, 0)              // flags
+        ptr_write_i64(raw, 7, _fa_canary())   // integrity canary
+        return FrameArena(base_ptr = raw + 64, cap_bytes = cap, state_ptr = raw)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_arena_is_valid(a: FrameArena) -> bool {
+    unsafe {
+        if a.base_ptr == 0 or a.state_ptr == 0 or a.cap_bytes <= 0 { return false }
+        return ptr_read_i64(a.state_ptr, 5) == _fa_magic() and ptr_read_i64(a.state_ptr, 7) == _fa_canary()
+    }
+}
+
+// Reclaims 100% of frame scratch memory in O(1) (0 syscalls, 0 per-object Perceus frees).
+// Resets bump cursor to 0 and increments generation epoch to invalidate stale `FrameSlice*`/`FrameMark`s.
+@inline
+@no_alloc
+fn frame_arena_reset(a: FrameArena) {
+    unsafe {
+        st := a.state_ptr
+        if st != 0 {
+            used := ptr_read_i64(st, 0)
+            hw := ptr_read_i64(st, 3)
+            if used > hw { ptr_write_i64(st, 3, used) }
+            ptr_write_i64(st, 0, 0)
+            mut next_ep := ptr_read_i64(st, 2) +% 1
+            if next_ep <= 0 { next_ep = 1 }
+            ptr_write_i64(st, 2, next_ep)
+        }
+    }
+}
+
+// Ultra-fast 1-CPU-instruction reset (`MOV QWORD PTR [state_ptr], 0`).
+// SAFETY: Caller must guarantee `a` is valid (`state_ptr != 0`) and no `FrameSlice*`/`FrameMark`
+// handles from the previous frame will be dereferenced after reset.
+@inline
+@no_alloc
+unsafe fn frame_arena_reset_1cycle(a: FrameArena) {
+    unsafe {
+        ptr_write_i64(a.state_ptr, 0, 0)
+    }
+}
+
+// Security-hardened reset: wipes all used scratch bytes `[0 .. used)` to 0 before resetting cursor
+// and bumping generation epoch (prevents cross-frame sensitive data leakage, CWE-200).
+@no_alloc
+fn frame_arena_reset_secure(a: FrameArena) {
+    unsafe {
+        if not frame_arena_is_valid(a) { return }
+        st := a.state_ptr
+        used := ptr_read_i64(st, 0)
+        if used > 0 and used <= a.cap_bytes {
+            mem_set(a.base_ptr, 0, used)
+        }
+        hw := ptr_read_i64(st, 3)
+        if used > hw { ptr_write_i64(st, 3, used) }
+        ptr_write_i64(st, 0, 0)
+        mut next_ep := ptr_read_i64(st, 2) +% 1
+        if next_ep <= 0 { next_ep = 1 }
+        ptr_write_i64(st, 2, next_ep)
+    }
+}
+
+// Destroys the arena backing block once at shutdown. Wipes magic & epoch to neutralize
+// any lingering stale handles or accidental duplicate frees.
+fn frame_arena_free(move a: FrameArena) {
+    unsafe {
+        st := a.state_ptr
+        if st != 0 and ptr_read_i64(st, 5) == _fa_magic() {
+            ptr_write_i64(st, 0, 0)
+            ptr_write_i64(st, 2, 0)
+            ptr_write_i64(st, 5, 0)
+            ptr_write_i64(st, 7, 0)
+            mem_free_aligned(st)
+        }
+    }
+}
+
+// --- 2. Telemetry & Introspection (`@no_alloc`) ---
+
+@inline
+@no_alloc
+fn frame_arena_used(a: FrameArena) -> i64 {
+    unsafe {
+        if a.state_ptr == 0 { return 0 }
+        return ptr_read_i64(a.state_ptr, 0)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_arena_capacity(a: FrameArena) -> i64 {
+    return a.cap_bytes
+}
+
+@inline
+@no_alloc
+fn frame_arena_remaining(a: FrameArena) -> i64 {
+    unsafe {
+        if a.state_ptr == 0 or a.cap_bytes <= 0 { return 0 }
+        rem := a.cap_bytes - ptr_read_i64(a.state_ptr, 0)
+        if rem < 0 { return 0 }
+        return rem
+    }
+}
+
+@inline
+@no_alloc
+fn frame_arena_epoch(a: FrameArena) -> i64 {
+    unsafe {
+        if a.state_ptr == 0 { return 0 }
+        return ptr_read_i64(a.state_ptr, 2)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_arena_high_water(a: FrameArena) -> i64 {
+    unsafe {
+        if a.state_ptr == 0 { return 0 }
+        cur := ptr_read_i64(a.state_ptr, 0)
+        hw := ptr_read_i64(a.state_ptr, 3)
+        if cur > hw { return cur }
+        return hw
+    }
+}
+
+@inline
+@no_alloc
+fn frame_arena_alloc_count(a: FrameArena) -> i64 {
+    unsafe {
+        if a.state_ptr == 0 { return 0 }
+        return ptr_read_i64(a.state_ptr, 4)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_arena_reset_count(a: FrameArena) -> i64 {
+    unsafe {
+        if a.state_ptr == 0 { return 0 }
+        ep := ptr_read_i64(a.state_ptr, 2)
+        if ep <= 1 { return 0 }
+        return ep - 1
+    }
+}
+
+// --- 3. Sub-Frame Scoped Marks / Checkpoints (`FrameMark`) ---
+
+struct FrameMark {
+    state_ptr: i64
+    offset: i64
+    epoch: i64
+}
+
+@no_alloc
+fn frame_arena_mark(a: FrameArena) -> FrameMark {
+    unsafe {
+        if not frame_arena_is_valid(a) {
+            return FrameMark(state_ptr = 0, offset = 0, epoch = 0)
+        }
+        return FrameMark(
+            state_ptr = a.state_ptr,
+            offset = ptr_read_i64(a.state_ptr, 0),
+            epoch = ptr_read_i64(a.state_ptr, 2)
+        )
+    }
+}
+
+// Rewinds bump pointer to a previously captured `FrameMark` within the SAME frame epoch.
+// Rejects cross-arena, stale-epoch, negative, or forward marks cleanly.
+@no_alloc
+fn frame_arena_rewind(a: FrameArena, mark: FrameMark) -> bool {
+    unsafe {
+        if not frame_arena_is_valid(a) { return false }
+        st := a.state_ptr
+        if mark.state_ptr != st or mark.epoch <= 0 or mark.epoch != ptr_read_i64(st, 2) {
+            return false
+        }
+        cur := ptr_read_i64(st, 0)
+        if mark.offset < 0 or mark.offset > cur {
+            return false
+        }
+        hw := ptr_read_i64(st, 3)
+        if cur > hw { ptr_write_i64(st, 3, cur) }
+        ptr_write_i64(st, 0, mark.offset)
+        return true
+    }
+}
+
+// --- 4. Core O(1) Bump Allocators (Aligned, Compact, Zeroed) ---
+
+// Arbitrary power-of-2 alignment (`1, 2, 4, 8, 16, 32, 64, ..., 4096`), 0 syscalls, `@no_alloc`.
+@no_alloc
+fn frame_arena_alloc_align(a: FrameArena, size_bytes: i64, align: i64) -> i64 {
+    unsafe {
+        st := a.state_ptr
+        cap := a.cap_bytes
+        if a.base_ptr == 0 or st == 0 or cap <= 0 { return 0 }
+        if size_bytes <= 0 or size_bytes > cap { return 0 }
+        // Validate power-of-2 alignment in [1 .. 4096]
+        if align <= 0 or align > 4096 or (align & (align - 1)) != 0 { return 0 }
+        if ptr_read_i64(st, 5) != _fa_magic() { return 0 }
+
+        cur := ptr_read_i64(st, 0)
+        if cur < 0 or cur > cap { return 0 }
+
+        // Overflow-safe alignment of ACTUAL returned pointer address `(base_ptr + cur)` for any align in 1..4096
+        addr := a.base_ptr + cur
+        mask := align - 1
+        pad := (align - (addr & mask)) & mask
+        if pad > cap - cur { return 0 }
+        aligned_off := cur + pad
+        if size_bytes > cap - aligned_off { return 0 }
+        next_off := aligned_off + size_bytes
+
+        ptr_write_i64(st, 0, next_off)
+        ptr_write_i64(st, 4, ptr_read_i64(st, 4) +% 1)
+        return a.base_ptr + aligned_off
+    }
+}
+
+// 64-byte cache-line & AVX-512 SIMD-aligned bump allocation (backward compatible with v7/mem_guard).
+@no_alloc
+fn frame_arena_alloc(a: FrameArena, size_bytes: i64) -> i64 {
+    unsafe {
+        st := a.state_ptr
+        cap := a.cap_bytes
+        if a.base_ptr == 0 or st == 0 or cap <= 0 { return 0 }
+        if size_bytes <= 0 or size_bytes > cap { return 0 }
+        if ptr_read_i64(st, 5) != _fa_magic() { return 0 }
+
+        cur := ptr_read_i64(st, 0)
+        if cur < 0 or cur > cap { return 0 }
+
+        // Align both start and size up to 64 bytes so every allocation stays 64B cache-line aligned
+        pad := (64 - (cur & 63)) & 63
+        if pad > cap - cur { return 0 }
+        aligned_off := cur + pad
+        if size_bytes > _fa_max_cap() - 63 { return 0 }
+        aligned_sz := (size_bytes + 63) & (0 - 64)
+        if aligned_sz < size_bytes or aligned_sz > cap - aligned_off { return 0 }
+
+        ptr_write_i64(st, 0, aligned_off + aligned_sz)
+        ptr_write_i64(st, 4, ptr_read_i64(st, 4) +% 1)
+        return a.base_ptr + aligned_off
+    }
+}
+
+// Zero-initialized bump allocation (for sensitive or clean-start scratch buffers).
+@no_alloc
+fn frame_arena_alloc_zeroed(a: FrameArena, size_bytes: i64, align: i64 = 64) -> i64 {
+    unsafe {
+        p := frame_arena_alloc_align(a, size_bytes, align)
+        if p != 0 {
+            mem_set(p, 0, size_bytes)
+        }
+        return p
+    }
+}
+
+// --- 5. Zero-Perceus `ByteBuf`, `IntBuf` & Temporary `str` Views in `FrameArena` ---
+// Each buffer is preceded by a 64-byte guard prefix with `[buf_ptr - 24] = _fa_buf_magic() != 1`.
+// Therefore:
+//   - Perceus emits ZERO automatic drops for these buffers (reclaimed in 1 cycle at frame end!).
+//   - Even if caller accidentally invokes `buf_free(move b)`, `h_free_mem` sees `[b - 24] != 1`
+//     and safely turns it into a no-op (zero UAF / zero slab corruption!).
+
+@no_alloc
+fn frame_arena_buf(a: FrameArena, cap_bytes: i64) -> ByteBuf ! i64 {
+    unsafe {
+        if cap_bytes < 0 or cap_bytes > _fa_max_cap() - 128 { return err(-1) }
+        mut eff_cap := cap_bytes
+        if eff_cap < 64 { eff_cap = 64 }
+        // 64B guard prefix + 16B [len, cap] header + eff_cap bytes + 16B tail pad
+        total := 64 + 16 + eff_cap + 16
+        raw := frame_arena_alloc_align(a, total, 64)
+        if raw == 0 { return err(-2) }
+        bp := raw + 64
+        // Poison `[bp - 24]` with `_fa_buf_magic()` (!= 1) so `h_free_mem` NEVER frees it!
+        ptr_write_i64(bp - 24, 0, _fa_buf_magic())
+        ptr_write_i64(bp - 16, 0, a.state_ptr)
+        ptr_write_i64(bp - 8, 0, ptr_read_i64(a.state_ptr, 2))
+        ptr_write_i64(bp, 0, 0)       // len = 0
+        ptr_write_i64(bp, 1, eff_cap) // cap = eff_cap
+        ptr_write_u8(bp, 16, 0)       // NUL terminate empty payload
+        return ok(bp as ByteBuf)
+    }
+}
+
+@no_alloc
+fn frame_arena_ibuf(a: FrameArena, cap_ints: i64) -> IntBuf ! i64 {
+    unsafe {
+        if cap_ints < 0 or cap_ints > (_fa_max_cap() - 128) / 8 { return err(-1) }
+        mut eff_cap := cap_ints
+        if eff_cap < 16 { eff_cap = 16 }
+        // 64B guard prefix + 16B [len, cap] header + eff_cap * 8 bytes
+        total := 64 + 16 + eff_cap * 8
+        raw := frame_arena_alloc_align(a, total, 64)
+        if raw == 0 { return err(-2) }
+        bp := raw + 64
+        ptr_write_i64(bp - 24, 0, _fa_buf_magic())
+        ptr_write_i64(bp - 16, 0, a.state_ptr)
+        ptr_write_i64(bp - 8, 0, ptr_read_i64(a.state_ptr, 2))
+        ptr_write_i64(bp, 0, 0)       // len = 0
+        ptr_write_i64(bp, 1, eff_cap) // cap = eff_cap
+        return ok(bp as IntBuf)
+    }
+}
+
+// Copies a temporary string into the arena (valid for the current frame, zero heap leaks).
+@no_alloc
+fn frame_arena_str_copy(a: FrameArena, s: str) -> str ! i64 {
+    unsafe {
+        n := str_len(s)
+        if n < 0 or n > _fa_max_cap() - 128 { return err(-1) }
+        b := frame_arena_buf(a, n + 1) or return err(-2)
+        if n > 0 {
+            mem_copy((b as i64) + 16, s as i64, n)
+        }
+        ptr_write_u8((b as i64) + 16, n, 0)
+        ptr_write_i64(b as i64, 0, n)
+        return ok(buf_slice_str(b, 0, n))
+    }
+}
+
+// --- 6. Epoch-Guarded Safe Typed Frame Slices (100% Safe, Use-After-Reset Proof!) ---
+// Layout of each slice's 16B header in arena (`hdr_ptr`): `[0] = len, [1] = cap`, followed by elements.
+// Every operation verifies `epoch == arena.epoch` and `magic == _fa_magic()` in O(1),
+// deterministically rejecting stale slices after `frame_arena_reset` or `frame_arena_free`.
+
+struct FrameSliceI64 {
+    state_ptr: i64
+    hdr_ptr: i64
+    cap: i64
+    epoch: i64
+}
+
+@no_alloc
+fn frame_slice_i64_new(a: FrameArena, cap: i64) -> FrameSliceI64 {
+    unsafe {
+        if not frame_arena_is_valid(a) or cap <= 0 or cap > (_fa_max_cap() - 64) / 8 {
+            return FrameSliceI64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+        }
+        ep := ptr_read_i64(a.state_ptr, 2)
+        p := frame_arena_alloc_align(a, 16 + cap * 8, 16)
+        if p == 0 {
+            return FrameSliceI64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+        }
+        ptr_write_i64(p, 0, 0)
+        ptr_write_i64(p, 1, cap)
+        return FrameSliceI64(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_i64_valid(s: FrameSliceI64) -> bool {
+    unsafe {
+        if s.state_ptr == 0 or s.hdr_ptr == 0 or s.epoch <= 0 { return false }
+        return ptr_read_i64(s.state_ptr, 5) == _fa_magic() and ptr_read_i64(s.state_ptr, 2) == s.epoch
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_i64_len(s: FrameSliceI64) -> i64 {
+    unsafe {
+        if not frame_slice_i64_valid(s) { return 0 }
+        return ptr_read_i64(s.hdr_ptr, 0)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_i64_push(s: FrameSliceI64, val: i64) -> bool {
+    unsafe {
+        if not frame_slice_i64_valid(s) { return false }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if n < 0 or n >= s.cap { return false }
+        ptr_write_i64(s.hdr_ptr + 16, n, val)
+        ptr_write_i64(s.hdr_ptr, 0, n + 1)
+        return true
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_i64_get(s: FrameSliceI64, idx: i64) -> i64 ! i64 {
+    unsafe {
+        if not frame_slice_i64_valid(s) { return err(-416) } // Stale / Use-After-Reset blocked!
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if idx < 0 or idx >= n { return err(-125) }          // Out-of-bounds blocked!
+        return ok(ptr_read_i64(s.hdr_ptr + 16, idx))
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_i64_set(s: FrameSliceI64, idx: i64, val: i64) -> bool {
+    unsafe {
+        if not frame_slice_i64_valid(s) { return false }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if idx < 0 or idx >= n { return false }
+        ptr_write_i64(s.hdr_ptr + 16, idx, val)
+        return true
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_i64_clear(s: FrameSliceI64) -> bool {
+    unsafe {
+        if not frame_slice_i64_valid(s) { return false }
+        ptr_write_i64(s.hdr_ptr, 0, 0)
+        return true
+    }
+}
+
+struct FrameSliceF64 {
+    state_ptr: i64
+    hdr_ptr: i64
+    cap: i64
+    epoch: i64
+}
+
+@no_alloc
+fn frame_slice_f64_new(a: FrameArena, cap: i64) -> FrameSliceF64 {
+    unsafe {
+        if not frame_arena_is_valid(a) or cap <= 0 or cap > (_fa_max_cap() - 64) / 8 {
+            return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+        }
+        ep := ptr_read_i64(a.state_ptr, 2)
+        p := frame_arena_alloc_align(a, 16 + cap * 8, 16)
+        if p == 0 {
+            return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+        }
+        ptr_write_i64(p, 0, 0)
+        ptr_write_i64(p, 1, cap)
+        return FrameSliceF64(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_f64_valid(s: FrameSliceF64) -> bool {
+    unsafe {
+        if s.state_ptr == 0 or s.hdr_ptr == 0 or s.epoch <= 0 { return false }
+        return ptr_read_i64(s.state_ptr, 5) == _fa_magic() and ptr_read_i64(s.state_ptr, 2) == s.epoch
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_f64_len(s: FrameSliceF64) -> i64 {
+    unsafe {
+        if not frame_slice_f64_valid(s) { return 0 }
+        return ptr_read_i64(s.hdr_ptr, 0)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_f64_push(s: FrameSliceF64, val: f64) -> bool {
+    unsafe {
+        if not frame_slice_f64_valid(s) { return false }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if n < 0 or n >= s.cap { return false }
+        ptr_write_f64(s.hdr_ptr + 16, n, val)
+        ptr_write_i64(s.hdr_ptr, 0, n + 1)
+        return true
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_f64_get(s: FrameSliceF64, idx: i64) -> f64 ! i64 {
+    unsafe {
+        if not frame_slice_f64_valid(s) { return err(-416) }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if idx < 0 or idx >= n { return err(-125) }
+        return ok(ptr_read_f64(s.hdr_ptr + 16, idx))
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_f64_set(s: FrameSliceF64, idx: i64, val: f64) -> bool {
+    unsafe {
+        if not frame_slice_f64_valid(s) { return false }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if idx < 0 or idx >= n { return false }
+        ptr_write_f64(s.hdr_ptr + 16, idx, val)
+        return true
+    }
+}
+
+struct FrameSliceU8 {
+    state_ptr: i64
+    hdr_ptr: i64
+    cap: i64
+    epoch: i64
+}
+
+@no_alloc
+fn frame_slice_u8_new(a: FrameArena, cap: i64) -> FrameSliceU8 {
+    unsafe {
+        if not frame_arena_is_valid(a) or cap <= 0 or cap > _fa_max_cap() - 64 {
+            return FrameSliceU8(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+        }
+        ep := ptr_read_i64(a.state_ptr, 2)
+        p := frame_arena_alloc_align(a, 16 + cap, 16)
+        if p == 0 {
+            return FrameSliceU8(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+        }
+        ptr_write_i64(p, 0, 0)
+        ptr_write_i64(p, 1, cap)
+        return FrameSliceU8(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_u8_valid(s: FrameSliceU8) -> bool {
+    unsafe {
+        if s.state_ptr == 0 or s.hdr_ptr == 0 or s.epoch <= 0 { return false }
+        return ptr_read_i64(s.state_ptr, 5) == _fa_magic() and ptr_read_i64(s.state_ptr, 2) == s.epoch
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_u8_len(s: FrameSliceU8) -> i64 {
+    unsafe {
+        if not frame_slice_u8_valid(s) { return 0 }
+        return ptr_read_i64(s.hdr_ptr, 0)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_u8_push(s: FrameSliceU8, val: i64) -> bool {
+    unsafe {
+        if not frame_slice_u8_valid(s) { return false }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if n < 0 or n >= s.cap { return false }
+        ptr_write_u8(s.hdr_ptr + 16, n, val & 255)
+        ptr_write_i64(s.hdr_ptr, 0, n + 1)
+        return true
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_u8_get(s: FrameSliceU8, idx: i64) -> i64 ! i64 {
+    unsafe {
+        if not frame_slice_u8_valid(s) { return err(-416) }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if idx < 0 or idx >= n { return err(-125) }
+        return ok(ptr_read_u8(s.hdr_ptr + 16, idx))
+    }
+}
+
+// --- 7. Offline/Realtime 250-300 FPS Rendering Scratch Primitives ---
+// Built directly on `FrameArena`: zero Perceus drops, 1-cycle frame teardown.
+
+// 7A. Compact Draw Command List (`FrameDrawList`): 6 i64 words per command (48 B/cmd):
+//     [opcode, a0, a1, a2, a3, color_or_flags]
+struct FrameDrawList {
+    state_ptr: i64
+    hdr_ptr: i64   // [0] = cmd_count, [1] = max_cmds, followed by `max_cmds * 6` i64s
+    max_cmds: i64
+    epoch: i64
+}
+
+@no_alloc
+fn frame_draw_list_new(a: FrameArena, max_cmds: i64) -> FrameDrawList {
+    unsafe {
+        if not frame_arena_is_valid(a) or max_cmds <= 0 or max_cmds > (_fa_max_cap() - 64) / 48 {
+            return FrameDrawList(state_ptr = 0, hdr_ptr = 0, max_cmds = 0, epoch = 0)
+        }
+        ep := ptr_read_i64(a.state_ptr, 2)
+        p := frame_arena_alloc_align(a, 16 + max_cmds * 48, 16)
+        if p == 0 {
+            return FrameDrawList(state_ptr = 0, hdr_ptr = 0, max_cmds = 0, epoch = 0)
+        }
+        ptr_write_i64(p, 0, 0)
+        ptr_write_i64(p, 1, max_cmds)
+        return FrameDrawList(state_ptr = a.state_ptr, hdr_ptr = p, max_cmds = max_cmds, epoch = ep)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_draw_list_valid(dl: FrameDrawList) -> bool {
+    unsafe {
+        if dl.state_ptr == 0 or dl.hdr_ptr == 0 or dl.epoch <= 0 { return false }
+        return ptr_read_i64(dl.state_ptr, 5) == _fa_magic() and ptr_read_i64(dl.state_ptr, 2) == dl.epoch
+    }
+}
+
+@inline
+@no_alloc
+fn frame_draw_list_count(dl: FrameDrawList) -> i64 {
+    unsafe {
+        if not frame_draw_list_valid(dl) { return 0 }
+        return ptr_read_i64(dl.hdr_ptr, 0)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_draw_list_push(dl: FrameDrawList, op: i64, a0: i64, a1: i64, a2: i64, a3: i64, color: i64) -> bool {
+    unsafe {
+        if not frame_draw_list_valid(dl) { return false }
+        n := ptr_read_i64(dl.hdr_ptr, 0)
+        if n < 0 or n >= dl.max_cmds { return false }
+        base := dl.hdr_ptr + 16
+        off := n * 6
+        ptr_write_i64(base, off, op)
+        ptr_write_i64(base, off + 1, a0)
+        ptr_write_i64(base, off + 2, a1)
+        ptr_write_i64(base, off + 3, a2)
+        ptr_write_i64(base, off + 4, a3)
+        ptr_write_i64(base, off + 5, color)
+        ptr_write_i64(dl.hdr_ptr, 0, n + 1)
+        return true
+    }
+}
+
+@inline
+@no_alloc
+fn frame_draw_list_field(dl: FrameDrawList, cmd_idx: i64, field_idx: i64) -> i64 ! i64 {
+    unsafe {
+        if not frame_draw_list_valid(dl) { return err(-416) }
+        n := ptr_read_i64(dl.hdr_ptr, 0)
+        if cmd_idx < 0 or cmd_idx >= n or field_idx < 0 or field_idx >= 6 { return err(-125) }
+        return ok(ptr_read_i64(dl.hdr_ptr + 16, cmd_idx * 6 + field_idx))
+    }
+}
+
+// 7B. Zero-Perceus Bezier Curve Subdivision directly into `FrameSliceF64` (interleaved `[x0, y0, x1, y1, ...]`)
+
+@no_alloc
+fn frame_bezier_subdivide_quad(a: FrameArena, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, steps: i64) -> FrameSliceF64 {
+    if steps <= 0 or steps > 65536 {
+        return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+    }
+    pts := frame_slice_f64_new(a, (steps + 1) * 2)
+    if not frame_slice_f64_valid(pts) { return pts }
+    inv := 1.0 / (steps as f64)
+    mut i := 0
+    while i <= steps {
+        t := (i as f64) * inv
+        u := 1.0 - t
+        uu := u * u
+        tt := t * t
+        u2t := 2.0 * u * t
+        px := uu * x0 + u2t * cx + tt * x1
+        py := uu * y0 + u2t * cy + tt * y1
+        _ := frame_slice_f64_push(pts, px)
+        _ := frame_slice_f64_push(pts, py)
+        i += 1
+    }
+    return pts
+}
+
+@no_alloc
+fn frame_bezier_subdivide_cubic(a: FrameArena, x0: f64, y0: f64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x1: f64, y1: f64, steps: i64) -> FrameSliceF64 {
+    if steps <= 0 or steps > 65536 {
+        return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+    }
+    pts := frame_slice_f64_new(a, (steps + 1) * 2)
+    if not frame_slice_f64_valid(pts) { return pts }
+    inv := 1.0 / (steps as f64)
+    mut i := 0
+    while i <= steps {
+        t := (i as f64) * inv
+        u := 1.0 - t
+        u2 := u * u
+        t2 := t * t
+        u3 := u2 * u
+        t3 := t2 * t
+        b1 := 3.0 * u2 * t
+        b2 := 3.0 * u * t2
+        px := u3 * x0 + b1 * c1x + b2 * c2x + t3 * x1
+        py := u3 * y0 + b1 * c1y + b2 * c2y + t3 * y1
+        _ := frame_slice_f64_push(pts, px)
+        _ := frame_slice_f64_push(pts, py)
+        i += 1
+    }
+    return pts
+}
+
+// 7C. Zero-Perceus Spatial Tile Binner (`FrameTileGrid`):
+//     O(1) tile insertion via intrusive arena-allocated linked nodes `[cmd_id, next_node]`.
+//     Entire tile grid + all linked command nodes are reclaimed in 1 cycle by `frame_arena_reset`!
+struct FrameTileGrid {
+    state_ptr: i64
+    heads_ptr: i64   // i64[cols * rows]: head node index (-1 = empty)
+    nodes_ptr: i64   // 2*i64[max_nodes]: [cmd_id, next_idx]
+    meta_ptr: i64    // [0] = cols, [1] = rows, [2] = node_count, [3] = max_nodes
+    epoch: i64
+}
+
+@no_alloc
+fn frame_tile_grid_new(a: FrameArena, cols: i64, rows: i64, max_nodes: i64) -> FrameTileGrid {
+    unsafe {
+        if not frame_arena_is_valid(a) or cols <= 0 or rows <= 0 or cols > 4096 or rows > 4096 or max_nodes <= 0 {
+            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0)
+        }
+        tiles := cols * rows
+        if tiles <= 0 or tiles > 16777216 or max_nodes > (_fa_max_cap() - 128) / 16 {
+            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0)
+        }
+        ep := ptr_read_i64(a.state_ptr, 2)
+        mark := frame_arena_mark(a)
+        meta := frame_arena_alloc_align(a, 32, 16)
+        heads := frame_arena_alloc_align(a, tiles * 8, 64)
+        nodes := frame_arena_alloc_align(a, max_nodes * 16, 64)
+        if meta == 0 or heads == 0 or nodes == 0 {
+            _ := frame_arena_rewind(a, mark)
+            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0)
+        }
+        // Initialize all tile heads to -1 (0xFF bytes == -1 in two's complement i64!)
+        mem_set(heads, 255, tiles * 8)
+        ptr_write_i64(meta, 0, cols)
+        ptr_write_i64(meta, 1, rows)
+        ptr_write_i64(meta, 2, 0)
+        ptr_write_i64(meta, 3, max_nodes)
+        return FrameTileGrid(state_ptr = a.state_ptr, heads_ptr = heads, nodes_ptr = nodes, meta_ptr = meta, epoch = ep)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_tile_grid_valid(g: FrameTileGrid) -> bool {
+    unsafe {
+        if g.state_ptr == 0 or g.meta_ptr == 0 or g.epoch <= 0 { return false }
+        return ptr_read_i64(g.state_ptr, 5) == _fa_magic() and ptr_read_i64(g.state_ptr, 2) == g.epoch
+    }
+}
+
+@inline
+@no_alloc
+fn frame_tile_grid_bin(g: FrameTileGrid, tx: i64, ty: i64, cmd_id: i64) -> bool {
+    unsafe {
+        if not frame_tile_grid_valid(g) { return false }
+        cols := ptr_read_i64(g.meta_ptr, 0)
+        rows := ptr_read_i64(g.meta_ptr, 1)
+        if tx < 0 or tx >= cols or ty < 0 or ty >= rows { return false }
+        n := ptr_read_i64(g.meta_ptr, 2)
+        max_n := ptr_read_i64(g.meta_ptr, 3)
+        if n < 0 or n >= max_n { return false }
+        tidx := ty * cols + tx
+        prev := ptr_read_i64(g.heads_ptr, tidx)
+        ptr_write_i64(g.nodes_ptr, n * 2, cmd_id)
+        ptr_write_i64(g.nodes_ptr, n * 2 + 1, prev)
+        ptr_write_i64(g.heads_ptr, tidx, n)
+        ptr_write_i64(g.meta_ptr, 2, n + 1)
+        return true
+    }
+}
+
+// Bins a bounding box `[tx0..tx1] x [ty0..ty1]` (inclusive, clipped to grid bounds) with `cmd_id`.
+@no_alloc
+fn frame_tile_grid_bin_rect(g: FrameTileGrid, tx0: i64, ty0: i64, tx1: i64, ty1: i64, cmd_id: i64) -> i64 {
+    unsafe {
+        if not frame_tile_grid_valid(g) { return 0 }
+        cols := ptr_read_i64(g.meta_ptr, 0)
+        rows := ptr_read_i64(g.meta_ptr, 1)
+        mut x0 := tx0; mut y0 := ty0; mut x1 := tx1; mut y1 := ty1
+        if x0 < 0 { x0 = 0 }
+        if y0 < 0 { y0 = 0 }
+        if x1 >= cols { x1 = cols - 1 }
+        if y1 >= rows { y1 = rows - 1 }
+        if x0 > x1 or y0 > y1 { return 0 }
+        mut added := 0
+        mut y := y0
+        while y <= y1 {
+            mut x := x0
+            while x <= x1 {
+                if not frame_tile_grid_bin(g, x, y, cmd_id) { return added }
+                added += 1
+                x += 1
+            }
+            y += 1
+        }
+        return added
+    }
+}
+
+@no_alloc
+fn frame_tile_grid_tile_count(g: FrameTileGrid, tx: i64, ty: i64) -> i64 {
+    unsafe {
+        if not frame_tile_grid_valid(g) { return 0 }
+        cols := ptr_read_i64(g.meta_ptr, 0)
+        rows := ptr_read_i64(g.meta_ptr, 1)
+        if tx < 0 or tx >= cols or ty < 0 or ty >= rows { return 0 }
+        max_n := ptr_read_i64(g.meta_ptr, 3)
+        mut cur := ptr_read_i64(g.heads_ptr, ty * cols + tx)
+        mut cnt := 0
+        while cur >= 0 and cur < max_n and cnt < max_n {
+            cnt += 1
+            cur = ptr_read_i64(g.nodes_ptr, cur * 2 + 1)
+        }
+        return cnt
+    }
+}
+
+@inline
+@no_alloc
+fn frame_tile_grid_head(g: FrameTileGrid, tx: i64, ty: i64) -> i64 {
+    unsafe {
+        if not frame_tile_grid_valid(g) { return -1 }
+        cols := ptr_read_i64(g.meta_ptr, 0)
+        rows := ptr_read_i64(g.meta_ptr, 1)
+        if tx < 0 or tx >= cols or ty < 0 or ty >= rows { return -1 }
+        return ptr_read_i64(g.heads_ptr, ty * cols + tx)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_tile_grid_node_cmd(g: FrameTileGrid, node_idx: i64) -> i64 {
+    unsafe {
+        if not frame_tile_grid_valid(g) { return -1 }
+        if node_idx < 0 or node_idx >= ptr_read_i64(g.meta_ptr, 2) { return -1 }
+        return ptr_read_i64(g.nodes_ptr, node_idx * 2)
+    }
+}
+
+@inline
+@no_alloc
+fn frame_tile_grid_node_next(g: FrameTileGrid, node_idx: i64) -> i64 {
+    unsafe {
+        if not frame_tile_grid_valid(g) { return -1 }
+        if node_idx < 0 or node_idx >= ptr_read_i64(g.meta_ptr, 2) { return -1 }
+        return ptr_read_i64(g.nodes_ptr, node_idx * 2 + 1)
+    }
+}

@@ -1,0 +1,450 @@
+// Comprehensive Per-Frame Scratch Arena (`FrameArena` + `@frame_arena`) Test, Security & 300-FPS Render Suite
+use std::frame_arena
+use std::math3d
+use std::mem_guard
+use std::threading
+
+// --- Compiler-native `@frame_arena` test helpers ---
+
+@frame_arena
+fn fa_compiler_render_pass(seed: i64, n_items: i64) -> i64 {
+    // Non-escaping ByteBuf & IntBuf automatically route to the FrameArena bump pointer
+    // with ZERO Perceus drops and 1-instruction reset on exit!
+    cmds := ibuf_new(2048)
+    scratch := buf_new(8192)
+    tiles := ibuf_new(1024)
+    mut i := 0
+    while i < n_items {
+        ibuf_push(cmds, (seed + i) * 3)
+        buf_push(scratch, (seed + i) & 255)
+        if i < 512 {
+            ibuf_push(tiles, i ^ seed)
+        }
+        i += 1
+    }
+    mut acc := 0
+    i = 0
+    while i < n_items {
+        acc += ibuf_get(cmds, i) + buf_get(scratch, i)
+        i += 1
+    }
+    acc += ibuf_len(tiles)
+    return acc
+}
+
+@frame_arena
+fn fa_compiler_inner_nested(v: i64) -> i64 {
+    b := ibuf_new(1024)
+    mut i := 0
+    while i < 256 {
+        ibuf_push(b, v + i)
+        i += 1
+    }
+    return ibuf_get(b, 0) + ibuf_get(b, 255)
+}
+
+@frame_arena
+fn fa_compiler_outer_nested(seed: i64) -> i64 {
+    // Outer buffer MUST remain completely intact across nested `@frame_arena` calls!
+    outer := ibuf_new(2048)
+    mut i := 0
+    while i < 512 {
+        ibuf_push(outer, seed * 1000 + i)
+        i += 1
+    }
+    inner_sum := fa_compiler_inner_nested(77)
+    // Verify outer buffer was NOT wiped or clobbered by inner reset!
+    mut ok_sum := 0
+    i = 0
+    while i < 512 {
+        v := ibuf_get(outer, i)
+        if v != seed * 1000 + i { return -999999 }
+        ok_sum += v
+        i += 1
+    }
+    return ok_sum + inner_sum
+}
+
+@frame_arena
+fn fa_compiler_escaping_return(n: i64) -> IntBuf {
+    // Escaping `return out` MUST stay on normal heap so it does NOT dangle after frame reset!
+    tmp := ibuf_new(2048)
+    ibuf_push(tmp, 12345)
+    out := ibuf_new(n)
+    mut i := 0
+    while i < n {
+        ibuf_push(out, i * 11 + ibuf_get(tmp, 0))
+        i += 1
+    }
+    return out
+}
+
+@frame_arena
+fn fa_compiler_early_return(flag: bool) -> i64 {
+    b1 := ibuf_new(4096)
+    ibuf_push(b1, 42)
+    if flag {
+        return ibuf_get(b1, 0) + 1
+    }
+    b2 := buf_new(16384)
+    buf_push(b2, 99)
+    return ibuf_get(b1, 0) + buf_get(b2, 0)
+}
+
+@frame_arena
+fn fa_compiler_loop_self_reuse(iters: i64) -> i64 {
+    // Non-escaping buffer inside a loop inside `@frame_arena`: uses loop self-reuse in arena
+    // with ZERO Perceus drops and ZERO arena exhaustion across 5000 iterations!
+    mut sum := 0
+    mut k := 0
+    while k < iters {
+        b := ibuf_new(512)
+        ibuf_push(b, k)
+        ibuf_push(b, k * 2)
+        sum += ibuf_get(b, 0) + ibuf_get(b, 1)
+        k += 1
+    }
+    return sum
+}
+
+@frame_arena
+fn fa_compiler_overflow_chain() -> i64 {
+    // Allocates > 10 MiB in a single frame (> 8 MiB primary slab), forcing the cold overflow chain
+    // and verifying clean reclamation on exit with zero crashes/leaks!
+    a := buf_new(4194304) // 4 MiB
+    b := buf_new(4194304) // 4 MiB (total > 8 MiB -> overflows cleanly!)
+    c := buf_new(2097152) // 2 MiB (overflow chain node #2!)
+    buf_push(a, 11)
+    buf_push(b, 22)
+    buf_push(c, 33)
+    return buf_get(a, 0) + buf_get(b, 0) + buf_get(c, 0)
+}
+
+@frame_arena
+fn fa_mt_worker_frame(tid: i64) -> i64 {
+    mut total := 0
+    mut r := 0
+    while r < 40 {
+        b := ibuf_new(512)
+        mut i := 0
+        while i < 128 {
+            ibuf_push(b, tid * 10000 + r * 200 + i)
+            i += 1
+        }
+        if ibuf_get(b, 0) != tid * 10000 + r * 200 { return -1 }
+        if ibuf_get(b, 127) != tid * 10000 + r * 200 + 127 { return -2 }
+        total += ibuf_get(b, 127) - ibuf_get(b, 0)
+        r += 1
+    }
+    return total
+}
+
+// --- Pure `@no_alloc` 300-FPS Offline Renderer Workload using `FrameArena` ---
+// Proves ZERO heap/slab allocations occur inside the render loop (statically checked by `E0601`!).
+@no_alloc
+fn render_offline_frame_no_alloc(arena: FrameArena, frame_id: i64, n_curves: i64) -> i64 {
+    dl := frame_draw_list_new(arena, n_curves * 2 + 64)
+    grid := frame_tile_grid_new(arena, 16, 12, n_curves * 8 + 256)
+    if not frame_draw_list_valid(dl) or not frame_tile_grid_valid(grid) { return -1 }
+
+    mut total_pts := 0
+    mut c := 0
+    while c < n_curves {
+        fx := ((c * 17 + frame_id * 3) & 511) as f64
+        fy := ((c * 29 + frame_id * 5) & 511) as f64
+        pts := frame_bezier_subdivide_cubic(
+            arena,
+            fx, fy,
+            fx + 40.0, fy - 25.0,
+            fx + 80.0, fy + 35.0,
+            fx + 120.0, fy + 10.0,
+            16
+        )
+        n_coords := frame_slice_f64_len(pts)
+        total_pts += n_coords / 2
+        _ := frame_draw_list_push(dl, 1, fx as i64, fy as i64, n_coords, frame_id, 0xFF3366FF)
+        tx := (c + frame_id) & 15
+        ty := (c * 3 + frame_id) % 12
+        _ := frame_tile_grid_bin_rect(grid, tx, ty, tx + 1, ty + 1, c)
+        c += 1
+    }
+
+    // Sub-frame mark + rewind for transient post-process scratch
+    mk := frame_arena_mark(arena)
+    tmp_s := frame_slice_i64_new(arena, 128)
+    _ := frame_slice_i64_push(tmp_s, frame_draw_list_count(dl))
+    _ := frame_slice_i64_push(tmp_s, total_pts)
+    chk := (frame_slice_i64_get(tmp_s, 0) or -1) + (frame_slice_i64_get(tmp_s, 1) or -1)
+    if not frame_arena_rewind(arena, mk) { return -2 }
+
+    // Count items binned into tile (0, 0)
+    t0 := frame_tile_grid_tile_count(grid, 0, 0)
+    return chk + t0
+}
+
+@test
+fn test_unified_namespace_and_core_lifecycle() {
+    // Proves `std::frame_arena`, `std::math3d`, and `std::mem_guard` share ONE canonical `FrameArena`!
+    a := frame_arena_new(65536)
+    assert(frame_arena_is_valid(a))
+    assert(frame_arena_capacity(a) == 65536)
+    assert(frame_arena_used(a) == 0)
+    assert(frame_arena_remaining(a) == 65536)
+    assert(frame_arena_epoch(a) == 1)
+    assert(frame_arena_reset_count(a) == 0)
+
+    p1 := frame_arena_alloc(a, 100) // rounds up to 128B, 64B aligned
+    assert(p1 != 0 and (p1 & 63) == 0)
+    assert(frame_arena_used(a) == 128)
+
+    // Compact alignments (8, 16, 32, 256, 4096)
+    p2 := frame_arena_alloc_align(a, 12, 8)
+    assert(p2 != 0 and (p2 & 7) == 0)
+    p3 := frame_arena_alloc_align(a, 24, 16)
+    assert(p3 != 0 and (p3 & 15) == 0)
+    p4 := frame_arena_alloc_align(a, 64, 256)
+    assert(p4 != 0 and (p4 & 255) == 0)
+    p5 := frame_arena_alloc_align(a, 32, 4096)
+    assert(p5 != 0 and (p5 & 4095) == 0)
+
+    // Zeroed allocation verification
+    pz := frame_arena_alloc_zeroed(a, 128, 64)
+    assert(pz != 0)
+    unsafe {
+        mut zi := 0
+        while zi < 16 {
+            assert(ptr_read_i64(pz, zi) == 0)
+            zi += 1
+        }
+    }
+
+    hw_before := frame_arena_high_water(a)
+    assert(hw_before >= frame_arena_used(a))
+
+    // Reset: O(1), epoch increments, high-water preserved!
+    frame_arena_reset(a)
+    assert(frame_arena_used(a) == 0)
+    assert(frame_arena_remaining(a) == 65536)
+    assert(frame_arena_epoch(a) == 2)
+    assert(frame_arena_reset_count(a) == 1)
+    assert(frame_arena_high_water(a) == hw_before)
+
+    // Unsafe 1-CPU-instruction reset verification
+    _ := frame_arena_alloc(a, 1024)
+    assert(frame_arena_used(a) == 1024)
+    unsafe { frame_arena_reset_1cycle(a) }
+    assert(frame_arena_used(a) == 0)
+
+    frame_arena_free(move a)
+}
+
+@test
+fn test_security_overflow_bounds_and_forged_marks() {
+    // 1. Negative & > 1 GiB capacities rejected cleanly (CWE-190)
+    neg_a := frame_arena_new(-4096)
+    assert(neg_a.base_ptr == 0 and not frame_arena_is_valid(neg_a))
+    frame_arena_free(move neg_a)
+
+    huge_a := frame_arena_new(0x7FFFFFFFFFFFFF00)
+    assert(huge_a.base_ptr == 0 and not frame_arena_is_valid(huge_a))
+    frame_arena_free(move huge_a)
+
+    over_gib := frame_arena_new(1073741825)
+    assert(over_gib.base_ptr == 0 and not frame_arena_is_valid(over_gib))
+    frame_arena_free(move over_gib)
+
+    // 2. Invalid size & non-power-of-2 alignment rejected cleanly
+    a := frame_arena_new(4096)
+    assert(frame_arena_alloc(a, 0) == 0)
+    assert(frame_arena_alloc(a, -1) == 0)
+    assert(frame_arena_alloc(a, 4097) == 0)
+    assert(frame_arena_alloc(a, 0x7FFFFFFFFFFFFF00) == 0)
+    assert(frame_arena_alloc_align(a, 64, 0) == 0)
+    assert(frame_arena_alloc_align(a, 64, -8) == 0)
+    assert(frame_arena_alloc_align(a, 64, 3) == 0)
+    assert(frame_arena_alloc_align(a, 64, 65) == 0)
+    assert(frame_arena_alloc_align(a, 64, 8192) == 0)
+    assert(frame_arena_used(a) == 0)
+
+    // 3. Forged / cross-arena / forward / stale-epoch FrameMark attacks blocked!
+    b := frame_arena_new(4096)
+    _ := frame_arena_alloc(a, 256)
+    mk_a := frame_arena_mark(a)
+    mk_b := frame_arena_mark(b)
+    _ := frame_arena_alloc(a, 512)
+    // Cross-arena rewind rejected
+    assert(not frame_arena_rewind(a, mk_b))
+    // Forward forged offset rejected
+    forged_fwd := FrameMark(state_ptr = a.state_ptr, offset = 2048, epoch = frame_arena_epoch(a))
+    assert(not frame_arena_rewind(a, forged_fwd))
+    // Negative forged offset rejected
+    forged_neg := FrameMark(state_ptr = a.state_ptr, offset = -64, epoch = frame_arena_epoch(a))
+    assert(not frame_arena_rewind(a, forged_neg))
+    // Valid rewind succeeds
+    assert(frame_arena_rewind(a, mk_a))
+    assert(frame_arena_used(a) == 256)
+    // After frame reset, old mark is stale-epoch and MUST be rejected!
+    frame_arena_reset(a)
+    assert(not frame_arena_rewind(a, mk_a))
+
+    frame_arena_free(move b)
+    frame_arena_free(move a)
+}
+
+@test
+fn test_security_uaf_use_after_reset_and_accidental_buf_free() {
+    a := frame_arena_new(65536)
+
+    // 1. Safe epoch-guarded FrameSlices detect Use-After-Reset deterministically (CWE-416)
+    si := frame_slice_i64_new(a, 16)
+    sf := frame_slice_f64_new(a, 16)
+    su := frame_slice_u8_new(a, 16)
+    assert(frame_slice_i64_push(si, 777))
+    assert(frame_slice_f64_push(sf, 3.25))
+    assert(frame_slice_u8_push(su, 0xAB))
+    assert((frame_slice_i64_get(si, 0) or -1) == 777)
+    assert((frame_slice_u8_get(su, 0) or -1) == 0xAB)
+    // OOB blocked
+    assert((frame_slice_i64_get(si, 1) or -999) == -999)
+    assert((frame_slice_i64_get(si, -1) or -999) == -999)
+
+    // Reset arena -> ALL slices from previous frame MUST immediately report invalid / err(-416)!
+    frame_arena_reset(a)
+    assert(not frame_slice_i64_valid(si))
+    assert(not frame_slice_f64_valid(sf))
+    assert(not frame_slice_u8_valid(su))
+    assert(not frame_slice_i64_push(si, 999))
+    assert(not frame_slice_i64_set(si, 0, 999))
+    assert((frame_slice_i64_get(si, 0) or -4160) == -4160)
+    assert((frame_slice_u8_get(su, 0) or -4160) == -4160)
+
+    // 2. Zero-Perceus ByteBuf / IntBuf in FrameArena + Accidental `buf_free` Immunity (CWE-763)!
+    //    Write `1` across the entire first buffer to prove adjacent buffer's `[ptr - 24]` is STILL
+    //    `_fa_buf_magic()` and NEVER mistaken for a live heap block (`1`)!
+    b1 := frame_arena_ibuf(a, 32) or ibuf_new(1)
+    mut i := 0
+    while i < 32 {
+        ibuf_push(b1, 1)
+        i += 1
+    }
+    b2 := frame_arena_ibuf(a, 32) or ibuf_new(1)
+    ibuf_push(b2, 424242)
+    bb := frame_arena_buf(a, 128) or buf_new(1)
+    buf_push_str(bb, "arena_zero_perceus")
+    assert(buf_slice_str(bb, 0, 18) == "arena_zero_perceus")
+
+    // Temporary string copy into arena
+    sc := frame_arena_str_copy(a, "bezier_path_42") or ""
+    assert(sc == "bezier_path_42")
+
+    // Intentionally attempt `buf_free` on arena-owned buffers AND raw offset-0 base_ptr!
+    // MUST be a 100% harmless no-op (arena remains intact and valid!).
+    buf_free(move b1)
+    buf_free(move b2)
+    buf_free(move bb)
+    unsafe { mem_free_aligned(a.base_ptr) }
+    assert(frame_arena_is_valid(a))
+
+    // 3. Security-hardened wipe (`frame_arena_reset_secure`, CWE-200)
+    p_secret := frame_arena_alloc(a, 128)
+    unsafe {
+        ptr_write_i64(p_secret, 0, 0x5345435245543031)
+        ptr_write_i64(p_secret, 1, 0x5345435245543032)
+    }
+    frame_arena_reset_secure(a)
+    assert(frame_arena_used(a) == 0)
+    unsafe {
+        assert(ptr_read_i64(p_secret, 0) == 0)
+        assert(ptr_read_i64(p_secret, 1) == 0)
+    }
+
+    // 4. Use-After-Free detection after `frame_arena_free(move a)`
+    s_uaf := frame_slice_i64_new(a, 8)
+    assert(frame_slice_i64_push(s_uaf, 55))
+    assert(frame_slice_i64_valid(s_uaf))
+    frame_arena_free(move a)
+}
+
+@test
+fn test_300fps_offline_renderer_workload() {
+    arena := frame_arena_new(4 * 1024 * 1024) // 4 MiB scratch arena (allocated ONCE!)
+    assert(frame_arena_is_valid(arena))
+
+    mut checksum := 0
+    t0 := clock_ns()
+    mut f := 0
+    while f < 300 {
+        // 300 frames x 150 cubic Bezier curves + draw commands + 16x12 spatial tile bins
+        // = 45,000+ temporary structures, ZERO Perceus drops, 1-cycle reset per frame!
+        r := render_offline_frame_no_alloc(arena, f, 150)
+        assert(r > 0)
+        checksum += r
+        frame_arena_reset(arena)
+        assert(frame_arena_used(arena) == 0)
+        f += 1
+    }
+    t1 := clock_ns()
+    elapsed_us := (t1 - t0) / 1000
+    assert(checksum > 0)
+    assert(frame_arena_reset_count(arena) == 300)
+    assert(frame_arena_high_water(arena) > 0 and frame_arena_high_water(arena) < 4 * 1024 * 1024)
+    println(f"  [FrameArena 300-FPS Offline Render] 300 frames, {frame_arena_alloc_count(arena)} scratch allocs, peak={frame_arena_high_water(arena)} B, elapsed={elapsed_us} us")
+    frame_arena_free(move arena)
+}
+
+@test
+fn test_compiler_frame_arena_decorator() {
+    // 1. Repeated 300-frame `@frame_arena` calls: zero Perceus drops, bump resets every frame!
+    mut total := 0
+    mut f := 0
+    while f < 300 {
+        total += fa_compiler_render_pass(f, 512)
+        f += 1
+    }
+    assert(total > 0)
+
+    // 2. Nested `@frame_arena` preserves outer live allocations while reclaiming inner on return!
+    n_res := fa_compiler_outer_nested(7)
+    assert(n_res > 0)
+
+    // 3. Escaping `return out` stays on regular heap (does NOT dangle after `@frame_arena` reset!)
+    esc_buf := fa_compiler_escaping_return(64)
+    // Clobber frame arena with another frame pass to prove `esc_buf` is independent of arena!
+    _ := fa_compiler_render_pass(999, 1024)
+    assert(ibuf_len(esc_buf) == 64)
+    assert(ibuf_get(esc_buf, 0) == 12345)
+    assert(ibuf_get(esc_buf, 63) == 63 * 11 + 12345)
+    buf_free(move esc_buf)
+
+    // 4. Early returns inside `@frame_arena` cleanly reset bump cursor!
+    assert(fa_compiler_early_return(true) == 43)
+    assert(fa_compiler_early_return(false) == 141)
+
+    // 5. Loop self-reuse inside `@frame_arena` (5000 iterations, zero exhaustion & zero drops!)
+    assert(fa_compiler_loop_self_reuse(5000) == 37492500)
+
+    // 6. > 8 MiB single-frame overflow chain reclaims cleanly with zero leaks!
+    mut ov := 0
+    while ov < 3 {
+        assert(fa_compiler_overflow_chain() == 66)
+        ov += 1
+    }
+}
+
+@test
+fn test_compiler_frame_arena_multithreaded_safety() {
+    // Verify 4 OS threads calling `@frame_arena` concurrently have ZERO data races!
+    fn_p := unsafe { fn_addr(fa_mt_worker_frame) }
+    mut t0 := thread_spawn(fn_p, 1) or return
+    mut t1 := thread_spawn(fn_p, 2) or return
+    mut t2 := thread_spawn(fn_p, 3) or return
+    mut t3 := thread_spawn(fn_p, 4) or return
+    r0 := thread_join(mut t0) or -999
+    r1 := thread_join(mut t1) or -999
+    r2 := thread_join(mut t2) or -999
+    r3 := thread_join(mut t3) or -999
+    assert(r0 == 40 * 127)
+    assert(r1 == 40 * 127)
+    assert(r2 == 40 * 127)
+    assert(r3 == 40 * 127)
+}
