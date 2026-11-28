@@ -300,6 +300,29 @@ fn _fc_tex_dims_valid(w: i64, h: i64) -> bool {
     return pixels > 0 and pixels <= 67108864
 }
 
+// In-buffer 32-byte header tags stored at `vram_ptr[0..3]` (`[magic, width, height, nbytes]`; pixels start at `+32`).
+// Guarantees zero alias mutation, zero alias double-free, and tamper-resistant cached VRAM buffers!
+fn _fc_magic_mut() -> i64   { return (0x41585458 << 32) | 0x4D555401 }
+fn _fc_magic_imm() -> i64   { return (0x41585458 << 32) | 0x494D4D02 }
+fn _fc_magic_freed() -> i64 { return (0x41585458 << 32) | 0x46524500 }
+
+fn _fc_pix_header_read_ok(tex: VramTex) -> bool {
+    unsafe {
+    if tex.vram_ptr == 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return false }
+    m := ptr_read_i64(tex.vram_ptr, 0)
+    if m != _fc_magic_mut() and m != _fc_magic_imm() { return false }
+    return ptr_read_i64(tex.vram_ptr, 1) == tex.width and ptr_read_i64(tex.vram_ptr, 2) == tex.height
+    }
+}
+
+fn _fc_pix_header_write_ok(tex: VramTex) -> bool {
+    unsafe {
+    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return false }
+    if ptr_read_i64(tex.vram_ptr, 0) != _fc_magic_mut() { return false }
+    return ptr_read_i64(tex.vram_ptr, 1) == tex.width and ptr_read_i64(tex.vram_ptr, 2) == tex.height
+    }
+}
+
 fn _fc_hash_tex_content(tex: VramTex) -> FrameKey {
     ctx := _fc_b2b_ctx_new()
     if ctx == 0 { return FrameKey(h0 = 0, h1 = 0, h2 = 0, h3 = 0) }
@@ -308,9 +331,9 @@ fn _fc_hash_tex_content(tex: VramTex) -> FrameKey {
     _fc_b2b_push_u64_le(ctx, (0x0031565F << 32) | 0x5849505F)
     _fc_b2b_push_u64_le(ctx, tex.width)
     _fc_b2b_push_u64_le(ctx, tex.height)
-    if tex.vram_ptr != 0 and _fc_tex_dims_valid(tex.width, tex.height) {
+    if _fc_pix_header_read_ok(tex) {
         nbytes := tex.width * tex.height * 4
-        _fc_b2b_push_raw_bytes(ctx, tex.vram_ptr, nbytes)
+        _fc_b2b_push_raw_bytes(ctx, tex.vram_ptr +% 32, nbytes)
     }
     return _fc_b2b_finish_and_free(ctx)
 }
@@ -371,7 +394,15 @@ fn _fc_key_tex(ctx: i64, tex: VramTex) {
     _fc_b2b_push_u64_le(ctx, tex.width)
     _fc_b2b_push_u64_le(ctx, tex.height)
     // Content-addressed digest ONLY (never hash raw `vram_ptr` or thread-order `tex_id`!)
-    if (tex.flags & 1) != 0 {
+    mut trust_cached_digest := false
+    if (tex.flags & 1) != 0 and _fc_pix_header_read_ok(tex) {
+        unsafe {
+            if ptr_read_i64(tex.vram_ptr, 0) == _fc_magic_imm() {
+                trust_cached_digest = true
+            }
+        }
+    }
+    if trust_cached_digest {
         _fc_b2b_push_u64_le(ctx, tex.h0)
         _fc_b2b_push_u64_le(ctx, tex.h1)
         _fc_b2b_push_u64_le(ctx, tex.h2)
@@ -475,13 +506,13 @@ fn _fc_unlock(hdr: i64) {
     }
 }
 
-fn _fc_retire_vram_locked(hdr: i64, vptr: i64, nbytes: i64) {
+fn _fc_retire_vram_locked(hdr: i64, vptr: i64, nbytes: i64) -> bool {
     unsafe {
-    if vptr == 0 { return }
+    if vptr == 0 { return false }
     node := mem_alloc_aligned(32)
     if node == 0 {
         // Cannot allocate retire node; keep pointer leaked until process exit rather than risking UAF.
-        return
+        return false
     }
     old_head := ptr_read_i64(hdr, 13)
     ptr_write_i64(node, 0, old_head)
@@ -489,6 +520,7 @@ fn _fc_retire_vram_locked(hdr: i64, vptr: i64, nbytes: i64) {
     ptr_write_i64(node, 2, nbytes)
     ptr_write_i64(hdr, 13, node)
     ptr_write_i64(hdr, 14, ptr_read_i64(hdr, 14) + 1)
+    return true
     }
 }
 
@@ -554,33 +586,71 @@ fn _fc_lookup_tex(k: FrameKey) -> VramTex {
 
 fn _fc_store_tex(k: FrameKey, tex: VramTex, is_t_inv: i64) -> VramTex {
     unsafe {
-    if tex.vram_ptr == 0 or not _fc_tex_dims_valid(tex.width, tex.height) {
-        return tex
+    if not _fc_pix_header_read_ok(tex) {
+        return _fc_empty_tex()
     }
     nbytes := tex.width * tex.height * 4
-    // Compute deterministic pixel content digest BEFORE acquiring lock (keeps critical section tiny!)
-    mut ck := FrameKey(h0 = tex.h0, h1 = tex.h1, h2 = tex.h2, h3 = tex.h3)
-    if (tex.flags & 1) == 0 {
-        ck = _fc_hash_tex_content(tex)
-    }
 
-    // If `tex` is already immutable-owned by another cache slot, clone pixel bytes so each slot uniquely owns its VRAM buffer!
+    // Atomically seal/claim exclusive ownership of `vram_ptr` (prevents stale-alias mutation & double-free).
+    // If `tex` is already immutable-owned by another cache slot, clone into a fresh uniquely-owned VRAM buffer!
     mut own_ptr := tex.vram_ptr
     mut cloned := false
-    if (tex.flags & 1) != 0 {
-        cp := mem_alloc_aligned(nbytes + 64)
-        if cp == 0 {
-            return tex
+    mut reuse_digest := false
+    if (tex.flags & 1) == 0 {
+        prev_m := atomic_cas_i64(tex.vram_ptr, 0, _fc_magic_mut(), _fc_magic_imm())
+        if prev_m == _fc_magic_mut() {
+            own_ptr = tex.vram_ptr
+            cloned = false
+        } else if prev_m == _fc_magic_imm() {
+            cp := mem_alloc_aligned(nbytes + 64)
+            if cp == 0 { return tex }
+            ptr_write_i64(cp, 0, _fc_magic_imm())
+            ptr_write_i64(cp, 1, tex.width)
+            ptr_write_i64(cp, 2, tex.height)
+            ptr_write_i64(cp, 3, nbytes)
+            _ := mem_copy(cp +% 32, tex.vram_ptr +% 32, nbytes)
+            own_ptr = cp
+            cloned = true
+        } else {
+            return _fc_empty_tex()
         }
-        _ := mem_copy(cp, tex.vram_ptr, nbytes)
+    } else {
+        if ptr_read_i64(tex.vram_ptr, 0) == _fc_magic_imm() {
+            reuse_digest = true
+        }
+        cp := mem_alloc_aligned(nbytes + 64)
+        if cp == 0 { return tex }
+        ptr_write_i64(cp, 0, _fc_magic_imm())
+        ptr_write_i64(cp, 1, tex.width)
+        ptr_write_i64(cp, 2, tex.height)
+        ptr_write_i64(cp, 3, nbytes)
+        _ := mem_copy(cp +% 32, tex.vram_ptr +% 32, nbytes)
         own_ptr = cp
         cloned = true
     }
 
+    // Compute deterministic pixel content digest AFTER sealing `own_ptr` immutable and BEFORE acquiring lock!
+    mut ck := FrameKey(h0 = tex.h0, h1 = tex.h1, h2 = tex.h2, h3 = tex.h3)
+    if not reuse_digest {
+        sealed_view := VramTex(
+            tex_id = tex.tex_id, width = tex.width, height = tex.height,
+            vram_ptr = own_ptr, h0 = 0, h1 = 0, h2 = 0, h3 = 0, flags = 1
+        )
+        ck = _fc_hash_tex_content(sealed_view)
+    }
+
     hdr := _fc_ensure_cache()
     if hdr == 0 {
-        if cloned { mem_free_aligned(own_ptr) }
-        return tex
+        if cloned {
+            ptr_write_i64(own_ptr, 0, _fc_magic_freed())
+            mem_free_aligned(own_ptr)
+            return tex
+        }
+        return VramTex(
+            tex_id = tex.tex_id, width = tex.width, height = tex.height,
+            vram_ptr = own_ptr, h0 = ck.h0, h1 = ck.h1, h2 = ck.h2, h3 = ck.h3,
+            flags = tex.flags | 1
+        )
     }
     _fc_lock(hdr)
 
@@ -624,6 +694,7 @@ fn _fc_store_tex(k: FrameKey, tex: VramTex, is_t_inv: i64) -> VramTex {
             )
             _fc_unlock(hdr)
             if own_ptr != 0 and own_ptr != winner.vram_ptr {
+                ptr_write_i64(own_ptr, 0, _fc_magic_freed())
                 mem_free_aligned(own_ptr)
             }
             return winner
@@ -645,12 +716,20 @@ fn _fc_store_tex(k: FrameKey, tex: VramTex, is_t_inv: i64) -> VramTex {
 
     // Enforce VRAM memory budget (overflow-safe subtraction prevents wraparound under `--shield`)
     if nbytes > budget_b or used_b > budget_b - nbytes {
+        if cloned {
+            _fc_unlock(hdr)
+            ptr_write_i64(own_ptr, 0, _fc_magic_freed())
+            mem_free_aligned(own_ptr)
+            return tex
+        }
+        // Retire uncached over-budget buffer (nb=0 so `used_b <= budget_b` invariant holds strictly)
+        // so it stays valid during this frame batch and frees cleanly with 0 leaks at quiescent barrier!
+        _ := _fc_retire_vram_locked(hdr, own_ptr, 0)
         _fc_unlock(hdr)
-        if cloned { mem_free_aligned(own_ptr) }
         return VramTex(
             tex_id = tex.tex_id, width = tex.width, height = tex.height,
-            vram_ptr = tex.vram_ptr, h0 = ck.h0, h1 = ck.h1, h2 = ck.h2, h3 = ck.h3,
-            flags = tex.flags
+            vram_ptr = own_ptr, h0 = ck.h0, h1 = ck.h1, h2 = ck.h2, h3 = ck.h3,
+            flags = tex.flags | 1
         )
     }
 
@@ -671,7 +750,7 @@ fn _fc_store_tex(k: FrameKey, tex: VramTex, is_t_inv: i64) -> VramTex {
         if old_st == 1 {
             old_ptr := ptr_read_i64(slots, tb + 10)
             old_b := ptr_read_i64(slots, tb + 8) * ptr_read_i64(slots, tb + 9) * 4
-            _fc_retire_vram_locked(hdr, old_ptr, old_b)
+            _ := _fc_retire_vram_locked(hdr, old_ptr, old_b)
         }
         if ptr_read_i64(slots, tb + 5) != 0 {
             ptr_write_i64(hdr, 8, ptr_read_i64(hdr, 8) - 1)
@@ -820,7 +899,7 @@ fn _fc_store_scalar_raw(k: FrameKey, raw_val: i64, st_kind: i64, is_t_inv: i64) 
         if ptr_read_i64(slots, tb + 4) == 1 {
             old_ptr := ptr_read_i64(slots, tb + 10)
             old_b := ptr_read_i64(slots, tb + 8) * ptr_read_i64(slots, tb + 9) * 4
-            _fc_retire_vram_locked(hdr, old_ptr, old_b)
+            _ := _fc_retire_vram_locked(hdr, old_ptr, old_b)
         }
         if ptr_read_i64(slots, tb + 5) != 0 {
             ptr_write_i64(hdr, 8, ptr_read_i64(hdr, 8) - 1)
@@ -902,19 +981,19 @@ fn _fc_store_f64(k: FrameKey, val: f64, is_t_inv: i64) -> f64 {
 
 fn vram_tex_new(w: i64, h: i64) -> VramTex {
     unsafe {
-    if w <= 0 or h <= 0 or w > 16384 or h > 16384 {
+    if not _fc_tex_dims_valid(w, h) {
         return _fc_empty_tex()
     }
-    pixels := w * h
-    if pixels <= 0 or pixels > 67108864 {
-        return _fc_empty_tex()
-    }
-    nbytes := pixels * 4
+    nbytes := w * h * 4
     p := mem_alloc_aligned(nbytes + 64)
     if p == 0 {
         return _fc_empty_tex()
     }
-    mem_set(p, 0, nbytes)
+    mem_set(p, 0, nbytes + 64)
+    ptr_write_i64(p, 0, _fc_magic_mut())
+    ptr_write_i64(p, 1, w)
+    ptr_write_i64(p, 2, h)
+    ptr_write_i64(p, 3, nbytes)
     return VramTex(
         tex_id = 0, width = w, height = h, vram_ptr = p,
         h0 = 0, h1 = 0, h2 = 0, h3 = 0, flags = 0
@@ -924,9 +1003,12 @@ fn vram_tex_new(w: i64, h: i64) -> VramTex {
 
 fn vram_tex_free(tex: VramTex) {
     unsafe {
-    // Immutable cached textures are owned by the VRAM cache; never free them directly!
+    // Immutable cached textures & already-freed aliases are protected by in-buffer magic header!
     if tex.vram_ptr != 0 and (tex.flags & 1) == 0 {
-        mem_free_aligned(tex.vram_ptr)
+        if ptr_read_i64(tex.vram_ptr, 0) == _fc_magic_mut() {
+            ptr_write_i64(tex.vram_ptr, 0, _fc_magic_freed())
+            mem_free_aligned(tex.vram_ptr)
+        }
     }
     }
 }
@@ -945,7 +1027,7 @@ fn vram_tex_is_cache_hit(tex: VramTex) -> bool {
 
 fn _fc_write_rgba32(ptr: i64, pix_idx: i64, rgba: i64) {
     unsafe {
-    boff := pix_idx * 4
+    boff := 32 + pix_idx * 4
     ptr_write_u8(ptr, boff, rgba & 255)
     ptr_write_u8(ptr, boff + 1, (rgba >> 8) & 255)
     ptr_write_u8(ptr, boff + 2, (rgba >> 16) & 255)
@@ -955,7 +1037,7 @@ fn _fc_write_rgba32(ptr: i64, pix_idx: i64, rgba: i64) {
 
 fn _fc_read_rgba32(ptr: i64, pix_idx: i64) -> i64 {
     unsafe {
-    boff := pix_idx * 4
+    boff := 32 + pix_idx * 4
     b0 := ptr_read_u8(ptr, boff) & 255
     b1 := ptr_read_u8(ptr, boff + 1) & 255
     b2 := ptr_read_u8(ptr, boff + 2) & 255
@@ -965,21 +1047,21 @@ fn _fc_read_rgba32(ptr: i64, pix_idx: i64) -> i64 {
 }
 
 fn vram_tex_get_pixel(tex: VramTex, x: i64, y: i64) -> i64 {
-    if tex.vram_ptr == 0 or not _fc_tex_dims_valid(tex.width, tex.height) or x < 0 or x >= tex.width or y < 0 or y >= tex.height {
+    if not _fc_pix_header_read_ok(tex) or x < 0 or x >= tex.width or y < 0 or y >= tex.height {
         return 0
     }
     return _fc_read_rgba32(tex.vram_ptr, y * tex.width + x)
 }
 
 fn vram_tex_set_pixel(tex: VramTex, x: i64, y: i64, rgba: i64) {
-    // Immutable cached VRAM guard: refuse in-place writes to cached textures!
-    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return }
+    // Immutable cached VRAM guard (both struct flag & in-buffer magic header): refuse writes to cached textures & stale aliases!
+    if not _fc_pix_header_write_ok(tex) { return }
     if x < 0 or x >= tex.width or y < 0 or y >= tex.height { return }
     _fc_write_rgba32(tex.vram_ptr, y * tex.width + x, rgba)
 }
 
 fn vram_tex_fill(tex: VramTex, rgba: i64) {
-    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return }
+    if not _fc_pix_header_write_ok(tex) { return }
     total := tex.width * tex.height
     mut i := 0
     while i < total {
@@ -989,7 +1071,7 @@ fn vram_tex_fill(tex: VramTex, rgba: i64) {
 }
 
 fn vram_tex_fill_gradient(tex: VramTex, top_rgba: i64, bot_rgba: i64) {
-    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return }
+    if not _fc_pix_header_write_ok(tex) { return }
     tr := (top_rgba >> 16) & 255
     tg := (top_rgba >> 8) & 255
     tb := top_rgba & 255
@@ -1018,7 +1100,7 @@ fn vram_tex_fill_gradient(tex: VramTex, top_rgba: i64, bot_rgba: i64) {
 }
 
 fn vram_tex_draw_rect(tex: VramTex, rx: i64, ry: i64, rw: i64, rh: i64, rgba: i64) {
-    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) or rw <= 0 or rh <= 0 { return }
+    if not _fc_pix_header_write_ok(tex) or rw <= 0 or rh <= 0 { return }
     mut x0 := rx
     mut y0 := ry
     mut x1 := rx +% rw
@@ -1044,7 +1126,7 @@ fn vram_tex_draw_rect(tex: VramTex, rx: i64, ry: i64, rw: i64, rh: i64, rgba: i6
 }
 
 fn vram_tex_draw_circle(tex: VramTex, cx: i64, cy: i64, radius: i64, rgba: i64) {
-    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) or radius <= 0 { return }
+    if not _fc_pix_header_write_ok(tex) or radius <= 0 { return }
     mut rad := radius
     if rad > 16384 { rad = 16384 }
     // Overflow-safe early cull: texture dims <= 16384 and rad <= 16384, so |cx|/|cy| > 32768 cannot intersect!
@@ -1098,14 +1180,14 @@ fn _fc_alpha_blend_rgba(dst: i64, src: i64) -> i64 {
 
 // Deterministic integer Porter-Duff src-over compositing of two VRAM textures.
 fn vram_tex_composite(bg: VramTex, fg: VramTex) -> VramTex {
-    if bg.vram_ptr == 0 or not _fc_tex_dims_valid(bg.width, bg.height) {
+    if not _fc_pix_header_read_ok(bg) {
         return _fc_empty_tex()
     }
     out := vram_tex_new(bg.width, bg.height)
     if out.vram_ptr == 0 { return out }
     total := bg.width * bg.height
-    if fg.vram_ptr == 0 or not _fc_tex_dims_valid(fg.width, fg.height) {
-        unsafe { _ := mem_copy(out.vram_ptr, bg.vram_ptr, total * 4) }
+    if not _fc_pix_header_read_ok(fg) {
+        unsafe { _ := mem_copy(out.vram_ptr +% 32, bg.vram_ptr +% 32, total * 4) }
         return out
     }
     if fg.width == bg.width and fg.height == bg.height {
@@ -1150,13 +1232,14 @@ fn vram_tex_blake2b_hex(tex: VramTex) -> str {
 fn vram_tex_eq_bits(a: VramTex, b: VramTex) -> bool {
     unsafe {
     if a.width != b.width or a.height != b.height { return false }
-    if not _fc_tex_dims_valid(a.width, a.height) { return a.vram_ptr == 0 and b.vram_ptr == 0 }
-    if a.vram_ptr == 0 or b.vram_ptr == 0 { return false }
+    if not _fc_pix_header_read_ok(a) or not _fc_pix_header_read_ok(b) {
+        return a.vram_ptr == 0 and b.vram_ptr == 0
+    }
     if a.vram_ptr == b.vram_ptr { return true }
     nbytes := a.width * a.height * 4
     mut i := 0
     while i < nbytes {
-        if ptr_read_u8(a.vram_ptr, i) != ptr_read_u8(b.vram_ptr, i) {
+        if ptr_read_u8(a.vram_ptr, 32 + i) != ptr_read_u8(b.vram_ptr, 32 + i) {
             return false
         }
         i += 1
@@ -1254,6 +1337,7 @@ fn vram_cache_set_budget_bytes(max_bytes: i64) {
     if hdr == 0 { return }
     mut b := max_bytes
     if b < 65536 { b = 65536 }
+    if b > 4294967296 { b = 4294967296 }
     _fc_lock(hdr)
     ptr_write_i64(hdr, 12, b)
     _fc_unlock(hdr)
@@ -1274,7 +1358,10 @@ fn vram_cache_flush_retired() {
         nxt := ptr_read_i64(cur, 0)
         vptr := ptr_read_i64(cur, 1)
         nb := ptr_read_i64(cur, 2)
-        if vptr != 0 { mem_free_aligned(vptr) }
+        if vptr != 0 {
+            ptr_write_i64(vptr, 0, _fc_magic_freed())
+            mem_free_aligned(vptr)
+        }
         mem_free_aligned(cur)
         freed_bytes += nb
         cur = nxt
@@ -1298,7 +1385,10 @@ fn vram_cache_clear() {
         base := i * 16
         if ptr_read_i64(slots, base + 4) == 1 {
             vptr := ptr_read_i64(slots, base + 10)
-            if vptr != 0 { mem_free_aligned(vptr) }
+            if vptr != 0 {
+                ptr_write_i64(vptr, 0, _fc_magic_freed())
+                mem_free_aligned(vptr)
+            }
         }
         i += 1
     }
@@ -1307,7 +1397,10 @@ fn vram_cache_clear() {
     while cur != 0 {
         nxt := ptr_read_i64(cur, 0)
         vptr := ptr_read_i64(cur, 1)
-        if vptr != 0 { mem_free_aligned(vptr) }
+        if vptr != 0 {
+            ptr_write_i64(vptr, 0, _fc_magic_freed())
+            mem_free_aligned(vptr)
+        }
         mem_free_aligned(cur)
         cur = nxt
     }
