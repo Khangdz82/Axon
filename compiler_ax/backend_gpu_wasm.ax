@@ -3037,15 +3037,21 @@ fn gpu_lookup_local_expr(pool: ByteBuf, locals_kv: IntBuf, soff: i64, slen: i64)
 }
 
 // Lowers an `@gpu_kernel` f32 AST expression into SPIR-V 1.6 SSA instructions.
-// `state`: `[0]=next_id, [1]=dst_param_soff, [2]=dst_param_slen, [3]=src_param_soff, [4]=src_param_slen, [5]=scale_param_soff, [6]=scale_param_slen`
+// `state`: `[0]=next_id, [1]=dst_param_soff, [2]=dst_param_slen, [3]=src_param_soff, [4]=src_param_slen, [5]=scale_param_soff, [6]=scale_param_slen, [7]=ops_emitted`
+// Enforces strict op/buffer budgets (`ops <= 160`) to prevent exponential DAG-explosion DoS (`CWE-400`/`CWE-776`).
 // Returns SSA ID of computed float32 (`%23=dst[gid]`, `%24=src[gid]`, `%14=default_scale`).
 fn spv_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, locals_kv: IntBuf, consts_buf: ByteBuf, body_buf: ByteBuf, state: IntBuf, depth: i64) -> i64 {
     if eid <= 0 or depth > 32 { return 24 }
+    ops := ibuf_get(state, 7)
+    if ops >= 160 or buf_len(consts_buf) + 32 >= 4096 or buf_len(body_buf) + 64 >= 8192 {
+        return 24
+    }
     k := ast_kind(nodes, eid)
     if k == nk_float() {
         f32b := gpu_f64_bits_to_f32_bits(ast_get(nodes, eid, 1))
         cid := ibuf_get(state, 0)
         ibuf_set(state, 0, cid + 1)
+        ibuf_set(state, 7, ops + 1)
         spv_op(consts_buf, 4, 43); spv_w(consts_buf, 7); spv_w(consts_buf, cid); spv_w(consts_buf, f32b)
         return cid
     }
@@ -3053,6 +3059,7 @@ fn spv_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, loc
         f32b := gpu_i64_to_f32_bits(ast_get(nodes, eid, 1))
         cid := ibuf_get(state, 0)
         ibuf_set(state, 0, cid + 1)
+        ibuf_set(state, 7, ops + 1)
         spv_op(consts_buf, 4, 43); spv_w(consts_buf, 7); spv_w(consts_buf, cid); spv_w(consts_buf, f32b)
         return cid
     }
@@ -3088,8 +3095,11 @@ fn spv_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, loc
     if k == nk_unary() {
         inner := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, consts_buf, body_buf, state, depth + 1)
         if ast_get(nodes, eid, 1) == uop_neg() {
+            ops2 := ibuf_get(state, 7)
+            if ops2 >= 160 or buf_len(body_buf) + 64 >= 8192 { return inner }
             rid := ibuf_get(state, 0)
             ibuf_set(state, 0, rid + 1)
+            ibuf_set(state, 7, ops2 + 1)
             spv_op(body_buf, 4, 127); spv_w(body_buf, 7); spv_w(body_buf, rid); spv_w(body_buf, inner) // OpFNegate
             return rid
         }
@@ -3099,12 +3109,15 @@ fn spv_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, loc
         op := ast_get(nodes, eid, 1)
         lid := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, consts_buf, body_buf, state, depth + 1)
         rid := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 3), locals_kv, consts_buf, body_buf, state, depth + 1)
+        ops2 := ibuf_get(state, 7)
+        if ops2 >= 160 or buf_len(body_buf) + 64 >= 8192 { return lid }
         mut sop := 129 // OpFAdd
         if op == op_sub() or op == op_wrap_sub() { sop = 131 }       // OpFSub
         else if op == op_mul() or op == op_wrap_mul() { sop = 133 }  // OpFMul
         else if op == op_div() { sop = 136 }                         // OpFDiv
         out_id := ibuf_get(state, 0)
         ibuf_set(state, 0, out_id + 1)
+        ibuf_set(state, 7, ops2 + 1)
         spv_op(body_buf, 5, sop); spv_w(body_buf, 7); spv_w(body_buf, out_id); spv_w(body_buf, lid); spv_w(body_buf, rid)
         return out_id
     }
@@ -3125,6 +3138,7 @@ fn compile_gpu_spirv_single(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     ibuf_push(state, 0); ibuf_push(state, 0) // [1..2] dst param
     ibuf_push(state, 0); ibuf_push(state, 0) // [3..4] src param
     ibuf_push(state, 0); ibuf_push(state, 0) // [5..6] scale param
+    ibuf_push(state, 0)                      // [7] ops_emitted budget (cap 160)
 
     if gfi >= 0 {
         fo := ibuf_get(sym, 7) + gfi * 10
@@ -3313,11 +3327,16 @@ fn ptx_push_i64(out: ByteBuf, val_in: i64) {
 
 fn ptx_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, locals_kv: IntBuf, body_out: ByteBuf, state: IntBuf, depth: i64) -> i64 {
     if eid <= 0 or depth > 32 { return 3 }
+    ops := ibuf_get(state, 7)
+    if ops >= 160 or buf_len(body_out) + 80 >= 8192 {
+        return 3
+    }
     k := ast_kind(nodes, eid)
     if k == nk_float() or k == nk_int() {
         f32b := if k == nk_float() { gpu_f64_bits_to_f32_bits(ast_get(nodes, eid, 1)) } else { gpu_i64_to_f32_bits(ast_get(nodes, eid, 1)) }
         rid := ibuf_get(state, 0)
         ibuf_set(state, 0, rid + 1)
+        ibuf_set(state, 7, ops + 1)
         buf_push_str(body_out, "    mov.f32 %f")
         ptx_push_i64(body_out, rid)
         buf_push_str(body_out, ", 0f")
@@ -3357,8 +3376,11 @@ fn ptx_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, loc
     if k == nk_unary() {
         inner := ptx_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, body_out, state, depth + 1)
         if ast_get(nodes, eid, 1) == uop_neg() {
+            ops2 := ibuf_get(state, 7)
+            if ops2 >= 160 or buf_len(body_out) + 80 >= 8192 { return inner }
             rid := ibuf_get(state, 0)
             ibuf_set(state, 0, rid + 1)
+            ibuf_set(state, 7, ops2 + 1)
             buf_push_str(body_out, "    neg.f32 %f")
             ptx_push_i64(body_out, rid)
             buf_push_str(body_out, ", %f")
@@ -3372,8 +3394,11 @@ fn ptx_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, loc
         op := ast_get(nodes, eid, 1)
         lreg := ptx_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, body_out, state, depth + 1)
         rreg := ptx_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 3), locals_kv, body_out, state, depth + 1)
+        ops2 := ibuf_get(state, 7)
+        if ops2 >= 160 or buf_len(body_out) + 80 >= 8192 { return lreg }
         rid := ibuf_get(state, 0)
         ibuf_set(state, 0, rid + 1)
+        ibuf_set(state, 7, ops2 + 1)
         if op == op_sub() or op == op_wrap_sub() {
             buf_push_str(body_out, "    sub.f32 %f")
         } else if op == op_mul() or op == op_wrap_mul() {
@@ -3408,6 +3433,7 @@ fn ptx_emit_one_kernel(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
     ibuf_push(state, 0); ibuf_push(state, 0) // [1..2] dst param
     ibuf_push(state, 0); ibuf_push(state, 0) // [3..4] src param
     ibuf_push(state, 0); ibuf_push(state, 0) // [5..6] scale param
+    ibuf_push(state, 0)                      // [7] ops_emitted budget (cap 160)
 
     if fi >= 0 {
         fo := ibuf_get(sym, 7) + fi * 10
