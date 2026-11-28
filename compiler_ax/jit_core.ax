@@ -43,6 +43,24 @@ fn jit_sess_valid(sess: i64) -> bool {
     unsafe { return ptr_read_i64(sess, 0) == jit_magic() }
 }
 
+// Lightweight TTAS atomic spinlock on `sess[33]` protecting concurrent reload/lookup/reclaim/close!
+fn jit_sess_lock(sess: i64) {
+    if sess == 0 { return }
+    unsafe {
+        lock_addr := sess + 33 * 8
+        while atomic_cas_i64(lock_addr, 0, 0, 1) != 0 {
+            cpu_pause()
+        }
+    }
+}
+
+fn jit_sess_unlock(sess: i64) {
+    if sess == 0 { return }
+    unsafe {
+        atomic_store_rel_i64(sess + 33 * 8, 0, 0)
+    }
+}
+
 fn jit_str_has_nul(s: str) -> bool {
     n := str_len(s)
     mut i := 0
@@ -1376,6 +1394,21 @@ fn jit_hash_ast(h_in: i64, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, nid: i64
     return jit_hmix(h, s6)
 }
 
+// Returns true iff `fni` is an uninstantiated generic type-parameter template (`kind == 0` in `extra[goff + gi*4]`).
+fn jit_is_generic_template(nodes: IntBuf, extra: IntBuf, sym: IntBuf, fni: i64) -> bool {
+    fnid := ibuf_get(sym, ibuf_get(sym, 7) + fni * 10 + 2)
+    moff := ushr64(ast_get(nodes, fnid, 4), 16)
+    if moff <= 0 { return false }
+    goff := ibuf_get(extra, moff + 7)
+    gcnt := ibuf_get(extra, moff + 8)
+    mut gi := 0
+    while gi < gcnt {
+        if ibuf_get(extra, goff + gi * 4) == 0 { return true }
+        gi += 1
+    }
+    return false
+}
+
 fn jit_hash_fn_decl(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fni: i64) -> i64 {
     f_base := ibuf_get(sym, 7)
     fo := f_base + fni * 10
@@ -1387,7 +1420,7 @@ fn jit_hash_fn_decl(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fn
     h = jit_hmix(h, ibuf_get(sym, fo + 5)) // ret_ty
     h = jit_hmix(h, ibuf_get(sym, fo + 8)) // fast_abi
 
-    // Hash `@extern` DLL name BY STRING BYTES (never raw pool offset!), `@tile`, `@pipeline_stages`, `@workgroup`, & generic params!
+    // Hash `@extern` DLL name BY STRING BYTES (never raw pool offset!), `@tile`, `@pipeline_stages`, `@workgroup`, & 4-word generic params!
     moff := ushr64(ast_get(nodes, fnid, 4), 16)
     if moff > 0 {
         dsoff := ibuf_get(extra, moff)
@@ -1407,7 +1440,10 @@ fn jit_hash_fn_decl(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fn
         h = jit_hmix(h, gcnt)
         mut gi := 0
         while gi < gcnt {
-            h = jit_hpool(h, pool, ibuf_get(extra, goff + gi * 2), ibuf_get(extra, goff + gi * 2 + 1))
+            gb := goff + gi * 4
+            h = jit_hmix(h, ibuf_get(extra, gb))
+            h = jit_hpool(h, pool, ibuf_get(extra, gb + 1), ibuf_get(extra, gb + 2))
+            h = jit_hmix(h, ibuf_get(extra, gb + 3))
             gi += 1
         }
     }
@@ -1869,7 +1905,7 @@ fn jit_verify_sandbox_ast(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntB
         fo := f_base + fi * 10
         fnid := ibuf_get(sym, fo + 2)
         flags := ibuf_get(sym, fo + 9)
-        if (flags & (fnflag_unsafe() | fnflag_extern())) != 0 {
+        if (flags & (fnflag_unsafe() | fnflag_extern() | fnflag_shield() | fnflag_whitebox() | fnflag_async() | fnflag_frame_arena())) != 0 {
             ibuf_set(err_out, 0, 501)
             ibuf_set(err_out, 1, ast_span(nodes, fnid))
             return false
@@ -2031,6 +2067,8 @@ fn jit_emit_init_stub(cg: CodegenCtx) -> i64 {
 fn jit_is_trampoline_safe_params(cg: CodegenCtx, fni: i64) -> bool {
     f_off := ibuf_get(cg.sym, 7) + fni * 10
     fnid := ibuf_get(cg.sym, f_off + 2)
+    flags := ibuf_get(cg.sym, f_off + 9)
+    if (flags & fnflag_async()) != 0 { return false }
     p_base := ibuf_get(cg.sym, f_off + 3)
     p_cnt := ibuf_get(cg.sym, f_off + 4)
     pl_off := ast_get(cg.nodes, fnid, 3)
@@ -2122,6 +2160,9 @@ fn jit_emit_trampoline(cg: CodegenCtx, fni: i64) -> i64 {
             if total_slots >= 6 { mc_b4(c, 0x4C, 0x8B, 0x58, 0x28) } // MOV R11, [RAX + 40]
         }
         cg_call_fn(cg, fni)
+        if ret_ty == ty_unit() {
+            mc_b2(c, 0x31, 0xC0) // XOR EAX, EAX (never leak stale register/pointer on unit return)
+        }
     } else {
         // `ret_block` starts at `[RBP - ret_bytes]` (guaranteed >= `ret_slots * 8` bytes, zero-initialized slot 0!)
         mc_b3(c, 0x48, 0x89, 0xD1)                         // MOV RCX, RDX (arg_block)
@@ -2214,6 +2255,8 @@ fn jit_emit_safe_cabi_wrapper(cg: CodegenCtx, fni: i64) -> i64 {
     cg_call_fn(cg, fni)
     if ret_ty == ty_float() {
         mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0) // MOVQ XMM0, RAX
+    } else if ret_ty == ty_unit() {
+        mc_b2(c, 0x31, 0xC0) // XOR EAX, EAX
     }
     mc_b4(c, 0x48, 0x89, 0xEC, 0x5D)
     mc_b1(c, 0xC3)
@@ -2233,7 +2276,7 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
     mut os_mode := 3
     if os_k == 0 { os_mode = 1 } else if os_k == 1 { os_mode = 2 }
 
-    // 1. Seed reachability ONLY from dirty non-GPU, non-extern, non-comptime CPU functions!
+    // 1. Seed reachability ONLY from dirty concrete non-GPU, non-extern, non-comptime CPU functions!
     live := ibuf_new(f_cnt + 8)
     queue := ibuf_new(f_cnt + 8)
     mut i := 0
@@ -2241,12 +2284,15 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
         ibuf_push(live, 0)
         fo := f_base + i * 10
         flags := ibuf_get(sym, fo + 9)
-        if ibuf_get(dirty_flags, i) == 1 and (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 {
+        if ibuf_get(dirty_flags, i) == 1 and (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 and not jit_is_generic_template(nodes, extra, sym, i) {
             enqueue_live_fn_ax(live, queue, i)
         }
         i += 1
     }
-    // BFS transitive callees of dirty functions so every local `CALL rel32` resolves inside this slab!
+    // BFS transitive callees of dirty functions using depth-capped `jit_scan_deps_*` (covers `nk_block` tail exprs + 0-arg helpers!)
+    dep_tmp := ibuf_new(f_cnt + 8)
+    mut z_d := 0
+    while z_d < f_cnt { ibuf_push(dep_tmp, 0); z_d += 1 }
     mut qi := 0
     while qi < ibuf_len(queue) {
         fidx := ibuf_get(queue, qi)
@@ -2255,18 +2301,28 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
         fnid := ibuf_get(sym, fo + 2)
         flags := ibuf_get(sym, fo + 9)
         if (flags & fnflag_extern()) == 0 {
+            mut zd := 0
+            while zd < f_cnt { ibuf_set(dep_tmp, zd, 0); zd += 1 }
             pl_off := ast_get(nodes, fnid, 3)
             pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
             mut pi := 0
             while pi < pcnt {
                 pn := ibuf_get(extra, pl_off + pi)
-                scan_calls_expr_ax(pool, nodes, extra, sym, live, queue, ast_get(nodes, pn, 5))
+                jit_scan_deps_expr(pool, nodes, extra, sym, dep_tmp, ast_get(nodes, pn, 5), 0)
                 pi += 1
             }
             body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
-            scan_calls_block_ax(pool, nodes, extra, sym, live, queue, body)
+            jit_scan_deps_block(pool, nodes, extra, sym, dep_tmp, body, 0)
+            mut cj := 0
+            while cj < f_cnt {
+                if ibuf_get(dep_tmp, cj) == 1 and not jit_is_generic_template(nodes, extra, sym, cj) {
+                    enqueue_live_fn_ax(live, queue, cj)
+                }
+                cj += 1
+            }
         }
     }
+    buf_free(move dep_tmp)
     buf_free(move queue)
 
     // 2. Allocate compact CodegenCtx buffers proportional to live function count
@@ -2704,6 +2760,8 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
 // ============================================================================
 
 fn jit_core_open(opt_level: i64 = 2) -> i64 {
+    // Enable thread-safe slab allocator inside the compiler DLL/host so concurrent JIT sessions never race!
+    unsafe { mt_enable() }
     os_tbl := jit_os_init()
     if os_tbl == 0 { return 0 }
     unsafe {
@@ -2778,8 +2836,8 @@ fn jit_recompute_slab_refs(sess: i64) {
     }
 }
 
-// Reclaims all retired W^X slabs with `live_refs == 0` (`keep_grace_gen`: optionally preserve newest retired gen).
-fn jit_core_reclaim(sess: i64, keep_grace: i64 = 0) -> i64 {
+// Internal unlocked reclaim (caller MUST hold `jit_sess_lock(sess)`!)
+fn _jit_core_reclaim_locked(sess: i64, keep_grace: i64 = 0) -> i64 {
     if sess == 0 { return 0 }
     unsafe {
         if ptr_read_i64(sess, 0) != jit_magic() { return 0 }
@@ -2809,9 +2867,23 @@ fn jit_core_reclaim(sess: i64, keep_grace: i64 = 0) -> i64 {
     }
 }
 
+// Reclaims all retired W^X slabs with `live_refs == 0` (`keep_grace_gen`: optionally preserve newest retired gen).
+fn jit_core_reclaim(sess: i64, keep_grace: i64 = 0) -> i64 {
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
+    freed := _jit_core_reclaim_locked(sess, keep_grace)
+    jit_sess_unlock(sess)
+    return freed
+}
+
 fn jit_core_close(sess: i64) {
     if not jit_sess_valid(sess) { return }
+    jit_sess_lock(sess)
     unsafe {
+        if ptr_read_i64(sess, 0) != jit_magic() {
+            jit_sess_unlock(sess)
+            return
+        }
         // Clear magic FIRST to prevent re-entrant / double-close UAF
         ptr_write_i64(sess, 0, 0)
         os_tbl := ptr_read_i64(sess, 10)
@@ -2892,11 +2964,11 @@ fn jit_core_close(sess: i64) {
 // SECTION 8: Core Incremental Hot-Reload Pipeline (`jit_core_reload_ram`)
 // ============================================================================
 
-fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
+fn _jit_core_reload_buf_locked(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
     if not jit_sess_valid(sess) { return 0 }
     slen := buf_len(entry_src)
     if slen <= 0 or slen > jit_max_src_bytes() {
-        jit_set_error_str(sess, "JIT source exceeds allowed bounds (1..16 MB)")
+        jit_set_error_str(sess, "JIT source exceeds allowed bounds (1..4 MB)")
         return 0
     }
     unsafe {
@@ -2997,7 +3069,7 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
         ibuf_push(fn_hashes, fh)
 
         mut is_dirty := 0
-        if (flags & (fnflag_extern() | fnflag_comptime())) != 0 {
+        if (flags & (fnflag_extern() | fnflag_comptime())) != 0 or jit_is_generic_template(nodes, extra, sym, fi) {
             is_dirty = 0
         } else if force_all {
             is_dirty = 1
@@ -3082,7 +3154,7 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
     while fi < f_cnt {
         fo := f_base + fi * 10
         flags := ibuf_get(sym, fo + 9)
-        if (flags & (fnflag_extern() | fnflag_comptime())) == 0 {
+        if (flags & (fnflag_extern() | fnflag_comptime())) == 0 and not jit_is_generic_template(nodes, extra, sym, fi) {
             if (flags & (fnflag_gpu() | fnflag_shader())) != 0 {
                 if ibuf_get(dirty_flags, fi) == 1 { dirty_gpu += 1 } else { cached_gpu += 1 }
             } else {
@@ -3284,7 +3356,7 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
             while fi < f_cnt and new_cnt < cap {
                 fo := f_base + fi * 10
                 flags := ibuf_get(sym, fo + 9)
-                if (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 {
+                if (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 and not jit_is_generic_template(nodes, extra, sym, fi) {
                     fso := ibuf_get(sym, fo)
                     fsl := ibuf_get(sym, fo + 1)
                     nb := new_syms + new_cnt * 80
@@ -3440,7 +3512,7 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
     jit_recompute_slab_refs(sess)
     // Auto-reclaim dead slabs older than 2 generations if slab count > 8 (keeps memory bounded!)
     if unsafe { ptr_read_i64(sess, 12) } > 8 {
-        _ := jit_core_reclaim(sess, 2)
+        _ := _jit_core_reclaim_locked(sess, 2)
     }
 
     buf_free(move dirty_flags)
@@ -3457,10 +3529,20 @@ fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
     return 1
 }
 
+fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
+    r := _jit_core_reload_buf_locked(sess, virt_path, entry_src)
+    jit_sess_unlock(sess)
+    return r
+}
+
 fn jit_core_reload_raw(sess: i64, src_ptr: i64, src_len: i64, virt_path: str = "<jit_ram>.ax") -> i64 {
     if not jit_sess_valid(sess) { return 0 }
     if src_ptr == 0 or src_len <= 0 or src_len > jit_max_src_bytes() {
-        jit_set_error_str(sess, "JIT reload received empty or oversized source buffer")
+        jit_sess_lock(sess)
+        jit_set_error_str(sess, "JIT reload received empty or oversized source buffer (1..4 MB)")
+        jit_sess_unlock(sess)
         return 0
     }
     src := jit_raw_to_bytebuf(src_ptr, src_len)
@@ -3473,7 +3555,9 @@ fn jit_core_reload_str(sess: i64, src_str: str, virt_path: str = "<jit_ram>.ax")
     if not jit_sess_valid(sess) { return 0 }
     n := str_len(src_str)
     if n <= 0 or n > jit_max_src_bytes() {
-        jit_set_error_str(sess, "JIT reload received empty or oversized source string")
+        jit_sess_lock(sess)
+        jit_set_error_str(sess, "JIT reload received empty or oversized source string (1..4 MB)")
+        jit_sess_unlock(sess)
         return 0
     }
     b := buf_new(n + 16)
@@ -3497,32 +3581,43 @@ fn jit_fnv1a_bytebuf(b: ByteBuf) -> i64 {
 fn jit_core_reload_file_str(sess: i64, path: str, poll_only_if_changed: bool = false) -> i64 {
     if not jit_sess_valid(sess) { return 0 }
     if str_len(path) == 0 or str_len(path) > jit_max_path_len() or jit_str_has_nul(path) {
+        jit_sess_lock(sess)
         jit_set_error_str(sess, "JIT reload_file received invalid path")
+        jit_sess_unlock(sess)
         return 0
     }
-    if unsafe { ptr_read_i64(sess, 32) != 0 } and not jit_is_safe_rel_path(path) {
+    jit_sess_lock(sess)
+    sb_on := unsafe { ptr_read_i64(sess, 32) != 0 }
+    if sb_on and not jit_is_safe_rel_path(path) {
         jit_set_error_str(sess, f"error[E501]: JIT sandbox blocked unsafe file path `{path}`")
+        jit_sess_unlock(sess)
         return 0
     }
+    jit_sess_unlock(sess)
     raw := fs_read_file(path) or buf_new(0)
     if buf_len(raw) == 0 or buf_len(raw) > jit_max_src_bytes() {
         buf_free(move raw)
-        jit_set_error_str(sess, f"JIT cannot read source file `{path}` (missing, empty, or >16 MB)")
+        jit_sess_lock(sess)
+        jit_set_error_str(sess, f"JIT cannot read source file `{path}` (missing, empty, or >4 MB)")
+        jit_sess_unlock(sess)
         return 0
     }
     h := jit_fnv1a_bytebuf(raw)
+    jit_sess_lock(sess)
     if poll_only_if_changed {
         prev_h := unsafe { ptr_read_i64(sess, 25) }
         if prev_h == h and unsafe { ptr_read_i64(sess, 2) } > 0 {
+            jit_sess_unlock(sess)
             buf_free(move raw)
             return 2 // unchanged (0 ms poll hit!)
         }
     }
-    ok := jit_core_reload_buf(sess, path, raw)
-    buf_free(move raw)
+    ok := _jit_core_reload_buf_locked(sess, path, raw)
     if ok == 1 {
         unsafe { ptr_write_i64(sess, 25, h) }
     }
+    jit_sess_unlock(sess)
+    buf_free(move raw)
     return ok
 }
 
@@ -3532,7 +3627,7 @@ fn jit_core_reload_file_str(sess: i64, path: str, poll_only_if_changed: bool = f
 
 // Compiles Axon source in RAM straight into a standard Win64 PE32+ `.dll` byte image (stored in `sess[26..27]`).
 // Optionally writes it to `out_path` (validated via `jit_is_safe_rel_path`!). Returns DLL byte length (`> 0`) or `0` on error.
-fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_path: str) -> i64 {
+fn _jit_core_compile_dll_buf_locked(sess: i64, virt_path: str, entry_src: ByteBuf, out_path: str) -> i64 {
     if not jit_sess_valid(sess) { return 0 }
     slen := buf_len(entry_src)
     if slen <= 0 or slen > jit_max_src_bytes() {
@@ -3639,32 +3734,56 @@ fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_p
     return dll_len
 }
 
+fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_path: str) -> i64 {
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
+    r := _jit_core_compile_dll_buf_locked(sess, virt_path, entry_src, out_path)
+    jit_sess_unlock(sess)
+    return r
+}
+
 // ============================================================================
 // SECTION 10: Query, Invocation & Telemetry Helpers (Embedded & DLL Shared)
 // ============================================================================
 
 fn jit_core_sym_tramp_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
-    if idx < 0 { return 0 }
-    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 3) }
+    mut r := 0
+    if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 3) } }
+    jit_sess_unlock(sess)
+    return r
 }
 
 fn jit_core_sym_cabi_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
-    if idx < 0 { return 0 }
-    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 4) }
+    mut r := 0
+    if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 4) } }
+    jit_sess_unlock(sess)
+    return r
 }
 
 fn jit_core_sym_dirty_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
-    if idx < 0 { return 0 }
-    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 8) }
+    mut r := 0
+    if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 8) } }
+    jit_sess_unlock(sess)
+    return r
 }
 
 fn jit_core_sym_gen_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
-    if idx < 0 { return 0 }
-    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 7) }
+    mut r := 0
+    if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 7) } }
+    jit_sess_unlock(sess)
+    return r
 }
 
 fn jit_core_invoke_tramp(tramp_ptr: i64, argc: i64, argv_ptr: i64) -> i64 {
@@ -3688,25 +3807,29 @@ fn jit_core_active_slab_count(sess: i64) -> i64 {
 }
 
 fn jit_core_stat(sess: i64, stat_id: i64) -> i64 {
-    if sess == 0 { return 0 }
+    if not jit_sess_valid(sess) { return 0 }
+    jit_sess_lock(sess)
+    mut r := 0
     unsafe {
-        if ptr_read_i64(sess, 0) != jit_magic() { return 0 }
-        if stat_id == 0 { return ptr_read_i64(sess, 2) }  // generation
-        if stat_id == 1 { return ptr_read_i64(sess, 3) }  // last_compile_us
-        if stat_id == 2 { return ptr_read_i64(sess, 4) }  // dirty_fn_cnt
-        if stat_id == 3 { return ptr_read_i64(sess, 5) }  // cached_fn_cnt
-        if stat_id == 4 { return ptr_read_i64(sess, 6) }  // dirty_gpu_cnt
-        if stat_id == 5 { return ptr_read_i64(sess, 7) }  // cached_gpu_cnt
-        if stat_id == 6 { return jit_core_active_slab_count(sess) } // live W^X slabs
-        if stat_id == 7 { return ptr_read_i64(sess, 15) } // total CPU symbols
-        if stat_id == 8 { return ptr_read_i64(sess, 18) } // total GPU kernels
-        if stat_id == 9 { return ptr_read_i64(sess, 28) } // reclaimed slabs total
-        if stat_id == 10 { return ptr_read_i64(sess, 29) } // total reload calls
-        if stat_id == 11 { return ptr_read_i64(sess, 30) } // last W^X slab bytes
-        if stat_id == 12 { return ptr_read_i64(sess, 21) } // RAM module cache count
-        if stat_id == 13 { return ptr_read_i64(sess, 1) }  // opt_level
-        if stat_id == 14 { return ptr_read_i64(sess, 26) } // last PE DLL bytes ptr
-        if stat_id == 15 { return ptr_read_i64(sess, 27) } // last PE DLL bytes len
-        return 0
+        if ptr_read_i64(sess, 0) == jit_magic() {
+            if stat_id == 0 { r = ptr_read_i64(sess, 2) }
+            else if stat_id == 1 { r = ptr_read_i64(sess, 3) }
+            else if stat_id == 2 { r = ptr_read_i64(sess, 4) }
+            else if stat_id == 3 { r = ptr_read_i64(sess, 5) }
+            else if stat_id == 4 { r = ptr_read_i64(sess, 6) }
+            else if stat_id == 5 { r = ptr_read_i64(sess, 7) }
+            else if stat_id == 6 { r = jit_core_active_slab_count(sess) }
+            else if stat_id == 7 { r = ptr_read_i64(sess, 15) }
+            else if stat_id == 8 { r = ptr_read_i64(sess, 18) }
+            else if stat_id == 9 { r = ptr_read_i64(sess, 28) }
+            else if stat_id == 10 { r = ptr_read_i64(sess, 29) }
+            else if stat_id == 11 { r = ptr_read_i64(sess, 30) }
+            else if stat_id == 12 { r = ptr_read_i64(sess, 21) }
+            else if stat_id == 13 { r = ptr_read_i64(sess, 1) }
+            else if stat_id == 14 { r = ptr_read_i64(sess, 26) }
+            else if stat_id == 15 { r = ptr_read_i64(sess, 27) }
+        }
     }
+    jit_sess_unlock(sess)
+    return r
 }
