@@ -215,6 +215,41 @@ fn fa_caller_with_inlined_helper(n: i64) -> i64 {
     return fa_inlined_loop_helper(n)
 }
 
+@frame_arena
+fn fa_escape_via_ternary(flag: bool) -> IntBuf {
+    b := ibuf_new(16)
+    ibuf_push(b, 71717)
+    ibuf_push(b, 82828)
+    return b if flag else ibuf_new(4)
+}
+
+@frame_arena
+fn fa_escape_via_block_expr() -> IntBuf {
+    b := ibuf_new(16)
+    ibuf_push(b, 93939)
+    return if true { b } else { ibuf_new(4) }
+}
+
+@frame_arena
+fn fa_loop_reused_bytebuf_nul_check() -> i64 {
+    // Iter 0 fills `b` (cap 256, loop self-reuse in @frame_arena); iter 1 leaves `b` empty.
+    // Payload byte 0 MUST be NUL-terminated on iter 1 (no stale `'S'` from iter 0!).
+    mut bad := 0
+    mut i := 0
+    while i < 2 {
+        b := buf_new(256)
+        if i == 0 {
+            buf_push_str(b, "SECRET_ITER_0")
+        } else {
+            unsafe {
+                if ptr_read_u8((b as i64) + 16, 0) != 0 { bad = 1 }
+            }
+        }
+        i += 1
+    }
+    return bad
+}
+
 // --- Pure `@no_alloc` 300-FPS Offline Renderer Workload using `FrameArena` ---
 // Proves ZERO heap/slab allocations occur inside the render loop (statically checked by `E0601`!).
 @no_alloc
@@ -728,4 +763,218 @@ fn test_security_compiler_escape_and_inline_isolation() {
     }
     // sum_{i=0..49} (i + 10) = 50*10 + 49*50/2 = 500 + 1225 = 1725; * 20 = 34500
     assert(tot == 34500)
+
+    // 5. Escape through Python ternary (`b if flag else ...`) and block expression (`return { b }`)
+    bt := fa_escape_via_ternary(true)
+    bb_expr := fa_escape_via_block_expr()
+    _ := fa_compiler_render_pass(444, 1024) // clobber frame arena!
+    assert(ibuf_len(bt) == 2 and ibuf_get(bt, 0) == 71717 and ibuf_get(bt, 1) == 82828)
+    assert(ibuf_len(bb_expr) == 1 and ibuf_get(bb_expr, 0) == 93939)
+    buf_free(move bt)
+    buf_free(move bb_expr)
+
+    // 6. Loop self-reused `ByteBuf` inside `@frame_arena` MUST NUL-terminate payload[0] when reset to empty!
+    assert(fa_loop_reused_bytebuf_nul_check() == 0)
+}
+
+@test
+fn test_security_mt_accidental_free_no_magic_corruption() {
+    // Runs AFTER `test_compiler_frame_arena_multithreaded_safety` (`mt_active == 1`!).
+    // Regression for Windows MT `h_free_mem` blind `XCHG` bug: accidental `buf_free`/`mem_free_aligned`
+    // on arena memory in MT mode MUST NEVER overwrite `[ptr - 24]` (`_fa_magic()` / `_fa_buf_magic()`).
+    a := frame_arena_new(32768)
+    assert(frame_arena_is_valid(a))
+    s := frame_slice_i64_new(a, 16)
+    assert(frame_slice_i64_push(s, 0x77777777))
+    bb := frame_arena_buf(a, 128) or buf_new(1)
+    buf_push_str(bb, "mt_safe_arena_buf")
+    ib := frame_arena_ibuf(a, 32) or ibuf_new(1)
+    ibuf_push(ib, 8888)
+
+    // Hostile accidental frees in MT mode
+    buf_free(move bb)
+    buf_free(move ib)
+    unsafe { mem_free_aligned(a.base_ptr) }
+
+    // Live arena, magic, canary, and slices MUST remain 100% intact!
+    assert(frame_arena_is_valid(a))
+    assert(frame_slice_i64_valid(s))
+    assert((frame_slice_i64_get(s, 0) or -1) == 0x77777777)
+    frame_arena_free(move a)
+}
+
+@test
+fn test_security_reset_1cycle_and_slab_magic_guards() {
+    a := frame_arena_new(16384)
+    // Frame 1: create safe handle at offset 0 (sets st[6] = 1)
+    s1 := frame_slice_i64_new(a, 8)
+    assert(frame_slice_i64_push(s1, 111))
+
+    // Unsafe 1-cycle reset sets st[0] = 0 without touching st[6]
+    unsafe { frame_arena_reset_1cycle(a) }
+    // Frame 2: `frame_arena_mark` at offset 0 MUST sanitize stale st[6] so later rewind
+    // NEVER corrupts raw Frame-2 data allocated at offset 0!
+    mk0 := frame_arena_mark(a)
+    p := frame_arena_alloc(a, 128)
+    assert(p != 0)
+    unsafe {
+        mut wi := 0
+        while wi < 16 {
+            ptr_write_i64(p, wi, 0x123456789ABCDEF0)
+            wi += 1
+        }
+    }
+    mk1 := frame_arena_mark(a)
+    s2 := frame_slice_i64_new(a, 8)
+    assert(frame_slice_i64_push(s2, 222))
+    assert(frame_arena_rewind(a, mk1))
+    assert(not frame_slice_i64_valid(s2))
+    assert(not frame_slice_i64_valid(s1))
+    // Verify EVERY qword of raw Frame-2 allocation `p` survived untouched!
+    unsafe {
+        mut wi := 0
+        while wi < 16 {
+            assert(ptr_read_i64(p, wi) == 0x123456789ABCDEF0)
+            wi += 1
+        }
+    }
+    assert(frame_arena_rewind(a, mk0))
+    assert(frame_arena_used(a) == 0)
+
+    // Simulated slab-reuse corruption: if magic/canary are cleared while cap matches,
+    // hot-path `frame_arena_alloc` & `frame_arena_alloc_align` MUST fail closed!
+    saved_magic := unsafe { ptr_read_i64(a.state_ptr, 5) }
+    unsafe { ptr_write_i64(a.state_ptr, 5, 0) }
+    assert(not frame_arena_is_valid(a))
+    assert(frame_arena_alloc(a, 64) == 0)
+    assert(frame_arena_alloc_align(a, 64, 16) == 0)
+    // Restore magic so `frame_arena_free` cleans up backing block cleanly
+    unsafe { ptr_write_i64(a.state_ptr, 5, saved_magic) }
+    frame_arena_free(move a)
+}
+
+@test
+fn test_security_deterministic_hostile_fuzzer_2000_ops() {
+    a := frame_arena_new(65536)
+    b := frame_arena_new(8192)
+    assert(frame_arena_is_valid(a) and frame_arena_is_valid(b))
+
+    mut rng := 0x9E3779B97F4A7C15
+    mut stale_i := frame_slice_i64_new(a, 4)
+    mut stale_u := frame_slice_u8_new(a, 8)
+    mut stale_dl := frame_draw_list_new(a, 4)
+    mut stale_gr := frame_tile_grid_new(a, 2, 2, 4)
+    frame_arena_reset(a)
+
+    mut mk := frame_arena_mark(a)
+    mut live_pre := frame_slice_i64_new(a, 8)
+    assert(frame_slice_i64_push(live_pre, 4242))
+    mk = frame_arena_mark(a)
+
+    mut step := 0
+    while step < 2000 {
+        // Deterministic xorshift64*
+        rng = rng ^ (rng << 13)
+        rng = rng ^ ushr64(rng, 7)
+        rng = rng ^ (rng << 17)
+        op := (rng & 15)
+
+        // Invariant: previously stale handles must NEVER resurrect!
+        assert(not frame_slice_i64_valid(stale_i))
+        assert(not frame_slice_u8_valid(stale_u))
+        assert(not frame_draw_list_valid(stale_dl))
+        assert(not frame_tile_grid_valid(stale_gr))
+
+        if op <= 3 {
+            // Hostile & valid sizes/alignments
+            sz := ((rng >> 8) & 1023) - 64 // includes negative & zero!
+            al_sel := (rng >> 20) & 7
+            al := if al_sel == 0 { 0 } else if al_sel == 1 { 3 } else if al_sel == 2 { 8192 } else { 1 << (al_sel + 2) }
+            p := frame_arena_alloc_align(a, sz, al)
+            if p != 0 {
+                assert(sz > 0 and al > 0 and al <= 4096 and (al & (al - 1)) == 0)
+                assert((p & (al - 1)) == 0)
+                assert(p >= a.base_ptr and p + sz <= a.base_ptr + a.cap_bytes)
+            }
+        } else if op == 4 {
+            // Allocate + populate + rewind-invalidate all handle types
+            local_mk := frame_arena_mark(a)
+            si := frame_slice_i64_new(a, 16)
+            su := frame_slice_u8_new(a, 16)
+            dl := frame_draw_list_new(a, 4)
+            gr := frame_tile_grid_new(a, 4, 4, 8)
+            if frame_slice_i64_valid(si) {
+                assert(frame_slice_i64_push(si, step))
+                assert((frame_slice_i64_get(si, 0) or -1) == step)
+            }
+            if frame_slice_u8_valid(su) {
+                assert(frame_slice_u8_push(su, step & 255))
+                assert((frame_slice_u8_get(su, 0) or -1) == (step & 255))
+            }
+            if frame_draw_list_valid(dl) {
+                assert(frame_draw_list_push(dl, 1, step, 2, 3, 4, 5))
+            }
+            if frame_tile_grid_valid(gr) {
+                assert(frame_tile_grid_bin(gr, step & 3, (step >> 2) & 3, step))
+            }
+            assert(frame_arena_rewind(a, local_mk))
+            stale_i = si
+            stale_u = su
+            stale_dl = dl
+            stale_gr = gr
+            assert(not frame_slice_i64_valid(stale_i))
+            assert(not frame_slice_u8_valid(stale_u))
+            assert(not frame_draw_list_valid(stale_dl))
+            assert(not frame_tile_grid_valid(stale_gr))
+        } else if op == 5 {
+            // Cross-arena / forged mark attacks MUST always fail
+            mk_b := frame_arena_mark(b)
+            assert(not frame_arena_rewind(a, mk_b))
+            forged := FrameMark(state_ptr = a.state_ptr, offset = frame_arena_used(a) + 64, epoch = frame_arena_epoch(a))
+            assert(not frame_arena_rewind(a, forged))
+        } else if op == 6 {
+            // Rewind to `mk` keeps `live_pre` valid!
+            assert(frame_arena_rewind(a, mk))
+            assert(frame_slice_i64_valid(live_pre))
+            assert((frame_slice_i64_get(live_pre, 0) or -1) == 4242)
+        } else if op == 7 {
+            // Full reset or secure reset invalidates `live_pre`, then re-establish `live_pre` & `mk`
+            if (step & 1) == 0 {
+                frame_arena_reset(a)
+            } else {
+                frame_arena_reset_secure(a)
+            }
+            assert(frame_arena_used(a) == 0)
+            assert(not frame_slice_i64_valid(live_pre))
+            stale_i = live_pre
+            live_pre = frame_slice_i64_new(a, 8)
+            assert(frame_slice_i64_push(live_pre, 4242))
+            mk = frame_arena_mark(a)
+        } else if op == 8 {
+            // Zero-Perceus arena buf + hostile accidental `buf_free`
+            if frame_arena_remaining(a) >= 512 {
+                ab := frame_arena_buf(a, 128) or buf_new(1)
+                buf_push_str(ab, "fuzz_ok")
+                buf_free(move ab)
+                assert(frame_arena_is_valid(a))
+            }
+        } else {
+            // Bezier subdivision with bounded steps
+            st_cnt := ((rng >> 12) & 15) + 1
+            pts := frame_bezier_subdivide_quad(a, 0.0, 0.0, 5.0, 10.0, 10.0, 0.0, st_cnt)
+            if frame_slice_f64_valid(pts) {
+                assert(frame_slice_f64_len(pts) == (st_cnt + 1) * 2)
+                assert((frame_slice_f64_get(pts, st_cnt * 2) or -1.0) == 10.0)
+            }
+        }
+
+        // Global invariants on every single round
+        assert(frame_arena_is_valid(a))
+        assert(frame_arena_used(a) >= 0 and frame_arena_used(a) <= frame_arena_capacity(a))
+        assert(frame_arena_used(a) + frame_arena_remaining(a) == frame_arena_capacity(a))
+        step += 1
+    }
+
+    frame_arena_free(move b)
+    frame_arena_free(move a)
 }
