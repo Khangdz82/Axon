@@ -206,3 +206,14 @@ Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.
 ```
 
 > **Known Baseline Note:** `axc test tests/pass/37_security_hardening_audit.ax` fails `test_tls_crlf_injection_and_port_validation` (L75) when live network WinHTTP TLS 1.3 returns 200 (pre-existing on `master` `be3058a`); `axc run tests/pass/37_security_hardening_audit.ax` and all other `32/33` `@test` suites pass.
+
+
+---
+
+## Compiler v4.0 Optimization Invariants (`compiler_performance_optimization_plan`)
+
+- **New compiler modules (`compiler_ax/`):** Added `mir_core.ax`, `mc_cfg.ax` (cross-BB Liveness DSE, Dom-based `AvailNN`, Chaitin-Briggs `1..16` `disp8` slot coloring, backward imm32 store fold), `mc_peephole.ax` (16-reg tracker, redundant reload/store DSE, intra-BB BCE, hot-slot `disp8` swap), and `mc_relax.ax` (`O(k log k)` sparse branch relaxation, cold trap islands, chunked Safe ICF).
+- **`ph_flags` bit layout (`mc_peephole.ax` / `mc_cfg.ax`):** `1` = BB leader, `2` = fixup/reloc record, `4` = unrecorded raw short jump span, `8` = valid insn boundary (present on all insns — use mask `54` or `55`, never include `8`), `16` = rewritten, `32` = pre-existing `br_del`, `64` = LIVE rewrite (`br_mov_rr` / `br_mov_u32` / `br_mov_m64_imm32`, never treat bit `64` as deleted).
+- **`PassMode::Indirect` (`pmode_indir() = 4`):** `scan_promo_vars_ax` tags indirect struct params with `ok = 3` and promotes only into callee-saved GPRs; `emit_direct_fn_call` snapshots mutable local struct/value args if a later argument can mutate them.
+- **`op_or()` vs Error-Union Unwrap:** Always guard boolean `op_or()` short-circuiting with `is_definitely_bool_expr_ax(cg, vars, lhs)`.
+- **Per-function `cg.state[fb + 140..149]`:** `140=rce_iv`, `141=rce_bsl`, `142=rce_k_bound`, `143=nonneg_iv_sl`, `144=safe_ovf`, `145=has_drops/has_secret` (disables DSE & coloring when `has_secret != 0`), `146=stub_rel`/`far_traps`, `147=epil_rel`, `148=iv_bound_sl`, `149=iv_bound_cls`.

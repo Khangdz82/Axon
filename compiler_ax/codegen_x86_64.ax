@@ -10,6 +10,9 @@ use compiler_ax::sema_perceus
 use compiler_ax::linker_pe
 use compiler_ax::linker_unix_bare
 use compiler_ax::codegen_runtime
+use compiler_ax::mc_peephole
+use compiler_ax::mc_cfg
+use compiler_ax::mc_relax
 use compiler_ax::codegen_calls
 
 // Packed LValue layout: `(base_slot << 44) | (sub_off << 32) | (lval_ty & 0xFFFFFFFF)`
@@ -26,6 +29,9 @@ fn resolve_lval_ax(cg: CodegenCtx, vars: IntBuf, expr_nid: i64) -> i64 {
             return 0
         }
         vslot := ibuf_get(vars, vb + 2)
+        if vslot <= 0 {
+            return 0
+        }
         vty := ibuf_get(vars, vb + 3)
         return (vslot << 44) | (vty & 0xFFFFFFFF)
     }
@@ -75,6 +81,135 @@ fn resolve_lval_ax(cg: CodegenCtx, vars: IntBuf, expr_nid: i64) -> i64 {
         return 0
     }
     return 0
+}
+
+// Phase 13: Resolves fields/tuples rooted at an implicit const-ref struct param (`vars[vb+2] < 0`).
+// Packed layout: `(ptr_slot << 44) | (sub_off << 32) | (field_ty & 0xFFFFFFFF)`
+fn resolve_indir_field_ax(cg: CodegenCtx, vars: IntBuf, expr_nid: i64) -> i64 {
+    if expr_nid <= 0 {
+        return 0
+    }
+    k := ast_kind(cg.nodes, expr_nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(cg.nodes, expr_nid, 1)
+        slen := ast_get(cg.nodes, expr_nid, 2)
+        vb := cg_var_find(cg.pool, vars, soff, slen)
+        if vb < 0 {
+            return 0
+        }
+        vslot := ibuf_get(vars, vb + 2)
+        if vslot >= 0 {
+            return 0
+        }
+        ptr_slot := 0 - vslot
+        vty := ibuf_get(vars, vb + 3)
+        return (ptr_slot << 44) | (vty & 0xFFFFFFFF)
+    }
+    if k == nk_field() {
+        blv := resolve_indir_field_ax(cg, vars, ast_get(cg.nodes, expr_nid, 1))
+        if blv == 0 {
+            return 0
+        }
+        pslot := ushr64(blv, 44)
+        boff := (ushr64(blv, 32)) & 0xFFF
+        bty := blv & 0xFFFFFFFF
+        if ty_tag(bty) == 10 {
+            fsoff := ast_get(cg.nodes, expr_nid, 2)
+            fslen := ast_get(cg.nodes, expr_nid, 3)
+            fo := find_struct_field(cg.pool, cg.sym, ty_pay(bty), fsoff | (fslen << 32))
+            if fo >= 0 {
+                f_slot_off := ibuf_get(cg.sym, fo + 2)
+                f_ty := ibuf_get(cg.sym, fo + 3)
+                return (pslot << 44) | ((boff + f_slot_off) << 32) | (f_ty & 0xFFFFFFFF)
+            }
+        }
+        return 0
+    }
+    if k == nk_tuple_idx() {
+        blv := resolve_indir_field_ax(cg, vars, ast_get(cg.nodes, expr_nid, 1))
+        if blv == 0 {
+            return 0
+        }
+        pslot := ushr64(blv, 44)
+        boff := (ushr64(blv, 32)) & 0xFFF
+        bty := blv & 0xFFFFFFFF
+        target_idx := ast_get(cg.nodes, expr_nid, 2)
+        if ty_tag(bty) == 14 {
+            doff := ty_pay(bty)
+            cnt := ibuf_get(cg.sym, doff)
+            mut off := 0
+            mut i := 0
+            while i < cnt {
+                et := ibuf_get(cg.sym, doff + 1 + i)
+                if i == target_idx {
+                    return (pslot << 44) | ((boff + off) << 32) | (et & 0xFFFFFFFF)
+                }
+                off += type_slots(cg.sym, et)
+                i += 1
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+fn resolve_indir_buf_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k != nk_field() and k != nk_tuple_idx() { return 0 }
+    ifl := resolve_indir_field_ax(cg, vars, nid)
+    if ifl != 0 {
+        fty := ifl & 0xFFFFFFFF
+        if fty == ty_intbuf() or fty == ty_bytebuf() { return ifl }
+    }
+    return 0
+}
+
+fn resolve_indir_str_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k != nk_field() and k != nk_tuple_idx() { return 0 }
+    ifl := resolve_indir_field_ax(cg, vars, nid)
+    if ifl != 0 {
+        fty := ifl & 0xFFFFFFFF
+        if fty == ty_str() or ty_tag(fty) == 12 { return ifl }
+    }
+    return 0
+}
+
+fn mc_load_from_indir_ptr(cg: CodegenCtx, ptr_slot: i64, sub_off: i64, dst_r3: i64, dst_hi: i64) {
+    c := cg.code
+    pr := cg_slot_reg(cg, ptr_slot)
+    disp := 0 - (sub_off * 8)
+    if pr > 0 {
+        mc_load_reg_from_base_disp(c, dst_r3, dst_hi, gpreg_hw(pr), gpreg_hi(pr), disp)
+    } else {
+        mc_rbp_slot(c, ((0x48 | ((dst_hi & 1) << 2)) << 16) | 0x8B00 | (dst_r3 & 7), ptr_slot, 0)
+        mc_load_reg_from_base_disp(c, dst_r3, dst_hi, dst_r3, dst_hi, disp)
+    }
+}
+
+fn mc_load_buf_handle_reg(cg: CodegenCtx, vars: IntBuf, nid: i64, dst_r3: i64) {
+    bsl := local_buf_slot_ax(cg, vars, nid)
+    if bsl > 0 {
+        if dst_r3 == 0 { mc_load_rax(cg.code, bsl, 0) }
+        else           { mc_load_rcx(cg.code, bsl, 0) }
+        return
+    }
+    ifl := resolve_indir_buf_ax(cg, vars, nid)
+    mc_load_from_indir_ptr(cg, ushr64(ifl, 44), ushr64(ifl, 32) & 0xFFF, dst_r3, 0)
+}
+
+fn mc_load_str_slot_reg(cg: CodegenCtx, vars: IntBuf, nid: i64, word_off: i64, dst_r3: i64) {
+    ssl := local_str_slot_ax(cg, vars, nid)
+    if ssl > 0 {
+        if dst_r3 == 0 { mc_load_rax(cg.code, ssl, word_off) }
+        else if dst_r3 == 1 { mc_load_rcx(cg.code, ssl, word_off) }
+        else { mc_load_rdx(cg.code, ssl, word_off) }
+        return
+    }
+    ifl := resolve_indir_str_ax(cg, vars, nid)
+    mc_load_from_indir_ptr(cg, ushr64(ifl, 44), (ushr64(ifl, 32) & 0xFFF) + word_off, dst_r3, 0)
 }
 
 // Interns a `comptime` `IntBuf` or `ByteBuf` constant (`goff` in `cg.sym`) into `.rdata` as a zero-alloc buffer!
@@ -138,7 +273,7 @@ fn emit_nan_guard_rax(cg: CodegenCtx) {
     jne_ok := mc_jcc8(c, 0x75)
     mc_b1(c, 0xB9); mc_u32(c, ibuf_get(cg.state, 20))
     cg_call_fn(cg, h_nan_trap())
-    mc_patch_jcc8(c, jne_ok, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jne_ok, buf_len(c))
 }
 
 fn stmt_has_break_or_cont_ax(nodes: IntBuf, extra: IntBuf, nid: i64) -> bool {
@@ -469,10 +604,21 @@ fn mc_mov_argreg_gpreg(c: ByteBuf, ridx: i64, r: i64) {
     else if ridx == 2 { mc_mov_r8_gpreg(c, r) }
     else if ridx == 3 { mc_mov_r9_gpreg(c, r) }
     else if ridx == 4 { mc_b3(c, 0x4C | gpreg_hi(r), 0x8B, 0xD0 | gpreg_hw(r)) }
-    else { mc_b3(c, 0x4C | gpreg_hi(r), 0x8B, 0xD8 | gpreg_hw(r)) }
+    else if ridx == 5 { mc_b3(c, 0x4C | gpreg_hi(r), 0x8B, 0xD8 | gpreg_hw(r)) }
+    else {
+        mc_mov_rax_gpreg(c, r)
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E)
+        mc_b1(c, 0xC0 | (((ridx - 6) & 7) << 3))
+    }
 }
 
 fn mc_mov_gpreg_argreg(c: ByteBuf, r: i64, ridx: i64) {
+    if ridx >= 6 {
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E)
+        mc_b1(c, 0xC0 | (((ridx - 6) & 7) << 3))
+        mc_mov_gpreg_rax(c, r)
+        return
+    }
     hi := gpreg_hi(r)
     hw := gpreg_hw(r)
     if ridx == 0 { mc_b3(c, 0x48 | hi, 0x89, 0xC8 | hw) }
@@ -813,20 +959,7 @@ fn find_promo_freg_by_name(cg: CodegenCtx, soff: i64, slen: i64) -> i64 {
 
 fn emit_restore_callee_regs_ax(cg: CodegenCtx) {
     if ibuf_get(cg.state, 22) > 0 { return }
-    mask := ibuf_get(cg.state, 98)
-    if mask != 0 {
-        save_base := ibuf_get(cg.state, 99)
-        max_r := cg_max_gpr(cg)
-        mut idx := 0
-        mut r := 1
-        while r <= max_r {
-            if (mask & (1 << r)) != 0 {
-                mc_load_gpreg(cg.code, save_base + idx, r)
-                idx += 1
-            }
-            r += 1
-        }
-    }
+    // Restore XMM6..13 while RBP is still valid (GPRs are popped AFTER `MOV RSP, RBP; POP RBP`!)
     fmask := ibuf_get(cg.state, 161)
     if fmask != 0 {
         fsave := ibuf_get(cg.state, 162)
@@ -840,6 +973,49 @@ fn emit_restore_callee_regs_ax(cg: CodegenCtx) {
             fr += 1
         }
     }
+}
+
+fn emit_pop_callee_gprs_ax(cg: CodegenCtx) {
+    if ibuf_get(cg.state, 22) > 0 { return }
+    mask := ibuf_get(cg.state, 98)
+    if mask == 0 { return }
+    c := cg.code
+    mut r := cg_max_gpr(cg)
+    while r >= 1 {
+        if (mask & (1 << r)) != 0 {
+            if r == 1 { mc_b1(c, 0x5B) }                 // POP RBX
+            else if r == 2 { mc_b2(c, 0x41, 0x5C) }      // POP R12
+            else if r == 3 { mc_b2(c, 0x41, 0x5D) }      // POP R13
+            else if r == 4 { mc_b2(c, 0x41, 0x5E) }      // POP R14
+            else if r == 5 { mc_b2(c, 0x41, 0x5F) }      // POP R15
+            else if r == 6 { mc_b1(c, 0x5E) }            // POP RSI
+            else if r == 7 { mc_b1(c, 0x5F) }            // POP RDI
+        }
+        r -= 1
+    }
+}
+
+fn emit_epilogue_frame_ax(cg: CodegenCtx) {
+    emit_restore_callee_regs_ax(cg)
+    mc_b4(cg.code, 0x48, 0x89, 0xEC, 0x5D) // MOV RSP, RBP; POP RBP
+    emit_pop_callee_gprs_ax(cg)
+}
+
+fn cg_can_share_epilogue(cg: CodegenCtx) -> bool {
+    if ibuf_get(cg.state, 22) > 0 { return false }
+    if ibuf_get(cg.state, 161) != 0 { return true }
+    return ibuf_get(cg.state, 99) >= 1
+}
+
+// Phase 11A: Intra-function canonical epilogue sharing (100% Win64 SEH compliant: jumps to own fn epilogue!)
+fn emit_epilogue_ret_ax(cg: CodegenCtx) {
+    if cg_can_share_epilogue(cg) {
+        jpos := mc_jmp32(cg.code)
+        cg_log_br(cg.fixups, 21, jpos, 0, 0)
+        return
+    }
+    emit_epilogue_frame_ax(cg)
+    mc_b1(cg.code, 0xC3)
 }
 
 fn emit_rax_op_gpreg(cg: CodegenCtx, op: i64, r: i64) {
@@ -1506,7 +1682,7 @@ fn scan_has_call_in_range(cands: IntBuf, fp: i64, be: i64) -> bool {
     return false
 }
 
-fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
+fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64, cands: IntBuf, r_ivs: IntBuf) {
     ibuf_set(cg.state, 96, 0)
     ibuf_set(cg.state, 97, 0)
     ibuf_set(cg.state, 98, 0)
@@ -1524,7 +1700,8 @@ fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
     while zi < 140 { ibuf_set(cg.state, fb + zi, 0); zi += 1 }
     if body_nid <= 0 { return }
 
-    cands := ibuf_new(8192)
+    ibuf_truncate(cands, 0)
+    ibuf_truncate(r_ivs, 0)
     mut pi := 0
     while pi < p_cnt {
         po := p_base + pi * 6
@@ -1532,7 +1709,9 @@ fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
         pty := ibuf_get(cg.sym, po + 3)
         mut ok := 0
         mut w := -1
-        if pmode != pmode_mut() {
+        if pmode == pmode_indir() {
+            ok = 3; w = 2
+        } else if pmode != pmode_mut() {
             if pty == ty_int() or pty == ty_bool() {
                 ok = 1; w = 1
             } else if pty == ty_float() {
@@ -1545,16 +1724,12 @@ fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
 
     scan_walk_ast_ax(cg, cands, body_nid, 0)
 
-    // Linear-scan / loop-extended last-use GPR promotion -> call-free volatile `R10, R11` + callee-saved `RBX, R12..R15` (+ `RSI, RDI` on Win64!)
+    // Phase 4 + Phase 10 + Phase 13: Expanded Linear-Scan GPR promotion & disjoint-interval coalescing (scalars + `pmode_indir` ptrs!)
     max_gpr := cg_max_gpr(cg)
     allow_vol := ibuf_get(cg.state, 96) == 0 and ibuf_get(cg.state, 97) == 0
-    mut min_gpr_w := 16
-    if ast_kind(cg.nodes, body_nid) == nk_block() and ast_get(cg.nodes, body_nid, 2) <= 10 {
-        min_gpr_w = 3
-    }
+    min_gpr_w := 2
     cnt := ibuf_len(cands) / 7
     gb := cg_gpromo_base(cg)
-    r_ivs := ibuf_new(2048) // `[reg, first_pos, eff_end]`
     mut mask := 0
     mut prim_cnt := 0
     mut total_pick := 0
@@ -1565,7 +1740,8 @@ fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
         while i < cnt {
             b := i * 7
             w := ibuf_get(cands, b + 3)
-            if ibuf_get(cands, b + 2) == 1 and w > best_w {
+            ck := ibuf_get(cands, b + 2)
+            if (ck == 1 or ck == 3) and w > best_w {
                 best_w = w
                 best_b = b
             }
@@ -1579,7 +1755,7 @@ fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
         if blk_e > 0 and blk_e < be { be = blk_e }
         if be < fp { be = fp }
         cont_tag := 0 - 1 - best_b
-        mut can_vol := allow_vol and fp > 0 and not scan_has_call_in_range(cands, fp, be)
+        mut can_vol := allow_vol and fp > 0 and ibuf_get(cands, best_b + 2) == 1 and not scan_has_call_in_range(cands, fp, be)
         if can_vol {
             mut cv := 0
             while cv < ibuf_len(cands) {
@@ -1685,7 +1861,6 @@ fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
             total_pick += 1
         }
     }
-    buf_free(move r_ivs)
     ibuf_set(cg.state, 98, mask)
 
     // Pick top 8 loop-hot `f64` variables -> `XMM6..XMM13` (only when loop calls cannot clobber XMM6..13!)
@@ -1719,7 +1894,6 @@ fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64) {
         }
         ibuf_set(cg.state, 161, fmask)
     }
-    buf_free(move cands)
 }
 
 fn emit_rax_op_slot(cg: CodegenCtx, op: i64, rslot: i64) {
@@ -1885,7 +2059,8 @@ fn pure_i64_ty_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> i64 {
     if k == nk_field() {
         fsoff := ast_get(cg.nodes, nid, 2)
         fslen := ast_get(cg.nodes, nid, 3)
-        if pool_str_eq_lit(cg.pool, fsoff, fslen, "len") and local_str_slot_ax(cg, vars, ast_get(cg.nodes, nid, 1)) > 0 {
+        base_e := ast_get(cg.nodes, nid, 1)
+        if pool_str_eq_lit(cg.pool, fsoff, fslen, "len") and (local_str_slot_ax(cg, vars, base_e) > 0 or resolve_indir_str_ax(cg, vars, base_e) != 0) {
             return ty_int()
         }
         fl := resolve_lval_ax(cg, vars, nid)
@@ -1893,10 +2068,16 @@ fn pure_i64_ty_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> i64 {
             fty := fl & 0xFFFFFFFF
             if fty == ty_int() or fty == ty_bool() { return fty }
         }
+        ifl := resolve_indir_field_ax(cg, vars, nid)
+        if ifl != 0 {
+            ifty := ifl & 0xFFFFFFFF
+            if ifty == ty_int() or ifty == ty_bool() { return ifty }
+        }
         return 0
     }
     if k == nk_index() {
-        if local_buf_slot_ax(cg, vars, ast_get(cg.nodes, nid, 1)) > 0 and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, nid, 2)) == ty_int() {
+        be := ast_get(cg.nodes, nid, 1)
+        if (local_buf_slot_ax(cg, vars, be) > 0 or resolve_indir_buf_ax(cg, vars, be) != 0) and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, nid, 2)) == ty_int() {
             return ty_int()
         }
         return 0
@@ -1940,14 +2121,16 @@ fn pure_i64_ty_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> i64 {
         }
         if (pool_str_eq_lit(p, csoff, cslen, "ibuf_len") or pool_str_eq_lit(p, csoff, cslen, "buf_len")) and acnt == 1 {
             c0 := ibuf_get(cg.extra, aoff)
-            if ast_get(cg.nodes, c0, 2) < 0 and local_buf_slot_ax(cg, vars, ast_get(cg.nodes, c0, 4)) > 0 {
+            e0 := ast_get(cg.nodes, c0, 4)
+            if ast_get(cg.nodes, c0, 2) < 0 and (local_buf_slot_ax(cg, vars, e0) > 0 or resolve_indir_buf_ax(cg, vars, e0) != 0) {
                 return ty_int()
             }
             return 0
         }
         if pool_str_eq_lit(p, csoff, cslen, "str_len") and acnt == 1 {
             c0 := ibuf_get(cg.extra, aoff)
-            if ast_get(cg.nodes, c0, 2) < 0 and local_str_slot_ax(cg, vars, ast_get(cg.nodes, c0, 4)) > 0 {
+            e0 := ast_get(cg.nodes, c0, 4)
+            if ast_get(cg.nodes, c0, 2) < 0 and (local_str_slot_ax(cg, vars, e0) > 0 or resolve_indir_str_ax(cg, vars, e0) != 0) {
                 return ty_int()
             }
             return 0
@@ -1956,7 +2139,7 @@ fn pure_i64_ty_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> i64 {
             c0 := ibuf_get(cg.extra, aoff)
             if ast_get(cg.nodes, c0, 2) < 0 {
                 e0 := ast_get(cg.nodes, c0, 4)
-                if local_str_slot_ax(cg, vars, e0) > 0 or local_buf_slot_ax(cg, vars, e0) > 0 {
+                if local_str_slot_ax(cg, vars, e0) > 0 or local_buf_slot_ax(cg, vars, e0) > 0 or resolve_indir_str_ax(cg, vars, e0) != 0 or resolve_indir_buf_ax(cg, vars, e0) != 0 {
                     return ty_int()
                 }
             }
@@ -1965,8 +2148,9 @@ fn pure_i64_ty_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> i64 {
         if (pool_str_eq_lit(p, csoff, cslen, "ibuf_get") or pool_str_eq_lit(p, csoff, cslen, "buf_get")) and acnt == 2 {
             c0 := ibuf_get(cg.extra, aoff)
             c1 := ibuf_get(cg.extra, aoff + 1)
+            e0 := ast_get(cg.nodes, c0, 4)
             if ast_get(cg.nodes, c0, 2) < 0 and ast_get(cg.nodes, c1, 2) < 0 {
-                if local_buf_slot_ax(cg, vars, ast_get(cg.nodes, c0, 4)) > 0 and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c1, 4)) == ty_int() {
+                if (local_buf_slot_ax(cg, vars, e0) > 0 or resolve_indir_buf_ax(cg, vars, e0) != 0) and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c1, 4)) == ty_int() {
                     return ty_int()
                 }
             }
@@ -1975,8 +2159,9 @@ fn pure_i64_ty_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> i64 {
         if pool_str_eq_lit(p, csoff, cslen, "str_byte") and acnt == 2 {
             c0 := ibuf_get(cg.extra, aoff)
             c1 := ibuf_get(cg.extra, aoff + 1)
+            e0 := ast_get(cg.nodes, c0, 4)
             if ast_get(cg.nodes, c0, 2) < 0 and ast_get(cg.nodes, c1, 2) < 0 {
-                if local_str_slot_ax(cg, vars, ast_get(cg.nodes, c0, 4)) > 0 and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c1, 4)) == ty_int() {
+                if (local_str_slot_ax(cg, vars, e0) > 0 or resolve_indir_str_ax(cg, vars, e0) != 0) and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c1, 4)) == ty_int() {
                     return ty_int()
                 }
             }
@@ -2047,11 +2232,16 @@ fn local_buf_ty_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
             vty := ibuf_get(vars, vb + 3)
             if vty == ty_intbuf() or vty == ty_bytebuf() { return vty }
         }
-    } else if k == nk_field() {
+    } else if k == nk_field() or k == nk_tuple_idx() {
         fl := resolve_lval_ax(cg, vars, nid)
         if fl != 0 {
             fty := fl & 0xFFFFFFFF
             if fty == ty_intbuf() or fty == ty_bytebuf() { return fty }
+        }
+        ifl := resolve_indir_field_ax(cg, vars, nid)
+        if ifl != 0 {
+            ifty := ifl & 0xFFFFFFFF
+            if ifty == ty_intbuf() or ifty == ty_bytebuf() { return ifty }
         }
     }
     return 0
@@ -2172,34 +2362,269 @@ fn try_emit_rax_op_ptr_read_i64(cg: CodegenCtx, vars: IntBuf, op: i64, mem_nid: 
     return true
 }
 
+// Phase 16B: Conservative 64-bit arithmetic interval bound classes for proven-safe `--shield` `JO` elimination!
+//   0 = unknown ([-2^63, 2^63-1])
+//   1 = tiny    ([0, 255], |v| <= 255)
+//   2 = small   ([-2^30, 2^30])
+//   3 = medium  ([-2^48, 2^48], e.g. buffer/string lengths & bounded loop IVs)
+//   4 = wide    ([-2^60, 2^60], sum/diff of any two class 1..4 values NEVER overflows i64!)
+fn expr_bound_class_ax(cg: CodegenCtx, vars: IntBuf, raw_e: i64, max_vb: i64, depth: i64) -> i64 {
+    if depth > 4 { return 0 }
+    enid := unwrap_unsafe_expr_ax(cg.nodes, raw_e)
+    if enid <= 0 { return 0 }
+    if is_folded_const_int_ax(cg, vars, enid) {
+        v := eval_folded_const_int_ax(cg, vars, enid)
+        if v >= 0 and v <= 255 { return 1 }
+        if v >= -1073741824 and v <= 1073741824 { return 2 }
+        if v >= -281474976710656 and v <= 281474976710656 { return 3 }
+        if v >= -1152921504606846976 and v <= 1152921504606846976 { return 4 }
+        return 0
+    }
+    k := ast_kind(cg.nodes, enid)
+    if k == nk_bool() { return 1 }
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(cg.nodes, enid, 1)
+        slen := ast_get(cg.nodes, enid, 2)
+        vb := cg_var_find(cg.pool, vars, soff, slen)
+        if vb >= 0 and vb < max_vb {
+            vty := ibuf_get(vars, vb + 3)
+            if vty == ty_bool() { return 1 }
+            if vty != ty_int() { return 0 }
+            vsl := ibuf_get(vars, vb + 2)
+            fb := cg_fpromo_base(cg)
+            if vsl > 0 and vsl == ibuf_get(cg.state, fb + 148) {
+                return ibuf_get(cg.state, fb + 149)
+            }
+            snid := ibuf_get(vars, vb + 4)
+            if snid > 0 and ast_kind(cg.nodes, snid) == nk_var_decl() and ast_get(cg.nodes, snid, 3) == 0 and (ast_get(cg.nodes, snid, 6) & 1) == 0 {
+                // `max_vb = vb` strictly forbids any later inner-block variable from shadowing!
+                return expr_bound_class_ax(cg, vars, ast_get(cg.nodes, snid, 5), vb, depth + 1)
+            }
+        }
+        return 0
+    }
+    if k == nk_unary() {
+        uop := ast_get(cg.nodes, enid, 1)
+        if uop == uop_not() { return 1 }
+        if uop == uop_neg() {
+            cx := expr_bound_class_ax(cg, vars, ast_get(cg.nodes, enid, 2), max_vb, depth + 1)
+            if cx == 1 { return 2 }
+            return cx
+        }
+        return 0
+    }
+    if k == nk_index() {
+        if local_buf_ty_ax(cg, vars, ast_get(cg.nodes, enid, 1)) == ty_bytebuf() { return 1 }
+        return 0
+    }
+    if k == nk_field() {
+        base_e := ast_get(cg.nodes, enid, 1)
+        if pool_str_eq_lit(cg.pool, ast_get(cg.nodes, enid, 2), ast_get(cg.nodes, enid, 3), "len") and (local_str_slot_ax(cg, vars, base_e) > 0 or resolve_indir_str_ax(cg, vars, base_e) != 0) {
+            return 3
+        }
+        return 0
+    }
+    if k == nk_call() {
+        cs := ast_get(cg.nodes, enid, 1); cl := ast_get(cg.nodes, enid, 2)
+        acnt := ast_get(cg.nodes, enid, 4)
+        p := cg.pool
+        if acnt == 2 and (pool_str_eq_lit(p, cs, cl, "buf_get") or pool_str_eq_lit(p, cs, cl, "str_byte") or pool_str_eq_lit(p, cs, cl, "ptr_read_u8")) {
+            return 1
+        }
+        if acnt == 1 and pool_str_eq_lit(p, cs, cl, "popcnt64") { return 1 }
+        if acnt == 1 and (pool_str_eq_lit(p, cs, cl, "ibuf_len") or pool_str_eq_lit(p, cs, cl, "buf_len") or pool_str_eq_lit(p, cs, cl, "str_len") or pool_str_eq_lit(p, cs, cl, "len")) {
+            return 3
+        }
+        if acnt == 2 and pool_str_eq_lit(p, cs, cl, "ushr64") {
+            e1 := ast_get(cg.nodes, ibuf_get(cg.extra, ast_get(cg.nodes, enid, 3) + 1), 4)
+            if is_folded_const_int_ax(cg, vars, e1) {
+                sh := eval_folded_const_int_ax(cg, vars, e1)
+                if sh >= 56 and sh <= 63 { return 1 }
+                if sh >= 34 and sh <= 63 { return 2 }
+                if sh >= 16 and sh <= 63 { return 3 }
+                if sh >= 4 and sh <= 63 { return 4 }
+            }
+        }
+        return 0
+    }
+    if k == nk_binary() {
+        op := ast_get(cg.nodes, enid, 1)
+        lhs := ast_get(cg.nodes, enid, 2)
+        rhs := ast_get(cg.nodes, enid, 3)
+        if op >= op_eq() and op <= op_gte() { return 1 }
+        if op == op_bit_and() {
+            mut m := -1
+            if is_folded_const_int_ax(cg, vars, rhs) { m = eval_folded_const_int_ax(cg, vars, rhs) }
+            else if is_folded_const_int_ax(cg, vars, lhs) { m = eval_folded_const_int_ax(cg, vars, lhs) }
+            if m >= 0 {
+                if m <= 255 { return 1 }
+                if m <= 1073741824 { return 2 }
+                if m <= 281474976710656 { return 3 }
+                if m <= 1152921504606846976 { return 4 }
+            }
+            return 0
+        }
+        if op == op_shr() and is_folded_const_int_ax(cg, vars, rhs) {
+            sh := eval_folded_const_int_ax(cg, vars, rhs)
+            if sh >= 34 and sh <= 63 { return 2 }
+            if sh >= 16 and sh <= 63 { return 3 }
+            if sh >= 4 and sh <= 63 { return 4 }
+            return 0
+        }
+        if op == op_mod() and is_folded_const_int_ax(cg, vars, rhs) {
+            mut dv := eval_folded_const_int_ax(cg, vars, rhs)
+            if dv < 0 and dv > (-9223372036854775807) { dv = 0 - dv }
+            if dv >= 1 {
+                if dv <= 1073741824 { return 2 }
+                if dv <= 281474976710656 { return 3 }
+                if dv <= 1152921504606846976 { return 4 }
+            }
+            return 0
+        }
+        if op == op_div() and is_folded_const_int_ax(cg, vars, rhs) {
+            mut dv := eval_folded_const_int_ax(cg, vars, rhs)
+            if dv < 0 and dv > (-9223372036854775807) { dv = 0 - dv }
+            if dv >= 1 {
+                cl := expr_bound_class_ax(cg, vars, lhs, max_vb, depth + 1)
+                if cl >= 1 and cl <= 3 { return cl }
+                if dv >= 16384 { return 3 }
+                if dv >= 8 { return 4 }
+            }
+            return 0
+        }
+        if op == op_add() or op == op_sub() {
+            cl := expr_bound_class_ax(cg, vars, lhs, max_vb, depth + 1)
+            cr := expr_bound_class_ax(cg, vars, rhs, max_vb, depth + 1)
+            if cl >= 1 and cr >= 1 {
+                if cl == 1 and cr == 1 { return 2 }
+                if cl <= 2 and cr <= 2 { return 3 }
+                if cl <= 3 and cr <= 3 { return 4 }
+            }
+            return 0
+        }
+        if op == op_mul() {
+            cl := expr_bound_class_ax(cg, vars, lhs, max_vb, depth + 1)
+            cr := expr_bound_class_ax(cg, vars, rhs, max_vb, depth + 1)
+            if cl == 1 and cr == 1 { return 2 }
+            if cl >= 1 and cl <= 2 and cr >= 1 and cr <= 2 { return 4 }
+            if (cl == 1 and cr == 3) or (cl == 3 and cr == 1) { return 4 }
+            return 0
+        }
+    }
+    return 0
+}
+
+fn binop_no_ovf_ax(cg: CodegenCtx, vars: IntBuf, op: i64, lhs: i64, rhs: i64) -> bool {
+    if ibuf_get(cg.state, 0) == 0 or ibuf_get(cg.sym, 35) == 0 { return false }
+    if op == op_add() or op == op_sub() {
+        cl := expr_bound_class_ax(cg, vars, lhs, 999999999, 0)
+        if cl == 0 { return false }
+        cr := expr_bound_class_ax(cg, vars, rhs, 999999999, 0)
+        return cr >= 1
+    }
+    if op == op_mul() {
+        cl := expr_bound_class_ax(cg, vars, lhs, 999999999, 0)
+        if cl == 0 or cl == 4 { return false }
+        cr := expr_bound_class_ax(cg, vars, rhs, 999999999, 0)
+        if cr == 0 or cr == 4 { return false }
+        if cl <= 2 and cr <= 2 { return true }
+        return (cl == 1 and cr == 3) or (cl == 3 and cr == 1)
+    }
+    return false
+}
+
+// Phase 16A: Match `rce_iv` or `rce_iv + k` (`0 <= k <= rce_k_bound`), returning `k` or `-1`!
+fn rce_match_idx_offset_ax(cg: CodegenCtx, vars: IntBuf, idx_nid: i64, rce_iv: i64, max_k: i64) -> i64 {
+    idx_sl := local_scalar_slot_ax(cg, vars, idx_nid)
+    if idx_sl == rce_iv { return 0 }
+    if max_k > 0 and idx_nid > 0 and ast_kind(cg.nodes, idx_nid) == nk_binary() {
+        iop := ast_get(cg.nodes, idx_nid, 1)
+        if iop == op_add() or iop == op_wrap_add() {
+            il := ast_get(cg.nodes, idx_nid, 2)
+            ir := ast_get(cg.nodes, idx_nid, 3)
+            if local_scalar_slot_ax(cg, vars, il) == rce_iv and is_folded_const_int_ax(cg, vars, ir) {
+                kv := eval_folded_const_int_ax(cg, vars, ir)
+                if kv >= 0 and kv <= max_k { return kv }
+            }
+            if local_scalar_slot_ax(cg, vars, ir) == rce_iv and is_folded_const_int_ax(cg, vars, il) {
+                kv := eval_folded_const_int_ax(cg, vars, il)
+                if kv >= 0 and kv <= max_k { return kv }
+            }
+        }
+    }
+    return -1
+}
+
 fn try_emit_rce_buf_load_ax(cg: CodegenCtx, vars: IntBuf, bsl: i64, idx_nid: i64, is_ib: bool) -> bool {
     if bsl <= 0 or ibuf_get(cg.state, 24) != 0 { return false }
     fb := cg_fpromo_base(cg)
     rce_iv := ibuf_get(cg.state, fb + 140)
     rce_bsl := ibuf_get(cg.state, fb + 141)
     if rce_iv <= 0 or bsl != rce_bsl { return false }
-    idx_sl := local_scalar_slot_ax(cg, vars, idx_nid)
-    if idx_sl != rce_iv { return false }
+    k_off := rce_match_idx_offset_ax(cg, vars, idx_nid, rce_iv, ibuf_get(cg.state, fb + 142))
+    if k_off < 0 { return false }
+    if is_ib and k_off > 13 { return false }
+    if not is_ib and k_off > 111 { return false }
+    disp := if is_ib { 16 + k_off * 8 } else { 16 + k_off }
     c := cg.code
-    pr_i := cg_slot_reg(cg, idx_sl)
+    pr_i := cg_slot_reg(cg, rce_iv)
     if pr_i > 0 and gpreg_hw(pr_i) != 4 {
         mc_load_rcx(c, bsl, 0)
         if is_ib {
             mc_b4(c, 0x48 | (gpreg_hi(pr_i) << 1), 0x8B, 0x44, 0xC1 | (gpreg_hw(pr_i) << 3))
-            mc_b1(c, 0x10)
+            mc_b1(c, disp)
         } else {
             mut rx := 0x40 | (gpreg_hi(pr_i) << 1)
             if rx != 0x40 { mc_b1(c, rx) }
             mc_b4(c, 0x0F, 0xB6, 0x44, 0x01 | (gpreg_hw(pr_i) << 3))
-            mc_b1(c, 0x10)
+            mc_b1(c, disp)
         }
         return true
     }
     if pr_i > 0 { mc_mov_rdx_gpreg(c, pr_i) }
-    else { mc_load_rdx(c, idx_sl, 0) }
+    else { mc_load_rdx(c, rce_iv, 0) }
     mc_load_rcx(c, bsl, 0)
-    if is_ib { mc_b4(c, 0x48, 0x8B, 0x44, 0xD1); mc_b1(c, 0x10) }
-    else     { mc_b4(c, 0x0F, 0xB6, 0x44, 0x11); mc_b1(c, 0x10) }
+    if is_ib { mc_b4(c, 0x48, 0x8B, 0x44, 0xD1); mc_b1(c, disp) }
+    else     { mc_b4(c, 0x0F, 0xB6, 0x44, 0x11); mc_b1(c, disp) }
+    return true
+}
+
+// Phase 16A: Proven-safe RCE buffer store (`ibuf_set(b, i[+k], v)`, `buf_set(b, i[+k], v)`, `b[i[+k]] = v`)!
+fn try_emit_rce_buf_store_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, bsl: i64, idx_nid: i64, val_nid: i64, is_ib: bool) -> bool {
+    if bsl <= 0 or ibuf_get(cg.state, 24) != 0 { return false }
+    fb := cg_fpromo_base(cg)
+    rce_iv := ibuf_get(cg.state, fb + 140)
+    rce_bsl := ibuf_get(cg.state, fb + 141)
+    if rce_iv <= 0 or bsl != rce_bsl { return false }
+    k_off := rce_match_idx_offset_ax(cg, vars, idx_nid, rce_iv, ibuf_get(cg.state, fb + 142))
+    if k_off < 0 { return false }
+    if is_ib and k_off > 13 { return false }
+    if not is_ib and k_off > 111 { return false }
+    disp := if is_ib { 16 + k_off * 8 } else { 16 + k_off }
+    c := cg.code
+    if is_folded_const_int_ax(cg, vars, val_nid) {
+        mc_mov_reg_imm(c, 2, eval_folded_const_int_ax(cg, vars, val_nid)) // MOV R8, imm
+    } else {
+        emit_int_expr_to_rax(cg, vars, drops, breaks, val_nid)
+        mc_b3(c, 0x49, 0x89, 0xC0) // MOV R8, RAX
+    }
+    pr_i := cg_slot_reg(cg, rce_iv)
+    if pr_i > 0 and gpreg_hw(pr_i) != 4 {
+        mc_load_rcx(c, bsl, 0)
+        if is_ib {
+            mc_b4(c, 0x4C | (gpreg_hi(pr_i) << 1), 0x89, 0x44, 0xC1 | (gpreg_hw(pr_i) << 3))
+            mc_b1(c, disp)
+        } else {
+            mc_b4(c, 0x44 | (gpreg_hi(pr_i) << 1), 0x88, 0x44, 0x01 | (gpreg_hw(pr_i) << 3))
+            mc_b1(c, disp)
+        }
+        return true
+    }
+    if pr_i > 0 { mc_mov_rdx_gpreg(c, pr_i) }
+    else { mc_load_rdx(c, rce_iv, 0) }
+    mc_load_rcx(c, bsl, 0)
+    if is_ib { mc_b4(c, 0x4C, 0x89, 0x44, 0xD1); mc_b1(c, disp) }
+    else     { mc_b4(c, 0x44, 0x88, 0x44, 0x11); mc_b1(c, disp) }
     return true
 }
 
@@ -2233,13 +2658,18 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         return
     }
     if k == nk_field() {
-        ssl := local_str_slot_ax(cg, vars, ast_get(cg.nodes, enid, 1))
-        if ssl > 0 and pool_str_eq_lit(p, ast_get(cg.nodes, enid, 2), ast_get(cg.nodes, enid, 3), "len") {
-            mc_load_rax(c, ssl, 1)
+        base_e := ast_get(cg.nodes, enid, 1)
+        if pool_str_eq_lit(p, ast_get(cg.nodes, enid, 2), ast_get(cg.nodes, enid, 3), "len") and (local_str_slot_ax(cg, vars, base_e) > 0 or resolve_indir_str_ax(cg, vars, base_e) != 0) {
+            mc_load_str_slot_reg(cg, vars, base_e, 1, 0)
             return
         }
         fl := resolve_lval_ax(cg, vars, enid)
-        mc_load_rax(c, ushr64(fl, 44), ushr64(fl, 32) & 0xFFF)
+        if fl != 0 {
+            mc_load_rax(c, ushr64(fl, 44), ushr64(fl, 32) & 0xFFF)
+            return
+        }
+        ifl := resolve_indir_field_ax(cg, vars, enid)
+        mc_load_from_indir_ptr(cg, ushr64(ifl, 44), ushr64(ifl, 32) & 0xFFF, 0, 0)
         return
     }
     if k == nk_index() {
@@ -2249,7 +2679,7 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         is_ib := local_buf_ty_ax(cg, vars, b_nid) == ty_intbuf()
         if is_folded_const_int_ax(cg, vars, i_nid) {
             idx := eval_folded_const_int_ax(cg, vars, i_nid)
-            mc_load_rcx(c, bsl, 0)
+            mc_load_buf_handle_reg(cg, vars, b_nid, 1)
             mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
             if is_ib and idx >= 0 and idx <= 13 {
                 mc_b4(c, 0x48, 0x83, 0x39, idx); cg_jmp_fn(cg, 0x86, h_sec_trap())
@@ -2263,10 +2693,10 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             }
             mc_mov_reg_imm(c, 1, idx)
         } else {
-            if try_emit_rce_buf_load_ax(cg, vars, bsl, i_nid, is_ib) { return }
+            if bsl > 0 and try_emit_rce_buf_load_ax(cg, vars, bsl, i_nid, is_ib) { return }
             emit_int_expr_depth_ax(cg, vars, drops, breaks, i_nid, depth)
             mc_b3(c, 0x48, 0x89, 0xC2)
-            mc_load_rcx(c, bsl, 0)
+            mc_load_buf_handle_reg(cg, vars, b_nid, 1)
             mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
         }
         mc_b3(c, 0x48, 0x3B, 0x11); cg_jmp_fn(cg, 0x83, h_sec_trap())
@@ -2279,7 +2709,9 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         emit_int_expr_depth_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 2), depth)
         if uop == uop_neg() {
             mc_b3(c, 0x48, 0xF7, 0xD8)
-            if ibuf_get(cg.state, 0) == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+            if ibuf_get(cg.state, 0) == 1 and not (ibuf_get(cg.sym, 35) >= 1 and expr_bound_class_ax(cg, vars, ast_get(cg.nodes, enid, 2), 999999999, 0) >= 1) {
+                cg_jmp_fn(cg, 0x80, h_sec_trap())
+            }
         } else {
             mc_b3(c, 0x48, 0x85, 0xC0)
             mc_b3(c, 0x0F, 0x94, 0xC0)
@@ -2364,7 +2796,8 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
                 return
             }
         }
-        if (op == op_add() or op == op_wrap_add()) and (op == op_wrap_add() or ibuf_get(cg.state, 0) == 0) {
+        no_ovf := binop_no_ovf_ax(cg, vars, op, lhs, rhs)
+        if (op == op_add() or op == op_wrap_add()) and (op == op_wrap_add() or ibuf_get(cg.state, 0) == 0 or no_ovf) {
             mut pr_l := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, lhs))
             mut pr_r := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, rhs))
             if pr_l > 0 and pr_r > 0 {
@@ -2382,9 +2815,9 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         }
         if is_folded_const_int_ax(cg, vars, rhs) {
             imm := eval_folded_const_int_ax(cg, vars, rhs)
-            if (op == op_add() or op == op_wrap_add()) and (op == op_wrap_add() or ibuf_get(cg.state, 0) == 0) and imm >= -128 and imm <= 127 and ast_kind(cg.nodes, lhs) == nk_binary() {
+            if (op == op_add() or op == op_wrap_add()) and (op == op_wrap_add() or ibuf_get(cg.state, 0) == 0 or no_ovf) and imm >= -128 and imm <= 127 and ast_kind(cg.nodes, lhs) == nk_binary() {
                 lop := ast_get(cg.nodes, lhs, 1)
-                if (lop == op_mul() or lop == op_wrap_mul()) and is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, lhs, 3)) {
+                if (lop == op_wrap_mul() or (lop == op_mul() and (ibuf_get(cg.state, 0) == 0 or binop_no_ovf_ax(cg, vars, lop, ast_get(cg.nodes, lhs, 2), ast_get(cg.nodes, lhs, 3))))) and is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, lhs, 3)) {
                     mk := eval_folded_const_int_ax(cg, vars, ast_get(cg.nodes, lhs, 3))
                     if mk == 2 or mk == 3 {
                         pr_x := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, ast_get(cg.nodes, lhs, 2)))
@@ -2466,25 +2899,34 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             }
             if can_imm_binop_ax(op, imm) {
                 emit_int_expr_depth_ax(cg, vars, drops, breaks, lhs, depth)
+                prev_sh := ibuf_get(cg.state, 0)
+                if no_ovf { ibuf_set(cg.state, 0, 0) }
                 emit_rax_op_imm(cg, op, imm)
+                if no_ovf { ibuf_set(cg.state, 0, prev_sh) }
                 return
             }
             if op != op_div() and op != op_mod() {
                 emit_int_expr_depth_ax(cg, vars, drops, breaks, lhs, depth)
                 hr := cg_find_hoisted_imm64(cg, imm)
+                prev_sh := ibuf_get(cg.state, 0)
+                if no_ovf { ibuf_set(cg.state, 0, 0) }
                 if hr > 0 {
                     emit_rax_op_gpreg(cg, op, hr)
                 } else {
                     mc_mov_reg_imm(c, 0, imm) // MOVABS RCX, imm64 (0 R9 spill!)
                     emit_rax_op_rcx(cg, op)
                 }
+                if no_ovf { ibuf_set(cg.state, 0, prev_sh) }
                 return
             }
         }
         r_var_slot := local_scalar_slot_ax(cg, vars, rhs)
         if r_var_slot > 0 {
             emit_int_expr_depth_ax(cg, vars, drops, breaks, lhs, depth)
+            prev_sh := ibuf_get(cg.state, 0)
+            if no_ovf { ibuf_set(cg.state, 0, 0) }
             emit_rax_op_slot(cg, op, r_var_slot)
+            if no_ovf { ibuf_set(cg.state, 0, prev_sh) }
             return
         }
         is_comm := op == op_add() or op == op_wrap_add() or op == op_mul() or op == op_wrap_mul() or op == op_bit_and() or op == op_bit_or() or op == op_bit_xor()
@@ -2492,7 +2934,10 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             l_var_slot := local_scalar_slot_ax(cg, vars, lhs)
             if l_var_slot > 0 {
                 emit_int_expr_depth_ax(cg, vars, drops, breaks, rhs, depth)
+                prev_sh := ibuf_get(cg.state, 0)
+                if no_ovf { ibuf_set(cg.state, 0, 0) }
                 emit_rax_op_slot(cg, op, l_var_slot)
+                if no_ovf { ibuf_set(cg.state, 0, prev_sh) }
                 return
             }
         }
@@ -2502,7 +2947,10 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             rp_i := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, ast_get(cg.nodes, ibuf_get(cg.extra, raoff + 1), 4)))
             if rp_p > 0 and rp_i > 0 and (op == op_bit_xor() or op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() or op == op_bit_and() or op == op_bit_or()) {
                 emit_int_expr_depth_ax(cg, vars, drops, breaks, lhs, depth)
+                prev_sh := ibuf_get(cg.state, 0)
+                if no_ovf { ibuf_set(cg.state, 0, 0) }
                 try_emit_rax_op_ptr_read_i64(cg, vars, op, rhs)
+                if no_ovf { ibuf_set(cg.state, 0, prev_sh) }
                 return
             }
         }
@@ -2513,7 +2961,10 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             emit_int_expr_depth_ax(cg, vars, drops, breaks, lhs, depth)
             mc_b3(c, 0x49, 0x89, 0xC1 + depth) // MOV R(9+depth), RAX
             emit_int_expr_depth_ax(cg, vars, drops, breaks, rhs, depth + 1)
+            prev_sh := ibuf_get(cg.state, 0)
+            if no_ovf { ibuf_set(cg.state, 0, 0) }
             emit_rax_op_r9p(cg, op, depth)
+            if no_ovf { ibuf_set(cg.state, 0, prev_sh) }
             return
         }
         // Fallback spill across calls / deep nesting
@@ -2521,6 +2972,8 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         lt := cg_alloc_slots(cg, 1)
         mc_store_rax(c, lt, 0)
         emit_int_expr_depth_ax(cg, vars, drops, breaks, rhs, depth)
+        prev_sh := ibuf_get(cg.state, 0)
+        if no_ovf { ibuf_set(cg.state, 0, 0) }
         if is_comm {
             emit_rax_op_slot(cg, op, lt)
         } else {
@@ -2528,6 +2981,7 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             mc_load_rax(c, lt, 0)
             emit_rax_op_rcx(cg, op)
         }
+        if no_ovf { ibuf_set(cg.state, 0, prev_sh) }
         return
     }
     // `nk_call()` cases pre-validated by `pure_i64_ty_ax`
@@ -2551,36 +3005,33 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         return
     }
     if (pool_str_eq_lit(p, csoff, cslen, "ibuf_len") or pool_str_eq_lit(p, csoff, cslen, "buf_len")) and acnt == 1 {
-        bsl := local_buf_slot_ax(cg, vars, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
-        mc_load_rax(c, bsl, 0)
+        mc_load_buf_handle_reg(cg, vars, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4), 0)
         mc_b3(c, 0x48, 0x8B, 0x00)
         return
     }
     if pool_str_eq_lit(p, csoff, cslen, "str_len") and acnt == 1 {
-        ssl := local_str_slot_ax(cg, vars, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
-        mc_load_rax(c, ssl, 1)
+        mc_load_str_slot_reg(cg, vars, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4), 1, 0)
         return
     }
     if pool_str_eq_lit(p, csoff, cslen, "len") and acnt == 1 {
         e0 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4)
-        ssl := local_str_slot_ax(cg, vars, e0)
-        if ssl > 0 {
-            mc_load_rax(c, ssl, 1)
+        if local_str_slot_ax(cg, vars, e0) > 0 or resolve_indir_str_ax(cg, vars, e0) != 0 {
+            mc_load_str_slot_reg(cg, vars, e0, 1, 0)
         } else {
-            bsl := local_buf_slot_ax(cg, vars, e0)
-            mc_load_rax(c, bsl, 0)
+            mc_load_buf_handle_reg(cg, vars, e0, 0)
             mc_b3(c, 0x48, 0x8B, 0x00)
         }
         return
     }
     if pool_str_eq_lit(p, csoff, cslen, "str_byte") and acnt == 2 {
-        ssl := local_str_slot_ax(cg, vars, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        e0 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4)
+        ssl := local_str_slot_ax(cg, vars, e0)
         e1 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 1), 4)
         if is_folded_const_int_ax(cg, vars, e1) {
             idx := eval_folded_const_int_ax(cg, vars, e1)
-            mc_load_rcx(c, ssl, 0)
+            mc_load_str_slot_reg(cg, vars, e0, 0, 1)
             mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
-            mc_load_rdx(c, ssl, 1)
+            mc_load_str_slot_reg(cg, vars, e0, 1, 2)
             if idx >= 0 and idx <= 127 {
                 mc_b4(c, 0x48, 0x83, 0xFA, idx); cg_jmp_fn(cg, 0x86, h_sec_trap())
                 if idx == 0 { mc_b3(c, 0x0F, 0xB6, 0x01) }
@@ -2596,21 +3047,27 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
                 emit_int_expr_depth_ax(cg, vars, drops, breaks, e1, depth)
                 mc_b3(c, 0x48, 0x89, 0xC2)
             }
-            mc_load_rcx(c, ssl, 0)
+            mc_load_str_slot_reg(cg, vars, e0, 0, 1)
             mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
         }
-        mc_rbp_slot(c, 0x483B02, ssl, 1)
+        if ssl > 0 {
+            mc_rbp_slot(c, 0x483B02, ssl, 1)
+        } else {
+            mc_load_str_slot_reg(cg, vars, e0, 1, 0)
+            mc_b3(c, 0x48, 0x39, 0xC2) // CMP RDX, RAX
+        }
         cg_jmp_fn(cg, 0x83, h_sec_trap())
         mc_b4(c, 0x0F, 0xB6, 0x04, 0x11)
         return
     }
     if (pool_str_eq_lit(p, csoff, cslen, "ibuf_get") or pool_str_eq_lit(p, csoff, cslen, "buf_get")) and acnt == 2 {
         is_ib := pool_str_eq_lit(p, csoff, cslen, "ibuf_get")
-        bsl := local_buf_slot_ax(cg, vars, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        e0 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4)
+        bsl := local_buf_slot_ax(cg, vars, e0)
         e1 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 1), 4)
         if is_folded_const_int_ax(cg, vars, e1) {
             idx := eval_folded_const_int_ax(cg, vars, e1)
-            mc_load_rcx(c, bsl, 0)
+            mc_load_buf_handle_reg(cg, vars, e0, 1)
             mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
             if is_ib and idx >= 0 and idx <= 13 {
                 mc_b4(c, 0x48, 0x83, 0x39, idx); cg_jmp_fn(cg, 0x86, h_sec_trap())
@@ -2624,7 +3081,7 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             }
             mc_mov_reg_imm(c, 1, idx)
         } else {
-            if try_emit_rce_buf_load_ax(cg, vars, bsl, e1, is_ib) { return }
+            if bsl > 0 and try_emit_rce_buf_load_ax(cg, vars, bsl, e1, is_ib) { return }
             pr_i := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, e1))
             if pr_i > 0 {
                 mc_mov_rdx_gpreg(c, pr_i)
@@ -2632,7 +3089,7 @@ fn emit_int_expr_depth_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
                 emit_int_expr_depth_ax(cg, vars, drops, breaks, e1, depth)
                 mc_b3(c, 0x48, 0x89, 0xC2) // MOV RDX, RAX
             }
-            mc_load_rcx(c, bsl, 0)
+            mc_load_buf_handle_reg(cg, vars, e0, 1)
             mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
         }
         mc_b3(c, 0x48, 0x3B, 0x11); cg_jmp_fn(cg, 0x83, h_sec_trap())
@@ -3275,7 +3732,7 @@ fn emit_scalar_binop_ax(cg: CodegenCtx, op: i64, lslot: i64, loff: i64, rslot: i
             mc_u64(c, 1 << 63)
             mc_b3(c, 0x48, 0x39, 0xD0)
             cg_jmp_fn(cg, 0x84, h_sec_trap())
-            mc_patch_jcc8(c, jne_dok, buf_len(c))
+            cg_patch_jcc8(cg.code, cg.fixups, jne_dok, buf_len(c))
             mc_b2(c, 0x48, 0x99)
             mc_b3(c, 0x48, 0xF7, 0xF9)
         }
@@ -3309,7 +3766,7 @@ fn emit_scalar_binop_ax(cg: CodegenCtx, op: i64, lslot: i64, loff: i64, rslot: i
         mc_u64(c, 1 << 63)
         mc_b3(c, 0x48, 0x39, 0xD0)
         cg_jmp_fn(cg, 0x84, h_sec_trap())
-        mc_patch_jcc8(c, jne_ok, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, jne_ok, buf_len(c))
         mc_b2(c, 0x48, 0x99)
         mc_b3(c, 0x48, 0xF7, 0xF9)
     } else if op == op_mod() {
@@ -3321,7 +3778,7 @@ fn emit_scalar_binop_ax(cg: CodegenCtx, op: i64, lslot: i64, loff: i64, rslot: i
         je_mod_neg1 := mc_jcc8(c, 0x74)
         mc_b2(c, 0x48, 0x99)
         mc_b3(c, 0x48, 0xF7, 0xF9)
-        mc_patch_jcc8(c, je_mod_neg1, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, je_mod_neg1, buf_len(c))
         mc_b3(c, 0x48, 0x89, 0xD0)
     } else if op == op_pow() {
         mc_b3(c, 0x48, 0x89, 0xC1)
@@ -3485,26 +3942,84 @@ fn emit_cmp_i64_flags_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: In
     return inv_jcc
 }
 
-// Branchless `CMOVcc` if-conversion for `if cmp { v = y }` and `if guard and cmp { v = y }`!
-fn try_emit_cmov_if_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, cn_if: i64, tb: i64) -> bool {
+// Phase 16C: Trap-free, side-effect-free `i64`/`bool` operand predicate + flag-preserving loader for `CMOVcc`!
+fn can_cmov_pure_val_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> bool {
+    if local_scalar_slot_ax(cg, vars, nid) > 0 { return true }
+    if is_folded_const_int_ax(cg, vars, nid) {
+        iv := eval_folded_const_int_ax(cg, vars, nid)
+        return iv >= -2147483648 and iv <= 2147483647
+    }
+    return false
+}
+
+fn mc_load_cmov_op_keep_flags(cg: CodegenCtx, vars: IntBuf, nid: i64, dst_rcx: bool) {
+    c := cg.code
+    sl := local_scalar_slot_ax(cg, vars, nid)
+    if sl > 0 {
+        pr := cg_slot_reg(cg, sl)
+        if pr > 0 {
+            if dst_rcx { mc_mov_rcx_gpreg(c, pr) }
+            else       { mc_mov_rax_gpreg(c, pr) }
+        } else {
+            if dst_rcx { mc_load_rcx(c, sl, 0) }
+            else       { mc_load_rax(c, sl, 0) }
+        }
+        return
+    }
+    iv := eval_folded_const_int_ax(cg, vars, nid)
+    if iv >= 0 and iv <= 2147483647 {
+        if dst_rcx { mc_b1(c, 0xB9); mc_u32(c, iv) } // MOV ECX, imm32 (NEVER touches EFLAGS!)
+        else       { mc_b1(c, 0xB8); mc_u32(c, iv) } // MOV EAX, imm32 (NEVER touches EFLAGS!)
+    } else {
+        if dst_rcx { mc_b3(c, 0x48, 0xC7, 0xC1); mc_u32(c, iv) } // MOV RCX, sign_ext(imm32)
+        else       { mc_b3(c, 0x48, 0xC7, 0xC0); mc_u32(c, iv) } // MOV RAX, sign_ext(imm32)
+    }
+}
+
+// Branchless `CMOVcc` if-conversion for `if cmp { v = y }`, `if guard and cmp { v = y }`,
+// AND Phase 16C `if cmp { v = a } else { v = b }` (GPR or stack slot `v`, pure local/imm32 `a`/`b`)!
+fn try_emit_cmov_if_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, cn_if: i64, tb: i64, eb: i64) -> bool {
+    if ibuf_get(cg.sym, 35) == 0 { return false }
     if cn_if <= 0 or ast_kind(cg.nodes, cn_if) != nk_binary() { return false }
-    if ast_kind(cg.nodes, tb) != nk_block() or ast_get(cg.nodes, tb, 2) != 1 { return false }
+    if ast_kind(cg.nodes, tb) != nk_block() or ast_get(cg.nodes, tb, 2) != 1 or ast_get(cg.nodes, tb, 3) > 0 { return false }
     st0 := ibuf_get(cg.extra, ast_get(cg.nodes, tb, 1))
     if ast_kind(cg.nodes, st0) != nk_assign() or ast_get(cg.nodes, st0, 1) != aop_eq() { return false }
     v_slot := local_scalar_slot_ax(cg, vars, ast_get(cg.nodes, st0, 2))
+    if v_slot <= 0 { return false }
     pr_v := cg_slot_reg(cg, v_slot)
-    if pr_v <= 0 { return false }
     y_nid := ast_get(cg.nodes, st0, 3)
-    pr_y := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, y_nid))
-    y_is_imm := pr_y <= 0 and is_folded_const_int_ax(cg, vars, y_nid)
-    mut y_imm := 0
-    if y_is_imm {
-        y_imm = eval_folded_const_int_ax(cg, vars, y_nid)
-        if y_imm < -2147483648 or y_imm > 2147483647 { return false }
-    } else if pr_y <= 0 {
-        return false
+    if not can_cmov_pure_val_ax(cg, vars, y_nid) { return false }
+
+    if eb > 0 {
+        // Two-sided `if cmp { v = a } else { v = b }` -> `CMP; MOV RAX, b; MOV RCX, a; CMOVcc RAX, RCX; store v`
+        cop := ast_get(cg.nodes, cn_if, 1)
+        if cop < op_eq() or cop > op_gte() { return false }
+        if ast_kind(cg.nodes, eb) != nk_block() or ast_get(cg.nodes, eb, 2) != 1 or ast_get(cg.nodes, eb, 3) > 0 { return false }
+        st1 := ibuf_get(cg.extra, ast_get(cg.nodes, eb, 1))
+        if ast_kind(cg.nodes, st1) != nk_assign() or ast_get(cg.nodes, st1, 1) != aop_eq() { return false }
+        if local_scalar_slot_ax(cg, vars, ast_get(cg.nodes, st1, 2)) != v_slot { return false }
+        e_nid := ast_get(cg.nodes, st1, 3)
+        if not can_cmov_pure_val_ax(cg, vars, e_nid) { return false }
+        cl := ast_get(cg.nodes, cn_if, 2); cr := ast_get(cg.nodes, cn_if, 3)
+        plty := pure_i64_ty_ax(cg, vars, cl)
+        if plty == 0 or pure_i64_ty_ax(cg, vars, cr) != plty { return false }
+
+        c := cg.code
+        saved_slot := ibuf_get(cg.state, 4)
+        saved_drops := ibuf_len(drops)
+        inv_jcc := emit_cmp_i64_flags_ax(cg, vars, drops, breaks, cop, cl, cr)
+        cmov_cc := ((inv_jcc ^ 1) - 0x80) + 0x40
+        mc_load_cmov_op_keep_flags(cg, vars, e_nid, false) // RAX = else val
+        mc_load_cmov_op_keep_flags(cg, vars, y_nid, true)  // RCX = then val
+        mc_b4(c, 0x48, 0x0F, cmov_cc, 0xC1)                // CMOVcc RAX, RCX
+        if pr_v > 0 { mc_mov_gpreg_rax(c, pr_v) }
+        else        { mc_store_rax(c, v_slot, 0) }
+        if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
+        return true
     }
 
+    if pr_v <= 0 { return false }
+    pr_y := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, y_nid))
     cop := ast_get(cg.nodes, cn_if, 1)
     mut cmp_n := 0
     mut guard_n := 0
@@ -3532,10 +4047,10 @@ fn try_emit_cmov_if_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntB
     if pr_y > 0 {
         mc_b4(c, 0x48 | (gpreg_hi(pr_v) << 2) | gpreg_hi(pr_y), 0x0F, cmov_cc, 0xC0 | (gpreg_hw(pr_v) << 3) | gpreg_hw(pr_y))
     } else {
-        mc_b3(c, 0x48, 0xC7, 0xC1); mc_u32(c, y_imm) // MOV RCX, sign_ext(y_imm) (does not touch EFLAGS!)
+        mc_load_cmov_op_keep_flags(cg, vars, y_nid, true) // RCX = stack slot or imm32 (preserves EFLAGS!)
         mc_b4(c, 0x48 | (gpreg_hi(pr_v) << 2), 0x0F, cmov_cc, 0xC1 | (gpreg_hw(pr_v) << 3))
     }
-    if jf_guard >= 0 { mc_patch_rel32(c, jf_guard, buf_len(c)) }
+    if jf_guard >= 0 { cg_patch_rel32(cg.code, cg.fixups, jf_guard, buf_len(c)) }
     if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
     return true
 }
@@ -3710,6 +4225,128 @@ fn emit_cond_jump_false_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
     return emit_cond_branch_ax(cg, vars, drops, breaks, cond_nid, false)
 }
 
+// Phase 14: Provably `ty_bool()` predicate (NEVER `T ! i64` error-union `ty_tag == 13`, keeping `foo() or default` 100% sound!).
+fn is_definitely_bool_expr_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> bool {
+    nid := unwrap_unsafe_expr_ax(cg.nodes, raw_nid)
+    if nid <= 0 { return false }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_bool() { return true }
+    if k == nk_unary() { return ast_get(cg.nodes, nid, 1) == uop_not() }
+    if k == nk_binary() {
+        op := ast_get(cg.nodes, nid, 1)
+        if op >= op_eq() and op <= op_and() { return true }
+        if op == op_or() {
+            return is_definitely_bool_expr_ax(cg, vars, ast_get(cg.nodes, nid, 2)) and is_definitely_bool_expr_ax(cg, vars, ast_get(cg.nodes, nid, 3))
+        }
+        return false
+    }
+    if k == nk_ident() or k == nk_move_ident() {
+        vb := cg_var_find(cg.pool, vars, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if vb >= 0 { return ibuf_get(vars, vb + 3) == ty_bool() }
+        goff := ct_find_global_const(cg.pool, cg.sym, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if goff >= 0 { return ibuf_get(cg.sym, goff + 2) == ty_bool() }
+        return false
+    }
+    if k == nk_field() or k == nk_tuple_idx() {
+        fl := resolve_lval_ax(cg, vars, nid)
+        if fl != 0 { return (fl & 0xFFFFFFFF) == ty_bool() }
+        ifl := resolve_indir_field_ax(cg, vars, nid)
+        if ifl != 0 { return (ifl & 0xFFFFFFFF) == ty_bool() }
+        return false
+    }
+    if k == nk_call() {
+        cs := ast_get(cg.nodes, nid, 1)
+        cl := ast_get(cg.nodes, nid, 2)
+        if pool_str_eq_lit(cg.pool, cs, cl, "str_eq") { return true }
+        if find_struct_idx(cg.pool, cg.sym, cs, cl) >= 0 { return false }
+        fidx := find_fn_idx(cg.pool, cg.sym, cs, cl)
+        if fidx >= 0 {
+            fo := ibuf_get(cg.sym, 7) + fidx * 10
+            return ibuf_get(cg.sym, fo + 5) == ty_bool() and (ibuf_get(cg.sym, fo + 9) & fnflag_async()) == 0
+        }
+    }
+    return false
+}
+
+fn cg_patch_jmp_list_ax(cg: CodegenCtx, jmps: IntBuf, target: i64) {
+    mut i := 0
+    while i < ibuf_len(jmps) {
+        cg_patch_rel32(cg.code, cg.fixups, ibuf_get(jmps, i), target)
+        i += 1
+    }
+}
+
+// Phase 14: Recursive Short-Circuit Control-Flow Condition Threading!
+// Eliminates `SETcc; MOVZX; MOV [rbp-t], RAX; TEST` materializations for arbitrarily nested `and`/`or`/`not`!
+fn emit_cond_flow_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, raw_cond: i64, jump_if_true: bool, out_jmps: IntBuf) {
+    cond := unwrap_unsafe_expr_ax(cg.nodes, raw_cond)
+    c := cg.code
+    if cond > 0 {
+        k := ast_kind(cg.nodes, cond)
+        if k == nk_unary() and ast_get(cg.nodes, cond, 1) == uop_not() {
+            emit_cond_flow_ax(cg, vars, drops, breaks, ast_get(cg.nodes, cond, 2), not jump_if_true, out_jmps)
+            return
+        }
+        if k == nk_binary() {
+            op := ast_get(cg.nodes, cond, 1)
+            lhs := ast_get(cg.nodes, cond, 2)
+            rhs := ast_get(cg.nodes, cond, 3)
+            if op == op_and() {
+                if not jump_if_true {
+                    emit_cond_flow_ax(cg, vars, drops, breaks, lhs, false, out_jmps)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, rhs, false, out_jmps)
+                } else {
+                    skip_jmps := ibuf_new(256)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, lhs, false, skip_jmps)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, rhs, true, out_jmps)
+                    cg_patch_jmp_list_ax(cg, skip_jmps, buf_len(c))
+                    buf_free(move skip_jmps)
+                }
+                return
+            }
+            if op == op_or() and is_definitely_bool_expr_ax(cg, vars, lhs) {
+                if jump_if_true {
+                    emit_cond_flow_ax(cg, vars, drops, breaks, lhs, true, out_jmps)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, rhs, true, out_jmps)
+                } else {
+                    hit_jmps := ibuf_new(256)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, lhs, true, hit_jmps)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, rhs, false, out_jmps)
+                    cg_patch_jmp_list_ax(cg, hit_jmps, buf_len(c))
+                    buf_free(move hit_jmps)
+                }
+                return
+            }
+        }
+        if k == nk_bool() {
+            bv := ast_get(cg.nodes, cond, 1) != 0
+            if bv == jump_if_true {
+                ibuf_push(out_jmps, mc_jmp32(c))
+            }
+            return
+        }
+        if k == nk_ident() or k == nk_move_ident() {
+            sl := local_scalar_slot_ax(cg, vars, cond)
+            if sl > 0 {
+                pr := cg_slot_reg(cg, sl)
+                if pr > 0 { mc_cmp_gpreg_imm(c, pr, 0) }
+                else      { mc_load_rax(c, sl, 0); mc_b3(c, 0x48, 0x85, 0xC0) }
+                ibuf_push(out_jmps, mc_jcc32_cond(c, 0x84, jump_if_true))
+                return
+            }
+        }
+        if k == nk_field() or k == nk_tuple_idx() {
+            if pure_i64_ty_ax(cg, vars, cond) == ty_bool() {
+                emit_int_expr_to_rax(cg, vars, drops, breaks, cond)
+                mc_b3(c, 0x48, 0x85, 0xC0)
+                ibuf_push(out_jmps, mc_jcc32_cond(c, 0x84, jump_if_true))
+                return
+            }
+        }
+    }
+    ibuf_push(out_jmps, emit_cond_branch_ax(cg, vars, drops, breaks, cond, jump_if_true))
+}
+
 fn emit_perceus_drops_ax(cg: CodegenCtx, drops: IntBuf) {
     c := cg.code
     dcnt := ibuf_len(drops)
@@ -3742,6 +4379,7 @@ fn emit_wipe_secrets_ax(cg: CodegenCtx, drops: IntBuf) {
     if not has_secret_wipes(drops) {
         return
     }
+    ibuf_set(cg.state, cg_fpromo_base(cg) + 145, 1)
     c := cg.code
     mc_b2(c, 0x31, 0xC0)
     dcnt := ibuf_len(drops)
@@ -3828,6 +4466,12 @@ fn emit_return_from_slot_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, val_slo
 
     rslots := ibuf_get(cg.state, 8)
     if ibuf_get(cg.state, 9) == 1 {
+        if rslots >= 4 {
+            mc_load_r9(c, val_slot, 3)
+        }
+        if rslots >= 3 {
+            mc_load_r8(c, val_slot, 2)
+        }
         if rslots >= 2 {
             mc_load_rdx(c, val_slot, 1)
         }
@@ -3849,13 +4493,12 @@ fn emit_return_from_slot_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, val_slo
     }
 
     if has_secret_wipes(drops) {
-        mc_b3(c, 0x49, 0x89, 0xC1)
+        // Save RAX in R10 (preserving RDX, R8, R9 for 4-slot Fast-ABI returns!)
+        mc_b3(c, 0x49, 0x89, 0xC2)
         emit_wipe_secrets_ax(cg, drops)
-        mc_b3(c, 0x4C, 0x89, 0xC8)
+        mc_b3(c, 0x4C, 0x89, 0xD0)
     }
-    emit_restore_callee_regs_ax(cg)
-    mc_b4(c, 0x48, 0x89, 0xEC, 0x5D)
-    mc_b1(c, 0xC3)
+    emit_epilogue_ret_ax(cg)
 }
 
 // Appends unquoted raw `str` `(val_slot, 0..1)` into `ByteBuf` at `jb_slot`
@@ -3932,6 +4575,7 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         if bslots < 1 { bslots = 1 }
         bslot := cg_alloc_slots(cg, bslots)
         lowest_slot := bslot + bslots - 1
+        cg_pin_range(cg, bslot, bslots)
         ibuf_push(drops, 0 - ((bslot << 16) | bslots))
 
         cg_lea_rax_rdata(cg, cipher_off)
@@ -3956,7 +4600,7 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
             mc_b3(c, 0x48, 0x81, 0xF9)
             mc_u32(c, slen)
             jb_sc := mc_jcc8(c, 0x72)
-            mc_patch_jcc8(c, jb_sc, sloop)
+            cg_patch_jcc8(cg.code, cg.fixups, jb_sc, sloop)
         }
         res := cg_alloc_slots(cg, 2)
         mc_b3(c, 0x4C, 0x89, 0xC8)
@@ -4019,11 +4663,24 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         vb := cg_var_find(cg.pool, vars, soff, slen)
         if vb >= 0 {
             vs := ibuf_get(vars, vb + 2)
+            vty := ibuf_get(vars, vb + 3)
+            if vs < 0 {
+                ptr_slot := 0 - vs
+                vcnt := type_slots(cg.sym, vty)
+                dst := cg_alloc_slots(cg, vcnt)
+                mut s := 0
+                while s < vcnt {
+                    mc_load_from_indir_ptr(cg, ptr_slot, s, 0, 0)
+                    mc_store_rax(c, dst, s)
+                    s += 1
+                }
+                return er_pack(dst, vty)
+            }
             pr := cg_slot_reg(cg, vs)
             if pr > 0 { mc_store_gpreg(c, vs, pr) }
             pfr := cg_slot_freg(cg, vs)
             if pfr > 0 { mc_store_freg_sd(c, vs, pfr) }
-            return er_pack(vs, ibuf_get(vars, vb + 3))
+            return er_pack(vs, vty)
         }
         goff := ct_find_global_const(cg.pool, cg.sym, soff, slen)
         if goff >= 0 {
@@ -4199,6 +4856,26 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
             return er_pack(dst, ty_float())
         }
 
+        // Phase 14: Short-circuit value lowering for boolean `and`/`or` (zero intermediate SETcc/MOVZX/temp slots!)
+        if op == op_and() or (op == op_or() and is_definitely_bool_expr_ax(cg, vars, ast_get(cg.nodes, enid, 2))) {
+            saved_bd := ibuf_len(drops)
+            dst := cg_alloc_slots(cg, 1)
+            after_dst := ibuf_get(cg.state, 4)
+            fjmps := ibuf_new(256)
+            emit_cond_flow_ax(cg, vars, drops, breaks, enid, false, fjmps)
+            mc_mov_rax_imm(c, 1)
+            jmp_d := mc_jmp32(c)
+            cg_patch_jmp_list_ax(cg, fjmps, buf_len(c))
+            buf_free(move fjmps)
+            mc_b2(c, 0x31, 0xC0)
+            cg_patch_rel32(cg.code, cg.fixups, jmp_d, buf_len(c))
+            mc_store_rax(c, dst, 0)
+            if ibuf_len(drops) == saved_bd {
+                ibuf_set(cg.state, 4, after_dst)
+            }
+            return er_pack(dst, ty_bool())
+        }
+
         lr := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 2))
         lslot := er_slot(lr)
         lty := er_ty(lr)
@@ -4217,7 +4894,7 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
                 s += 1
             }
             jmp_d := mc_jmp32(c)
-            mc_patch_rel32(c, jnz_err, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jnz_err, buf_len(c))
             rr := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 3))
             rslot := er_slot(rr)
             s = 0
@@ -4226,7 +4903,7 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
                 mc_store_rax(c, dst, s)
                 s += 1
             }
-            mc_patch_rel32(c, jmp_d, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jmp_d, buf_len(c))
             return er_pack(dst, ok_ty)
         }
 
@@ -4243,10 +4920,10 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
             mc_b3(c, 0x0F, 0xB6, 0xC0)
             mc_store_rax(c, dst, 0)
             jmp_d := mc_jmp32(c)
-            mc_patch_rel32(c, jnz_true, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jnz_true, buf_len(c))
             mc_mov_rax_imm(c, 1)
             mc_store_rax(c, dst, 0)
-            mc_patch_rel32(c, jmp_d, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jmp_d, buf_len(c))
             return er_pack(dst, ty_bool())
         }
 
@@ -4263,10 +4940,10 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
             mc_b3(c, 0x0F, 0xB6, 0xC0)
             mc_store_rax(c, dst, 0)
             jmp_d := mc_jmp32(c)
-            mc_patch_rel32(c, jz_false, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jz_false, buf_len(c))
             mc_mov_rax_imm(c, 0)
             mc_store_rax(c, dst, 0)
-            mc_patch_rel32(c, jmp_d, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jmp_d, buf_len(c))
             return er_pack(dst, ty_bool())
         }
 
@@ -4482,7 +5159,7 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
             } else {
                 emit_return_from_slot_ax(cg, vars, drops, lslot, ibuf_get(cg.state, 7))
             }
-            mc_patch_rel32(c, jz_ok, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jz_ok, buf_len(c))
             mut s := 0
             while s < ok_slots {
                 mc_load_rax(c, lslot, 1 + s)
@@ -4516,11 +5193,73 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         return er_pack(dst, target_ty)
     }
     if k == nk_field() {
-        br := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 1))
-        bslot := er_slot(br)
-        bty := er_ty(br)
+        base_nid := ast_get(cg.nodes, enid, 1)
         fsoff := ast_get(cg.nodes, enid, 2)
         fslen := ast_get(cg.nodes, enid, 3)
+        // Phase 13: Zero-copy direct field load from implicit const-ref struct parameter!
+        b_ifl := resolve_indir_field_ax(cg, vars, base_nid)
+        if b_ifl != 0 {
+            b_psl := ushr64(b_ifl, 44)
+            b_sub := ushr64(b_ifl, 32) & 0xFFF
+            b_ty := b_ifl & 0xFFFFFFFF
+            if pool_str_eq_lit(cg.pool, fsoff, fslen, "len") {
+                if ty_tag(b_ty) == 5 or ty_tag(b_ty) == 12 {
+                    dst := cg_alloc_slots(cg, 1)
+                    mc_load_from_indir_ptr(cg, b_psl, b_sub + 1, 0, 0)
+                    mc_store_rax(c, dst, 0)
+                    return er_pack(dst, ty_int())
+                }
+                if ty_tag(b_ty) == 21 {
+                    dst := cg_alloc_slots(cg, 1)
+                    mc_load_from_indir_ptr(cg, b_psl, b_sub + 1, 2, 0)
+                    mc_b3(c, 0x48, 0x89, 0xD0); mc_b1(c, 0x25); mc_u32(c, 0xFFFFF)
+                    mc_b3(c, 0x48, 0x89, 0xD1); mc_b4(c, 0x48, 0xC1, 0xE9, 0x14); mc_b2(c, 0x81, 0xE1); mc_u32(c, 0xFFFFF)
+                    mc_b4(c, 0x48, 0x0F, 0xAF, 0xC1)
+                    mc_b3(c, 0x48, 0x89, 0xD1); mc_b4(c, 0x48, 0xC1, 0xE9, 0x28); mc_b2(c, 0x81, 0xE1); mc_u32(c, 0xFFFFF)
+                    mc_b4(c, 0x48, 0x0F, 0xAF, 0xC1)
+                    mc_store_rax(c, dst, 0)
+                    return er_pack(dst, ty_int())
+                }
+            }
+            if b_ty == ty_vec3() or b_ty == ty_vec4() or b_ty == ty_quat() {
+                dst := cg_alloc_slots(cg, 1)
+                if pool_str_eq_lit(cg.pool, fsoff, fslen, "x") {
+                    mc_load_from_indir_ptr(cg, b_psl, b_sub, 0, 0)
+                } else if pool_str_eq_lit(cg.pool, fsoff, fslen, "y") {
+                    mc_load_from_indir_ptr(cg, b_psl, b_sub, 0, 0)
+                    mc_b4(c, 0x48, 0xC1, 0xE8, 0x20)
+                } else if pool_str_eq_lit(cg.pool, fsoff, fslen, "z") {
+                    mc_load_from_indir_ptr(cg, b_psl, b_sub + 1, 0, 0)
+                } else {
+                    mc_load_from_indir_ptr(cg, b_psl, b_sub + 1, 0, 0)
+                    mc_b4(c, 0x48, 0xC1, 0xE8, 0x20)
+                }
+                mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0)
+                mc_b4(c, 0xF3, 0x0F, 0x5A, 0xC0)
+                mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0)
+                mc_store_rax(c, dst, 0)
+                return er_pack(dst, ty_float())
+            }
+            if ty_tag(b_ty) == 10 {
+                fo := find_struct_field(cg.pool, cg.sym, ty_pay(b_ty), fsoff | (fslen << 32))
+                if fo >= 0 {
+                    f_off := ibuf_get(cg.sym, fo + 2)
+                    f_ty := ibuf_get(cg.sym, fo + 3)
+                    f_cnt := type_slots(cg.sym, f_ty)
+                    dst := cg_alloc_slots(cg, f_cnt)
+                    mut s := 0
+                    while s < f_cnt {
+                        mc_load_from_indir_ptr(cg, b_psl, b_sub + f_off + s, 0, 0)
+                        mc_store_rax(c, dst, s)
+                        s += 1
+                    }
+                    return er_pack(dst, f_ty)
+                }
+            }
+        }
+        br := emit_expr_ax(cg, vars, drops, breaks, base_nid)
+        bslot := er_slot(br)
+        bty := er_ty(br)
         if pool_str_eq_lit(cg.pool, fsoff, fslen, "len") {
             if ty_tag(bty) == 5 or ty_tag(bty) == 12 {
                 dst := cg_alloc_slots(cg, 1)
@@ -4570,6 +5309,21 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         return er_pack(bslot, ty_int())
     }
     if k == nk_tuple_idx() {
+        t_ifl := resolve_indir_field_ax(cg, vars, enid)
+        if t_ifl != 0 {
+            t_psl := ushr64(t_ifl, 44)
+            t_sub := ushr64(t_ifl, 32) & 0xFFF
+            t_ty := t_ifl & 0xFFFFFFFF
+            t_cnt := type_slots(cg.sym, t_ty)
+            dst := cg_alloc_slots(cg, t_cnt)
+            mut s := 0
+            while s < t_cnt {
+                mc_load_from_indir_ptr(cg, t_psl, t_sub + s, 0, 0)
+                mc_store_rax(c, dst, s)
+                s += 1
+            }
+            return er_pack(dst, t_ty)
+        }
         br := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 1))
         bslot := er_slot(br)
         bty := er_ty(br)
@@ -4695,8 +5449,41 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
         return emit_method_call_ax(cg, vars, drops, breaks, enid)
     }
     if k == nk_if_expr() {
-        jz_else := emit_cond_jump_false_ax(cg, vars, drops, breaks, ast_get(cg.nodes, enid, 1))
+        ie_cond := ast_get(cg.nodes, enid, 1)
         tb := ast_get(cg.nodes, enid, 2)
+        eb := ast_get(cg.nodes, enid, 3)
+        // Phase 16C: Branchless `CMOVcc` lowering for pure `if cmp { a } else { b }` expressions!
+        if ibuf_get(cg.sym, 35) >= 1 and ie_cond > 0 and ast_kind(cg.nodes, ie_cond) == nk_binary() and eb > 0 and ast_kind(cg.nodes, tb) == nk_block() and ast_get(cg.nodes, tb, 2) == 0 and ast_kind(cg.nodes, eb) == nk_block() and ast_get(cg.nodes, eb, 2) == 0 {
+            cop := ast_get(cg.nodes, ie_cond, 1)
+            if cop >= op_eq() and cop <= op_gte() {
+                ta := ast_get(cg.nodes, tb, 3)
+                ea := ast_get(cg.nodes, eb, 3)
+                tty := pure_i64_ty_ax(cg, vars, ta)
+                if tty != 0 and pure_i64_ty_ax(cg, vars, ea) == tty and can_cmov_pure_val_ax(cg, vars, ta) and can_cmov_pure_val_ax(cg, vars, ea) {
+                    cl := ast_get(cg.nodes, ie_cond, 2)
+                    cr := ast_get(cg.nodes, ie_cond, 3)
+                    plty := pure_i64_ty_ax(cg, vars, cl)
+                    if plty != 0 and pure_i64_ty_ax(cg, vars, cr) == plty {
+                        ie_slot := ibuf_get(cg.state, 4)
+                        ie_drops := ibuf_len(drops)
+                        inv_jcc := emit_cmp_i64_flags_ax(cg, vars, drops, breaks, cop, cl, cr)
+                        if ibuf_len(drops) == ie_drops { ibuf_set(cg.state, 4, ie_slot) }
+                        cmov_cc := ((inv_jcc ^ 1) - 0x80) + 0x40
+                        mc_load_cmov_op_keep_flags(cg, vars, ea, false) // RAX = else val
+                        mc_load_cmov_op_keep_flags(cg, vars, ta, true)  // RCX = then val
+                        mc_b4(c, 0x48, 0x0F, cmov_cc, 0xC1)             // CMOVcc RAX, RCX
+                        dst := cg_alloc_slots(cg, 1)
+                        mc_store_rax(c, dst, 0)
+                        return er_pack(dst, tty)
+                    }
+                }
+            }
+        }
+        ie_slot := ibuf_get(cg.state, 4)
+        ie_drops := ibuf_len(drops)
+        fjmps := ibuf_new(256)
+        emit_cond_flow_ax(cg, vars, drops, breaks, ie_cond, false, fjmps)
+        if ibuf_len(drops) == ie_drops { ibuf_set(cg.state, 4, ie_slot) }
         saved_vt := ibuf_len(vars) / 5
         tb_off := ast_get(cg.nodes, tb, 1)
         tb_cnt := ast_get(cg.nodes, tb, 2)
@@ -4718,8 +5505,8 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
             s += 1
         }
         jmp_end := mc_jmp32(c)
-        mc_patch_rel32(c, jz_else, buf_len(c))
-        eb := ast_get(cg.nodes, enid, 3)
+        cg_patch_jmp_list_ax(cg, fjmps, buf_len(c))
+        buf_free(move fjmps)
         if eb > 0 {
             mut er := 0
             if ast_kind(cg.nodes, eb) == nk_if_expr() {
@@ -4744,7 +5531,7 @@ fn emit_expr_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, eni
                 s += 1
             }
         }
-        mc_patch_rel32(c, jmp_end, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jmp_end, buf_len(c))
         return er_pack(dst, tty)
     }
     if k == nk_unsafe_block() {
@@ -4897,13 +5684,13 @@ fn emit_soa_simd_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks:
         mc_b4(c, 0x62, 0xF1, 0x7C, 0x48); mc_b3(c, 0x11, 0x14, 0x07)
         mc_b4(c, 0x48, 0x83, 0xC0, 0x40) // ADD RAX, 64
         jmp_z512 := mc_jcc8(c, 0xEB)
-        mc_patch_jcc8(c, jmp_z512, z512_top)
-        mc_patch_jcc8(c, ja_z512_done, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, jmp_z512, z512_top)
+        cg_patch_jcc8(cg.code, cg.fixups, ja_z512_done, buf_len(c))
         mc_b3(c, 0xC5, 0xF8, 0x77) // VZEROUPPER
         jmp_to_scalar := mc_jmp32(c)
 
         // --- Tier 1: AVX2 + FMA3 (`YMM0..YMM4`, 128B 4x-Unrolled + 32B Loop) ---
-        mc_patch_rel32(c, jne_avx2, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jne_avx2, buf_len(c))
         mc_b4(c, 0x49, 0x83, 0xF9, 0x01)
         jb_scalar := mc_jcc32(c, 0x82)
 
@@ -4934,9 +5721,9 @@ fn emit_soa_simd_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks:
 
             mc_b2(c, 0x48, 0x05); mc_u32(c, 128)
             jmp_u4 := mc_jmp32(c)
-            mc_patch_rel32(c, jmp_u4, u4_top)
+            cg_patch_rel32(cg.code, cg.fixups, jmp_u4, u4_top)
 
-            mc_patch_rel32(c, ja_tail32, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, ja_tail32, buf_len(c))
             simd_top := buf_len(c)
             mc_b4(c, 0x48, 0x8D, 0x50, 0x20)
             mc_b3(c, 0x48, 0x39, 0xCA)
@@ -4947,8 +5734,8 @@ fn emit_soa_simd_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks:
             mc_b4(c, 0xC5, 0xFC, 0x11, 0x14); mc_b1(c, 0x07)
             mc_b4(c, 0x48, 0x83, 0xC0, 0x20)
             jb_top := mc_jcc8(c, 0xEB)
-            mc_patch_jcc8(c, jb_top, simd_top)
-            mc_patch_jcc8(c, ja_avxd, buf_len(c))
+            cg_patch_jcc8(cg.code, cg.fixups, jb_top, simd_top)
+            cg_patch_jcc8(cg.code, cg.fixups, ja_avxd, buf_len(c))
         } else {
             simd_top := buf_len(c)
             mc_b4(c, 0x48, 0x8D, 0x50, 0x20)
@@ -4959,14 +5746,14 @@ fn emit_soa_simd_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks:
             mc_b4(c, 0xC5, 0xFC, 0x11, 0x14); mc_b1(c, 0x07)
             mc_b4(c, 0x48, 0x83, 0xC0, 0x20)
             jb_top2 := mc_jcc8(c, 0xEB)
-            mc_patch_jcc8(c, jb_top2, simd_top)
-            mc_patch_jcc8(c, ja_avxd2, buf_len(c))
+            cg_patch_jcc8(cg.code, cg.fixups, jb_top2, simd_top)
+            cg_patch_jcc8(cg.code, cg.fixups, ja_avxd2, buf_len(c))
         }
         mc_b3(c, 0xC5, 0xF8, 0x77) // VZEROUPPER
 
         // --- Tier 0 & Exact Tail: Pure SSE2 4-byte Scalar Loop (`while RAX < RCX`) ---
-        mc_patch_rel32(c, jmp_to_scalar, buf_len(c))
-        mc_patch_rel32(c, jb_scalar, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jmp_to_scalar, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jb_scalar, buf_len(c))
         sc_top := buf_len(c)
         mc_b3(c, 0x48, 0x39, 0xC8)
         jae_sc_done := mc_jcc8(c, 0x73)
@@ -4981,10 +5768,10 @@ fn emit_soa_simd_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks:
         mc_b4(c, 0xF3, 0x0F, 0x11, 0x14); mc_b1(c, 0x07) // MOVSS [RDI+RAX], XMM2
         mc_b4(c, 0x48, 0x83, 0xC0, 0x04)
         jmp_sc := mc_jcc8(c, 0xEB)
-        mc_patch_jcc8(c, jmp_sc, sc_top)
-        mc_patch_jcc8(c, jae_sc_done, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, jmp_sc, sc_top)
+        cg_patch_jcc8(cg.code, cg.fixups, jae_sc_done, buf_len(c))
 
-        mc_patch_rel32(c, jz_done, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jz_done, buf_len(c))
         mc_b2(c, 0x5F, 0x5E) // POP RDI; POP RSI
         oi += 1
     }
@@ -5011,6 +5798,7 @@ fn emit_par_soa_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
 
     h_arr := cg_alloc_slots(cg, 16)
     h_lowest := h_arr + 15
+    cg_pin_range(cg, h_arr, 16)
     nt_slot := cg_alloc_slots(cg, 1)
     chunk_slot := cg_alloc_slots(cg, 1)
     tid_slot := cg_alloc_slots(cg, 1)
@@ -5096,7 +5884,7 @@ fn emit_par_soa_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
         mc_cmp_rax_slot(c, nt_slot, 0)
         jne_not_last := mc_jcc8(c, 0x75)
         mc_load_r9(c, tbl_slot, 1)       // last thread takes exact `N`
-        mc_patch_jcc8(c, jne_not_last, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, jne_not_last, buf_len(c))
 
         cg_lea_rax_data(cg, 0x60)
         mc_load_rcx(c, tid_slot, 0)
@@ -5125,8 +5913,8 @@ fn emit_par_soa_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
         mc_b4(c, 0x4C, 0x89, 0x04, 0xC8) // handles[tid] = handle
 
         mc_load_rax(c, tid_slot, 0); mc_b3(c, 0x48, 0xFF, 0xC0); mc_store_rax(c, tid_slot, 0)
-        jmp_sp := mc_jmp32(c); mc_patch_rel32(c, jmp_sp, sp_top)
-        mc_patch_rel32(c, jge_sp_done, buf_len(c))
+        jmp_sp := mc_jmp32(c); cg_patch_rel32(cg.code, cg.fixups, jmp_sp, sp_top)
+        cg_patch_rel32(cg.code, cg.fixups, jge_sp_done, buf_len(c))
 
         // `WaitForMultipleObjects(T, &handles[0], TRUE, INFINITE)`
         mc_lea_rax(c, h_lowest, 0)
@@ -5151,17 +5939,17 @@ fn emit_par_soa_foreach_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
         cg_call_iat(cg, iat_close_handle())
         mc_b4(c, 0x48, 0x83, 0xC4, 0x20)
         mc_load_rax(c, tid_slot, 0); mc_b3(c, 0x48, 0xFF, 0xC0); mc_store_rax(c, tid_slot, 0)
-        jmp_cl := mc_jcc8(c, 0xEB); mc_patch_jcc8(c, jmp_cl, cl_top)
-        mc_patch_jcc8(c, jge_cl_done, buf_len(c))
+        jmp_cl := mc_jcc8(c, 0xEB); cg_patch_jcc8(cg.code, cg.fixups, jmp_cl, cl_top)
+        cg_patch_jcc8(cg.code, cg.fixups, jge_cl_done, buf_len(c))
 
         oi += 1
     }
     jmp_par_end := mc_jmp32(c)
 
-    mc_patch_rel32(c, jle_single1, buf_len(c))
-    mc_patch_rel32(c, jb_single2, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jle_single1, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jb_single2, buf_len(c))
     emit_soa_simd_foreach_ax(cg, vars, drops, breaks, fe_nid)
-    mc_patch_rel32(c, jmp_par_end, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jmp_par_end, buf_len(c))
 }
 
 // Polyhedral Register-Tiled (`YMM1..YMM8` = 64 floats / 256B per tile) Temporal AVX2 FMA3 Engine.
@@ -5278,7 +6066,7 @@ fn emit_temporal_tiled_simd_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, brea
         mc_b4(c, 0xC4, 0x62, 0x7D, 0xB8); mc_b2(c, 0x42, 0x60)
         mc_b3(c, 0x49, 0xFF, 0xCB)
         jnz_step := mc_jcc8(c, 0x75)
-        mc_patch_jcc8(c, jnz_step, step_top)
+        cg_patch_jcc8(cg.code, cg.fixups, jnz_step, step_top)
 
         mc_b4(c, 0xC5, 0xFC, 0x11, 0x0F)
         mc_b4(c, 0xC5, 0xFC, 0x11, 0x57); mc_b1(c, 0x20)
@@ -5291,9 +6079,9 @@ fn emit_temporal_tiled_simd_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, brea
 
         mc_b2(c, 0x48, 0x05); mc_u32(c, 256)
         jmp_t256 := mc_jmp32(c)
-        mc_patch_rel32(c, jmp_t256, tile256_top)
+        cg_patch_rel32(cg.code, cg.fixups, jmp_t256, tile256_top)
 
-        mc_patch_rel32(c, ja_tail32, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, ja_tail32, buf_len(c))
         tail32_top := buf_len(c)
         mc_b4(c, 0x48, 0x8D, 0x50, 0x20)
         mc_b3(c, 0x48, 0x39, 0xCA)
@@ -5308,13 +6096,13 @@ fn emit_temporal_tiled_simd_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, brea
         mc_b4(c, 0xC4, 0xE2, 0x7D, 0xB8); mc_b1(c, 0x0E)
         mc_b3(c, 0x49, 0xFF, 0xCB)
         jnz_t32 := mc_jcc8(c, 0x75)
-        mc_patch_jcc8(c, jnz_t32, t32_step)
+        cg_patch_jcc8(cg.code, cg.fixups, jnz_t32, t32_step)
         mc_b4(c, 0xC5, 0xFC, 0x11, 0x0F)
         mc_b4(c, 0x48, 0x83, 0xC0, 0x20)
         jmp_t32 := mc_jcc8(c, 0xEB)
-        mc_patch_jcc8(c, jmp_t32, tail32_top)
+        cg_patch_jcc8(cg.code, cg.fixups, jmp_t32, tail32_top)
 
-        mc_patch_jcc8(c, ja_tail4, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, ja_tail4, buf_len(c))
         tail4_top := buf_len(c)
         mc_b3(c, 0x48, 0x39, 0xC8)
         jae_done := mc_jcc8(c, 0x73)
@@ -5329,14 +6117,14 @@ fn emit_temporal_tiled_simd_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, brea
         mc_b4(c, 0xC4, 0xE2, 0x79, 0xB9); mc_b1(c, 0xD1)
         mc_b3(c, 0x49, 0xFF, 0xCB)
         jnz_t4 := mc_jcc8(c, 0x75)
-        mc_patch_jcc8(c, jnz_t4, t4_step)
+        cg_patch_jcc8(cg.code, cg.fixups, jnz_t4, t4_step)
         mc_b4(c, 0xC5, 0xFA, 0x11, 0x17)
         mc_b4(c, 0x48, 0x83, 0xC0, 0x04)
         jmp_t4 := mc_jcc8(c, 0xEB)
-        mc_patch_jcc8(c, jmp_t4, tail4_top)
+        cg_patch_jcc8(cg.code, cg.fixups, jmp_t4, tail4_top)
 
-        mc_patch_jcc8(c, jae_done, buf_len(c))
-        mc_patch_rel32(c, jz_op_done, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, jae_done, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jz_op_done, buf_len(c))
 
         mc_b4(c, 0xC5, 0xFA, 0x6F, 0x34); mc_b1(c, 0x24)
         mc_b4(c, 0xC5, 0xFA, 0x6F, 0x7C); mc_b2(c, 0x24, 0x10)
@@ -5349,7 +6137,7 @@ fn emit_temporal_tiled_simd_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, brea
 
     mc_load_rax(c, steps_slot, 0)
     mc_store_rax(c, s_slot, 0)
-    mc_patch_rel32(c, jle_skip, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jle_skip, buf_len(c))
 }
 
 fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, snid: i64) {
@@ -5372,6 +6160,43 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
         ptag := ast_get(cg.nodes, snid, 6)
         donor_nid := ptag >> 2
         need_drop := ptag & 1
+        is_stack_buf := (ptag & 2) != 0
+
+        // Phase 3 (Fix P7): Escape-Analyzed Non-Escaping Fixed-Cap Stack Buffer Promotion (in-loop & out-of-loop, zero HeapAlloc/HeapFree!)
+        if is_stack_buf and init_e > 0 and ast_kind(cg.nodes, init_e) == nk_call() and ast_get(cg.nodes, init_e, 4) == 1 {
+            sb_cs := ast_get(cg.nodes, init_e, 1)
+            sb_cl := ast_get(cg.nodes, init_e, 2)
+            sb_cap_e := ast_get(cg.nodes, ibuf_get(cg.extra, ast_get(cg.nodes, init_e, 3)), 4)
+            sb_is_bb := pool_str_eq_lit(cg.pool, sb_cs, sb_cl, "buf_new")
+            sb_is_ib := pool_str_eq_lit(cg.pool, sb_cs, sb_cl, "ibuf_new")
+            if (sb_is_bb or sb_is_ib) and is_folded_const_int_ax(cg, vars, sb_cap_e) {
+                sb_cap_raw := eval_folded_const_int_ax(cg, vars, sb_cap_e)
+                if sb_cap_raw >= 1 and ((sb_is_bb and sb_cap_raw <= 1024) or (sb_is_ib and sb_cap_raw <= 128)) {
+                    mut eff_cap := sb_cap_raw
+                    if eff_cap < 16 { eff_cap = 16 }
+                    mut data_slots := eff_cap
+                    if sb_is_bb { data_slots = (eff_cap + 15) / 8 }
+                    total_buf_slots := 2 + data_slots
+                    mut base_s := ibuf_get(cg.state, 14)
+                    if ibuf_get(cg.state, 4) > base_s { base_s = ibuf_get(cg.state, 4) }
+                    low_slot := base_s + total_buf_slots
+                    dst_slot := low_slot + 1
+                    ibuf_set(cg.state, 14, dst_slot)
+                    if dst_slot > ibuf_get(cg.state, 4) { ibuf_set(cg.state, 4, dst_slot) }
+                    mut pbs := base_s + 1
+                    while pbs <= low_slot { cg_pin_slot(cg, pbs); pbs += 1 }
+                    // LEA RAX, [RBP - low_slot*8]; [RAX]=0 (len); [RAX+8]=eff_cap (cap); [RAX+16]=0 (NUL); [dst_slot]=RAX
+                    mc_b3(c, 0x48, 0x8D, 0x85); mc_u32(c, 0 - low_slot * 8)
+                    mc_b3(c, 0x48, 0xC7, 0x00); mc_u32(c, 0)
+                    mc_b4(c, 0x48, 0xC7, 0x40, 0x08); mc_u32(c, eff_cap)
+                    if sb_is_bb { mc_b4(c, 0xC6, 0x40, 0x10, 0x00) }
+                    mc_store_rax(c, dst_slot, 0)
+                    bty := if sb_is_bb { ty_bytebuf() } else { ty_intbuf() }
+                    ibuf_push(vars, vsoff); ibuf_push(vars, vslen); ibuf_push(vars, dst_slot); ibuf_push(vars, bty); ibuf_push(vars, snid)
+                    return
+                }
+            }
+        }
 
         // Perceus Linear FBIP & Loop Self-FBIP (`donor_nid == snid`) Zero-Syscall In-Place Reuse
         if donor_nid > 0 {
@@ -5401,17 +6226,23 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                             // Perceus Escape-Analysis Stack-Buffer Promotion:
                             // `self_reuse` + `need_drop == 1` statically guarantees non-escaping, single-owner lifetime!
                             if need_drop == 1 and ((not is_bb and cap_imm >= 1 and cap_imm <= 32) or (is_bb and cap_imm >= 1 and cap_imm <= 128)) {
-                                mut data_slots := cap_imm
-                                if is_bb { data_slots = (cap_imm + 7) / 8 }
+                                mut eff_cap := cap_imm
+                                if eff_cap < 16 { eff_cap = 16 }
+                                mut data_slots := eff_cap
+                                if is_bb { data_slots = (eff_cap + 15) / 8 }
                                 total_buf_slots := 2 + data_slots
-                                low_slot := ibuf_get(cg.state, 14) + total_buf_slots
+                                old_hw_sb := ibuf_get(cg.state, 14)
+                                low_slot := old_hw_sb + total_buf_slots
                                 dst_slot = low_slot + 1
                                 ibuf_set(cg.state, 14, dst_slot)
                                 if dst_slot > ibuf_get(cg.state, 4) { ibuf_set(cg.state, 4, dst_slot) }
-                                // LEA RAX, [RBP - low_slot*8]; [RAX]=0 (len); [RAX+8]=cap_imm (cap); [dst_slot]=RAX
+                                mut pbs := old_hw_sb + 1
+                                while pbs <= low_slot { cg_pin_slot(cg, pbs); pbs += 1 }
+                                // LEA RAX, [RBP - low_slot*8]; [RAX]=0 (len); [RAX+8]=eff_cap (cap); [RAX+16]=0; [dst_slot]=RAX
                                 mc_b3(c, 0x48, 0x8D, 0x85); mc_u32(c, 0 - low_slot * 8)
                                 mc_b3(c, 0x48, 0xC7, 0x00); mc_u32(c, 0)
-                                mc_b4(c, 0x48, 0xC7, 0x40, 0x08); mc_u32(c, cap_imm)
+                                mc_b4(c, 0x48, 0xC7, 0x40, 0x08); mc_u32(c, eff_cap)
+                                if is_bb { mc_b4(c, 0xC6, 0x40, 0x10, 0x00) }
                                 mc_store_rax(c, dst_slot, 0)
                                 mut bty := ty_intbuf()
                                 if is_bb { bty = ty_bytebuf() }
@@ -5437,17 +6268,17 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                                 mc_b3(c, 0x49, 0xC7, 0x00); mc_u32(c, 0) // MOV QWORD PTR [R8], 0
                                 jmp_done := mc_jmp32(c)
 
-                                mc_patch_rel32(c, jb_free, buf_len(c))
+                                cg_patch_rel32(cg.code, cg.fixups, jb_free, buf_len(c))
                                 mc_b2(c, 0x31, 0xC0)
                                 mc_store_rax(c, dst_slot, 0)
                                 mc_b3(c, 0x4C, 0x89, 0xC1)
                                 emit_free_raw_rcx(cg)
 
-                                mc_patch_rel32(c, jz_slow, buf_len(c))
+                                cg_patch_rel32(cg.code, cg.fixups, jz_slow, buf_len(c))
                                 fr := emit_expr_ax(cg, vars, drops, breaks, init_e)
                                 mc_load_rax(c, er_slot(fr), 0)
                                 mc_store_rax(c, dst_slot, 0)
-                                mc_patch_rel32(c, jmp_done, buf_len(c))
+                                cg_patch_rel32(cg.code, cg.fixups, jmp_done, buf_len(c))
 
                                 mut bty := ty_intbuf()
                                 if pool_str_eq_lit(cg.pool, cs, cl, "buf_new") { bty = ty_bytebuf() }
@@ -5483,15 +6314,15 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                         mc_b3(c, 0x4C, 0x89, 0xC0)
                         jmp_done := mc_jmp32(c)
 
-                        mc_patch_rel32(c, ja_free, buf_len(c))
+                        cg_patch_rel32(cg.code, cg.fixups, ja_free, buf_len(c))
                         mc_b3(c, 0x4C, 0x89, 0xC1)
                         emit_free_raw_rcx(cg)
 
-                        mc_patch_rel32(c, jz_slow, buf_len(c))
+                        cg_patch_rel32(cg.code, cg.fixups, jz_slow, buf_len(c))
                         fr := emit_expr_ax(cg, vars, drops, breaks, init_e)
                         mc_load_rax(c, er_slot(fr), 0)
 
-                        mc_patch_rel32(c, jmp_done, buf_len(c))
+                        cg_patch_rel32(cg.code, cg.fixups, jmp_done, buf_len(c))
                         mc_store_rax(c, dst_slot, 0)
 
                         mut bty := ty_intbuf()
@@ -5528,15 +6359,15 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                     mc_b3(c, 0x4C, 0x89, 0xC0)
                     jmp_done := mc_jmp32(c)
 
-                    mc_patch_rel32(c, ja_free, buf_len(c))
+                    cg_patch_rel32(cg.code, cg.fixups, ja_free, buf_len(c))
                     mc_b3(c, 0x4C, 0x89, 0xC1)
                     emit_free_raw_rcx(cg)
 
-                    mc_patch_rel32(c, jz_slow, buf_len(c))
+                    cg_patch_rel32(cg.code, cg.fixups, jz_slow, buf_len(c))
                     fr := emit_expr_ax(cg, vars, drops, breaks, init_e)
                     mc_load_rax(c, er_slot(fr), 0)
 
-                    mc_patch_rel32(c, jmp_done, buf_len(c))
+                    cg_patch_rel32(cg.code, cg.fixups, jmp_done, buf_len(c))
                     mc_store_rax(c, dst_slot, 0)
                     mc_load_rax(c, cap_slot, 0)
                     mc_store_rax(c, dst_slot, 1)
@@ -5909,8 +6740,17 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             if (aop == aop_add() or aop == aop_sub()) and lty == ty_int() and is_folded_const_int_ax(cg, vars, rhs) {
                 imm := eval_folded_const_int_ax(cg, vars, rhs)
                 if imm >= -2147483647 and imm <= 2147483647 {
+                    sv144 := ibuf_get(cg.state, cg_fpromo_base(cg) + 144)
+                    safe_ovf := snid == sv144 or (sv144 < 0 and aop == aop_add() and bslot == (0 - sv144) and imm >= 1 and imm <= 16)
                     if pr > 0 {
-                        emit_gpreg_addsub_imm(cg, pr, aop == aop_add(), imm)
+                        if safe_ovf {
+                            prev_shd := ibuf_get(cg.state, 0)
+                            ibuf_set(cg.state, 0, 0)
+                            emit_gpreg_addsub_imm(cg, pr, aop == aop_add(), imm)
+                            ibuf_set(cg.state, 0, prev_shd)
+                        } else {
+                            emit_gpreg_addsub_imm(cg, pr, aop == aop_add(), imm)
+                        }
                     } else {
                         mc_load_rax(c, bslot, sub_off)
                         if imm == 1 {
@@ -5923,7 +6763,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                             if aop == aop_add() { mc_b2(c, 0x48, 0x05); mc_u32(c, imm & 0xFFFFFFFF) }
                             else { mc_b2(c, 0x48, 0x2D); mc_u32(c, imm & 0xFFFFFFFF) }
                         }
-                        if ibuf_get(cg.state, 0) != 0 {
+                        if not safe_ovf and ibuf_get(cg.state, 0) != 0 {
                             cg_jmp_fn(cg, 0x80, h_sec_trap())
                         }
                         mc_store_rax(c, bslot, sub_off)
@@ -6282,7 +7122,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             b_nid := ast_get(cg.nodes, tgt, 1)
             idx_nid := ast_get(cg.nodes, tgt, 2)
             bsl := local_buf_slot_ax(cg, vars, b_nid)
-            if aop == aop_eq() and bsl > 0 and pure_i64_ty_ax(cg, vars, idx_nid) == ty_int() and pure_i64_ty_ax(cg, vars, rhs) == ty_int() {
+            if aop == aop_eq() and (bsl > 0 or resolve_indir_buf_ax(cg, vars, b_nid) != 0) and pure_i64_ty_ax(cg, vars, idx_nid) == ty_int() and pure_i64_ty_ax(cg, vars, rhs) == ty_int() {
                 is_ib := local_buf_ty_ax(cg, vars, b_nid) == ty_intbuf()
                 if is_folded_const_int_ax(cg, vars, idx_nid) {
                     idx := eval_folded_const_int_ax(cg, vars, idx_nid)
@@ -6293,7 +7133,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                             emit_int_expr_to_rax(cg, vars, drops, breaks, rhs)
                             mc_b3(c, 0x49, 0x89, 0xC0) // MOV R8, RAX
                         }
-                        mc_load_rcx(c, bsl, 0)
+                        mc_load_buf_handle_reg(cg, vars, b_nid, 1)
                         mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
                         mc_b4(c, 0x48, 0x83, 0x39, idx); cg_jmp_fn(cg, 0x86, h_sec_trap())
                         if is_ib { mc_b4(c, 0x4C, 0x89, 0x41, 16 + idx * 8) }
@@ -6301,6 +7141,10 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                         if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
                         return
                     }
+                }
+                if bsl > 0 and try_emit_rce_buf_store_ax(cg, vars, drops, breaks, bsl, idx_nid, rhs, is_ib) {
+                    if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
+                    return
                 }
                 pr_i := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, idx_nid))
                 if pr_i > 0 {
@@ -6311,7 +7155,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                         mc_b3(c, 0x49, 0x89, 0xC0)
                     }
                     mc_mov_rdx_gpreg(c, pr_i)
-                    mc_load_rcx(c, bsl, 0)
+                    mc_load_buf_handle_reg(cg, vars, b_nid, 1)
                     mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x84, h_sec_trap())
                     mc_b3(c, 0x48, 0x3B, 0x11); cg_jmp_fn(cg, 0x83, h_sec_trap())
                     if is_ib { mc_b4(c, 0x4C, 0x89, 0x44, 0xD1); mc_b1(c, 0x10) }
@@ -6388,19 +7232,26 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             st0 := ibuf_get(cg.extra, ast_get(cg.nodes, tb, 1))
             stk0 := ast_kind(cg.nodes, st0)
             if stk0 == nk_break() {
-                jtrue := emit_cond_branch_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true)
-                ibuf_push(breaks, jtrue)
+                emit_cond_flow_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true, breaks)
                 return
             }
             if stk0 == nk_continue() {
                 ctgt := ibuf_get(cg.state, 10)
                 if ctgt == -2 {
-                    jtrue := emit_cond_branch_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true)
-                    ibuf_push(breaks, 0 - jtrue)
+                    cjmps := ibuf_new(256)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true, cjmps)
+                    mut ci_c := 0
+                    while ci_c < ibuf_len(cjmps) {
+                        ibuf_push(breaks, 0 - ibuf_get(cjmps, ci_c))
+                        ci_c += 1
+                    }
+                    buf_free(move cjmps)
                     return
                 } else if ctgt >= 0 {
-                    jtrue := emit_cond_branch_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true)
-                    mc_patch_rel32(c, jtrue, ctgt)
+                    cjmps := ibuf_new(256)
+                    emit_cond_flow_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 1), true, cjmps)
+                    cg_patch_jmp_list_ax(cg, cjmps, ctgt)
+                    buf_free(move cjmps)
                     return
                 }
             }
@@ -6453,34 +7304,26 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             }
         }
         cn_if := ast_get(cg.nodes, snid, 1)
-        if eb <= 0 and try_emit_cmov_if_ax(cg, vars, drops, breaks, cn_if, tb) {
+        if try_emit_cmov_if_ax(cg, vars, drops, breaks, cn_if, tb, eb) {
             return
         }
-        mut jz_pos := -1
-        mut jz_pos2 := -1
-        if cn_if > 0 and ast_kind(cg.nodes, cn_if) == nk_binary() and (ast_get(cg.nodes, cn_if, 1) == op_and() or ast_get(cg.nodes, cn_if, 1) == op_or()) {
-            cl_if := ast_get(cg.nodes, cn_if, 2); cr_if := ast_get(cg.nodes, cn_if, 3)
-            if ast_get(cg.nodes, cn_if, 1) == op_and() {
-                jz_pos = emit_cond_jump_false_ax(cg, vars, drops, breaks, cl_if)
-                jz_pos2 = emit_cond_jump_false_ax(cg, vars, drops, breaks, cr_if)
-            } else {
-                jt1 := emit_cond_branch_ax(cg, vars, drops, breaks, cl_if, true)
-                jz_pos = emit_cond_jump_false_ax(cg, vars, drops, breaks, cr_if)
-                mc_patch_rel32(c, jt1, buf_len(c))
-            }
-        } else {
-            jz_pos = emit_cond_jump_false_ax(cg, vars, drops, breaks, cn_if)
+        cond_slot := ibuf_get(cg.state, 4)
+        cond_drops := ibuf_len(drops)
+        fjmps := ibuf_new(256)
+        emit_cond_flow_ax(cg, vars, drops, breaks, cn_if, false, fjmps)
+        if ibuf_len(drops) == cond_drops {
+            ibuf_set(cg.state, 4, cond_slot)
         }
         emit_block_ax(cg, vars, drops, breaks, tb)
         if eb <= 0 {
-            mc_patch_rel32(c, jz_pos, buf_len(c))
-            if jz_pos2 >= 0 { mc_patch_rel32(c, jz_pos2, buf_len(c)) }
+            cg_patch_jmp_list_ax(cg, fjmps, buf_len(c))
+            buf_free(move fjmps)
         } else {
             jmp_end := mc_jmp32(c)
-            mc_patch_rel32(c, jz_pos, buf_len(c))
-            if jz_pos2 >= 0 { mc_patch_rel32(c, jz_pos2, buf_len(c)) }
+            cg_patch_jmp_list_ax(cg, fjmps, buf_len(c))
+            buf_free(move fjmps)
             emit_block_ax(cg, vars, drops, breaks, eb)
-            mc_patch_rel32(c, jmp_end, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jmp_end, buf_len(c))
         }
         return
     }
@@ -6494,7 +7337,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             jz_no_tile := mc_jcc32(c, 0x84)
             emit_temporal_tiled_simd_ax(cg, vars, drops, breaks, snid, tplan >> 2)
             jmp_after_tile := mc_jmp32(c)
-            mc_patch_rel32(c, jz_no_tile, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jz_no_tile, buf_len(c))
             // Scalar fallback runs normal `while` loop (`emit_soa_simd_foreach_ax` Tier 0)
             prev_c0 := ibuf_get(cg.state, 10)
             prev_b0 := ibuf_get(cg.state, 11)
@@ -6505,11 +7348,11 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             ibuf_set(cg.state, 11, bm0)
             emit_block_ax(cg, vars, drops, breaks, ast_get(cg.nodes, snid, 2))
             jbt0 := mc_jmp32(c)
-            mc_patch_rel32(c, jbt0, lt0)
-            mc_patch_rel32(c, jze0, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jbt0, lt0)
+            cg_patch_rel32(cg.code, cg.fixups, jze0, buf_len(c))
             ibuf_set(cg.state, 10, prev_c0)
             ibuf_set(cg.state, 11, prev_b0)
-            mc_patch_rel32(c, jmp_after_tile, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jmp_after_tile, buf_len(c))
             return
         }
 
@@ -6532,11 +7375,11 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                 emit_while_core_ax(cg, vars, drops, breaks, snid)
                 if outer_hoist { ibuf_set(cg.state, 23, 0) }
                 jmp_outer_done := mc_jmp32(c)
-                mc_patch_rel32(c, jz_sse2_outer, buf_len(c))
+                cg_patch_rel32(cg.code, cg.fixups, jz_sse2_outer, buf_len(c))
                 ibuf_set(cg.state, 25, 2)
                 emit_while_core_ax(cg, vars, drops, breaks, snid)
                 ibuf_set(cg.state, 25, 0)
-                mc_patch_rel32(c, jmp_outer_done, buf_len(c))
+                cg_patch_rel32(cg.code, cg.fixups, jmp_outer_done, buf_len(c))
                 return
             }
         }
@@ -6662,10 +7505,10 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                 mc_b4(c, 0x48 | gpreg_hi(pr_iv), 0x83, 0xE8 | gpreg_hw(pr_iv), ufac) // SUB pr_iv, ufac
                 if (buf_len(c) + 2) - lp4 <= 125 {
                     jnz4 := mc_jcc8(c, 0x75)
-                    mc_patch_jcc8(c, jnz4, lp4)
+                    cg_patch_jcc8(cg.code, cg.fixups, jnz4, lp4)
                 } else {
                     jnz4_32 := mc_jcc32(c, 0x85)
-                    mc_patch_rel32(c, jnz4_32, lp4)
+                    cg_patch_rel32(cg.code, cg.fixups, jnz4_32, lp4)
                 }
                 mut ur := 0
                 while ur < rem_u {
@@ -6680,10 +7523,10 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                 mc_b3(c, 0x48 | gpreg_hi(pr_iv), 0xFF, 0xC8 | gpreg_hw(pr_iv)) // DEC pr_iv
                 if (buf_len(c) + 2) - lp1 <= 125 {
                     jnz1 := mc_jcc8(c, 0x75)
-                    mc_patch_jcc8(c, jnz1, lp1)
+                    cg_patch_jcc8(cg.code, cg.fixups, jnz1, lp1)
                 } else {
                     jnz1_32 := mc_jcc32(c, 0x85)
-                    mc_patch_rel32(c, jnz1_32, lp1)
+                    cg_patch_rel32(cg.code, cg.fixups, jnz1_32, lp1)
                 }
             }
             if h_cnt > 0 {
@@ -6721,10 +7564,10 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             mc_cmp_gpreg_imm(c, pr_iv, lim4)
             if (buf_len(c) + 2) - lp4 <= 125 {
                 jl4 := mc_jcc8(c, 0x7C)
-                mc_patch_jcc8(c, jl4, lp4)
+                cg_patch_jcc8(cg.code, cg.fixups, jl4, lp4)
             } else {
                 jl4_32 := mc_jcc32(c, 0x8C)
-                mc_patch_rel32(c, jl4_32, lp4)
+                cg_patch_rel32(cg.code, cg.fixups, jl4_32, lp4)
             }
             mut ur := 0
             while ur < rem4 {
@@ -6823,7 +7666,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                 }
             }
             jge_cont_exit = mc_jcc32(c, 0x8D)
-            mc_patch_rel32(c, cont_tramp_jmp, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, cont_tramp_jmp, buf_len(c))
         }
 
         mc_align16_nop(c)
@@ -6831,19 +7674,37 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
         ibuf_set(cg.state, 10, cont_target)
         prev_rce_iv_f := ibuf_get(cg.state, fb_h + 140)
         prev_rce_b1_f := ibuf_get(cg.state, fb_h + 141)
+        prev_rce_k_f  := ibuf_get(cg.state, fb_h + 142)
+        prev_ivb_sl_f := ibuf_get(cg.state, fb_h + 148)
+        prev_ivb_cl_f := ibuf_get(cg.state, fb_h + 149)
         mut did_rce_f := false
+        mut did_ivb_f := false
         if k == nk_for_range() and start_const and start_imm >= 0 and rce_iv_not_mutated_in_ast(cg, body_nid, vsoff, vslen) {
             rce_bsl_f := rce_resolve_bound_buf_slot(cg, vars, end_nid, body_nid)
             if rce_bsl_f > 0 {
                 ibuf_set(cg.state, fb_h + 140, iv_slot)
                 ibuf_set(cg.state, fb_h + 141, rce_bsl_f)
+                ibuf_set(cg.state, fb_h + 142, 0)
                 did_rce_f = true
+            }
+            e_cls := expr_bound_class_ax(cg, vars, end_nid, 999999999, 0)
+            if e_cls >= 1 and e_cls <= 3 {
+                mut ic_f := e_cls
+                if ic_f < 2 { ic_f = 2 }
+                ibuf_set(cg.state, fb_h + 148, iv_slot)
+                ibuf_set(cg.state, fb_h + 149, ic_f)
+                did_ivb_f = true
             }
         }
         emit_block_ax(cg, vars, drops, breaks, body_nid)
+        if did_ivb_f {
+            ibuf_set(cg.state, fb_h + 148, prev_ivb_sl_f)
+            ibuf_set(cg.state, fb_h + 149, prev_ivb_cl_f)
+        }
         if did_rce_f {
             ibuf_set(cg.state, fb_h + 140, prev_rce_iv_f)
             ibuf_set(cg.state, fb_h + 141, prev_rce_b1_f)
+            ibuf_set(cg.state, fb_h + 142, prev_rce_k_f)
         }
 
         if pr_iv > 0 {
@@ -6874,22 +7735,22 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
         }
         if (buf_len(c) + 2) - loop_body <= 125 {
             jl_b8 := mc_jcc8(c, 0x7C)
-            mc_patch_jcc8(c, jl_b8, loop_body)
+            cg_patch_jcc8(cg.code, cg.fixups, jl_b8, loop_body)
         } else {
             jl_body := mc_jcc32(c, 0x8C)
-            mc_patch_rel32(c, jl_body, loop_body)
+            cg_patch_rel32(cg.code, cg.fixups, jl_body, loop_body)
         }
 
         exit_pos := buf_len(c)
-        mc_patch_rel32(c, jge_exit, exit_pos)
+        cg_patch_rel32(cg.code, cg.fixups, jge_exit, exit_pos)
         if jge_cont_exit > 0 {
-            mc_patch_rel32(c, jge_cont_exit, exit_pos)
+            cg_patch_rel32(cg.code, cg.fixups, jge_cont_exit, exit_pos)
         }
         mut bi := bmark
         while bi < ibuf_len(breaks) {
             bpos := ibuf_get(breaks, bi)
             if bpos > 0 {
-                mc_patch_rel32(c, bpos, exit_pos)
+                cg_patch_rel32(cg.code, cg.fixups, bpos, exit_pos)
                 ibuf_set(breaks, bi, 0)
             }
             bi += 1
@@ -6923,12 +7784,81 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
     if k == nk_return() {
         rv := ast_get(cg.nodes, snid, 1)
         if rv > 0 {
+            // Phase 4: Tail-Call Optimization (TCO) — converts Fast-ABI tail calls `return f(args)` into `JMP f` (O(1) stack!)
+            if ibuf_get(cg.state, 22) == 0 and ibuf_get(cg.state, 9) == 1 and ibuf_len(drops) == 0 and (ibuf_get(cg.state, 18) & (fnflag_nan_guard() | fnflag_shield() | fnflag_whitebox())) == 0 and ast_kind(cg.nodes, rv) == nk_call() {
+                tc_soff := ast_get(cg.nodes, rv, 1)
+                tc_slen := ast_get(cg.nodes, rv, 2)
+                tc_aoff := ast_get(cg.nodes, rv, 3)
+                tc_acnt := ast_get(cg.nodes, rv, 4)
+                tfidx := find_fn_idx(cg.pool, cg.sym, tc_soff, tc_slen)
+                if tfidx >= 0 and not is_intrinsic_override_name(cg.pool, tc_soff, tc_slen) {
+                    tfo := ibuf_get(cg.sym, 7) + tfidx * 10
+                    tp_base := ibuf_get(cg.sym, tfo + 3)
+                    tp_cnt := ibuf_get(cg.sym, tfo + 4)
+                    t_rty := ibuf_get(cg.sym, tfo + 5)
+                    t_rslots := ibuf_get(cg.sym, tfo + 6)
+                    t_fast := ibuf_get(cg.sym, tfo + 8)
+                    t_flags := ibuf_get(cg.sym, tfo + 9)
+                    // Require matching Fast-ABI, exact arg count, positional non-mut non-interface args, non-extern/async
+                    // (Allow `fnflag_inline()` targets so mutual tail recursion like `even <-> odd` ALWAYS gets O(1) JMP TCO!)
+                    if t_fast == 1 and t_rslots == ibuf_get(cg.state, 8) and t_rty == ibuf_get(cg.state, 7) and tc_acnt == tp_cnt and (t_flags & (fnflag_extern() | fnflag_async() | fnflag_comptime() | fnflag_nan_guard())) == 0 {
+                        mut tco_ok := true
+                        mut ti := 0
+                        while ti < tp_cnt {
+                            tca := ibuf_get(cg.extra, tc_aoff + ti)
+                            tpo := tp_base + ti * 6
+                            tpty := ibuf_get(cg.sym, tpo + 3)
+                            if ast_get(cg.nodes, tca, 1) == pmode_mut() or ast_get(cg.nodes, tca, 2) >= 0 or ty_tag(tpty) == 11 or ibuf_get(cg.sym, tpo + 2) == pmode_indir() {
+                                tco_ok = false
+                                break
+                            }
+                            ti += 1
+                        }
+                        if tco_ok {
+                            tev := ibuf_new(tp_cnt * 2 + 16)
+                            ti = 0
+                            while ti < tp_cnt {
+                                tca := ibuf_get(cg.extra, tc_aoff + ti)
+                                tar := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, tca, 4))
+                                tpo := tp_base + ti * 6
+                                ibuf_push(tev, er_slot(tar))
+                                ibuf_push(tev, type_slots(cg.sym, ibuf_get(cg.sym, tpo + 3)))
+                                ti += 1
+                            }
+                            mut t_off := 0
+                            ti = 0
+                            while ti < tp_cnt {
+                                t_aslot := ibuf_get(tev, ti * 2)
+                                t_cnt := ibuf_get(tev, ti * 2 + 1)
+                                mut ts := 0
+                                while ts < t_cnt {
+                                    if t_off == 0 { mc_load_rcx(c, t_aslot, ts) }
+                                    else if t_off == 1 { mc_load_rdx(c, t_aslot, ts) }
+                                    else if t_off == 2 { mc_load_r8(c, t_aslot, ts) }
+                                    else if t_off == 3 { mc_load_r9(c, t_aslot, ts) }
+                                    else if t_off == 4 { mc_load_r10(c, t_aslot, ts) }
+                                    else if t_off == 5 { mc_load_r11(c, t_aslot, ts) }
+                                    else { mc_load_argxmm(c, t_off - 6, t_aslot, ts) }
+                                    t_off += 1
+                                    ts += 1
+                                }
+                                ti += 1
+                            }
+                            buf_free(move tev)
+                            emit_epilogue_frame_ax(cg)
+                            mc_b1(c, 0xE9)                   // JMP rel32 tfidx
+                            tdp := buf_len(c)
+                            buf_push_u32(c, 0)
+                            cg_add_fixup(cg.fixups, tdp, buf_len(c), fx_fn() | (tfidx << 8))
+                            return
+                        }
+                    }
+                }
+            }
             if ibuf_get(cg.state, 22) == 0 and ibuf_get(cg.state, 9) == 1 and ibuf_get(cg.state, 8) == 1 and ibuf_len(drops) == 0 {
                 if pure_i64_ty_ax(cg, vars, rv) != 0 {
                     emit_int_expr_to_rax(cg, vars, drops, breaks, rv)
-                    emit_restore_callee_regs_ax(cg)
-                    mc_b4(c, 0x48, 0x89, 0xEC, 0x5D)
-                    mc_b1(c, 0xC3)
+                    emit_epilogue_ret_ax(cg)
                     return
                 }
                 if pure_f64_ty_ax(cg, vars, rv) and ibuf_get(cg.state, 7) == ty_float() {
@@ -6938,9 +7868,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
                         ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, snid)))
                         emit_nan_guard_rax(cg)
                     }
-                    emit_restore_callee_regs_ax(cg)
-                    mc_b4(c, 0x48, 0x89, 0xEC, 0x5D)
-                    mc_b1(c, 0xC3)
+                    emit_epilogue_ret_ax(cg)
                     return
                 }
             }
@@ -6968,7 +7896,7 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             ibuf_push(breaks, 0 - cpos)
         } else if ctgt >= 0 {
             cpos := mc_jmp32(c)
-            mc_patch_rel32(c, cpos, ctgt)
+            cg_patch_rel32(cg.code, cg.fixups, cpos, ctgt)
         }
         return
     }
@@ -7085,7 +8013,7 @@ fn try_emit_heap_sift_3_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
             mc_b3(c, 0x48, 0x39, 0xC8)
             mc_b4(c, 0x48 | (gpreg_hi(pr_sm) << 2) | gpreg_hi(pr_r), 0x0F, cm_cc, 0xC0 | (gpreg_hw(pr_sm) << 3) | gpreg_hw(pr_r))
             mc_b4(c, 0x48, 0x0F, cm_cc, 0xC8)
-            mc_patch_rel32(c, jf_guard, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jf_guard, buf_len(c))
         } else {
             // Jump-free pre-load: `RCX = A[l]` (== A[sm]) BEFORE guard branch -> starts load 2 cycles early & kills hot JMP!
             mc_b4(c, 0x48 | (gpreg_hi(pr_l) << 1) | b_hi, 0x8B, m_base | 0x08, 0xC0 | (gpreg_hw(pr_l) << 3) | b_hw)
@@ -7101,7 +8029,7 @@ fn try_emit_heap_sift_3_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
             mc_b3(c, 0x48, 0x39, 0xC8)   // CMP RAX, RCX
             mc_b4(c, 0x48 | (gpreg_hi(pr_sm) << 2) | gpreg_hi(pr_r), 0x0F, cm_cc, 0xC0 | (gpreg_hw(pr_sm) << 3) | gpreg_hw(pr_r))
             mc_b4(c, 0x48, 0x0F, cm_cc, 0xC8) // CMOVcc RCX, RAX
-            mc_patch_rel32(c, jf_guard, buf_len(c))
+            cg_patch_rel32(cg.code, cg.fixups, jf_guard, buf_len(c))
         }
     } else {
         jf_guard := emit_cond_jump_false_ax(cg, vars, drops, breaks, guard_n)
@@ -7114,10 +8042,10 @@ fn try_emit_heap_sift_3_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
         mc_b4(c, 0x48 | (gpreg_hi(pr_sm) << 2) | gpreg_hi(pr_r), 0x0F, cm_cc, 0xC0 | (gpreg_hw(pr_sm) << 3) | gpreg_hw(pr_r))
         mc_b4(c, 0x48, 0x0F, cm_cc, 0xC8)
         jmp_have := mc_jmp32(c)
-        mc_patch_rel32(c, jf_guard, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jf_guard, buf_len(c))
         mc_b4(c, 0x48 | (gpreg_hi(pr_sm) << 1) | b_hi, 0x8B, m_base | 0x08, 0xC0 | (gpreg_hw(pr_sm) << 3) | b_hw)
         if b_hw == 5 { mc_b1(c, 0) } // MOV RCX, [A + sm*8]
-        mc_patch_rel32(c, jmp_have, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jmp_have, buf_len(c))
     }
 
     // `if key op_b RCX { break }` — ZERO memory load!
@@ -7389,13 +8317,47 @@ fn emit_block_slice_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntB
             if stk_cur != nk_var_decl() and stk_cur != nk_tuple_destruct() {
                 mut nonneg_iv_sl := 0
                 if stk_cur == nk_while() and i >= 1 {
-                    prev_st := ibuf_get(cg.extra, off + i - 1)
-                    if prev_st > 0 and ast_kind(cg.nodes, prev_st) == nk_var_decl() and (ast_get(cg.nodes, prev_st, 3) & 1) != 0 {
-                        pie := ast_get(cg.nodes, prev_st, 5)
-                        if is_folded_const_int_ax(cg, vars, pie) and eval_folded_const_int_ax(cg, vars, pie) >= 0 {
-                            vb_iv := cg_var_find(cg.pool, vars, ast_get(cg.nodes, prev_st, 1), ast_get(cg.nodes, prev_st, 2))
-                            if vb_iv >= 0 and ibuf_get(vars, vb_iv + 3) == ty_int() {
-                                nonneg_iv_sl = ibuf_get(vars, vb_iv + 2)
+                    // Phase 16A: Extract induction var from `iv < lim`, `(iv + K) < lim`, or `(iv < lim) and ...`,
+                    // then scan backward in the same flat block past unrelated statements for `iv := const >= 0` / `iv = const >= 0`!
+                    mut w_cmp := ast_get(cg.nodes, st_cur, 1)
+                    if w_cmp > 0 and ast_kind(cg.nodes, w_cmp) == nk_binary() and ast_get(cg.nodes, w_cmp, 1) == op_and() {
+                        w_cmp = ast_get(cg.nodes, w_cmp, 2)
+                    }
+                    mut cand_iv := 0
+                    if w_cmp > 0 and ast_kind(cg.nodes, w_cmp) == nk_binary() and (ast_get(cg.nodes, w_cmp, 1) == op_lt() or ast_get(cg.nodes, w_cmp, 1) == op_lte()) {
+                        cl0 := ast_get(cg.nodes, w_cmp, 2)
+                        if cl0 > 0 and ast_kind(cg.nodes, cl0) == nk_ident() {
+                            cand_iv = cl0
+                        } else if cl0 > 0 and ast_kind(cg.nodes, cl0) == nk_binary() and (ast_get(cg.nodes, cl0, 1) == op_add() or ast_get(cg.nodes, cl0, 1) == op_wrap_add()) {
+                            cl_a := ast_get(cg.nodes, cl0, 2)
+                            if cl_a > 0 and ast_kind(cg.nodes, cl_a) == nk_ident() { cand_iv = cl_a }
+                        }
+                    }
+                    if cand_iv > 0 {
+                        iv_so := ast_get(cg.nodes, cand_iv, 1)
+                        iv_sl := ast_get(cg.nodes, cand_iv, 2)
+                        vb_iv := cg_var_find(cg.pool, vars, iv_so, iv_sl)
+                        if vb_iv >= 0 and ibuf_get(vars, vb_iv + 3) == ty_int() {
+                            mut bk := i - 1
+                            while bk >= 0 {
+                                prev_st := ibuf_get(cg.extra, off + bk)
+                                pk := ast_kind(cg.nodes, prev_st)
+                                if pk == nk_var_decl() and ast_get(cg.nodes, prev_st, 2) == iv_sl and pool_str_eq2(cg.pool, ast_get(cg.nodes, prev_st, 1), iv_sl, iv_so) {
+                                    pie := ast_get(cg.nodes, prev_st, 5)
+                                    if is_folded_const_int_ax(cg, vars, pie) and eval_folded_const_int_ax(cg, vars, pie) >= 0 {
+                                        nonneg_iv_sl = ibuf_get(vars, vb_iv + 2)
+                                    }
+                                    break
+                                }
+                                if pk == nk_assign() and ast_get(cg.nodes, prev_st, 1) == aop_eq() and ast_is_ident_lit(cg, ast_get(cg.nodes, prev_st, 2), iv_so, iv_sl) {
+                                    aie := ast_get(cg.nodes, prev_st, 3)
+                                    if is_folded_const_int_ax(cg, vars, aie) and eval_folded_const_int_ax(cg, vars, aie) >= 0 {
+                                        nonneg_iv_sl = ibuf_get(vars, vb_iv + 2)
+                                    }
+                                    break
+                                }
+                                if not rce_iv_not_mutated_in_ast(cg, prev_st, iv_so, iv_sl) { break }
+                                bk -= 1
                             }
                         }
                     }
@@ -7788,8 +8750,8 @@ fn try_emit_avx2_f64_axpy_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> b
     mc_b4(c, 0x48, 0x83, 0xC1, 0x08)                                     // ADD RCX, 8
     mc_b3(c, 0x4C, 0x39, 0xD9)                                           // CMP RCX, R11
     jle_lp8 := mc_jcc8(c, 0x7E)
-    mc_patch_jcc8(c, jle_lp8, lp8)
-    mc_patch_jcc8(c, jg_lp4, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jle_lp8, lp8)
+    cg_patch_jcc8(cg.code, cg.fixups, jg_lp4, buf_len(c))
 
     mc_b4(c, 0x4D, 0x8D, 0x5A, 0xFC) // LEA R11, [R10 - 4]
     mc_b3(c, 0x4C, 0x39, 0xD9)       // CMP RCX, R11
@@ -7801,9 +8763,9 @@ fn try_emit_avx2_f64_axpy_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> b
     mc_b4(c, 0x48, 0x83, 0xC1, 0x04)                               // ADD RCX, 4
     mc_b3(c, 0x4C, 0x39, 0xD9)                                     // CMP RCX, R11
     jle_lp4 := mc_jcc8(c, 0x7E)
-    mc_patch_jcc8(c, jle_lp4, lp4)
+    cg_patch_jcc8(cg.code, cg.fixups, jle_lp4, lp4)
 
-    mc_patch_jcc8(c, jg_tail, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jg_tail, buf_len(c))
     mc_b3(c, 0x4C, 0x39, 0xD1) // CMP RCX, R10
     jge_done := mc_jcc8(c, 0x7D)
     lp1 := buf_len(c)
@@ -7813,14 +8775,14 @@ fn try_emit_avx2_f64_axpy_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> b
     mc_b3(c, 0x48, 0xFF, 0xC1)                                     // INC RCX
     mc_b3(c, 0x4C, 0x39, 0xD1)                                     // CMP RCX, R10
     jl_lp1 := mc_jcc8(c, 0x7C)
-    mc_patch_jcc8(c, jl_lp1, lp1)
+    cg_patch_jcc8(cg.code, cg.fixups, jl_lp1, lp1)
 
-    mc_patch_jcc8(c, jge_done, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jge_done, buf_len(c))
     mc_b3(c, 0xC5, 0xF8, 0x77) // VZEROUPPER
     if pr_j > 0 { mc_b3(c, 0x48 | gpreg_hi(pr_j), 0x89, 0xC8 | gpreg_hw(pr_j)) } // MOV pr_j, RCX
     else { mc_b3(c, 0x48, 0x89, 0xC8); mc_store_rax(c, j_slot, 0) }
     jmp_end := mc_jmp32(c)
-    mc_patch_rel32(c, jz_scalar, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jz_scalar, buf_len(c))
     // Scalar fallback (`--simd=scalar` or pre-AVX2 CPU)
     if pr_c > 0 { mc_mov_r8_gpreg(c, pr_c) } else { mc_load_r8(c, c_slot, 0) }
     if pr_o1 > 0 { mc_mov_rax_gpreg(c, pr_o1) } else { mc_load_rax(c, o1_slot, 0) }
@@ -7843,11 +8805,11 @@ fn try_emit_avx2_f64_axpy_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> b
     mc_b3(c, 0x48, 0xFF, 0xC1)
     mc_b3(c, 0x4C, 0x39, 0xD1)
     jl_lps := mc_jcc8(c, 0x7C)
-    mc_patch_jcc8(c, jl_lps, lps)
-    mc_patch_jcc8(c, jge_sd, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jl_lps, lps)
+    cg_patch_jcc8(cg.code, cg.fixups, jge_sd, buf_len(c))
     if pr_j > 0 { mc_b3(c, 0x48 | gpreg_hi(pr_j), 0x89, 0xC8 | gpreg_hw(pr_j)) }
     else { mc_b3(c, 0x48, 0x89, 0xC8); mc_store_rax(c, j_slot, 0) }
-    mc_patch_rel32(c, jmp_end, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jmp_end, buf_len(c))
     if sv10 { mc_load_gpreg(c, s10, 8) }
     if sv11 { mc_load_gpreg(c, s11, 9) }
     if sv8 { mc_load_gpreg(c, s8, 10) }
@@ -7975,14 +8937,14 @@ fn try_emit_avx2_dp_max_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> boo
     mc_b4(c, 0x48, 0x83, 0xE9, 0x04)                                     // SUB RCX, 4
     mc_b3(c, 0x4C, 0x39, 0xD1)                                           // CMP RCX, R10
     jge_lp4 := mc_jcc8(c, 0x7D)
-    mc_patch_jcc8(c, jge_lp4, lp4)
+    cg_patch_jcc8(cg.code, cg.fixups, jge_lp4, lp4)
     mc_b3(c, 0xC5, 0xF8, 0x77)                                           // VZEROUPPER
 
     // Branchless CMOVG/CMOVL scalar tail (shared with `w < 4` & `--simd=scalar`)
     tail_pos := buf_len(c)
-    mc_patch_rel32(c, jz_scalar, tail_pos)
-    mc_patch_rel32(c, jl_w_small, tail_pos)
-    mc_patch_rel32(c, jl_tail_pre, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jz_scalar, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jl_w_small, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jl_tail_pre, tail_pos)
     mc_b3(c, 0x4C, 0x39, 0xD9) // CMP RCX, R11
     jl_done := mc_jcc8(c, 0x7C)
     lp1 := buf_len(c)
@@ -7996,8 +8958,8 @@ fn try_emit_avx2_dp_max_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> boo
     mc_b3(c, 0x48, 0xFF, 0xC9)       // DEC RCX
     mc_b3(c, 0x4C, 0x39, 0xD9)       // CMP RCX, R11
     jge_lp1 := mc_jcc8(c, 0x7D)
-    mc_patch_jcc8(c, jge_lp1, lp1)
-    mc_patch_jcc8(c, jl_done, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jge_lp1, lp1)
+    cg_patch_jcc8(cg.code, cg.fixups, jl_done, buf_len(c))
     if pr_c > 0 { mc_b3(c, 0x48 | gpreg_hi(pr_c), 0x89, 0xC8 | gpreg_hw(pr_c)) }
     else { mc_b3(c, 0x48, 0x89, 0xC8); mc_store_rax(c, c_slot, 0) }
     if sv10 { mc_load_gpreg(c, s10, 8) }
@@ -8282,7 +9244,7 @@ fn try_emit_avx2_nbody_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> bool
     mc_b4(c, 0x48, 0x83, 0xC1, 0x04)                               // ADD RCX, 4
     mc_b3(c, 0x4C, 0x39, 0xD9)                                     // CMP RCX, R11
     jle_lp4 := mc_jcc32(c, 0x8E)
-    mc_patch_rel32(c, jle_lp4, lp4)
+    cg_patch_rel32(cg.code, cg.fixups, jle_lp4, lp4)
 
     // Horizontal reduce YMM11->XMM0, YMM12->XMM1, YMM13->XMM2
     mut hi_k := 0
@@ -8307,10 +9269,10 @@ fn try_emit_avx2_nbody_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> bool
     mc_addsd_fslot_xmm(cg, fz_slot, 2)
 
     // Scalar SSE2 tail (shared with `b > n - 4` and `--simd=scalar`)
-    mc_patch_rel32(c, jz_scalar, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jz_scalar, buf_len(c))
     if pr_a == 8 { mc_load_rax(c, s10, 0) } else if pr_a == 9 { mc_load_rax(c, s11, 0) }
     else if pr_a > 0 { mc_mov_rax_gpreg(c, pr_a) } else { mc_load_rax(c, a_slot, 0) }
-    mc_patch_rel32(c, jg_skip_vec, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jg_skip_vec, buf_len(c))
     mc_b3(c, 0x48, 0x39, 0xD1) // CMP RCX, RDX
     jge_done := mc_jcc32(c, 0x8D)
     lps := buf_len(c)
@@ -8335,12 +9297,12 @@ fn try_emit_avx2_nbody_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -> bool
     mc_b4(c, 0xF2, 0x0F, 0x59, 0xC5); mc_addsd_fslot_xmm(cg, fx_slot, 0)
     mc_b4(c, 0xF2, 0x0F, 0x59, 0xCD); mc_addsd_fslot_xmm(cg, fy_slot, 1)
     mc_b4(c, 0xF2, 0x0F, 0x59, 0xD5); mc_addsd_fslot_xmm(cg, fz_slot, 2)
-    mc_patch_rel32(c, je_skip, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, je_skip, buf_len(c))
     mc_b3(c, 0x48, 0xFF, 0xC1) // INC RCX
     mc_b3(c, 0x48, 0x39, 0xD1) // CMP RCX, RDX
     jl_lps := mc_jcc32(c, 0x8C)
-    mc_patch_rel32(c, jl_lps, lps)
-    mc_patch_rel32(c, jge_done, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jl_lps, lps)
+    cg_patch_rel32(cg.code, cg.fixups, jge_done, buf_len(c))
     if pr_b > 0 { mc_b3(c, 0x48 | gpreg_hi(pr_b), 0x89, 0xC8 | gpreg_hw(pr_b)) }
     else { mc_b3(c, 0x48, 0x89, 0xC8); mc_store_rax(c, b_slot, 0) }
     if sv10 { mc_load_gpreg(c, s10, 8) }
@@ -8457,7 +9419,7 @@ fn emit_avx2_u8_sum_core_ax(cg: CodegenCtx, p_slot: i64, idx_slot: i64, acc_slot
     mc_b4(c, 0x48, 0x83, 0xE8, 0x40)                                     // SUB RAX, 64
     mc_b4(c, 0x48, 0x83, 0xF8, min_rem)                                  // CMP RAX, min_rem
     jge_lp64 := mc_jcc8(c, 0x7D)
-    mc_patch_jcc8(c, jge_lp64, lp64)
+    cg_patch_jcc8(cg.code, cg.fixups, jge_lp64, lp64)
 
     mc_vex256(c, 1, 0, 0, 1, 0xD4) // VPADDQ YMM0, YMM0, YMM1
     mc_avx2_hreduce_i64_rax(c, 0, 0xD4)
@@ -8465,9 +9427,9 @@ fn emit_avx2_u8_sum_core_ax(cg: CodegenCtx, p_slot: i64, idx_slot: i64, acc_slot
     else { mc_rbp_slot(c, 0x480100, acc_slot, 0) }
 
     tail_pos := buf_len(c)
-    mc_patch_rel32(c, jz_scalar, tail_pos)
-    mc_patch_rel32(c, jo_scalar, tail_pos)
-    mc_patch_rel32(c, jl_scalar, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jz_scalar, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jo_scalar, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jl_scalar, tail_pos)
     mc_b3(c, 0x4C, 0x39, 0xC9) // CMP RCX, R9
     jg_tail_done := if is_lte { mc_jcc8(c, 0x7F) } else { mc_jcc8(c, 0x7D) }
     lp1 := buf_len(c)
@@ -8477,14 +9439,14 @@ fn emit_avx2_u8_sum_core_ax(cg: CodegenCtx, p_slot: i64, idx_slot: i64, acc_slot
     mc_b3(c, 0x48, 0xFF, 0xC1)       // INC RCX
     mc_b3(c, 0x4C, 0x39, 0xC9)       // CMP RCX, R9
     jl_lp1 := if is_lte { mc_jcc8(c, 0x7E) } else { mc_jcc8(c, 0x7C) }
-    mc_patch_jcc8(c, jl_lp1, lp1)
-    mc_patch_jcc8(c, jg_tail_done, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jl_lp1, lp1)
+    cg_patch_jcc8(cg.code, cg.fixups, jg_tail_done, buf_len(c))
 
     if write_back_idx {
         if pr_i > 0 { mc_b3(c, 0x48 | gpreg_hi(pr_i), 0x89, 0xC8 | gpreg_hw(pr_i)) }
         else { mc_store_rcx(c, idx_slot, 0) }
     }
-    mc_patch_rel32(c, jg_done, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jg_done, buf_len(c))
 }
 
 fn match_u8_sum_stmt_ax(cg: CodegenCtx, vars: IntBuf, st_raw: i64, idx_soff: i64, idx_slen: i64) -> i64 {
@@ -9005,9 +9967,9 @@ fn try_emit_avx2_for_range_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, break
     mc_vex256_alu_rdata(cg, 1, 9, 9, 0xD4, roff_step)
     mc_b4(c, 0x48, 0x83, 0xE8, 0x08) // SUB RAX, 8
     if (buf_len(c) + 2) - lp_vec <= 125 {
-        jnz8 := mc_jcc8(c, 0x75); mc_patch_jcc8(c, jnz8, lp_vec)
+        jnz8 := mc_jcc8(c, 0x75); cg_patch_jcc8(cg.code, cg.fixups, jnz8, lp_vec)
     } else {
-        jnz32 := mc_jcc32(c, 0x85); mc_patch_rel32(c, jnz32, lp_vec)
+        jnz32 := mc_jcc32(c, 0x85); cg_patch_rel32(cg.code, cg.fixups, jnz32, lp_vec)
     }
 
     mc_vex256(c, 1, 0, 0, 8, v_red_alu) // Fold YMM8 into YMM0
@@ -9037,9 +9999,9 @@ fn try_emit_avx2_for_range_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, break
     }
 
     rem_pos := buf_len(c)
-    mc_patch_rel32(c, jo_scalar, rem_pos)
-    mc_patch_rel32(c, jl_scalar, rem_pos)
-    mc_patch_rel32(c, jz_scalar, rem_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jo_scalar, rem_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jl_scalar, rem_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jz_scalar, rem_pos)
     mc_b3(c, 0x4C, 0x39, 0xCA) // CMP RDX, R9
     jge_rem_done := mc_jcc32(c, 0x8D)
 
@@ -9069,11 +10031,11 @@ fn try_emit_avx2_for_range_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, break
         }
     }
     jl_rem := mc_jcc32(c, 0x8C)
-    mc_patch_rel32(c, jl_rem, lp_rem)
+    cg_patch_rel32(cg.code, cg.fixups, jl_rem, lp_rem)
 
     exit_v := buf_len(c)
-    mc_patch_rel32(c, jge_exit_all, exit_v)
-    mc_patch_rel32(c, jge_rem_done, exit_v)
+    cg_patch_rel32(cg.code, cg.fixups, jge_exit_all, exit_v)
+    cg_patch_rel32(cg.code, cg.fixups, jge_rem_done, exit_v)
     return true
 }
 
@@ -9276,13 +10238,13 @@ fn try_emit_avx2_mandel_while_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, br
     mc_vex256(c, 1, 0, 7, 8, 0x5C)                // VSUBPD  YMM0, YMM7, YMM8 (zr2 - zi2)
     mc_vex256(c, 1, 0, 0, 6, 0x58)                // VADDPD  YMM0, YMM0, YMM6 (+ cr)
     mc_b3(c, 0x48, 0xFF, 0xCA)                    // DEC RDX
-    jnz_it := mc_jcc8(c, 0x75); mc_patch_jcc8(c, jnz_it, lp_it)
-    mc_patch_jcc8(c, jz_4px, buf_len(c))
+    jnz_it := mc_jcc8(c, 0x75); cg_patch_jcc8(cg.code, cg.fixups, jnz_it, lp_it)
+    cg_patch_jcc8(cg.code, cg.fixups, jz_4px, buf_len(c))
 
     mc_b4(c, 0x48, 0x83, 0xC1, 0x04) // ADD RCX, 4
     mc_b4(c, 0x48, 0x8D, 0x41, 0x04) // LEA RAX, [RCX + 4]
     mc_b3(c, 0x4C, 0x39, 0xC8)       // CMP RAX, R9
-    jle_px4 := mc_jcc32(c, 0x8E); mc_patch_rel32(c, jle_px4, lp_px4)
+    jle_px4 := mc_jcc32(c, 0x8E); cg_patch_rel32(cg.code, cg.fixups, jle_px4, lp_px4)
 
     mc_avx2_hreduce_i64_rax(c, 2, 0xD4) // RAX = sum(YMM2), includes VZEROUPPER!
     if pr_tot > 0 { mc_b3(c, 0x48 | gpreg_hi(pr_tot), 0x01, 0xC0 | gpreg_hw(pr_tot)) }
@@ -9298,8 +10260,8 @@ fn try_emit_avx2_mandel_while_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, br
         mc_vex_movsd_rdata(cg, 5, ibuf_get(cg.state, 23))
     }
 
-    mc_patch_rel32(c, jg_skip4, buf_len(c))
-    if jz_sc >= 0 { mc_patch_rel32(c, jz_sc, buf_len(c)) }
+    cg_patch_rel32(cg.code, cg.fixups, jg_skip4, buf_len(c))
+    if jz_sc >= 0 { cg_patch_rel32(cg.code, cg.fixups, jz_sc, buf_len(c)) }
 
     // Scalar 0..3 pixel remainder / `--simd=scalar` fallback
     prev_cont := ibuf_get(cg.state, 10)
@@ -9311,14 +10273,14 @@ fn try_emit_avx2_mandel_while_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, br
     ibuf_set(cg.state, 11, bmark)
     emit_block_ax(cg, vars, drops, breaks, bnid)
     rem_cond := buf_len(c)
-    mc_patch_rel32(c, jmp_rem_c, rem_cond)
+    cg_patch_rel32(cg.code, cg.fixups, jmp_rem_c, rem_cond)
     jtrue_rem := emit_cond_branch_ax(cg, vars, drops, breaks, cond, true)
-    mc_patch_rel32(c, jtrue_rem, rem_body)
+    cg_patch_rel32(cg.code, cg.fixups, jtrue_rem, rem_body)
     rem_exit := buf_len(c)
     mut bi := bmark
     while bi < ibuf_len(breaks) {
         bp := ibuf_get(breaks, bi)
-        if bp > 0 { mc_patch_rel32(c, bp, rem_exit); ibuf_set(breaks, bi, 0) }
+        if bp > 0 { cg_patch_rel32(cg.code, cg.fixups, bp, rem_exit); ibuf_set(breaks, bi, 0) }
         bi += 1
     }
     ibuf_set(cg.state, 10, prev_cont)
@@ -9361,6 +10323,14 @@ fn rce_buf_readonly_in_ast(cg: CodegenCtx, nid: i64, b_soff: i64, b_slen: i64) -
                 return rce_buf_readonly_in_ast(cg, a1, b_soff, b_slen)
             }
         }
+        // Phase 16A: `ibuf_set` / `buf_set` write elements in-place on fixed-cap buffers and NEVER change handle or length!
+        if acnt == 3 and (pool_str_eq_lit(cg.pool, cs, cl, "ibuf_set") or pool_str_eq_lit(cg.pool, cs, cl, "buf_set")) {
+            ca0 := ibuf_get(cg.extra, aoff); ca1 := ibuf_get(cg.extra, aoff + 1); ca2 := ibuf_get(cg.extra, aoff + 2)
+            a0 := ast_get(cg.nodes, ca0, 4); a1 := ast_get(cg.nodes, ca1, 4); a2 := ast_get(cg.nodes, ca2, 4)
+            if ast_get(cg.nodes, ca0, 1) == pmode_val() and a0 > 0 and ast_kind(cg.nodes, a0) == nk_ident() and ast_get(cg.nodes, a0, 2) == b_slen and pool_str_eq2(cg.pool, ast_get(cg.nodes, a0, 1), b_slen, b_soff) {
+                return rce_buf_readonly_in_ast(cg, a1, b_soff, b_slen) and rce_buf_readonly_in_ast(cg, a2, b_soff, b_slen)
+            }
+        }
         mut i := 0
         while i < acnt {
             if not rce_buf_readonly_in_ast(cg, ast_get(cg.nodes, ibuf_get(cg.extra, aoff + i), 4), b_soff, b_slen) { return false }
@@ -9386,7 +10356,8 @@ fn rce_buf_readonly_in_ast(cg: CodegenCtx, nid: i64, b_soff: i64, b_slen: i64) -
         if lhs > 0 and ast_kind(cg.nodes, lhs) == nk_index() {
             lb := ast_get(cg.nodes, lhs, 1)
             if lb > 0 and ast_kind(cg.nodes, lb) == nk_ident() and ast_get(cg.nodes, lb, 2) == b_slen and pool_str_eq2(cg.pool, ast_get(cg.nodes, lb, 1), b_slen, b_soff) {
-                return false
+                // Element store `b[idx] = rhs` never mutates `b` handle or `b.len`!
+                return rce_buf_readonly_in_ast(cg, ast_get(cg.nodes, lhs, 2), b_soff, b_slen) and rce_buf_readonly_in_ast(cg, ast_get(cg.nodes, nid, 3), b_soff, b_slen)
             }
         }
         return rce_buf_readonly_in_ast(cg, lhs, b_soff, b_slen) and rce_buf_readonly_in_ast(cg, ast_get(cg.nodes, nid, 3), b_soff, b_slen)
@@ -9483,6 +10454,36 @@ fn rce_iv_not_mutated_in_ast(cg: CodegenCtx, nid: i64, iv_soff: i64, iv_slen: i6
         return rce_iv_not_mutated_in_ast(cg, ast_get(cg.nodes, nid, 3), iv_soff, iv_slen)
     }
     return false
+}
+
+fn rce_iv_only_small_inc_ax(cg: CodegenCtx, vars: IntBuf, nid: i64, iv_soff: i64, iv_slen: i64) -> bool {
+    if nid <= 0 { return true }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_assign() {
+        lhs := ast_get(cg.nodes, nid, 2)
+        if ast_uses_ident_ax(cg, lhs, iv_soff, iv_slen) {
+            if ast_get(cg.nodes, nid, 1) == aop_add() and ast_is_ident_lit(cg, lhs, iv_soff, iv_slen) and is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, nid, 3)) {
+                iv := eval_folded_const_int_ax(cg, vars, ast_get(cg.nodes, nid, 3))
+                return iv >= 1 and iv <= 16
+            }
+            return false
+        }
+        return rce_iv_not_mutated_in_ast(cg, ast_get(cg.nodes, nid, 3), iv_soff, iv_slen)
+    }
+    if k == nk_if() {
+        return rce_iv_not_mutated_in_ast(cg, ast_get(cg.nodes, nid, 1), iv_soff, iv_slen) and rce_iv_only_small_inc_ax(cg, vars, ast_get(cg.nodes, nid, 2), iv_soff, iv_slen) and rce_iv_only_small_inc_ax(cg, vars, ast_get(cg.nodes, nid, 3), iv_soff, iv_slen)
+    }
+    if k == nk_block() {
+        off := ast_get(cg.nodes, nid, 1); cnt := ast_get(cg.nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            if not rce_iv_only_small_inc_ax(cg, vars, ibuf_get(cg.extra, off + i), iv_soff, iv_slen) { return false }
+            i += 1
+        }
+        return rce_iv_not_mutated_in_ast(cg, ast_get(cg.nodes, nid, 3), iv_soff, iv_slen)
+    }
+    // Reject inner loops mutating `iv` (`rce_iv_not_mutated_in_ast` returns false if mutated inside inner loop!)
+    return rce_iv_not_mutated_in_ast(cg, nid, iv_soff, iv_slen)
 }
 
 fn rce_extract_len_call_buf(cg: CodegenCtx, enid: i64) -> i64 {
@@ -9678,8 +10679,8 @@ fn try_emit_avx2_f64_dot_sum_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -
     mc_b4(c, 0x48, 0x83, 0xC1, 0x08) // ADD RCX, 8
     mc_b3(c, 0x4C, 0x39, 0xD9)       // CMP RCX, R11
     jle_lp8 := mc_jcc8(c, 0x7E)
-    mc_patch_jcc8(c, jle_lp8, lp8)
-    mc_patch_jcc8(c, jg_lp4, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jle_lp8, lp8)
+    cg_patch_jcc8(cg.code, cg.fixups, jg_lp4, buf_len(c))
 
     mc_b4(c, 0x4D, 0x8D, 0x5A, 0xFC) // LEA R11, [R10 - 4]
     mc_b3(c, 0x4C, 0x39, 0xD9)       // CMP RCX, R11
@@ -9691,7 +10692,7 @@ fn try_emit_avx2_f64_dot_sum_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -
         mc_vex3(c, 0, 0, 1, 1, 0, 0, 1, 1, 0x58); mc_b2(c, 0x04, 0xC8)
     }
     mc_b4(c, 0x48, 0x83, 0xC1, 0x04) // ADD RCX, 4
-    mc_patch_jcc8(c, jg_hred, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jg_hred, buf_len(c))
 
     // Horizontal reduce (YMM0 + YMM1) -> XMM0 -> acc_slot
     mc_vex256(c, 1, 0, 0, 1, 0x58)                               // VADDPD YMM0, YMM0, YMM1
@@ -9703,8 +10704,8 @@ fn try_emit_avx2_f64_dot_sum_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -
     mc_addsd_fslot_xmm(cg, acc_slot, 0)
 
     tail_pos := buf_len(c)
-    mc_patch_rel32(c, jz_scalar, tail_pos)
-    mc_patch_rel32(c, jg_lt4, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jz_scalar, tail_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jg_lt4, tail_pos)
     mc_b3(c, 0x4C, 0x39, 0xD1) // CMP RCX, R10
     jge_tail_done := mc_jcc8(c, 0x7D)
     lps := buf_len(c)
@@ -9716,12 +10717,12 @@ fn try_emit_avx2_f64_dot_sum_while_ax(cg: CodegenCtx, vars: IntBuf, snid: i64) -
     mc_b3(c, 0x48, 0xFF, 0xC1) // INC RCX
     mc_b3(c, 0x4C, 0x39, 0xD1) // CMP RCX, R10
     jl_lps := mc_jcc8(c, 0x7C)
-    mc_patch_jcc8(c, jl_lps, lps)
-    mc_patch_jcc8(c, jge_tail_done, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jl_lps, lps)
+    cg_patch_jcc8(cg.code, cg.fixups, jge_tail_done, buf_len(c))
 
     if pr_j > 0 { mc_b3(c, 0x48 | gpreg_hi(pr_j), 0x89, 0xC8 | gpreg_hw(pr_j)) }
     else { mc_b3(c, 0x48, 0x89, 0xC8); mc_store_rax(c, j_slot, 0) }
-    mc_patch_rel32(c, jge_all_done, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jge_all_done, buf_len(c))
     if sv10 { mc_load_gpreg(c, s10, 8) }
     if sv11 { mc_load_gpreg(c, s11, 9) }
     if sv8  { mc_load_gpreg(c, s8, 10) }
@@ -9781,31 +10782,130 @@ fn emit_while_core_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBu
     }
     buf_free(move h_vals)
 
-    // Activate RCE (`0 <= idx < arr.len`) when `idx` was initialized `>= 0` and `wcond` is `idx < len(arr)`!
+    // Phase 16A + 16B: Activate RCE (`0 <= idx + 0..K < arr.len`) AND bounded-IV interval class
+    // for `iv < lim`, `(iv + K) < lim`, `iv < lim - K`, and `(iv < lim) and extra_cond`!
     prev_rce_iv_w := ibuf_get(cg.state, fb_h + 140)
     prev_rce_b1_w := ibuf_get(cg.state, fb_h + 141)
+    prev_rce_k_w  := ibuf_get(cg.state, fb_h + 142)
+    prev_ivb_sl_w := ibuf_get(cg.state, fb_h + 148)
+    prev_ivb_cl_w := ibuf_get(cg.state, fb_h + 149)
     mut did_rce_w := false
-    if wcond > 0 and ast_kind(cg.nodes, wcond) == nk_binary() and ast_get(cg.nodes, wcond, 1) == op_lt() and wbody > 0 and ast_kind(cg.nodes, wbody) == nk_block() and ast_get(cg.nodes, wbody, 2) >= 2 {
-        wlhs := ast_get(cg.nodes, wcond, 2)
-        wrhs := ast_get(cg.nodes, wcond, 3)
+    mut did_ivb_w := false
+    mut did_ivb_multi := false
+    mut ivb_slot_w := 0
+    mut w_cmp_n := wcond
+    mut w_extra_c := 0
+    if w_cmp_n > 0 and ast_kind(cg.nodes, w_cmp_n) == nk_binary() and ast_get(cg.nodes, w_cmp_n, 1) == op_and() {
+        w_extra_c = ast_get(cg.nodes, w_cmp_n, 3)
+        w_cmp_n = ast_get(cg.nodes, w_cmp_n, 2)
+    }
+    if w_cmp_n > 0 and ast_kind(cg.nodes, w_cmp_n) == nk_binary() and (ast_get(cg.nodes, w_cmp_n, 1) == op_lt() or ast_get(cg.nodes, w_cmp_n, 1) == op_lte()) and wbody > 0 and ast_kind(cg.nodes, wbody) == nk_block() and ast_get(cg.nodes, wbody, 2) >= 1 {
+        w_is_lt := ast_get(cg.nodes, w_cmp_n, 1) == op_lt()
+        mut wlhs := ast_get(cg.nodes, w_cmp_n, 2)
+        mut wrhs := ast_get(cg.nodes, w_cmp_n, 3)
+        mut rce_k := 0
+        if w_is_lt and wlhs > 0 and ast_kind(cg.nodes, wlhs) == nk_binary() and (ast_get(cg.nodes, wlhs, 1) == op_add() or ast_get(cg.nodes, wlhs, 1) == op_wrap_add()) {
+            if is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, wlhs, 3)) {
+                kv := eval_folded_const_int_ax(cg, vars, ast_get(cg.nodes, wlhs, 3))
+                if kv >= 0 and kv <= 13 {
+                    rce_k = kv
+                    wlhs = ast_get(cg.nodes, wlhs, 2)
+                }
+            }
+        }
+        mut wrhs_base := wrhs
+        if w_is_lt and rce_k == 0 and wrhs > 0 and ast_kind(cg.nodes, wrhs) == nk_binary() and (ast_get(cg.nodes, wrhs, 1) == op_sub() or ast_get(cg.nodes, wrhs, 1) == op_wrap_sub()) {
+            if is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, wrhs, 3)) {
+                kv := eval_folded_const_int_ax(cg, vars, ast_get(cg.nodes, wrhs, 3))
+                if kv >= 0 and kv <= 13 {
+                    rce_k = kv
+                    wrhs_base = ast_get(cg.nodes, wrhs, 2)
+                }
+            }
+        }
         w_iv_sl := local_scalar_slot_ax(cg, vars, wlhs)
         if w_iv_sl > 0 and w_iv_sl == ibuf_get(cg.state, fb_h + 143) and ast_kind(cg.nodes, wlhs) == nk_ident() {
             w_iv_s := ast_get(cg.nodes, wlhs, 1); w_iv_l := ast_get(cg.nodes, wlhs, 2)
             wboff := ast_get(cg.nodes, wbody, 1); wbcnt := ast_get(cg.nodes, wbody, 2)
             st_l := ibuf_get(cg.extra, wboff + wbcnt - 1)
-            if st_l > 0 and ast_kind(cg.nodes, st_l) == nk_assign() and ast_get(cg.nodes, st_l, 1) == aop_add() and ast_is_ident_lit(cg, ast_get(cg.nodes, st_l, 2), w_iv_s, w_iv_l) and is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, st_l, 3)) and eval_folded_const_int_ax(cg, vars, ast_get(cg.nodes, st_l, 3)) == 1 {
-                mut iv_clean := true
+            mut step_ok := false
+            if st_l > 0 and ast_kind(cg.nodes, st_l) == nk_assign() and ast_get(cg.nodes, st_l, 1) == aop_add() and ast_is_ident_lit(cg, ast_get(cg.nodes, st_l, 2), w_iv_s, w_iv_l) and is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, st_l, 3)) {
+                stv := eval_folded_const_int_ax(cg, vars, ast_get(cg.nodes, st_l, 3))
+                if stv >= 1 and stv <= 16 { step_ok = true }
+            }
+            mut iv_clean := step_ok
+            if iv_clean {
+                if w_extra_c > 0 and not rce_iv_not_mutated_in_ast(cg, w_extra_c, w_iv_s, w_iv_l) { iv_clean = false }
                 mut wsi := 0
                 while iv_clean and wsi < wbcnt - 1 {
                     if not rce_iv_not_mutated_in_ast(cg, ibuf_get(cg.extra, wboff + wsi), w_iv_s, w_iv_l) { iv_clean = false }
                     wsi += 1
                 }
-                if iv_clean {
-                    rce_bsl_w := rce_resolve_bound_buf_slot(cg, vars, wrhs, wbody)
-                    if rce_bsl_w > 0 {
+            }
+            if iv_clean and w_is_lt {
+                rce_bsl_w := rce_resolve_bound_buf_slot(cg, vars, wrhs_base, wbody)
+                if rce_bsl_w > 0 {
+                    mut extra_ok := true
+                    if w_extra_c > 0 {
+                        b_dir_c := rce_extract_len_call_buf(cg, wrhs_base)
+                        if b_dir_c > 0 {
+                            extra_ok = rce_buf_readonly_in_ast(cg, w_extra_c, ast_get(cg.nodes, b_dir_c, 1), ast_get(cg.nodes, b_dir_c, 2))
+                        }
+                    }
+                    if extra_ok {
                         ibuf_set(cg.state, fb_h + 140, w_iv_sl)
                         ibuf_set(cg.state, fb_h + 141, rce_bsl_w)
+                        ibuf_set(cg.state, fb_h + 142, rce_k)
                         did_rce_w = true
+                    }
+                }
+            }
+            mut iv_inc_only := iv_clean
+            if not iv_inc_only {
+                iv_inc_only = (w_extra_c == 0 or rce_iv_not_mutated_in_ast(cg, w_extra_c, w_iv_s, w_iv_l)) and rce_iv_only_small_inc_ax(cg, vars, wbody, w_iv_s, w_iv_l)
+            }
+            if iv_inc_only {
+                lim_cls := expr_bound_class_ax(cg, vars, wrhs_base, 999999999, 0)
+                if lim_cls >= 1 and lim_cls <= 3 {
+                    mut ic_w := lim_cls
+                    if ic_w < 2 { ic_w = 2 }
+                    if not iv_clean and ic_w < 3 { ic_w = 3 } // conservative margin for multiple incs per iter!
+                    ibuf_set(cg.state, fb_h + 148, w_iv_sl)
+                    ibuf_set(cg.state, fb_h + 149, ic_w)
+                    did_ivb_w = true
+                    did_ivb_multi = true
+                    ivb_slot_w = w_iv_sl
+                }
+            }
+        }
+    }
+
+    // Phase 9C + 16B: Proven-Safe Loop Induction `JO` Elimination (`while i < limit { ...; i += step }` / `while i > limit { ...; i -= 1 }`)
+    prev_safe_ovf := ibuf_get(cg.state, fb_h + 144)
+    mut did_safe_ovf := false
+    if did_ivb_multi and ivb_slot_w > 0 {
+        ibuf_set(cg.state, fb_h + 144, 0 - ivb_slot_w)
+        did_safe_ovf = true
+    } else if wcond > 0 and ast_kind(cg.nodes, wcond) == nk_binary() and wbody > 0 and ast_kind(cg.nodes, wbody) == nk_block() and ast_get(cg.nodes, wbody, 2) >= 1 {
+        wop_s := ast_get(cg.nodes, wcond, 1)
+        wlhs_s := ast_get(cg.nodes, wcond, 2)
+        if (wop_s == op_lt() or wop_s == op_gt()) and wlhs_s > 0 and ast_kind(cg.nodes, wlhs_s) == nk_ident() {
+            w_iv_sl_s := local_scalar_slot_ax(cg, vars, wlhs_s)
+            if w_iv_sl_s > 0 {
+                w_iv_s2 := ast_get(cg.nodes, wlhs_s, 1); w_iv_l2 := ast_get(cg.nodes, wlhs_s, 2)
+                wboff2 := ast_get(cg.nodes, wbody, 1); wbcnt2 := ast_get(cg.nodes, wbody, 2)
+                st_l2 := ibuf_get(cg.extra, wboff2 + wbcnt2 - 1)
+                want_aop := if wop_s == op_lt() { aop_add() } else { aop_sub() }
+                if st_l2 > 0 and ast_kind(cg.nodes, st_l2) == nk_assign() and ast_get(cg.nodes, st_l2, 1) == want_aop and ast_is_ident_lit(cg, ast_get(cg.nodes, st_l2, 2), w_iv_s2, w_iv_l2) and is_folded_const_int_ax(cg, vars, ast_get(cg.nodes, st_l2, 3)) and eval_folded_const_int_ax(cg, vars, ast_get(cg.nodes, st_l2, 3)) == 1 {
+                    mut iv_clean2 := true
+                    mut wsi2 := 0
+                    while iv_clean2 and wsi2 < wbcnt2 - 1 {
+                        if not rce_iv_not_mutated_in_ast(cg, ibuf_get(cg.extra, wboff2 + wsi2), w_iv_s2, w_iv_l2) { iv_clean2 = false }
+                        wsi2 += 1
+                    }
+                    if iv_clean2 {
+                        ibuf_set(cg.state, fb_h + 144, st_l2)
+                        did_safe_ovf = true
                     }
                 }
             }
@@ -9813,9 +10913,15 @@ fn emit_while_core_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBu
     }
 
     if try_emit_unrolled4_while_ax(cg, vars, drops, breaks, snid) {
+        if did_safe_ovf { ibuf_set(cg.state, fb_h + 144, prev_safe_ovf) }
+        if did_ivb_w {
+            ibuf_set(cg.state, fb_h + 148, prev_ivb_sl_w)
+            ibuf_set(cg.state, fb_h + 149, prev_ivb_cl_w)
+        }
         if did_rce_w {
             ibuf_set(cg.state, fb_h + 140, prev_rce_iv_w)
             ibuf_set(cg.state, fb_h + 141, prev_rce_b1_w)
+            ibuf_set(cg.state, fb_h + 142, prev_rce_k_w)
         }
         if h_cnt > 0 {
             ibuf_set(cg.state, fb_h + 133, 0)
@@ -9836,29 +10942,37 @@ fn emit_while_core_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBu
     ibuf_set(cg.state, 10, -2) // forward `continue` mode via negative offsets in `breaks`
     ibuf_set(cg.state, 11, bmark)
     emit_block_ax(cg, vars, drops, breaks, wbody)
+    if did_safe_ovf { ibuf_set(cg.state, fb_h + 144, prev_safe_ovf) }
+    if did_ivb_w {
+        ibuf_set(cg.state, fb_h + 148, prev_ivb_sl_w)
+        ibuf_set(cg.state, fb_h + 149, prev_ivb_cl_w)
+    }
     if did_rce_w {
         ibuf_set(cg.state, fb_h + 140, prev_rce_iv_w)
         ibuf_set(cg.state, fb_h + 141, prev_rce_b1_w)
+        ibuf_set(cg.state, fb_h + 142, prev_rce_k_w)
     }
 
     cond_pos := buf_len(c)
-    if jmp_cond >= 0 { mc_patch_rel32(c, jmp_cond, cond_pos) }
+    if jmp_cond >= 0 { cg_patch_rel32(cg.code, cg.fixups, jmp_cond, cond_pos) }
     mut ci := bmark
     while ci < ibuf_len(breaks) {
         ent := ibuf_get(breaks, ci)
         if ent < 0 {
-            if is_while_true { mc_patch_rel32(c, 0 - ent, body_pos) }
-            else             { mc_patch_rel32(c, 0 - ent, cond_pos) }
+            if is_while_true { cg_patch_rel32(cg.code, cg.fixups, 0 - ent, body_pos) }
+            else             { cg_patch_rel32(cg.code, cg.fixups, 0 - ent, cond_pos) }
             ibuf_set(breaks, ci, 0)
         }
         ci += 1
     }
     if is_while_true {
         jback := mc_jmp32(c)
-        mc_patch_rel32(c, jback, body_pos)
+        cg_patch_rel32(cg.code, cg.fixups, jback, body_pos)
     } else {
-        jtrue_body := emit_cond_branch_ax(cg, vars, drops, breaks, wcond, true)
-        mc_patch_rel32(c, jtrue_body, body_pos)
+        bjmps := ibuf_new(256)
+        emit_cond_flow_ax(cg, vars, drops, breaks, wcond, true, bjmps)
+        cg_patch_jmp_list_ax(cg, bjmps, body_pos)
+        buf_free(move bjmps)
     }
 
     exit_pos := buf_len(c)
@@ -9866,7 +10980,7 @@ fn emit_while_core_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBu
     while bi < ibuf_len(breaks) {
         bpos := ibuf_get(breaks, bi)
         if bpos > 0 {
-            mc_patch_rel32(c, bpos, exit_pos)
+            cg_patch_rel32(cg.code, cg.fixups, bpos, exit_pos)
             ibuf_set(breaks, bi, 0)
         }
         bi += 1
@@ -9987,7 +11101,7 @@ fn emit_unrolled4_body_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         emit_gpreg_addsub_imm(cg, idx_reg, true, 4)
     }
     cmp4_pos := buf_len(c)
-    if jmp_cmp4 > 0 { mc_patch_rel32(c, jmp_cmp4, cmp4_pos) }
+    if jmp_cmp4 > 0 { cg_patch_rel32(cg.code, cg.fixups, jmp_cmp4, cmp4_pos) }
     if use_imm {
         lim3 := lim_imm - sub_k
         if idx_reg > 0 {
@@ -9999,7 +11113,7 @@ fn emit_unrolled4_body_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             else { mc_b2(c, 0x48, 0x3D); mc_u32(c, lim3) }
         }
         jl_b4 := mc_jcc32(c, 0x8C)
-        mc_patch_rel32(c, jl_b4, body4_pos)
+        cg_patch_rel32(cg.code, cg.fixups, jl_b4, body4_pos)
     } else {
         lim_reg := cg_slot_reg(cg, lim_slot)
         if lim_reg > 0 { mc_mov_rax_gpreg(c, lim_reg) }
@@ -10009,19 +11123,19 @@ fn emit_unrolled4_body_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
         if idx_reg > 0 { mc_cmp_rax_gpreg(c, idx_reg) }
         else           { mc_cmp_rax_slot(c, idx_slot, 0) }
         jg_b4 := mc_jcc32(c, 0x8F)
-        mc_patch_rel32(c, jg_b4, body4_pos)
-        mc_patch_jcc8(c, jo_tail, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jg_b4, body4_pos)
+        cg_patch_jcc8(cg.code, cg.fixups, jo_tail, buf_len(c))
     }
 
     // 1x remainder tail loop (`0..3` iterations)
-    if jge_skip4 > 0 { mc_patch_rel32(c, jge_skip4, buf_len(c)) }
+    if jge_skip4 > 0 { cg_patch_rel32(cg.code, cg.fixups, jge_skip4, buf_len(c)) }
     jmp_cmp1 := mc_jmp32(c)
     body1_pos := buf_len(c)
     emit_block_slice_ax(cg, vars, drops, breaks, boff, cnt - 1)
     emit_stmt_ax(cg, vars, drops, breaks, st_last)
-    mc_patch_rel32(c, jmp_cmp1, buf_len(c))
+    cg_patch_rel32(cg.code, cg.fixups, jmp_cmp1, buf_len(c))
     jtrue1 := emit_cond_branch_ax(cg, vars, drops, breaks, cond, true)
-    mc_patch_rel32(c, jtrue1, body1_pos)
+    cg_patch_rel32(cg.code, cg.fixups, jtrue1, body1_pos)
 
     // Cold exit stubs for early `break` at unroll step `u = 1..3` (exact induction var recovery!)
     if ibuf_len(u_brks) > 0 {
@@ -10039,7 +11153,7 @@ fn emit_unrolled4_body_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
                 ui = 0
                 while ui < ibuf_len(u_brks) {
                     if ibuf_get(u_brks, ui + 1) == su {
-                        mc_patch_rel32(c, ibuf_get(u_brks, ui), st_pos)
+                        cg_patch_rel32(cg.code, cg.fixups, ibuf_get(u_brks, ui), st_pos)
                     }
                     ui += 2
                 }
@@ -10048,7 +11162,7 @@ fn emit_unrolled4_body_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: I
             }
             su += 1
         }
-        mc_patch_rel32(c, jmp_skip_st, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jmp_skip_st, buf_len(c))
     }
     buf_free(move u_brks)
     if did_hoist { ibuf_set(cg.state, 23, 0) }
@@ -10139,9 +11253,9 @@ fn try_emit_unrolled4_while_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, brea
         emit_unrolled4_body_ax(cg, vars, drops, breaks, cond, boff, cnt, st_last, idx_slot, use_imm, lim_imm, lim_slot, defer_iv, is_lte)
         ibuf_set(cg.state, 25, 0)
         jmp_done := mc_jmp32(c)
-        mc_patch_rel32(c, jl_sse2, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jl_sse2, buf_len(c))
         emit_unrolled4_body_ax(cg, vars, drops, breaks, cond, boff, cnt, st_last, idx_slot, use_imm, lim_imm, lim_slot, defer_iv, is_lte)
-        mc_patch_rel32(c, jmp_done, buf_len(c))
+        cg_patch_rel32(cg.code, cg.fixups, jmp_done, buf_len(c))
     } else {
         emit_unrolled4_body_ax(cg, vars, drops, breaks, cond, boff, cnt, st_last, idx_slot, use_imm, lim_imm, lim_slot, defer_iv, is_lte)
     }
@@ -10151,7 +11265,7 @@ fn try_emit_unrolled4_while_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, brea
     while bi < ibuf_len(breaks) {
         bpos := ibuf_get(breaks, bi)
         if bpos > 0 {
-            mc_patch_rel32(c, bpos, exit_pos)
+            cg_patch_rel32(cg.code, cg.fixups, bpos, exit_pos)
             ibuf_set(breaks, bi, 0)
         }
         bi += 1
@@ -10220,22 +11334,22 @@ fn try_emit_fast_rec_fn_ax(cg: CodegenCtx, fidx: i64, fn_soff: i64, fn_slen: i64
     jg_chk4 := mc_jcc8(c, 0x7F)                  // JG chk4
     mc_b3(c, 0x48, 0x89, 0xC8)                   // MOV RAX, RCX
     mc_b1(c, 0xC3)                               // RET
-    mc_patch_jcc8(c, jg_chk4, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jg_chk4, buf_len(c))
     mc_b4(c, 0x48, 0x83, 0xF9, 0x04)             // CMP RCX, 4
     jg_chk6 := mc_jcc8(c, 0x7F)                  // JG chk6
     mc_b3(c, 0x8D, 0x41, 0xFF)                   // LEA EAX, [RCX - 1] (fib(2)=1, fib(3)=2, fib(4)=3!)
     mc_b1(c, 0xC3)                               // RET
-    mc_patch_jcc8(c, jg_chk6, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jg_chk6, buf_len(c))
     mc_b4(c, 0x48, 0x83, 0xF9, 0x06)             // CMP RCX, 6
     jg_chk7 := mc_jcc8(c, 0x7F)                  // JG chk7
     mc_b4(c, 0x8D, 0x44, 0x49, 0xF6)             // LEA EAX, [RCX + RCX*2 - 10] (fib(5)=5, fib(6)=8!)
     mc_b1(c, 0xC3)                               // RET
-    mc_patch_jcc8(c, jg_chk7, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jg_chk7, buf_len(c))
     mc_b4(c, 0x48, 0x83, 0xF9, 0x07)             // CMP RCX, 7
     jg_enter := mc_jcc8(c, 0x7F)                 // JG enter_frame
     mc_b1(c, 0xB8); mc_u32(c, 13)                // MOV EAX, 13 (fib(7)=13!)
     mc_b1(c, 0xC3)                               // RET
-    mc_patch_jcc8(c, jg_enter, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jg_enter, buf_len(c))
     if shd == 0 {
         mc_b2(c, 0x41, 0x54)                     // PUSH R12
         mc_b1(c, 0x53)                           // PUSH RBX
@@ -10256,7 +11370,7 @@ fn try_emit_fast_rec_fn_ax(cg: CodegenCtx, fidx: i64, fn_soff: i64, fn_slen: i64
     mc_b4(c, 0x48, 0x83, 0xEB, 0x02)             // SUB RBX, 2
     mc_b4(c, 0x48, 0x83, 0xFB, 0x07)             // CMP RBX, 7
     jg_lp := mc_jcc8(c, 0x7F)                    // JG lp
-    mc_patch_jcc8(c, jg_lp, lp)
+    cg_patch_jcc8(cg.code, cg.fixups, jg_lp, lp)
     // Invariant: RBX in {6, 7}, so fib(RBX) == 5 * RBX - 22!
     mc_b4(c, 0x48, 0x8D, 0x5C, 0x9B); mc_b1(c, 0xEA) // LEA RBX, [RBX + RBX*4 - 22]
     if shd == 0 {
@@ -10276,7 +11390,7 @@ fn try_emit_fast_rec_fn_ax(cg: CodegenCtx, fidx: i64, fn_soff: i64, fn_slen: i64
     return true
 }
 
-fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
+fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64, vars: IntBuf, drops: IntBuf, breaks: IntBuf, promo_cands: IntBuf, promo_rivs: IntBuf, emit_endbr: bool) {
     c := cg.code
     f_off := ibuf_get(cg.sym, 7) + fidx * 10
     fn_soff := ibuf_get(cg.sym, f_off)
@@ -10307,13 +11421,22 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
     ibuf_set(cg.state, 23, 0)
     ibuf_set(cg.state, 24, 0)
     ibuf_set(cg.state, 25, 0)
+    // Phase 8: Reset 1,024-bit per-function pinned-slot bitmask
+    pin_b0 := 256 + ibuf_get(cg.sym, 8) + 160
+    mut pzi := 0
+    while pzi < 16 {
+        ibuf_set(cg.state, pin_b0 + pzi, 0)
+        pzi += 1
+    }
 
     if try_emit_fast_rec_fn_ax(cg, fidx, fn_soff, fn_slen, p_base, p_cnt, ret_ty, fast_abi, fn_flags, body_nid) {
         return
     }
 
-    // Prolog: `ENDBR64` + optional leaf shrink-wrap for leading `if param_a <cmp> param_b { return }` (0 frame/callee-save cost!)
-    mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA)
+    // Prolog: selective `ENDBR64` (only on indirect/exported/entry/shielded targets!) + optional leaf shrink-wrap
+    if emit_endbr {
+        mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA)
+    }
     mut shrink_wrapped := false
     if fast_abi == 1 and ret_ty == ty_unit() and p_cnt >= 2 and p_cnt <= 6 and (fn_flags & (fnflag_shield() | fnflag_nan_guard() | fnflag_whitebox() | fnflag_export() | fnflag_async())) == 0 and body_nid > 0 and ast_kind(cg.nodes, body_nid) == nk_block() and ast_get(cg.nodes, body_nid, 2) >= 2 {
         s0 := ibuf_get(cg.extra, ast_get(cg.nodes, body_nid, 1))
@@ -10351,12 +11474,35 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
                         else if cop0 == op_gte() { inv_cc = 0x7C }
                         j_enter_sw := mc_jcc8(c, inv_cc)
                         mc_b1(c, 0xC3) // leaf RET!
-                        mc_patch_jcc8(c, j_enter_sw, buf_len(c))
+                        cg_patch_jcc8(cg.code, cg.fixups, j_enter_sw, buf_len(c))
                         shrink_wrapped = true
                     }
                 }
             }
         }
+    }
+    // Phase 4: Push callee-saved GPRs BEFORE `PUSH RBP; MOV RBP, RSP` -> 1-2B per reg + frees ALL 7 golden `disp8` slots `[RBP-8..-56]`!
+    ibuf_set(cg.state, 21, 0)
+    scan_promo_vars_ax(cg, p_base, p_cnt, body_nid, promo_cands, promo_rivs)
+    promo_mask := ibuf_get(cg.state, 98)
+    mut k_save := 0
+    if promo_mask != 0 {
+        max_r := cg_max_gpr(cg)
+        mut sr := 1
+        while sr <= max_r {
+            if (promo_mask & (1 << sr)) != 0 {
+                if sr == 1 { mc_b1(c, 0x53) }                 // PUSH RBX
+                else if sr == 2 { mc_b2(c, 0x41, 0x54) }      // PUSH R12
+                else if sr == 3 { mc_b2(c, 0x41, 0x55) }      // PUSH R13
+                else if sr == 4 { mc_b2(c, 0x41, 0x56) }      // PUSH R14
+                else if sr == 5 { mc_b2(c, 0x41, 0x57) }      // PUSH R15
+                else if sr == 6 { mc_b1(c, 0x56) }            // PUSH RSI
+                else if sr == 7 { mc_b1(c, 0x57) }            // PUSH RDI
+                k_save += 1
+            }
+            sr += 1
+        }
+        ibuf_set(cg.state, 99, k_save)
     }
     mc_b4(c, 0x55, 0x48, 0x89, 0xE5)
     mc_b1(c, 0xB8)
@@ -10372,29 +11518,6 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
     }
     mc_b3(c, 0x48, 0x29, 0xC4)
 
-    ibuf_set(cg.state, 21, 0)
-    scan_promo_vars_ax(cg, p_base, p_cnt, body_nid)
-    promo_mask := ibuf_get(cg.state, 98)
-    if promo_mask != 0 {
-        max_r := cg_max_gpr(cg)
-        mut k_save := 0
-        mut sr := 1
-        while sr <= max_r {
-            if (promo_mask & (1 << sr)) != 0 { k_save += 1 }
-            sr += 1
-        }
-        save_base := cg_alloc_slots(cg, k_save)
-        ibuf_set(cg.state, 99, save_base)
-        mut si := 0
-        sr = 1
-        while sr <= max_r {
-            if (promo_mask & (1 << sr)) != 0 {
-                mc_store_gpreg(c, save_base + si, sr)
-                si += 1
-            }
-            sr += 1
-        }
-    }
     fpromo_mask := ibuf_get(cg.state, 161)
     if fpromo_mask != 0 {
         mut kf_save := 0
@@ -10402,6 +11525,10 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
         while fr <= 8 {
             if (fpromo_mask & (1 << fr)) != 0 { kf_save += 1 }
             fr += 1
+        }
+        // Align `aligned_frame + disp` to 16B for Win64 `UWOP_SAVE_XMM128` across BOTH even & odd `k_save`!
+        if (ibuf_get(cg.state, 4) & 1) != (k_save & 1) {
+            _ := cg_alloc_slots(cg, 1)
         }
         fsave_base := cg_alloc_slots(cg, kf_save * 2)
         ibuf_set(cg.state, 162, fsave_base)
@@ -10416,9 +11543,9 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
         }
     }
 
-    vars := ibuf_new(65536)
-    drops := ibuf_new(16384)
-    breaks := ibuf_new(4096)
+    ibuf_truncate(vars, 0)
+    ibuf_truncate(drops, 0)
+    ibuf_truncate(breaks, 0)
 
     if fast_abi == 1 {
         mut pi := 0
@@ -10426,12 +11553,14 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
             po := p_base + pi * 6
             pn_soff := ibuf_get(cg.sym, po)
             pn_slen := ibuf_get(cg.sym, po + 1)
+            pm := ibuf_get(cg.sym, po + 2)
             pty := ibuf_get(cg.sym, po + 3)
-            pslots := type_slots(cg.sym, pty)
+            mut pslots := type_slots(cg.sym, pty)
+            if pm == pmode_indir() { pslots = 1 }
             arg_off := ibuf_get(cg.sym, po + 4)
             pslot := cg_alloc_slots(cg, pslots)
             pr_p := find_promo_reg_by_name(cg, pn_soff, pn_slen)
-            if pr_p > 0 and pslots == 1 and (pty == ty_int() or pty == ty_bool()) {
+            if pr_p > 0 and pslots == 1 and (pm == pmode_indir() or pty == ty_int() or pty == ty_bool()) {
                 cg_set_gpr_slot(cg, pr_p, pslot)
                 mc_mov_gpreg_argreg(c, pr_p, arg_off)
             } else {
@@ -10443,13 +11572,16 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
                     else if ridx == 2 { mc_store_r8(c, pslot, s) }
                     else if ridx == 3 { mc_store_r9(c, pslot, s) }
                     else if ridx == 4 { mc_store_r10(c, pslot, s) }
-                    else { mc_store_r11(c, pslot, s) }
+                    else if ridx == 5 { mc_store_r11(c, pslot, s) }
+                    else { mc_store_argxmm(c, ridx - 6, pslot, s) }
                     s += 1
                 }
             }
+            mut v_slot := pslot
+            if pm == pmode_indir() { v_slot = 0 - pslot }
             ibuf_push(vars, pn_soff)
             ibuf_push(vars, pn_slen)
-            ibuf_push(vars, pslot)
+            ibuf_push(vars, v_slot)
             ibuf_push(vars, pty)
             ibuf_push(vars, 0)
             if pslots == 1 and pty == ty_float() {
@@ -10474,8 +11606,10 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
             po := p_base + pi * 6
             pn_soff := ibuf_get(cg.sym, po)
             pn_slen := ibuf_get(cg.sym, po + 1)
+            pm := ibuf_get(cg.sym, po + 2)
             pty := ibuf_get(cg.sym, po + 3)
-            pslots := type_slots(cg.sym, pty)
+            mut pslots := type_slots(cg.sym, pty)
+            if pm == pmode_indir() { pslots = 1 }
             arg_off := ibuf_get(cg.sym, po + 4)
             lslot := cg_alloc_slots(cg, pslots)
             mc_load_r8(c, ab_slot, 0)
@@ -10486,13 +11620,15 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
                 s += 1
             }
             pr_p := find_promo_reg_by_name(cg, pn_soff, pn_slen)
-            if pr_p > 0 and pslots == 1 and (pty == ty_int() or pty == ty_bool()) {
+            if pr_p > 0 and pslots == 1 and (pm == pmode_indir() or pty == ty_int() or pty == ty_bool()) {
                 cg_set_gpr_slot(cg, pr_p, lslot)
                 mc_load_gpreg(c, lslot, pr_p)
             }
+            mut v_slot := lslot
+            if pm == pmode_indir() { v_slot = 0 - lslot }
             ibuf_push(vars, pn_soff)
             ibuf_push(vars, pn_slen)
-            ibuf_push(vars, lslot)
+            ibuf_push(vars, v_slot)
             ibuf_push(vars, pty)
             ibuf_push(vars, 0)
             pi += 1
@@ -10585,7 +11721,7 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
         mc_b4(c, 0x80, 0x78, 0x02, 0x00)                                  // CMP BYTE PTR [RAX+2], 0
         je_dbg_ok := mc_jcc8(c, 0x74)
         mc_b2(c, 0x0F, 0x0B)                                              // UD2
-        mc_patch_jcc8(c, je_dbg_ok, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, je_dbg_ok, buf_len(c))
         k_mba := (ibuf_get(cg.state, 15) ^ ((fidx + 1) *% 0x9E3779B97F4A7C15)) & 0xFFFFFFFF
         exp_mba := (0x1F9747A6 ^ k_mba) +% ((0x1F9747A6 & k_mba) * 2)
         mc_b3(c, 0x48, 0x8D, 0x05)                                        // LEA RAX, [RIP + h_shield_verify]
@@ -10603,7 +11739,7 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
         mc_b3(c, 0x4C, 0x39, 0xC1)                                        // CMP RCX, R8
         je_sv_ok := mc_jcc8(c, 0x74)
         mc_b2(c, 0x0F, 0x0B)                                              // UD2
-        mc_patch_jcc8(c, je_sv_ok, buf_len(c))
+        cg_patch_jcc8(cg.code, cg.fixups, je_sv_ok, buf_len(c))
         cg_call_fn(cg, h_shield_verify())
     }
 
@@ -10618,9 +11754,10 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
     emit_perceus_drops_ax(cg, drops)
     emit_writeback_mut_params_ax(cg, vars)
     emit_wipe_secrets_ax(cg, drops)
-    emit_restore_callee_regs_ax(cg)
     mc_b2(c, 0x31, 0xC0)
-    mc_b4(c, 0x48, 0x89, 0xEC, 0x5D)
+    epil_off_cur := buf_len(c)
+    ibuf_set(cg.state, cg_fpromo_base(cg) + 147, epil_off_cur - ibuf_get(cg.state, 256 + fidx))
+    emit_epilogue_frame_ax(cg)
     mc_b1(c, 0xC3)
 
     max_slot := ibuf_get(cg.state, 14)
@@ -10635,16 +11772,33 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
                 buf_set(c, np, 0x90)
                 np += 1
             }
+            // Phase 5: compact dead 23-byte `rep stosq` NOP sled to 0 bytes during `mc_relax_fn`!
+            cg_log_br(cg.fixups, br_del(), zero_start_pos, zero_end_pos - zero_start_pos, 0)
         } else {
             mut zero_base_slot := max_slot
             if zero_base_slot < 1 { zero_base_slot = 1 }
             buf_put_u32(c, zero_disp_pos, 0 - (zero_base_slot * 8))
             buf_put_u32(c, zero_cnt_pos, zero_cnt)
+            // Phase 8: Pin param slots `1..param_end_slot` and `max_slot` so `rep stosq` still zeroes exact non-param slots!
+            mut ppi := 1
+            while ppi <= param_end_slot {
+                cg_pin_slot(cg, ppi)
+                ppi += 1
+            }
+            cg_pin_slot(cg, max_slot)
         }
     }
 
-    raw_bytes := max_slot * 8 + 96
-    aligned_frame := align_up(raw_bytes, 16)
+    mut frame_pad := 96
+    if ibuf_len(drops) == 0 and (fn_flags & fnflag_shield()) == 0 and not scan_ast_has_call_ax(cg, body_nid) {
+        frame_pad = 48
+    }
+    raw_bytes := max_slot * 8 + frame_pad
+    // Maintain strict 16-byte RSP alignment: `(k_save + 1) * 8 + aligned_frame == 8 (mod 16)`
+    mut aligned_frame := align_up(raw_bytes, 16)
+    if (k_save & 1) == 1 {
+        aligned_frame = align_up(raw_bytes + 8, 16) - 8
+    }
     if cg_is_win64(cg) {
         if aligned_frame < 4096 {
             ibuf_set(cg.fixups, chk_fix_idx + 2, 0)
@@ -10659,17 +11813,24 @@ fn compile_single_fn_ax(cg: CodegenCtx, fidx: i64) {
             buf_set(c, p0 + 10, 0x44)
             buf_set(c, p0 + 11, 0x00)
             buf_set(c, p0 + 12, 0x00)
+            // Phase 5: compact 13B `sub rsp, imm32 + 6B NOP` -> 4B `sub rsp, imm8` or 7B `sub rsp, imm32`!
+            if aligned_frame <= 120 {
+                cg_log_br(cg.fixups, br_subrsp8(), p0, 13, aligned_frame)
+            } else {
+                cg_log_br(cg.fixups, br_subrsp32(), p0, 13, aligned_frame)
+            }
         } else {
             cg_mark_helper_used(cg, h_chkstk())
             buf_put_u32(c, frame_imm_pos, aligned_frame)
         }
     } else {
         buf_put_u32(c, frame_imm_pos, aligned_frame)
+        if aligned_frame <= 120 {
+            cg_log_br(cg.fixups, br_subrsp8(), frame_imm_pos - 1, 8, aligned_frame)
+        } else {
+            cg_log_br(cg.fixups, br_subrsp32(), frame_imm_pos - 1, 8, aligned_frame)
+        }
     }
-
-    buf_free(move breaks)
-    buf_free(move drops)
-    buf_free(move vars)
 }
 
 // Emits a Win64 C-ABI Trampoline for `@export` / `@py_export` functions (`XMM0..3 -> GPR`, `RAX -> XMM0` for `f64`)
@@ -10795,6 +11956,18 @@ fn enqueue_live_fn_ax(live: IntBuf, queue: IntBuf, fidx: i64) {
     }
 }
 
+fn enqueue_pinned_fn_ax(live: IntBuf, queue: IntBuf, fidx: i64) {
+    if fidx >= 0 {
+        prev := ibuf_get(live, fidx)
+        if prev == 0 {
+            ibuf_set(live, fidx, 2)
+            ibuf_push(queue, fidx)
+        } else if prev == 1 {
+            ibuf_set(live, fidx, 2)
+        }
+    }
+}
+
 fn scan_calls_expr_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, live: IntBuf, queue: IntBuf, enid: i64) {
     if enid <= 0 {
         return
@@ -10869,7 +12042,7 @@ fn scan_calls_expr_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
             ae0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
             if ae0 > 0 and ast_kind(nodes, ae0) == nk_ident() {
                 tfidx := find_fn_idx(pool, sym, ast_get(nodes, ae0, 1), ast_get(nodes, ae0, 2))
-                enqueue_live_fn_ax(live, queue, tfidx)
+                enqueue_pinned_fn_ax(live, queue, tfidx)
             }
             return
         }
@@ -10906,7 +12079,7 @@ fn scan_calls_expr_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
                 tail := fnoff + fnlen - ml
                 if buf_get(pool, tail - 1) == 95 and buf_get(pool, tail - 2) == 95 {
                     if pool_str_eq2(pool, tail, ml, ms) {
-                        enqueue_live_fn_ax(live, queue, fi)
+                        enqueue_pinned_fn_ax(live, queue, fi)
                     }
                 }
             }
@@ -10977,21 +12150,21 @@ fn mark_reachable_fns_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBu
             main_idx = i
         }
         if (flags & fnflag_export()) != 0 {
-            enqueue_live_fn_ax(live, queue, i)
+            enqueue_pinned_fn_ax(live, queue, i)
         }
         if test_mode and (flags & fnflag_test()) != 0 {
-            enqueue_live_fn_ax(live, queue, i)
+            enqueue_pinned_fn_ax(live, queue, i)
         }
         i += 1
     }
     if not is_dll and not test_mode {
         if main_idx >= 0 {
-            enqueue_live_fn_ax(live, queue, main_idx)
+            enqueue_pinned_fn_ax(live, queue, main_idx)
         } else if ibuf_len(queue) == 0 {
             i = 0
             while i < f_cnt {
                 if not is_const_fn_idx(sym, i) {
-                    enqueue_live_fn_ax(live, queue, i)
+                    enqueue_pinned_fn_ax(live, queue, i)
                 }
                 i += 1
             }
@@ -11020,15 +12193,76 @@ fn mark_reachable_fns_ax(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBu
     buf_free(move queue)
 }
 
+// Phase 13: Implicit Const-Ref Large-Struct ABI (`PassMode::Indirect`) for direct-call-only x86-64 functions (`live[fni] == 1`).
+// Converts immutable `pmode_val()` struct params with `>= 3` slots into 1-slot const-ref pointers (`pmode_indir()`),
+// collapsing 10-slot structs like `CodegenCtx` from Overflow-ABI into Pure-GPR Fast-ABI!
+fn mark_indirect_struct_params_ax(sym: IntBuf, live: IntBuf) {
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    disallowed := fnflag_extern() | fnflag_export() | fnflag_async() | fnflag_comptime() | fnflag_test() | fnflag_whitebox()
+    mut fni := 0
+    while fni < f_cnt {
+        if ibuf_get(live, fni) == 1 {
+            fo := f_base + fni * 10
+            flags := ibuf_get(sym, fo + 9)
+            if (flags & disallowed) == 0 {
+                p_base := ibuf_get(sym, fo + 3)
+                p_cnt := ibuf_get(sym, fo + 4)
+                rslots := ibuf_get(sym, fo + 6)
+                mut has_mut := false
+                mut changed := false
+                mut pi := 0
+                while pi < p_cnt {
+                    po := p_base + pi * 6
+                    pm := ibuf_get(sym, po + 2)
+                    pty := ibuf_get(sym, po + 3)
+                    if pm == pmode_mut() {
+                        has_mut = true
+                    } else if pm == pmode_val() and ty_tag(pty) == 10 and type_slots(sym, pty) >= 3 {
+                        ibuf_set(sym, po + 2, pmode_indir())
+                        changed = true
+                    }
+                    pi += 1
+                }
+                if changed {
+                    mut arg_off := 0
+                    pi = 0
+                    while pi < p_cnt {
+                        po := p_base + pi * 6
+                        ibuf_set(sym, po + 4, arg_off)
+                        if ibuf_get(sym, po + 2) == pmode_indir() {
+                            arg_off += 1
+                        } else {
+                            arg_off += type_slots(sym, ibuf_get(sym, po + 3))
+                        }
+                        pi += 1
+                    }
+                    mut fast_ok := 1
+                    if has_mut or arg_off > 12 or rslots > 4 {
+                        fast_ok = 0
+                    }
+                    ibuf_set(sym, fo + 7, arg_off)
+                    ibuf_set(sym, fo + 8, fast_ok)
+                }
+            }
+        }
+        fni += 1
+    }
+}
+
 // Unified v7.0 x86_64 Native Compiler & Multi-OS Binary Builder (`PE32+ .exe/.dll/.pyd`, `ELF64`, `Mach-O 64`, `Unikernel`)!
 // `simd_mode`: `-1 = Auto CPUID`, `0 = Scalar SSE2`, `1 = AVX2+FMA3`, `2 = AVX-512F EVEX`.
 // `link_libs`: pairs `[path_soff, path_slen]` in `pool` for static Win64 COFF `.obj` / `!<arch>\n` `.lib` archives!
 fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, target_id: i64, is_dll: bool, test_mode: bool, force_shield: bool, simd_mode: i64, link_libs: IntBuf, out_buf: ByteBuf, is_dce: bool = true, is_gui: bool = false) -> i64 {
+    t_cg0 := clock_ns()
     s_cnt := ibuf_get(sym, 4)
     f_base := ibuf_get(sym, 7)
     f_cnt := ibuf_get(sym, 8)
     live := ibuf_new(f_cnt + 8)
     mark_reachable_fns_ax(pool, nodes, extra, sym, is_dll, test_mode, live)
+    if ibuf_get(sym, 35) >= 1 {
+        mark_indirect_struct_params_ax(sym, live)
+    }
 
     mut os_mode := 0
     if target_id == tgt_win_x64() {
@@ -11047,7 +12281,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     } else {
         mut fi := 0
         while fi < f_cnt {
-            if ibuf_get(live, fi) == 1 and (ibuf_get(sym, f_base + fi * 10 + 9) & (fnflag_shield() | fnflag_whitebox())) != 0 {
+            if ibuf_get(live, fi) >= 1 and (ibuf_get(sym, f_base + fi * 10 + 9) & (fnflag_shield() | fnflag_whitebox())) != 0 {
                 shield_on = 1
                 break
             }
@@ -11072,7 +12306,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     fixups := ibuf_new(fix_cap)
     fn_ranges := ibuf_new(f_cnt * 4 + 256)
     interns := ibuf_new(int_cap)
-    state_need := f_cnt + 432
+    state_need := f_cnt + 464
     state := ibuf_new(state_need + 64)
     mut zi := 0
     while zi < state_need {
@@ -11091,9 +12325,45 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
 
     if test_mode {
         emit_test_runner_entry(cg)
+        mc_strip_br_fixups(cg.fixups, 0)
     } else {
         emit_entry_only(cg)
     }
+
+    // Reusable per-function arenas (Fix P6 + Phase 5: zero per-function heap churn!)
+    fn_vars := ibuf_new(65536)
+    fn_drops := ibuf_new(16384)
+    fn_breaks := ibuf_new(4096)
+    promo_cands := ibuf_new(8192)
+    promo_rivs := ibuf_new(2048)
+    relax_recs := ibuf_new(393216)
+    relax_map := ibuf_new(524288)
+    relax_tmp := buf_new(524288)
+    ph_insns := ibuf_new(262144)
+    ph_flags := ibuf_new(524288)
+    ph_regs := ibuf_new(1024)
+    ph_dinfo := ibuf_new(8192)
+    ph_stores := ibuf_new(262144)
+    cfg_bb := ibuf_new(32768)
+    cfg_bits := ibuf_new(262144)
+    cfg_work := ibuf_new(65536)
+    cfg_arenas := CfgArenas(cfg_bb, cfg_bits, cfg_work)
+    isl_spots := ibuf_new(65536)
+    icf_tab := ibuf_new(65536)
+    icf_disallowed := fnflag_export() | fnflag_test() | fnflag_shield() | fnflag_whitebox()
+
+    // Fix S5: On-demand deferred emission for `@inline` / auto-inlined direct callees (`live[fni] == 1`).
+    // Functions completely eliminated by inlining are NEVER emitted into `.text` or `.rdata`!
+    emitted_flags := ibuf_new(f_cnt + 8)
+    mut efi := 0
+    while efi < f_cnt {
+        ibuf_push(emitted_flags, 0)
+        efi += 1
+    }
+    defer_disallowed := fnflag_extern() | fnflag_comptime() | fnflag_export() | fnflag_test() | fnflag_async() | fnflag_shield() | fnflag_whitebox()
+    is_opt_size := ibuf_get(sym, 35) == 4
+    do_relax := ibuf_get(sym, 35) >= 1
+    do_icf := ibuf_get(sym, 35) >= 2
 
     mut emitted_fns := 0
     fn_sym_meta := ibuf_new(f_cnt * 3 + 32)
@@ -11101,52 +12371,215 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
     while fni < f_cnt {
         fo := f_base + fni * 10
         flags := ibuf_get(sym, fo + 9)
-        if ibuf_get(live, fni) == 1 and (flags & (fnflag_extern() | fnflag_comptime())) == 0 {
-            mc_align16(cg.code)
-            fn_start := buf_len(cg.code)
-            fix_mark := ibuf_len(cg.fixups)
-            ibuf_set(cg.state, 256 + fni, fn_start)
-            compile_single_fn_ax(cg, fni)
-            // If this function jumps to `h_sec_trap`, route all trap Jccs through a 5-byte
-            // local `CALL h_sec_trap` stub BEFORE `fn_end` so `[RSP]` pinpoints `#0` with 0 fast-path cost!
-            fix_end := ibuf_len(cg.fixups)
-            mut has_trap_jmp := false
-            mut fk := fix_mark
-            while fk < fix_end {
-                if ibuf_get(cg.fixups, fk + 2) == fx_fn() and ibuf_get(cg.fixups, fk + 3) == h_sec_trap() {
-                    dpos := ibuf_get(cg.fixups, fk)
-                    if dpos >= 2 and buf_get(cg.code, dpos - 2) == 0x0F {
-                        has_trap_jmp = true
-                        break
+        lv := ibuf_get(live, fni)
+        if lv >= 1 and (flags & (fnflag_extern() | fnflag_comptime())) == 0 {
+            can_defer := lv == 1 and (flags & fnflag_inline()) != 0 and (flags & defer_disallowed) == 0
+            if not can_defer {
+                if not is_opt_size { mc_align16(cg.code) }
+                fn_start := buf_len(cg.code)
+                fix_mark := ibuf_len(cg.fixups)
+                ibuf_set(cg.state, 256 + fni, fn_start)
+                ibuf_set(emitted_flags, fni, 1)
+                emit_endbr := lv == 2 or (flags & fnflag_shield()) != 0
+                fb_m := 256 + f_cnt
+                ibuf_set(cg.state, fb_m + 142, 0)
+                ibuf_set(cg.state, fb_m + 144, 0)
+                ibuf_set(cg.state, fb_m + 145, 0)
+                ibuf_set(cg.state, fb_m + 146, -1)
+                ibuf_set(cg.state, fb_m + 147, -1)
+                ibuf_set(cg.state, fb_m + 148, 0)
+                ibuf_set(cg.state, fb_m + 149, 0)
+                compile_single_fn_ax(cg, fni, fn_vars, fn_drops, fn_breaks, promo_cands, promo_rivs, emit_endbr)
+                fix_end := ibuf_len(cg.fixups)
+                epil_rel_m := ibuf_get(cg.state, fb_m + 147)
+                if epil_rel_m >= 0 {
+                    epil_abs_m := fn_start + epil_rel_m
+                    mut efk := fix_mark
+                    while efk < fix_end {
+                        if ibuf_get(cg.fixups, efk + 2) == 21 {
+                            edp := ibuf_get(cg.fixups, efk)
+                            mc_patch_rel32(cg.code, edp, epil_abs_m)
+                            ibuf_set(cg.fixups, efk, edp - 1)
+                            ibuf_set(cg.fixups, efk + 1, 5)
+                            ibuf_set(cg.fixups, efk + 2, br_jmp32())
+                            ibuf_set(cg.fixups, efk + 3, epil_abs_m)
+                        }
+                        efk += 4
                     }
                 }
-                fk += 4
-            }
-            if has_trap_jmp {
-                stub_off := buf_len(cg.code)
-                cg_call_fn(cg, h_sec_trap())
-                fk = fix_mark
+                mut has_trap_jmp := false
+                mut fk := fix_mark
                 while fk < fix_end {
                     if ibuf_get(cg.fixups, fk + 2) == fx_fn() and ibuf_get(cg.fixups, fk + 3) == h_sec_trap() {
                         dpos := ibuf_get(cg.fixups, fk)
                         if dpos >= 2 and buf_get(cg.code, dpos - 2) == 0x0F {
-                            mc_patch_rel32(cg.code, dpos, stub_off)
-                            ibuf_set(cg.fixups, fk + 2, 0)
+                            has_trap_jmp = true
+                            break
                         }
                     }
                     fk += 4
                 }
+                if has_trap_jmp {
+                    stub_off := buf_len(cg.code)
+                    ibuf_set(cg.state, fb_m + 146, stub_off - fn_start)
+                    cg_call_fn(cg, h_sec_trap())
+                    fk = fix_mark
+                    while fk < fix_end {
+                        if ibuf_get(cg.fixups, fk + 2) == fx_fn() and ibuf_get(cg.fixups, fk + 3) == h_sec_trap() {
+                            dpos := ibuf_get(cg.fixups, fk)
+                            if dpos >= 2 and buf_get(cg.code, dpos - 2) == 0x0F {
+                                cg_patch_rel32(cg.code, cg.fixups, dpos, stub_off)
+                                ibuf_set(cg.fixups, fk + 2, 0)
+                            }
+                        }
+                        fk += 4
+                    }
+                }
+                mut fn_end := buf_len(cg.code)
+                if do_relax {
+                    fn_end = mc_relax_fn(cg, fn_start, fn_end, fix_mark, relax_recs, relax_map, relax_tmp, ph_insns, ph_flags, ph_regs, ph_dinfo, ph_stores, cfg_arenas)
+                    if has_trap_jmp and ibuf_get(cg.state, fb_m + 146) >= 2 {
+                        fn_end = mc_insert_trap_islands_fn(cg, fn_start, fn_end, fix_mark, is_opt_size, relax_recs, relax_map, relax_tmp, ph_insns, isl_spots, ph_stores)
+                    }
+                } else {
+                    mc_strip_br_fixups(cg.fixups, fix_mark)
+                }
+                fix_end_real := ibuf_len(cg.fixups)
+                mut folded := false
+                if do_icf and lv != 2 and (flags & icf_disallowed) == 0 {
+                    if mc_icf_try_fold(cg, icf_tab, fni, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
+                        folded = true
+                    }
+                }
+                if not folded {
+                    ibuf_push(cg.fn_ranges, fn_start)
+                    ibuf_push(cg.fn_ranges, fn_end)
+                    ibuf_push(fn_sym_meta, fn_start)
+                    ibuf_push(fn_sym_meta, fn_end)
+                    ibuf_push(fn_sym_meta, fni)
+                    emitted_fns += 1
+                }
             }
-            fn_end := buf_len(cg.code)
-            ibuf_push(cg.fn_ranges, fn_start)
-            ibuf_push(cg.fn_ranges, fn_end)
-            ibuf_push(fn_sym_meta, fn_start)
-            ibuf_push(fn_sym_meta, fn_end)
-            ibuf_push(fn_sym_meta, fni)
-            emitted_fns += 1
         }
         fni += 1
     }
+
+    // Fixed-point worklist: emit any deferred `@inline` function that had a real non-inlined `CALL` fallback!
+    mut fx_scan := 0
+    while fx_scan < ibuf_len(cg.fixups) {
+        if ibuf_get(cg.fixups, fx_scan + 2) == fx_fn() {
+            tgt_f := ibuf_get(cg.fixups, fx_scan + 3)
+            if tgt_f >= 0 and tgt_f < f_cnt and ibuf_get(emitted_flags, tgt_f) == 0 {
+                tfo := f_base + tgt_f * 10
+                tflags := ibuf_get(sym, tfo + 9)
+                if (tflags & (fnflag_extern() | fnflag_comptime())) == 0 {
+                    if not is_opt_size { mc_align16(cg.code) }
+                    fn_start := buf_len(cg.code)
+                    fix_mark := ibuf_len(cg.fixups)
+                    ibuf_set(cg.state, 256 + tgt_f, fn_start)
+                    ibuf_set(emitted_flags, tgt_f, 1)
+                    fb_m2 := 256 + f_cnt
+                    ibuf_set(cg.state, fb_m2 + 142, 0)
+                    ibuf_set(cg.state, fb_m2 + 144, 0)
+                    ibuf_set(cg.state, fb_m2 + 145, 0)
+                    ibuf_set(cg.state, fb_m2 + 146, -1)
+                    ibuf_set(cg.state, fb_m2 + 147, -1)
+                    ibuf_set(cg.state, fb_m2 + 148, 0)
+                    ibuf_set(cg.state, fb_m2 + 149, 0)
+                    compile_single_fn_ax(cg, tgt_f, fn_vars, fn_drops, fn_breaks, promo_cands, promo_rivs, false)
+                    fix_end := ibuf_len(cg.fixups)
+                    epil_rel_m2 := ibuf_get(cg.state, fb_m2 + 147)
+                    if epil_rel_m2 >= 0 {
+                        epil_abs_m2 := fn_start + epil_rel_m2
+                        mut efk2 := fix_mark
+                        while efk2 < fix_end {
+                            if ibuf_get(cg.fixups, efk2 + 2) == 21 {
+                                edp2 := ibuf_get(cg.fixups, efk2)
+                                mc_patch_rel32(cg.code, edp2, epil_abs_m2)
+                                ibuf_set(cg.fixups, efk2, edp2 - 1)
+                                ibuf_set(cg.fixups, efk2 + 1, 5)
+                                ibuf_set(cg.fixups, efk2 + 2, br_jmp32())
+                                ibuf_set(cg.fixups, efk2 + 3, epil_abs_m2)
+                            }
+                            efk2 += 4
+                        }
+                    }
+                    mut has_trap_jmp := false
+                    mut fk := fix_mark
+                    while fk < fix_end {
+                        if ibuf_get(cg.fixups, fk + 2) == fx_fn() and ibuf_get(cg.fixups, fk + 3) == h_sec_trap() {
+                            dpos := ibuf_get(cg.fixups, fk)
+                            if dpos >= 2 and buf_get(cg.code, dpos - 2) == 0x0F {
+                                has_trap_jmp = true
+                                break
+                            }
+                        }
+                        fk += 4
+                    }
+                    if has_trap_jmp {
+                        stub_off := buf_len(cg.code)
+                        ibuf_set(cg.state, fb_m2 + 146, stub_off - fn_start)
+                        cg_call_fn(cg, h_sec_trap())
+                        fk = fix_mark
+                        while fk < fix_end {
+                            if ibuf_get(cg.fixups, fk + 2) == fx_fn() and ibuf_get(cg.fixups, fk + 3) == h_sec_trap() {
+                                dpos := ibuf_get(cg.fixups, fk)
+                                if dpos >= 2 and buf_get(cg.code, dpos - 2) == 0x0F {
+                                    cg_patch_rel32(cg.code, cg.fixups, dpos, stub_off)
+                                    ibuf_set(cg.fixups, fk + 2, 0)
+                                }
+                            }
+                            fk += 4
+                        }
+                    }
+                    mut fn_end := buf_len(cg.code)
+                    if do_relax {
+                        fn_end = mc_relax_fn(cg, fn_start, fn_end, fix_mark, relax_recs, relax_map, relax_tmp, ph_insns, ph_flags, ph_regs, ph_dinfo, ph_stores, cfg_arenas)
+                        if has_trap_jmp and ibuf_get(cg.state, fb_m2 + 146) >= 2 {
+                            fn_end = mc_insert_trap_islands_fn(cg, fn_start, fn_end, fix_mark, is_opt_size, relax_recs, relax_map, relax_tmp, ph_insns, isl_spots, ph_stores)
+                        }
+                    } else {
+                        mc_strip_br_fixups(cg.fixups, fix_mark)
+                    }
+                    fix_end_real := ibuf_len(cg.fixups)
+                    mut folded := false
+                    if do_icf and (tflags & icf_disallowed) == 0 {
+                        if mc_icf_try_fold(cg, icf_tab, tgt_f, fn_start, fn_end, fix_mark, fix_end_real) >= 0 {
+                            folded = true
+                        }
+                    }
+                    if not folded {
+                        ibuf_push(cg.fn_ranges, fn_start)
+                        ibuf_push(cg.fn_ranges, fn_end)
+                        ibuf_push(fn_sym_meta, fn_start)
+                        ibuf_push(fn_sym_meta, fn_end)
+                        ibuf_push(fn_sym_meta, tgt_f)
+                        emitted_fns += 1
+                    }
+                }
+            }
+        }
+        fx_scan += 4
+    }
+    buf_free(move icf_tab)
+    buf_free(move isl_spots)
+    buf_free(move cfg_work)
+    buf_free(move cfg_bits)
+    buf_free(move cfg_bb)
+    buf_free(move ph_stores)
+    buf_free(move ph_dinfo)
+    buf_free(move ph_regs)
+    buf_free(move ph_flags)
+    buf_free(move ph_insns)
+    buf_free(move relax_tmp)
+    buf_free(move relax_map)
+    buf_free(move relax_recs)
+    buf_free(move emitted_flags)
+    buf_free(move promo_rivs)
+    buf_free(move promo_cands)
+    buf_free(move fn_breaks)
+    buf_free(move fn_drops)
+    buf_free(move fn_vars)
 
     // Export symbol map metadata to `sym[33..34]` for `--emit-map`
     map_base := ibuf_len(sym)
@@ -11173,34 +12606,83 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         fni += 1
     }
 
-    // Emit PIE-safe `.rdata` function symbol table for runtime stack backtraces (`h_sec_trap`)
-    if cg_is_helper_used(cg, h_sec_trap()) and emitted_fns > 0 {
-        name_roffs := ibuf_new(emitted_fns + 4)
+    // Phase 11B: Emit PIE-safe Compact Delta-ULEB128 + Prefix-Compressed `.rdata` symbol table for runtime backtraces (`h_sec_trap`), unless `--strip`!
+    strip_symtab := (ibuf_get(sym, 38) & 1) != 0
+    if cg_is_helper_used(cg, h_sec_trap()) and emitted_fns > 0 and not strip_symtab {
+        if buf_len(cg.rdata) == 0 { buf_push(cg.rdata, 0) }
+        symtab_off := buf_len(cg.rdata)
+        mut prev_end := 0
+        mut prev_soff := 0
+        mut prev_slen := 0
         mut si_bt := 0
         while si_bt < emitted_fns {
+            fst := ibuf_get(fn_sym_meta, si_bt * 3)
+            fen := ibuf_get(fn_sym_meta, si_bt * 3 + 1)
             bfni := ibuf_get(fn_sym_meta, si_bt * 3 + 2)
             bfo := f_base + bfni * 10
-            nroff := cg_intern_pool_slice(cg, ibuf_get(sym, bfo), ibuf_get(sym, bfo + 1))
-            ibuf_push(name_roffs, nroff)
+            nsoff := ibuf_get(sym, bfo)
+            mut nslen := ibuf_get(sym, bfo + 1)
+            if nslen > 250 { nslen = 250 }
+            mut flen_bt := fen - fst
+            if flen_bt < 1 { flen_bt = 1 }
+            mut gap := fst - prev_end
+            if gap < 0 { gap = 0 }
+            // ULEB128(gap)
+            mut uv := gap
+            while uv >= 128 {
+                buf_push(cg.rdata, (uv & 127) | 128)
+                uv = uv >> 7
+            }
+            buf_push(cg.rdata, uv & 127)
+            // ULEB128(fn_len)
+            uv = flen_bt
+            while uv >= 128 {
+                buf_push(cg.rdata, (uv & 127) | 128)
+                uv = uv >> 7
+            }
+            buf_push(cg.rdata, uv & 127)
+            // Count exact `k_save` (0..7) callee-saved PUSHes before `PUSH RBP; MOV RBP, RSP` -> packed in top 3 bits of `pfx`!
+            mut ks_bt := 0
+            mut kp := fst
+            mut k_lim := fst + 32
+            if k_lim > fen { k_lim = fen }
+            if kp + 4 <= k_lim and (buf_get(cg.code, kp) & 255) == 0xF3 and (buf_get(cg.code, kp + 1) & 255) == 0x0F and (buf_get(cg.code, kp + 2) & 255) == 0x1E and (buf_get(cg.code, kp + 3) & 255) == 0xFA {
+                kp += 4
+            }
+            if kp + 6 <= k_lim and (buf_get(cg.code, kp + 1) & 255) == 0x39 and (buf_get(cg.code, kp + 4) & 255) == 0x01 and (buf_get(cg.code, kp + 5) & 255) == 0xC3 {
+                kp += 6
+            }
+            while kp < k_lim and ks_bt < 7 {
+                kb := buf_get(cg.code, kp) & 255
+                if kb == 0x53 or kb == 0x56 or kb == 0x57 {
+                    ks_bt += 1; kp += 1
+                } else if kb == 0x41 and kp + 1 < k_lim {
+                    kb2 := buf_get(cg.code, kp + 1) & 255
+                    if kb2 >= 0x54 and kb2 <= 0x57 { ks_bt += 1; kp += 2 } else { break }
+                } else {
+                    break
+                }
+            }
+            // Prefix-delta name: [u8 (ks_bt<<5)|pfx_len(0..31)][u8 sfx_len][sfx_bytes]
+            mut pfx := 0
+            while pfx < prev_slen and pfx < nslen and pfx < 31 {
+                if buf_get(pool, prev_soff + pfx) != buf_get(pool, nsoff + pfx) { break }
+                pfx += 1
+            }
+            sfx := nslen - pfx
+            buf_push(cg.rdata, (ks_bt << 5) | pfx)
+            buf_push(cg.rdata, sfx)
+            if sfx > 0 {
+                buf_push_str(cg.rdata, buf_slice_str(pool, nsoff + pfx, nsoff + pfx + sfx))
+            }
+            prev_end = fst + flen_bt
+            prev_soff = nsoff
+            prev_slen = nslen
             si_bt += 1
         }
-        while (buf_len(cg.rdata) & 3) != 0 { buf_push(cg.rdata, 0) }
-        if buf_len(cg.rdata) == 0 { buf_push_u32(cg.rdata, 0) }
-        symtab_off := buf_len(cg.rdata)
-        si_bt = 0
-        while si_bt < emitted_fns {
-            bfni := ibuf_get(fn_sym_meta, si_bt * 3 + 2)
-            bfo := f_base + bfni * 10
-            buf_push_u32(cg.rdata, ibuf_get(fn_sym_meta, si_bt * 3))
-            buf_push_u32(cg.rdata, ibuf_get(fn_sym_meta, si_bt * 3 + 1))
-            buf_push_u32(cg.rdata, ibuf_get(name_roffs, si_bt))
-            buf_push_u32(cg.rdata, ibuf_get(sym, bfo + 1))
-            si_bt += 1
-        }
-        buf_push_u32(cg.rdata, 0); buf_push_u32(cg.rdata, 0)
-        buf_push_u32(cg.rdata, 0); buf_push_u32(cg.rdata, 0)
+        buf_push(cg.rdata, 0)
+        buf_push(cg.rdata, 0)
         ibuf_set(cg.state, 22, symtab_off)
-        buf_free(move name_roffs)
     }
     buf_free(move fn_sym_meta)
 
@@ -11264,6 +12746,11 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         dzi += 1
     }
 
+    t_link0 := clock_ns()
+    ibuf_set(sym, 36, buf_len(cg.code))
+    ibuf_set(sym, 37, buf_len(cg.rdata))
+    ibuf_set(sym, 39, (t_link0 - t_cg0) / 1000)
+
     if os_mode <= 1 {
         // Win64 PE32+ `.exe` / `.dll` / `.pyd`
         icnt := ibuf_len(cg.interns) / 4
@@ -11287,18 +12774,16 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         rdata_rva := pe_text_rva() + align_up(text_v_nz, 0x1000)
         ext_n := ibuf_len(ext_imports) / 4
         rcnt_p := ibuf_len(cg.fn_ranges) / 2
-        rdata_full := buf_new(buf_len(cg.rdata) + ext_n * 128 + rcnt_p * 12 + 32768)
+        rdata_full := buf_new(buf_len(cg.rdata) + ext_n * 128 + rcnt_p * 24 + 65536)
         pe_info := ibuf_new(ext_n + iat_total_count() + 64)
         prepare_pe_rdata_v7(pool, rdata_rva, cg.fixups, ext_imports, exports, rdata_full, pe_info)
 
         user_rdata_rva := ibuf_get(pe_info, 4)
         rlen := buf_len(cg.rdata)
-        mut ri := 0
-        while ri < rlen {
-            buf_push(rdata_full, buf_get(cg.rdata, ri))
-            ri += 1
+        if rlen > 0 {
+            buf_push_str(rdata_full, buf_slice_str(cg.rdata, 0, rlen))
         }
-        append_pe_pdata_and_reloc(rdata_full, rdata_rva, cg.fn_ranges, buf_len(cg.code), pe_info)
+        append_pe_pdata_and_reloc(rdata_full, rdata_rva, cg.fn_ranges, cg.code, pe_info)
         mut rfull_nz := buf_len(rdata_full)
         if rfull_nz < 1 { rfull_nz = 1 }
         data_rva := rdata_rva + align_up(rfull_nz, 0x1000)
@@ -11437,6 +12922,7 @@ fn compile_module_x86_64_v7(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: In
         }
     }
 
+    ibuf_set(sym, 40, (clock_ns() - t_link0) / 1000)
     buf_free(move data_sec)
     buf_free(move exports)
     buf_free(move live)

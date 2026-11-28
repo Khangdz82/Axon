@@ -713,8 +713,12 @@ fn local_find(pool: ByteBuf, locals: IntBuf, soff: i64, slen: i64) -> i64 {
     mut i := cnt - 1
     while i >= 0 {
         base := i * 6
+        loff := ibuf_get(locals, base)
+        if loff == soff and ibuf_get(locals, base + 1) == slen {
+            return base
+        }
         if ibuf_get(locals, base + 1) == slen {
-            if pool_str_eq2(pool, ibuf_get(locals, base), slen, soff) {
+            if pool_str_eq2(pool, loff, slen, soff) {
                 return base
             }
         }
@@ -769,47 +773,20 @@ fn substitute_tensor_ret_ty(pool: ByteBuf, sym: IntBuf, ret_ty: i64, sym_binding
     return ty_make(21, new_desc)
 }
 
-// Verifies function or method call arguments: arity, named params, `mut`/`move` modes, taint, symbolic shapes, and types.
-// Returns the resolved return type of `fidx` (with symbolic tensor dimensions substituted if applicable).
-fn verify_fn_call_sig(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, locals: IntBuf, fidx: i64, param_start: i64, aoff: i64, acnt: i64, arg_tys: IntBuf, sp: i64) -> i64 {
+fn verify_fn_call_sig_impl(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, locals: IntBuf, fidx: i64, param_start: i64, aoff: i64, acnt: i64, arg_tys: IntBuf, sp: i64, sym_bindings: IntBuf, use_sym_b: bool, has_named: bool) -> i64 {
     f_off := ibuf_get(sym, 7) + fidx * 10
     p_base := ibuf_get(sym, f_off + 3)
     p_cnt := ibuf_get(sym, f_off + 4)
     raw_ret := ibuf_get(sym, f_off + 5)
-    avail_params := p_cnt - param_start
-    if acnt > avail_params {
-        sema_record_err(sym, 404, sp)
-        return raw_ret
+
+    mut has_mut_p := false
+    mut scan_pi := param_start
+    while scan_pi < p_cnt {
+        if ibuf_get(sym, p_base + scan_pi * 6 + 2) == pmode_mut() { has_mut_p = true; break }
+        scan_pi += 1
     }
+    need_alias := has_mut_p and acnt >= 2
 
-    // Verify every named argument corresponds to a real parameter name
-    mut ai := 0
-    while ai < acnt {
-        ca := ibuf_get(extra, aoff + ai)
-        an_soff := ast_get(nodes, ca, 2)
-        an_slen := ast_get(nodes, ca, 3)
-        if an_soff >= 0 {
-            mut found_nm := false
-            mut pi := param_start
-            while pi < p_cnt {
-                po := p_base + pi * 6
-                if ibuf_get(sym, po + 1) == an_slen and pool_str_eq2(pool, ibuf_get(sym, po), an_slen, an_soff) {
-                    found_nm = true
-                    break
-                }
-                pi += 1
-            }
-            if not found_nm {
-                sema_record_err(sym, 404, sp)
-                return raw_ret
-            }
-        }
-        ai += 1
-    }
-
-    sym_bindings := ibuf_new(128)
-
-    // Verify each formal parameter gets a valid argument (or has a default value)
     mut pi := param_start
     while pi < p_cnt {
         po := p_base + pi * 6
@@ -820,16 +797,18 @@ fn verify_fn_call_sig(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
         def_nid := ibuf_get(sym, po + 5)
 
         mut matched_idx := -1
-        ai = 0
-        while ai < acnt {
-            ca := ibuf_get(extra, aoff + ai)
-            an_soff := ast_get(nodes, ca, 2)
-            an_slen := ast_get(nodes, ca, 3)
-            if an_soff >= 0 and an_slen == pn_slen and pool_str_eq2(pool, an_soff, pn_slen, pn_soff) {
-                matched_idx = ai
-                break
+        if has_named {
+            mut ai := 0
+            while ai < acnt {
+                ca := ibuf_get(extra, aoff + ai)
+                an_soff := ast_get(nodes, ca, 2)
+                an_slen := ast_get(nodes, ca, 3)
+                if an_soff >= 0 and an_slen == pn_slen and pool_str_eq2(pool, an_soff, pn_slen, pn_soff) {
+                    matched_idx = ai
+                    break
+                }
+                ai += 1
             }
-            ai += 1
         }
         pos_idx := pi - param_start
         if matched_idx < 0 and pos_idx < acnt {
@@ -874,7 +853,7 @@ fn verify_fn_call_sig(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
             // E0502: Passing `tainted[T]` to untainted `T` (or `Any`) parameter!
             if ty_tag(aty) == 16 and ty_tag(p_ty) != 16 {
                 sema_record_err(sym, 502, sp)
-            } else if ty_tag(p_ty) == 21 and ty_tag(aty) == 21 {
+            } else if use_sym_b and ty_tag(p_ty) == 21 and ty_tag(aty) == 21 {
                 if not unify_tensor_shapes(pool, sym, p_ty, aty, sym_bindings) {
                     sema_record_err(sym, 602, sp)
                 }
@@ -887,12 +866,152 @@ fn verify_fn_call_sig(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
         pi += 1
     }
 
-    final_ret := substitute_tensor_ret_ty(pool, sym, raw_ret, sym_bindings)
-    buf_free(move sym_bindings)
+    // E0205: Mutable aliasing exclusivity (only runs when callee takes `mut` AND `acnt >= 2`)
+    if need_alias {
+        alias_rec := ibuf_new(64)
+        pi = param_start
+        while pi < p_cnt {
+            po := p_base + pi * 6
+            pn_soff := ibuf_get(sym, po)
+            pn_slen := ibuf_get(sym, po + 1)
+            p_mode := ibuf_get(sym, po + 2)
+            p_ty := ibuf_get(sym, po + 3)
+            is_ref_arg := ty_tag(p_ty) == 13
+            if p_mode == pmode_mut() or is_ref_arg {
+                mut matched_idx := -1
+                if has_named {
+                    mut ai := 0
+                    while ai < acnt {
+                        ca := ibuf_get(extra, aoff + ai)
+                        an_soff := ast_get(nodes, ca, 2)
+                        an_slen := ast_get(nodes, ca, 3)
+                        if an_soff >= 0 and an_slen == pn_slen and pool_str_eq2(pool, an_soff, pn_slen, pn_soff) {
+                            matched_idx = ai
+                            break
+                        }
+                        ai += 1
+                    }
+                }
+                pos_idx := pi - param_start
+                if matched_idx < 0 and pos_idx < acnt {
+                    cand := ibuf_get(extra, aoff + pos_idx)
+                    if ast_get(nodes, cand, 2) < 0 { matched_idx = pos_idx }
+                }
+                if matched_idx >= 0 {
+                    aexpr := ast_get(nodes, ibuf_get(extra, aoff + matched_idx), 4)
+                    mut a_root := aexpr
+                    mut f_soff := -1
+                    mut f_slen := 0
+                    if ast_kind(nodes, a_root) == nk_field() {
+                        f_soff = ast_get(nodes, a_root, 2)
+                        f_slen = ast_get(nodes, a_root, 3)
+                    }
+                    while ast_kind(nodes, a_root) == nk_field() {
+                        a_root = ast_get(nodes, a_root, 1)
+                    }
+                    if ast_kind(nodes, a_root) == nk_ident() {
+                        a_rlb := local_find(pool, locals, ast_get(nodes, a_root, 1), ast_get(nodes, a_root, 2))
+                        if a_rlb >= 0 {
+                            cur_mut := if p_mode == pmode_mut() { 1 } else { 0 }
+                            ac := ibuf_len(alias_rec) / 4
+                            mut ri := 0
+                            while ri < ac {
+                                rb := ri * 4
+                                if ibuf_get(alias_rec, rb) == a_rlb and (cur_mut == 1 or ibuf_get(alias_rec, rb + 3) == 1) {
+                                    pf_s := ibuf_get(alias_rec, rb + 1)
+                                    pf_l := ibuf_get(alias_rec, rb + 2)
+                                    mut disjoint := false
+                                    if pf_s >= 0 and f_soff >= 0 {
+                                        if pf_l != f_slen or not pool_str_eq2(pool, pf_s, f_slen, f_soff) {
+                                            disjoint = true
+                                        }
+                                    }
+                                    if not disjoint {
+                                        sema_record_err(sym, 205, sp)
+                                    }
+                                }
+                                ri += 1
+                            }
+                            if ibuf_len(alias_rec) + 4 <= 64 {
+                                ibuf_push(alias_rec, a_rlb)
+                                ibuf_push(alias_rec, f_soff)
+                                ibuf_push(alias_rec, f_slen)
+                                ibuf_push(alias_rec, cur_mut)
+                            }
+                        }
+                    }
+                }
+            }
+            pi += 1
+        }
+        buf_free(move alias_rec)
+    }
+
+    mut final_ret := raw_ret
+    if use_sym_b {
+        final_ret = substitute_tensor_ret_ty(pool, sym, raw_ret, sym_bindings)
+    }
     if (ibuf_get(sym, f_off + 9) & fnflag_async()) != 0 {
         return ty_make(22, final_ret)
     }
     return final_ret
+}
+
+// Verifies function or method call arguments: arity, named params, `mut`/`move` modes, taint, symbolic shapes, and types.
+// Returns the resolved return type of `fidx` (with symbolic tensor dimensions substituted if applicable).
+fn verify_fn_call_sig(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, locals: IntBuf, fidx: i64, param_start: i64, aoff: i64, acnt: i64, arg_tys: IntBuf, sp: i64) -> i64 {
+    f_off := ibuf_get(sym, 7) + fidx * 10
+    p_base := ibuf_get(sym, f_off + 3)
+    p_cnt := ibuf_get(sym, f_off + 4)
+    raw_ret := ibuf_get(sym, f_off + 5)
+    avail_params := p_cnt - param_start
+    if acnt > avail_params {
+        sema_record_err(sym, 404, sp)
+        return raw_ret
+    }
+
+    // Verify every named argument corresponds to a real parameter name (and fast-detect positional-only calls!)
+    mut has_named := false
+    mut ai := 0
+    while ai < acnt {
+        ca := ibuf_get(extra, aoff + ai)
+        an_soff := ast_get(nodes, ca, 2)
+        if an_soff >= 0 {
+            has_named = true
+            an_slen := ast_get(nodes, ca, 3)
+            mut found_nm := false
+            mut pi := param_start
+            while pi < p_cnt {
+                po := p_base + pi * 6
+                if ibuf_get(sym, po + 1) == an_slen and pool_str_eq2(pool, ibuf_get(sym, po), an_slen, an_soff) {
+                    found_nm = true
+                    break
+                }
+                pi += 1
+            }
+            if not found_nm {
+                sema_record_err(sym, 404, sp)
+                return raw_ret
+            }
+        }
+        ai += 1
+    }
+
+    mut need_sym_b := ty_tag(raw_ret) == 21
+    if not need_sym_b {
+        mut scan_pi := param_start
+        while scan_pi < p_cnt {
+            if ty_tag(ibuf_get(sym, p_base + scan_pi * 6 + 3)) == 21 { need_sym_b = true; break }
+            scan_pi += 1
+        }
+    }
+    if need_sym_b {
+        sym_bindings := ibuf_new(128)
+        r := verify_fn_call_sig_impl(pool, nodes, extra, sym, locals, fidx, param_start, aoff, acnt, arg_tys, sp, sym_bindings, true, has_named)
+        buf_free(move sym_bindings)
+        return r
+    }
+    return verify_fn_call_sig_impl(pool, nodes, extra, sym, locals, fidx, param_start, aoff, acnt, arg_tys, sp, arg_tys, false, has_named)
 }
 
 fn check_expr_full(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, locals: IntBuf, enid: i64) -> i64 {
@@ -1364,6 +1483,74 @@ fn check_expr_full(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, loc
         cslen := ast_get(nodes, enid, 2)
         aoff := ast_get(nodes, enid, 3)
         acnt := ast_get(nodes, enid, 4)
+
+        // Phase 2 Fast Path: O(1) user/stdlib function lookup BEFORE 73 unsafe + ~200 intrinsic string comparisons!
+        b0_c := if cslen > 0 { buf_get(pool, csoff) } else { 0 }
+        if b0_c < 65 or b0_c > 90 {
+            if not is_intrinsic_override_name(pool, csoff, cslen) {
+                fidx_f := find_fn_idx(pool, sym, csoff, cslen)
+                if fidx_f >= 0 {
+                    arg_tys_f := ibuf_new(acnt + 8)
+                    mut ifi := 0
+                    while ifi < acnt {
+                        ca_f := ibuf_get(extra, aoff + ifi)
+                        ibuf_push(arg_tys_f, check_call_arg_node(pool, nodes, extra, sym, locals, ca_f))
+                        ifi += 1
+                    }
+                    fo_uf := ibuf_get(sym, 7) + fidx_f * 10
+                    if (ibuf_get(sym, fo_uf + 9) & fnflag_unsafe()) != 0 and ibuf_get(sym, 32) == 0 {
+                        sema_record_err(sym, 503, sp)
+                    }
+                    fret_f := verify_fn_call_sig(pool, nodes, extra, sym, locals, fidx_f, 0, aoff, acnt, arg_tys_f, sp)
+                    buf_free(move arg_tys_f)
+                    return fret_f
+                }
+            }
+        } else {
+            // Uppercase initial letter -> zero intrinsics start with 'A'..'Z'; check struct ctor directly!
+            sidx_f := find_struct_idx(pool, sym, csoff, cslen)
+            if sidx_f >= 0 {
+                arg_tys_s := ibuf_new(acnt + 8)
+                mut isi := 0
+                while isi < acnt {
+                    ca_s := ibuf_get(extra, aoff + isi)
+                    ibuf_push(arg_tys_s, check_call_arg_node(pool, nodes, extra, sym, locals, ca_s))
+                    isi += 1
+                }
+                s_off_f := ibuf_get(sym, 3) + sidx_f * 6
+                f_base_f := ibuf_get(sym, s_off_f + 3)
+                f_cnt_f := ibuf_get(sym, s_off_f + 4)
+                if acnt > f_cnt_f {
+                    sema_record_err(sym, 404, sp)
+                } else {
+                    mut ai_s := 0
+                    while ai_s < acnt {
+                        ca_s2 := ibuf_get(extra, aoff + ai_s)
+                        an_soff_s := ast_get(nodes, ca_s2, 2)
+                        an_slen_s := ast_get(nodes, ca_s2, 3)
+                        aty_s := ibuf_get(arg_tys_s, ai_s)
+                        if an_soff_s >= 0 {
+                            fo_s := find_struct_field(pool, sym, sidx_f, an_soff_s | (an_slen_s << 32))
+                            if fo_s < 0 {
+                                sema_record_err(sym, 404, sp)
+                            } else {
+                                fty_s := ibuf_get(sym, fo_s + 3)
+                                if ty_tag(aty_s) == 16 and ty_tag(fty_s) != 16 { sema_record_err(sym, 502, sp) }
+                                else if not types_compatible(sym, fty_s, aty_s) { sema_record_err(sym, 401, sp) }
+                            }
+                        } else {
+                            fo_s := f_base_f + ai_s * 4
+                            fty_s := ibuf_get(sym, fo_s + 3)
+                            if ty_tag(aty_s) == 16 and ty_tag(fty_s) != 16 { sema_record_err(sym, 502, sp) }
+                            else if not types_compatible(sym, fty_s, aty_s) { sema_record_err(sym, 401, sp) }
+                        }
+                        ai_s += 1
+                    }
+                }
+                buf_free(move arg_tys_s)
+                return ty_make(10, sidx_f)
+            }
+        }
 
         if pool_str_eq_lit(pool, csoff, cslen, "sys_fs_write") or pool_str_eq_lit(pool, csoff, cslen, "sys_fs_read") {
             if (ibuf_get(sym, 12) & 1) == 0 {
@@ -3202,7 +3389,7 @@ fn analyze_semantics_and_perceus(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
     monomorphize_program_generics(pool, nodes, extra)
 
     mut z := 0
-    while z < 36 {
+    while z < 48 {
         ibuf_push(sym, 0)
         z += 1
     }
@@ -3526,11 +3713,12 @@ fn analyze_semantics_and_perceus(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
             arg_off += pslots
             pi += 1
         }
+        // Phase 4 (Fix P4): Hybrid 12-Reg-Arg (RCX..R11 + XMM0..XMM5) + 4-Slot-Reg-Return (RAX:RDX:R8:R9) Fast-ABI!
         mut fast_ok := 1
-        if has_mut or arg_off > 6 or rslots > 2 or (flags & fnflag_extern()) != 0 {
+        if has_mut or arg_off > 12 or rslots > 4 or (flags & fnflag_extern()) != 0 {
             fast_ok = 0
         }
-        if (flags & fnflag_export()) != 0 and (pl_cnt > 4 or arg_off > 4) {
+        if (flags & fnflag_export()) != 0 and (pl_cnt > 4 or arg_off > 4 or rslots > 2) {
             fast_ok = 0
         }
 
@@ -3672,6 +3860,8 @@ fn analyze_semantics_and_perceus(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
     }
 
     // Function-by-Function Rigorous Type, Ownership, Taint, Data-Race, Return-Path & Perceus Verification
+    // Reuse a single `fn_locals` arena across all functions (eliminates 391+ MB heap churn!)
+    fn_locals := ibuf_new(65536)
     fni = 0
     while fni < f_cnt {
         fo := f_meta_base + fni * 10
@@ -3681,7 +3871,7 @@ fn analyze_semantics_and_perceus(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
         body_nid := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
         fn_moff := ushr64(ast_get(nodes, fnid, 4), 16)
         if body_nid > 0 and (flags & fnflag_extern()) == 0 {
-            fn_locals := ibuf_new(65536)
+            ibuf_truncate(fn_locals, 0)
             ibuf_set(sym, 10, 0)
             ibuf_set(sym, 11, rty)
             ibuf_set(sym, 12, 0)
@@ -3732,10 +3922,10 @@ fn analyze_semantics_and_perceus(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sy
                 sema_record_err(sym, 405, ast_span(nodes, fnid))
             }
             plan_block_perceus(pool, nodes, extra, body_nid, 0)
-            buf_free(move fn_locals)
         }
         fni += 1
     }
+    buf_free(move fn_locals)
     ibuf_set(sym, 27, 0)
 
     // Finalize SoA Dead-Column Compaction & Remap All `for_each` / `par_for_each` SIMD Plans

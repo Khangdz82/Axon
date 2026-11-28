@@ -1,0 +1,224 @@
+// Axon v2.0 Phase 0 — Pure-Axon Compiler Regression & PE SEH Unwind Auditor (`tools/verify_gate.ax`)
+// Runs:
+//   1. All `tests/pass/*.ax` (`axc run` or `axc test` depending on `@test` / `fn main`)
+//   2. All `tests/fail_compile/*.ax` (must be rejected with non-zero exit code by `axc check`)
+//   3. Win64 PE32+ `.pdata` / `.xdata` `UNWIND_INFO` structural audit (`--audit-seh=<exe>`)
+// Zero temp garbage.
+
+use std::subprocess
+use std::ds
+use std::fs
+use std::str
+
+fn pe_u16(b: ByteBuf, off: i64) -> i64 {
+    if off < 0 or off + 2 > buf_len(b) { return 0 }
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8)
+}
+
+fn pe_u32(b: ByteBuf, off: i64) -> i64 {
+    if off < 0 or off + 4 > buf_len(b) { return 0 }
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8) | (buf_get(b, off + 2) << 16) | (buf_get(b, off + 3) << 24)
+}
+
+fn pe_rva_to_off(b: ByteBuf, nsec: i64, sec_off: i64, rva: i64) -> i64 {
+    mut i := 0
+    while i < nsec {
+        o := sec_off + i * 40
+        vsz := pe_u32(b, o + 8)
+        va := pe_u32(b, o + 12)
+        rsz := pe_u32(b, o + 16)
+        rptr := pe_u32(b, o + 20)
+        mut span := vsz
+        if rsz > span { span = rsz }
+        if rva >= va and rva < va + span {
+            return rptr + (rva - va)
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Audits Win64 PE32+ `.pdata` RUNTIME_FUNCTION entries vs actual `.text` prologue bytes.
+// Detects S1 bug (functions pushing callee-saved regs / SUB RSP without matching UNWIND_CODEs).
+fn audit_pe_seh(exe_path: str, strict: bool) -> bool {
+    raw := fs_read_file(exe_path) or return false
+    n := buf_len(raw)
+    if n < 512 or buf_get(raw, 0) != 77 or buf_get(raw, 1) != 90 {
+        println(f"[SEH AUDIT] `{exe_path}` is not a valid PE32+ binary")
+        buf_free(move raw)
+        return false
+    }
+    pe_off := pe_u32(raw, 60)
+    nsec := pe_u16(raw, pe_off + 6)
+    opt_sz := pe_u16(raw, pe_off + 20)
+    opt_off := pe_off + 24
+    sec_off := opt_off + opt_sz
+    // DataDirectory[3] = Exception Table (`.pdata`) at opt_off + 112 + 3*8 = opt_off + 136
+    pdata_rva := pe_u32(raw, opt_off + 136)
+    pdata_sz := pe_u32(raw, opt_off + 140)
+    pdata_off := pe_rva_to_off(raw, nsec, sec_off, pdata_rva)
+    if pdata_rva == 0 or pdata_sz < 12 or pdata_off < 0 {
+        println(f"[SEH AUDIT] Missing `.pdata` directory in `{exe_path}`")
+        buf_free(move raw)
+        return false
+    }
+
+    fn_cnt := pdata_sz / 12
+    mut unique_unwind := ibuf_new(256)
+    mut mismatched_prolog := 0
+    mut i := 0
+    while i < fn_cnt {
+        ent := pdata_off + i * 12
+        b_rva := pe_u32(raw, ent)
+        u_rva := pe_u32(raw, ent + 8)
+        mut seen := false
+        mut ui := 0
+        while ui < ibuf_len(unique_unwind) {
+            if ibuf_get(unique_unwind, ui) == u_rva { seen = true; break }
+            ui += 1
+        }
+        if not seen and ibuf_len(unique_unwind) < 256 {
+            ibuf_push(unique_unwind, u_rva)
+        }
+
+        // Inspect prologue bytes strictly within `[b_rva .. e_rva)` vs declared UNWIND_INFO count-of-codes
+        e_rva := pe_u32(raw, ent + 4)
+        fn_len := e_rva - b_rva
+        t_off := pe_rva_to_off(raw, nsec, sec_off, b_rva)
+        u_off := pe_rva_to_off(raw, nsec, sec_off, u_rva)
+        if t_off >= 0 and u_off >= 0 and fn_len > 0 and t_off + fn_len <= n and u_off + 4 <= n {
+            ucodes := buf_get(raw, u_off + 2)
+            mut scan_end := fn_len
+            if scan_end > 32 { scan_end = 32 }
+            // Check if function prologue establishes a frame (`PUSH RBP; MOV RBP, RSP` or `SUB RSP`) without matching UNWIND_CODEs
+            mut has_frame_op := false
+            mut k := 0
+            while k + 3 <= scan_end {
+                b0 := buf_get(raw, t_off + k)
+                b1 := buf_get(raw, t_off + k + 1)
+                b2 := buf_get(raw, t_off + k + 2)
+                if b0 == 0x48 and (b1 == 0x81 or b1 == 0x83) and b2 == 0xEC {
+                    has_frame_op = true
+                    break
+                }
+                if b0 == 0x55 and b1 == 0x48 and b2 == 0x89 and k + 3 < scan_end and buf_get(raw, t_off + k + 3) == 0xE5 {
+                    has_frame_op = true
+                    break
+                }
+                k += 1
+            }
+            if has_frame_op and ucodes <= 1 {
+                mismatched_prolog += 1
+            }
+        }
+        i += 1
+    }
+
+    uniq_cnt := ibuf_len(unique_unwind)
+    buf_free(move unique_unwind)
+    buf_free(move raw)
+    println(f"[SEH AUDIT] `{exe_path}`: {fn_cnt} RUNTIME_FUNCTIONs | {uniq_cnt} unique UNWIND_INFOs | {mismatched_prolog} under-described prologues (S1)")
+    if strict and mismatched_prolog > 0 { return false }
+    return true
+}
+
+fn run_axc(axc_path: str, cmd: str, fpath: str, extra_flag: str) -> SubprocResult {
+    mut argv := svec_new(8, 256)
+    svec_push(mut argv, axc_path)
+    svec_push(mut argv, cmd)
+    svec_push(mut argv, fpath)
+    if str_len(extra_flag) > 0 { svec_push(mut argv, extra_flag) }
+    res := subproc_run(argv, "", "", 30000, 262144)
+    svec_free(move argv)
+    return res
+}
+
+fn main() -> i32 {
+    mut axc_path := "bin\\axc.exe"
+    mut extra_flag := ""
+    mut audit_exe := ""
+    mut strict_seh := false
+    mut only_seh := false
+
+    argc := args_count()
+    mut ai := 1
+    while ai < argc {
+        a := args_get(ai)
+        if str_starts_with(a, "--axc=") {
+            axc_path = str_slice(a, 6, str_len(a))
+        } else if str_starts_with(a, "--flag=") {
+            extra_flag = str_slice(a, 7, str_len(a))
+        } else if str_starts_with(a, "--audit-seh=") {
+            audit_exe = str_slice(a, 12, str_len(a))
+            only_seh = true
+        } else if a == "--strict-seh" {
+            strict_seh = true
+        }
+        ai += 1
+    }
+
+    if only_seh {
+        if audit_pe_seh(audit_exe, strict_seh) { return 0 }
+        return 1
+    }
+
+    t0 := clock_ns()
+    mut pass_ok := 0
+    mut pass_tot := 0
+    mut fail_ok := 0
+    mut fail_tot := 0
+    mut any_err := false
+
+    // 1. Run all tests/pass/*.ax
+    mut pfiles := fs_list_dir("tests\\pass")
+    pn := svec_len(pfiles)
+    mut pi := 0
+    while pi < pn {
+        name := svec_get(pfiles, pi)
+        if str_ends_with(name, ".ax") {
+            fpath := "tests\\pass\\" + name
+            src := fs_read_text(fpath) or ""
+            pass_tot += 1
+            // Prefer `test` when `@test` is present without `fn main`, else `run`
+            has_main := str_contains(src, "fn main(")
+            has_test := str_contains(src, "@test")
+            mut cmd := "run"
+            if has_test and not has_main { cmd = "test" }
+            res := run_axc(axc_path, cmd, fpath, extra_flag)
+            if res.ok_flag {
+                pass_ok += 1
+            } else {
+                any_err = true
+                println(f"  [FAIL PASS] {fpath} (cmd={cmd}, rc={res.exit_code}): {str_trim(res.stdout)} {str_trim(res.stderr)}")
+            }
+        }
+        pi += 1
+    }
+    svec_free(move pfiles)
+
+    // 2. Run all tests/fail_compile/*.ax (must reject with non-zero exit code)
+    mut ffiles := fs_list_dir("tests\\fail_compile")
+    fn_n := svec_len(ffiles)
+    mut fi := 0
+    while fi < fn_n {
+        name := svec_get(ffiles, fi)
+        if str_ends_with(name, ".ax") {
+            fpath := "tests\\fail_compile\\" + name
+            fail_tot += 1
+            res := run_axc(axc_path, "check", fpath, "")
+            if not res.ok_flag and not res.timed_out {
+                fail_ok += 1
+            } else {
+                any_err = true
+                println(f"  [UNEXPECTED PASS] {fpath} should have failed compile!")
+            }
+        }
+        fi += 1
+    }
+    svec_free(move ffiles)
+
+    el_ms := (clock_ns() - t0) / 1000000
+    println(f"[VERIFY GATE] pass={pass_ok}/{pass_tot} | fail_compile={fail_ok}/{fail_tot} | flag=`{extra_flag}` | elapsed={el_ms} ms")
+    if any_err { return 1 }
+    return 0
+}
