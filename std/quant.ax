@@ -264,6 +264,25 @@ fn quantize_nf4_block(src_f32_ptr: i64, dst_block_ptr: i64) {
     }
 }
 
+@inline
+@no_alloc
+fn _nf4_val(i: i64) -> f64 {
+    if i < 8 {
+        if i < 4 {
+            if i < 2 { return if i == 0 { -1.0 } else { -0.696193 } }
+            return if i == 2 { -0.525073 } else { -0.394917 }
+        }
+        if i < 6 { return if i == 4 { -0.284441 } else { -0.184773 } }
+        return if i == 6 { -0.091050 } else { 0.0 }
+    }
+    if i < 12 {
+        if i < 10 { return if i == 8 { 0.079580 } else { 0.160930 } }
+        return if i == 10 { 0.246112 } else { 0.337915 }
+    }
+    if i < 14 { return if i == 12 { 0.440710 } else { 0.562617 } }
+    return if i == 14 { 0.722957 } else { 1.0 }
+}
+
 @no_alloc
 fn gemv_nf4(act_f32_ptr: i64, nf4_blocks_ptr: i64, num_blocks: i64) -> f64 {
     unsafe {
@@ -273,17 +292,29 @@ fn gemv_nf4(act_f32_ptr: i64, nf4_blocks_ptr: i64, num_blocks: i64) -> f64 {
     mut act_base := 0
     while b < num_blocks {
         d := ptr_read_f32(block_addr, 0)
-        mut block_sum := 0.0
-        mut i := 0
-        while i < 16 {
-            byte_val := ptr_read_u8(block_addr, 4 + i)
-            w0 := nf4_lut_level(byte_val & 0x0F)
-            w1 := nf4_lut_level(byte_val >> 4)
-            ai := act_base + (i << 1)
-            block_sum += ptr_read_f32(act_f32_ptr, ai) * w0 + ptr_read_f32(act_f32_ptr, ai + 1) * w1
-            i += 1
+        mut s0 := 0.0
+        mut s1 := 0.0
+        // Load all 16 packed NF4 bytes in two 64-bit words
+        mut w := ptr_read_i64(block_addr + 4, 0)
+        mut ai := act_base
+        mut j := 0
+        while j < 8 {
+            s0 += ptr_read_f32(act_f32_ptr, ai)     * _nf4_val(w & 15)
+            s1 += ptr_read_f32(act_f32_ptr, ai + 1) * _nf4_val((w >> 4) & 15)
+            w = ushr64(w, 8)
+            ai += 2
+            j += 1
         }
-        total += d * block_sum
+        w = ptr_read_i64(block_addr + 12, 0)
+        j = 0
+        while j < 8 {
+            s0 += ptr_read_f32(act_f32_ptr, ai)     * _nf4_val(w & 15)
+            s1 += ptr_read_f32(act_f32_ptr, ai + 1) * _nf4_val((w >> 4) & 15)
+            w = ushr64(w, 8)
+            ai += 2
+            j += 1
+        }
+        total += d * (s0 + s1)
         block_addr += 20
         act_base += 32
         b += 1
@@ -324,7 +355,7 @@ fn quantize_q2_0_block(src_f32_ptr: i64, dst_block_ptr: i64) {
     }
 }
 
-// Fully unrolled branchless Q2_0 GEMV: `w(q) = (q as f64) - 1.5`!
+// Factored 64-bit-loaded Q2_0 GEMV: `sum(a*(q-1.5)) = sum(a*q) - 1.5*sum(a)` (saves 32 SUBSD + 7 loads per block!)
 @no_alloc
 fn gemv_q2_0(act_f32_ptr: i64, q2_blocks_ptr: i64, num_blocks: i64) -> f64 {
     unsafe {
@@ -334,23 +365,23 @@ fn gemv_q2_0(act_f32_ptr: i64, q2_blocks_ptr: i64, num_blocks: i64) -> f64 {
     mut act_base := 0
     while b < num_blocks {
         d := ptr_read_f32(block_addr, 0)
-        mut block_sum := 0.0
+        mut w64 := ptr_read_i64(block_addr + 4, 0)
+        mut sum_qa := 0.0
+        mut sum_a := 0.0
+        mut ai := act_base
         mut i := 0
         while i < 8 {
-            bv := ptr_read_u8(block_addr, 4 + i)
-            ai := act_base + (i << 2)
             a0 := ptr_read_f32(act_f32_ptr, ai)
             a1 := ptr_read_f32(act_f32_ptr, ai + 1)
             a2 := ptr_read_f32(act_f32_ptr, ai + 2)
             a3 := ptr_read_f32(act_f32_ptr, ai + 3)
-            w0 := ((bv & 3) as f64) - 1.5
-            w1 := (((bv >> 2) & 3) as f64) - 1.5
-            w2 := (((bv >> 4) & 3) as f64) - 1.5
-            w3 := (((bv >> 6) & 3) as f64) - 1.5
-            block_sum += a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3
+            sum_a += (a0 + a1) + (a2 + a3)
+            sum_qa += a0 * ((w64 & 3) as f64) + a1 * (((w64 >> 2) & 3) as f64) + a2 * (((w64 >> 4) & 3) as f64) + a3 * (((w64 >> 6) & 3) as f64)
+            w64 = ushr64(w64, 8)
+            ai += 4
             i += 1
         }
-        total += d * block_sum
+        total += d * (sum_qa - 1.5 * sum_a)
         block_addr += 12
         act_base += 32
         b += 1
@@ -451,42 +482,52 @@ fn quantize_bnn_1bit_block(src_f32_ptr: i64, dst_block_ptr: i64) {
     }
 }
 
+// Zero-FP-conversion 64-bit IEEE-754 sign-bit binarization (2 floats per 64-bit load, handles -0.0 and NaN!)
 @no_alloc
 fn binarize_act32(act_f32_ptr: i64, start_idx: i64) -> i64 {
     unsafe {
+    base_p := act_f32_ptr + (start_idx << 2)
     mut bits := 0
     mut i := 0
-    while i < 32 {
-        if ptr_read_f32(act_f32_ptr, start_idx + i) >= 0.0 {
-            bits = bits | (1 << i)
-        }
+    while i < 16 {
+        pair := ptr_read_i64(base_p, i)
+        lo := pair & 0xFFFFFFFF
+        hi := ushr64(pair, 32)
+        if lo <= 0x7F800000 or lo == 0x80000000 { bits = bits | (1 << (i << 1)) }
+        if hi <= 0x7F800000 or hi == 0x80000000 { bits = bits | (1 << ((i << 1) + 1)) }
         i += 1
     }
     return bits
     }
 }
 
-// Hardware `POPCNT` 1-bit XNOR GEMV!
+// Hardware `POPCNT` 1-bit XNOR GEMV with inline 64-bit IEEE-754 bit-packing!
 @no_alloc
 fn gemv_bnn_1bit(act_f32_ptr: i64, bnn_blocks_ptr: i64, num_blocks: i64) -> f64 {
     unsafe {
     mut total := 0.0
     mut b := 0
     mut block_addr := bnn_blocks_ptr
-    mut act_base := 0
+    mut act_p := act_f32_ptr
     while b < num_blocks {
         d := ptr_read_f32(block_addr, 0)
-        w0 := ptr_read_u8(block_addr, 4)
-        w1 := ptr_read_u8(block_addr, 5)
-        w2 := ptr_read_u8(block_addr, 6)
-        w3 := ptr_read_u8(block_addr, 7)
-        w_bits := w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
-        act_bits := binarize_act32(act_f32_ptr, act_base)
+        w_bits := ushr64(ptr_read_i64(block_addr, 0), 32)
+        mut act_bits := 0
+        mut i := 0
+        while i < 16 {
+            pair := ptr_read_i64(act_p, i)
+            lo := pair & 0xFFFFFFFF
+            hi := ushr64(pair, 32)
+            sh := i << 1
+            if lo <= 0x7F800000 or lo == 0x80000000 { act_bits = act_bits | (1 << sh) }
+            if hi <= 0x7F800000 or hi == 0x80000000 { act_bits = act_bits | (1 << (sh + 1)) }
+            i += 1
+        }
         xnor_bits := ((act_bits ^ w_bits) ^ 0xFFFFFFFF) & 0xFFFFFFFF
         matching := popcnt64(xnor_bits)
         total += d * (((matching << 1) - 32) as f64)
         block_addr += 8
-        act_base += 32
+        act_p += 128
         b += 1
     }
     return total

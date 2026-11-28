@@ -317,9 +317,10 @@ fn tiktoken_get_rank(v: BpeVocabTable, tok_hash: i64) -> i64 {
 unsafe fn _tiktoken_rank_span_raw(kp: i64, rp: i64, mp: i64, mask: i64, cap: i64, tm_p: i64, tb_p: i64, text: str, off: i64, len: i64) -> i64 {
     if cap <= 0 { return -1 }
     mut h := -3750763034362895579
+    tp := (text as i64) + off
     mut j := 0
     while j < len {
-        h = (h ^ str_byte(text, off + j)) *% 1099511628211
+        h = (h ^ ptr_read_u8(tp, j)) *% 1099511628211
         j += 1
     }
     if h == 0 { h = 1 }
@@ -347,60 +348,47 @@ fn tiktoken_get_rank_span(v: BpeVocabTable, text: str, off: i64, len: i64) -> i6
     }
 }
 
-// --- 2. O(N log N) Priority-Queue BPE Merge Engine ---
+// --- 2. O(N log N) Packed-Key Single-Slab Priority-Queue BPE Merge Engine ---
+// Packs `(rank << 24) | idx` into ONE i64 when `n < 16777216`: 1 CMP handles rank + deterministic leftmost tie-break!
 
 @no_alloc
-unsafe fn _bpe_heap_less(hr: i64, hi: i64, a: i64, b: i64) -> bool {
-    ra := ptr_read_i64(hr, a)
-    rb := ptr_read_i64(hr, b)
-    if ra != rb { return ra < rb }
-    return ptr_read_i64(hi, a) < ptr_read_i64(hi, b) // deterministic leftmost tie-break!
-}
-
-@no_alloc
-unsafe fn _bpe_heap_push(hr: i64, hi: i64, hsz: i64, hcap: i64, rank: i64, idx: i64) -> i64 {
+unsafe fn _bpe_heap_push1(hp: i64, hsz: i64, hcap: i64, kv: i64) -> i64 {
     if hsz >= hcap { return hsz }
     mut cur := hsz
-    ptr_write_i64(hr, cur, rank)
-    ptr_write_i64(hi, cur, idx)
     while cur > 0 {
         par := (cur - 1) >> 1
-        if _bpe_heap_less(hr, hi, cur, par) {
-            tr := ptr_read_i64(hr, par); ti := ptr_read_i64(hi, par)
-            ptr_write_i64(hr, par, ptr_read_i64(hr, cur))
-            ptr_write_i64(hi, par, ptr_read_i64(hi, cur))
-            ptr_write_i64(hr, cur, tr); ptr_write_i64(hi, cur, ti)
+        pv := ptr_read_i64(hp, par)
+        if kv < pv {
+            ptr_write_i64(hp, cur, pv)
             cur = par
         } else {
             break
         }
     }
+    ptr_write_i64(hp, cur, kv)
     return hsz + 1
 }
 
 @no_alloc
-unsafe fn _bpe_heap_pop_sift(hr: i64, hi: i64, new_sz: i64) {
+unsafe fn _bpe_heap_pop_sift1(hp: i64, new_sz: i64) {
     if new_sz <= 0 { return }
-    ptr_write_i64(hr, 0, ptr_read_i64(hr, new_sz))
-    ptr_write_i64(hi, 0, ptr_read_i64(hi, new_sz))
+    v := ptr_read_i64(hp, new_sz)
     mut cur := 0
     while true {
-        l := (cur << 1) + 1
-        if l >= new_sz { return }
-        mut best := cur
-        if _bpe_heap_less(hr, hi, l, best) { best = l }
-        r := l + 1
-        if r < new_sz and _bpe_heap_less(hr, hi, r, best) { best = r }
-        if best == cur { return }
-        tr := ptr_read_i64(hr, cur); ti := ptr_read_i64(hi, cur)
-        ptr_write_i64(hr, cur, ptr_read_i64(hr, best))
-        ptr_write_i64(hi, cur, ptr_read_i64(hi, best))
-        ptr_write_i64(hr, best, tr); ptr_write_i64(hi, best, ti)
-        cur = best
+        mut ch := (cur << 1) + 1
+        if ch >= new_sz { break }
+        mut cv := ptr_read_i64(hp, ch)
+        if ch + 1 < new_sz {
+            rv := ptr_read_i64(hp, ch + 1)
+            if rv < cv { ch += 1; cv = rv }
+        }
+        if v <= cv { break }
+        ptr_write_i64(hp, cur, cv)
+        cur = ch
     }
+    ptr_write_i64(hp, cur, v)
 }
 
-// Tokenize text into token IDs using O(N log N) doubly-linked BPE merges with binary min-heap
 fn tiktoken_encode(v: BpeVocabTable, text: str) -> IntBuf {
     unsafe {
     n := str_len(text)
@@ -411,19 +399,13 @@ fn tiktoken_encode(v: BpeVocabTable, text: str) -> IntBuf {
         ibuf_push(out, if r0 >= 0 { r0 } else { str_byte(text, 0) & 0xFF })
         return out
     }
+    if n >= 16777216 { return out }
 
-    // Single aligned slab: [starts(n), lens(n), prev(n), next(n), pair_rank(n), alive(n)]
-    slab := mem_alloc_aligned(n * 48 + 64)
-    // Max heap pushes <= n (initial) + 2*n (at most n-1 merges, each updating <= 2 neighbors) = 3*n + 16
+    // ONE single aligned slab: [starts(n), lens(n), prev(n), next(n), pair_rank(n), alive(n), heap(3*n+16)]
     hcap := n * 3 + 16
-    hr := mem_alloc_aligned(hcap * 8 + 64)
-    hi := mem_alloc_aligned(hcap * 8 + 64)
-    if slab == 0 or hr == 0 or hi == 0 {
-        if slab != 0 { mem_free_aligned(slab) }
-        if hr != 0 { mem_free_aligned(hr) }
-        if hi != 0 { mem_free_aligned(hi) }
-        return out
-    }
+    total_q := n * 6 + hcap
+    slab := mem_alloc_aligned((total_q << 3) + 64)
+    if slab == 0 { return out }
 
     kp := v.keys_ptr
     rp := v.ranks_ptr
@@ -438,6 +420,7 @@ fn tiktoken_encode(v: BpeVocabTable, text: str) -> IntBuf {
     off_n := n * 3
     off_r := n * 4
     off_a := n * 5
+    hp := slab + ((n * 6) << 3)
     mut hsz := 0
 
     mut i := 0
@@ -451,7 +434,7 @@ fn tiktoken_encode(v: BpeVocabTable, text: str) -> IntBuf {
             rk := _tiktoken_rank_span_raw(kp, rp, mp, vmask, vcap, tm_p, tb_p, text, i, 2)
             ptr_write_i64(slab, off_r + i, rk)
             if rk >= 0 {
-                hsz = _bpe_heap_push(hr, hi, hsz, hcap, rk, i)
+                hsz = _bpe_heap_push1(hp, hsz, hcap, (rk << 24) | i)
             }
         } else {
             ptr_write_i64(slab, off_r + i, -1)
@@ -459,12 +442,12 @@ fn tiktoken_encode(v: BpeVocabTable, text: str) -> IntBuf {
         i += 1
     }
 
-    // O(N log N) lazy-deletion heap merge loop (0 struct copies!)
     while hsz > 0 {
-        top_rank := ptr_read_i64(hr, 0)
-        best_idx := ptr_read_i64(hi, 0)
+        top_kv := ptr_read_i64(hp, 0)
+        top_rank := top_kv >> 24
+        best_idx := top_kv & 0xFFFFFF
         hsz -= 1
-        _bpe_heap_pop_sift(hr, hi, hsz)
+        _bpe_heap_pop_sift1(hp, hsz)
 
         if ptr_read_i64(slab, off_a + best_idx) == 0 { continue }
         if ptr_read_i64(slab, off_r + best_idx) != top_rank { continue }
@@ -482,48 +465,42 @@ fn tiktoken_encode(v: BpeVocabTable, text: str) -> IntBuf {
 
         if rn >= 0 {
             ptr_write_i64(slab, off_p + rn, best_idx)
-            rn_len := ptr_read_i64(slab, off_l + rn)
-            nrk := _tiktoken_rank_span_raw(kp, rp, mp, vmask, vcap, tm_p, tb_p, text, b_start, new_len + rn_len)
-            ptr_write_i64(slab, off_r + best_idx, nrk)
-            if nrk >= 0 {
-                hsz = _bpe_heap_push(hr, hi, hsz, hcap, nrk, best_idx)
+            rk_r := _tiktoken_rank_span_raw(kp, rp, mp, vmask, vcap, tm_p, tb_p, text, b_start, new_len + ptr_read_i64(slab, off_l + rn))
+            ptr_write_i64(slab, off_r + best_idx, rk_r)
+            if rk_r >= 0 {
+                hsz = _bpe_heap_push1(hp, hsz, hcap, (rk_r << 24) | best_idx)
             }
         } else {
             ptr_write_i64(slab, off_r + best_idx, -1)
         }
 
-        pv := ptr_read_i64(slab, off_p + best_idx)
-        if pv >= 0 {
-            p_start := ptr_read_i64(slab, pv)
-            p_len := ptr_read_i64(slab, off_l + pv)
-            prk := _tiktoken_rank_span_raw(kp, rp, mp, vmask, vcap, tm_p, tb_p, text, p_start, p_len + new_len)
-            ptr_write_i64(slab, off_r + pv, prk)
-            if prk >= 0 {
-                hsz = _bpe_heap_push(hr, hi, hsz, hcap, prk, pv)
+        lp := ptr_read_i64(slab, off_p + best_idx)
+        if lp >= 0 and ptr_read_i64(slab, off_a + lp) != 0 {
+            l_start := ptr_read_i64(slab, lp)
+            l_len := ptr_read_i64(slab, off_l + lp)
+            rk_l := _tiktoken_rank_span_raw(kp, rp, mp, vmask, vcap, tm_p, tb_p, text, l_start, l_len + new_len)
+            ptr_write_i64(slab, off_r + lp, rk_l)
+            if rk_l >= 0 {
+                hsz = _bpe_heap_push1(hp, hsz, hcap, (rk_l << 24) | lp)
             }
         }
     }
 
-    // Emit final token IDs with exact raw-byte fallback
-    mut k := 0
-    while k >= 0 {
-        ps := ptr_read_i64(slab, k)
-        plen := ptr_read_i64(slab, off_l + k)
-        rank := _tiktoken_rank_span_raw(kp, rp, mp, vmask, vcap, tm_p, tb_p, text, ps, plen)
-        if rank >= 0 {
-            ibuf_push(out, rank)
-        } else {
-            mut bi := 0
-            while bi < plen {
-                ibuf_push(out, str_byte(text, ps + bi) & 0xFF)
-                bi += 1
-            }
+    // Emit final token IDs directly into `out` raw buffer
+    op := (out as i64) + 16
+    mut oc := 0
+    mut cur := 0
+    while cur >= 0 {
+        if ptr_read_i64(slab, off_a + cur) != 0 {
+            st := ptr_read_i64(slab, cur)
+            ln := ptr_read_i64(slab, off_l + cur)
+            rk := _tiktoken_rank_span_raw(kp, rp, mp, vmask, vcap, tm_p, tb_p, text, st, ln)
+            ptr_write_i64(op, oc, if rk >= 0 { rk } else { ptr_read_u8(text as i64, st) & 0xFF })
+            oc += 1
         }
-        k = ptr_read_i64(slab, off_n + k)
+        cur = ptr_read_i64(slab, off_n + cur)
     }
-
-    mem_free_aligned(hi)
-    mem_free_aligned(hr)
+    ptr_write_i64(out as i64, 0, oc)
     mem_free_aligned(slab)
     return out
     }
