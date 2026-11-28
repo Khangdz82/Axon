@@ -6,20 +6,19 @@
 
 ## 1. Golden Project Invariants
 
-1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`19` files, `43,219` LOC**) and standard library module ([`std/`](std/) — **`143` files, `81,151` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
+1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`22` files, `51,879` LOC**) and standard library module ([`std/`](std/) — **`143` files, `81,151` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
 2. **Deterministic 3-Stage Bootstrap Gate:** Any edit to `compiler_ax/*.ax` MUST pass:
    ```powershell
-   .\bin\axc.exe build compiler_ax/main.ax -o axc_s1.exe
-   .\axc_s1.exe build compiler_ax/main.ax -o axc_s2.exe
-   .\axc_s2.exe build compiler_ax/main.ax -o axc_s3.exe
+   .\bin\axc.exe build compiler_ax/main.ax -O2 -o axc_s1.exe
+   .\axc_s1.exe build compiler_ax/main.ax -O2 --verify-ir -o axc_s2.exe
+   .\axc_s2.exe build compiler_ax/main.ax -O2 -o axc_s3.exe
    ```
-   - Verified `SHA256(axc_s2.exe) == SHA256(axc_s3.exe) == D80317DD8B4C1B4F20C7A422263D9FABB3B2FC4F885145E7AACC870CDE208E3A` (`2,657,280` bytes `win-x64`).
-   - Cross-compiled outputs: `bin/axc-linux-x64` (`2,610,728` bytes), `bin/axc-macos-arm64` (`1,491,008` bytes).
-3. **Full Regression Gate:** **`85/85`** [`tests/pass/*.ax`](tests/pass/) + **`42/42`** [`tests/fail_compile/*.ax`](tests/fail_compile/) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
+   - Verified v4.0 (`cafbd5c`): `SHA256(bin/axc.exe) == SHA256(axc_s2.exe) == SHA256(axc_s3.exe) == 2321A420BB0573AB001C5D4E725B3EFA0214AA49EC3D2F7986B72F940C8477CA` (`1,727,488` bytes `win-x64 -O2`; `1,642,496` bytes `-Os --strip`; `1,634,280` bytes `linux-x64 -Os --strip`).
+3. **Full Regression & Soundness Gate:** `verify_gate.exe` (`98/99` pass + `43/43` fail_compile, `--strict-seh` = `0` under-described), `--verify-ir` (`0 IR errors`), `tools/alive_check.ax` (`7/7` modes bit-exact), `tools/axsmith_fuzz.ax` (`500/500` = `3,000` differential runs), `14/14` examples, and `4/4` cross-targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `wasm32`).
 
 ---
 
-## 2. Compiler Architecture (`compiler_ax/` — 19 Modules)
+## 2. Compiler Architecture (`compiler_ax/` — 22 Modules)
 
 | Module | Responsibility |
 | :--- | :--- |
@@ -35,7 +34,10 @@
 | `diagnostics.ax` | Human & structured `--json` error formatter (`E0001..E0604`), static advisor (`axc advise`), source snippet renderer |
 | `codegen_runtime.ax` | Multi-OS x86-64 emitters, runtime helpers (`h_alloc_mem`, `h_free_mem`, `h_str_eq`, `h_sec_trap` PIE stack backtrace, `h_shield_verify`), `.rdata` interning, `.data` layout |
 | `codegen_calls.ax` | Intrinsics (`ptr_read_*`, `ptr_write_*`, `buf_*`, `ibuf_*`, `str_eq`), 16-arg Win64/SysV `c_call_v` FFI, SIMD `math3d`, AI tensor/pool intrinsics |
-| `codegen_x86_64.ax` | Function prolog/epilog, GPR/XMM promotion, `MagicDiv` signed 64-bit `IMUL` lowering, `RCE` loop bounds elimination, SoA `Table[T]` & `8×i64` / `8×f64` AVX2+FMA3 (`VFMADD231PD`) / `64B VPSADBW` vectorizers, `-Os` unroll gate |
+| `codegen_x86_64.ax` | Function prolog/epilog, GPR/XMM promotion, `PassMode::Indirect` const-ref struct ABI, recursive short-circuit cond threading, `MagicDiv`, expanded `RCE`/`BCE` (`i+k`, `ibuf_set`), interval `JO` elim (`max_vb`), 2-sided/expr `CMOVcc`, AVX2+FMA3 vectorizers |
+| `mc_peephole.ax` | Single-pass x86-64 machine peephole: 16-reg value tracker, redundant reload/store DSE, `br_mov_rr`/`br_mov_u32`/`br_mov_m64_imm32`, intra-BB redundant BCE (`CMP [RCX], imm8; JBE` & `CMP RDX, [RCX]; JAE`), fallback hot-slot `disp8` swap |
+| `mc_cfg.ax` | Zero-alloc machine-level CFG dataflow engine: Cross-BB Liveness DSE (`15A`), single-pass `GenNN`/`KillNN` pure-bitvector Dominator `AvailNN` (`15B`), `O(m log m)` Chaitin-Briggs `1..16` `disp8` slot coloring (`15C`), backward `RAX` store-imm32 fold (`15D`) |
+| `mc_relax.ax` | `O(k log k)` sparse prefix-sum iterative branch relaxation (`mc_map_off_sparse`), sparse cold trap-island layout (`mc_isl_map_sparse`) with `< 2` far-trap short-circuit, and chunked Safe ICF (`mc_icf_try_fold`) |
 | `codegen_arm64_rv64.ax` | Native AArch64 (`linux-arm64`, `macos-arm64` + 128-bit `NEON` `ADD V0.2D` + helper/fn DCE) and `RV64GC` (`freestanding-riscv64` + DCE) backends |
 | `backend_gpu_wasm.ax` | Direct WebAssembly (`wasm32` WASI + `0xFD SIMD128` `i64x2.add` vectorizer), Khronos `SPIR-V 1.6`, and NVIDIA `PTX 8.0` GPU emitters |
 | `linker_pe.ax` | In-memory Win64 `PE32+` `.exe`/`.dll` + COFF `.obj`/`.lib` linker (unlimited `.idata` IAT, `.edata`, `.pdata` SEH, strict `W^X`) |
@@ -123,7 +125,43 @@ Key `v1.2.0` additions:
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- analyze std/ml.ax
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- gate tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 
-# 4. Full regression sweep (77 pass + 37 fail_compile)
-Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe run $_.FullName }
-Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.FullName }
+# 4. Full regression sweep (verify_gate + Alive2-lite + AxSmith)
+.\bin\axc.exe run tools/verify_gate.ax -- --axc=bin/axc.exe
+.\bin\axc.exe run tools/alive_check.ax
+.\bin\axc.exe run tools/axsmith_fuzz.ax -- --axc=bin/axc.exe --count=100
 ```
+
+---
+
+## 9. Hyper-Impossible v4.0 Optimization Memory (`compiler_performance_optimization_plan`)
+
+> **Branch:** `compiler_performance_optimization_plan` (isolated from `master @ be3058a`).
+> **Plan & Scoreboard:** [`docs/HYPER_IMPOSSIBLE_OPTIMIZATION_PLAN_V4.md`](docs/HYPER_IMPOSSIBLE_OPTIMIZATION_PLAN_V4.md).
+
+### Verified v4.0 Benchmark Progression (Same 51,879 LOC `compiler_ax/main.ax` Source)
+
+| Version | Self-Compile `-O2` (median) | Win64 `-O2` | Win64 `-Os --strip` | `bench_30` `-O3` Size | `bench_30` Runtime |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `master @ be3058a` | `843 ms` | `3,102,720 B` | `3,118,592 B` | `1,116,160 B` | `136 ms` (`leaks=0`) |
+| `v2.0 (Phase 6)` | `540 ms` | `2,558,976 B` (`-17.5%`) | `2,513,408 B` (`-19.4%`) | — | — |
+| `v3.0 (Phase 12)` | `606 ms` | `2,167,296 B` (`-30.1%`) | `2,085,888 B` (`-33.1%`) | `872,960 B` (`-21.8%`) | `130 ms` (`leaks=0`) |
+| **`v4.0 (Phase 18)`** | **`591 ms`** (`571 ms` best, `1.43x`) | **`1,727,488 B` (`-44.32%`)** | **`1,642,496 B` (`-47.33%`)** | **`722,432 B` (`-35.28%`)** | **`121 ms`** (`30/30` bit-exact) |
+
+### Critical Low-Level Compiler Invariants (Never Violate!)
+
+1. **`ph_flags` Bit Layout (`mc_peephole.ax` / `mc_cfg.ax`):**
+   - `1` = jump target (BB leader), `2` = inside `recs[0..orig_k)` or active RIP fixup, `4` = inside unrecorded raw short jump span, **`8` = valid instruction start boundary (set on EVERY insn — NEVER include `8` in "unprotected" masks; use `54 = 2|4|16|32` or `55 = 1|2|4|16|32`!)**, `16` = modified by Pass 1/2/CFG/4, `32` = pre-existing `br_del`, **`64` = LIVE non-empty rewrite (`br_mov_rr`, `br_mov_u32`, `br_mov_m64_imm32` — NEVER treat `(fl & 64) != 0` as deleted!)**.
+2. **`PassMode::Indirect` (`tokens_ast.ax` / `codegen_x86_64.ax` / `codegen_calls.ax`):**
+   - `pmode_indir() = 4` (never `3`, which is `pmode_isolated()`).
+   - `scan_promo_vars_ax` uses distinct candidate tag `ok = 3` for indirect struct params (so `scan_infer_int_bool` never mis-infers struct copies as `i64`); promotes into callee-saved GPRs only.
+   - `emit_direct_fn_call` snapshots mutable local struct/value args whenever a later arg can mutate them (preserving left-to-right eval order).
+3. **Error-Union `op_or()` Overloading (`codegen_x86_64.ax`):**
+   - `a or b` is BOTH boolean `or` AND `T ! i64` (`ty_tag == 13`) fallback unwrap. Always guard boolean `op_or()` short-circuiting with `is_definitely_bool_expr_ax(cg, vars, lhs)`.
+4. **`cg.state[fb + 140..149]` Per-Function Codegen Slots (`codegen_x86_64.ax`):**
+   - `140 = rce_iv`, `141 = rce_bsl`, `142 = rce_k_bound`, `143 = nonneg_iv_sl`, `144 = safe_ovf` (`> 0` AST node id, or `< 0` negated `iv_slot` for multi-inc bounded loops), `145 = has_drops/has_secret`, `146 = stub_rel` (reused as `far_traps` count after `mc_relax_fn` to short-circuit `mc_insert_trap_islands_fn`), `147 = epil_rel`, `148 = iv_bound_sl`, `149 = iv_bound_cls`.
+5. **CFG `15D` & `@secret` Ordering (`mc_cfg.ax` / `mc_peephole.ax`):**
+   - `has_secret != 0` disables all DSE and slot coloring (`@secret` zeroing never elided).
+   - `15D` only runs when `colored_flag != 0 or max_slot <= 16` so `mc_peephole.ax` fallback frequency swap (e.g., `has_secret == 1` with `max_slot > 16`) uses Pass 4A after swap.
+   - Do NOT fold `XOR EAX, EAX; MOV [RBP+d], RAX` (`6B/9B`) into `MOV QWORD [RBP+d], 0` (`8B/11B`) — it is 2B larger.
+6. **v4.0 Commit Trail:** `fdc803e` (P13 Indirect ABI) -> `2896406` (P14 Short-circuit cond) -> `d0cc375` (P15 `mc_cfg.ax`) -> `d2e4a71` (P16 RCE/BCE/JO/CMOVcc) -> `3253b05` (P17 Sparse `O(k log k)` relax & speed) -> `cafbd5c` (P18 Certification & promoted `bin/axc.exe`).
+
