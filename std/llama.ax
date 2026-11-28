@@ -76,13 +76,14 @@ fn llama_rmsnorm(x_ptr: i64, weight_ptr: i64, out_ptr: i64, dim: i64, eps: f64 =
 fn llama_apply_rope(vec_ptr: i64, pos: i64, head_dim: i64, theta_base: f64 = 10000.0) {
     unsafe {
     if vec_ptr == 0 or head_dim <= 0 or theta_base <= 1.0 { return }
-    ln_theta := log2_f64(theta_base) * 0.6931471805599453
+    ln_theta := ln_f64(theta_base)
+    step_decay := exp_f64(-2.0 * ln_theta / (head_dim as f64))
+    pos_f := pos as f64
+    mut freq := 1.0
     mut i := 0
     while i + 1 < head_dim {
-        // Exact continuous inverse frequency: 1.0 / (theta_base ^ (i / head_dim))
-        exp_val := (i as f64) / (head_dim as f64)
-        freq := exp_f64((0.0 - exp_val) * ln_theta)
-        angle := (pos as f64) * freq
+        angle := pos_f * freq
+        freq = freq * step_decay
         cos_theta := cos_f64(angle)
         sin_theta := sin_f64(angle)
 
@@ -137,12 +138,8 @@ fn llama_kv_cache_new(max_seq: i64, num_kv_heads: i64, head_dim: i64) -> LlamaKv
         return LlamaKvCache(k_mem = 0, v_mem = 0, max_seq_len = 0, kv_dim = 0, cur_pos = 0)
     }
     
-    mut i := 0
-    while i < total_floats {
-        ptr_write_f32(k_ptr, i, 0.0)
-        ptr_write_f32(v_ptr, i, 0.0)
-        i += 1
-    }
+    mem_set(k_ptr, 0, total_floats * 4)
+    mem_set(v_ptr, 0, total_floats * 4)
 
     return LlamaKvCache(
         k_mem = k_ptr,
@@ -159,15 +156,10 @@ fn llama_kv_store(mut cache: LlamaKvCache, pos: i64, k_in_ptr: i64, v_in_ptr: i6
     unsafe {
     if cache.k_mem == 0 or cache.v_mem == 0 or k_in_ptr == 0 or v_in_ptr == 0 or cache.kv_dim <= 0 { return }
     if pos < 0 or pos >= cache.max_seq_len { return }
-    off := pos * cache.kv_dim
-    mut i := 0
-    while i < cache.kv_dim {
-        kv := ptr_read_f32(k_in_ptr, i)
-        vv := ptr_read_f32(v_in_ptr, i)
-        ptr_write_f32(cache.k_mem, off + i, kv)
-        ptr_write_f32(cache.v_mem, off + i, vv)
-        i += 1
-    }
+    off_b := pos * cache.kv_dim * 4
+    bytes := cache.kv_dim * 4
+    mem_copy(cache.k_mem + off_b, k_in_ptr, bytes)
+    mem_copy(cache.v_mem + off_b, v_in_ptr, bytes)
     if (pos + 1) > cache.cur_pos {
         cache.cur_pos = pos + 1
     }
@@ -215,21 +207,29 @@ fn llama_sample_top_p(logits_ptr: i64, vocab_size: i64, temperature: f64 = 0.7, 
         i += 1
     }
 
-    // 2. Softmax normalization sum + index buffer for descending logit heapsort
+    // 2. Single-pass exp cached in probs_ptr + index buffer for descending logit heapsort
     idx_ptr := mem_alloc_aligned(vocab_size * 8 + 64)
-    if idx_ptr == 0 { return llama_sample_greedy(logits_ptr, vocab_size) }
+    probs_ptr := mem_alloc_aligned(vocab_size * 4 + 64)
+    if idx_ptr == 0 or probs_ptr == 0 {
+        if idx_ptr != 0 { mem_free_aligned(idx_ptr) }
+        if probs_ptr != 0 { mem_free_aligned(probs_ptr) }
+        return llama_sample_greedy(logits_ptr, vocab_size)
+    }
     mut sum_exp := 0.0
     i = 0
     while i < vocab_size {
         ptr_write_i64(idx_ptr, i, i)
-        v := (ptr_read_f32(logits_ptr, i) - max_l) * inv_temp
-        sum_exp = sum_exp + exp_f64(v)
+        e := exp_f64((ptr_read_f32(logits_ptr, i) - max_l) * inv_temp)
+        ptr_write_f32(probs_ptr, i, e)
+        sum_exp += e
         i += 1
     }
     if sum_exp <= 0.0 {
         mem_free_aligned(idx_ptr)
+        mem_free_aligned(probs_ptr)
         return llama_sample_greedy(logits_ptr, vocab_size)
     }
+    inv_sum := 1.0 / sum_exp
 
     // 3. Build max-heap by logit for O(V + K log V) partial heapsort
     mut start := (vocab_size / 2) - 1
@@ -265,6 +265,7 @@ fn llama_sample_top_p(logits_ptr: i64, vocab_size: i64, temperature: f64 = 0.7, 
     nuc_idx := mem_alloc_aligned(vocab_size * 8 + 64)
     if nuc_idx == 0 {
         mem_free_aligned(idx_ptr)
+        mem_free_aligned(probs_ptr)
         return llama_sample_greedy(logits_ptr, vocab_size)
     }
     mut heap_n := vocab_size
@@ -275,7 +276,7 @@ fn llama_sample_top_p(logits_ptr: i64, vocab_size: i64, temperature: f64 = 0.7, 
         best_tok := ptr_read_i64(idx_ptr, 0)
         ptr_write_i64(nuc_idx, nuc_len, best_tok)
         nuc_len += 1
-        p_best := exp_f64((ptr_read_f32(logits_ptr, best_tok) - max_l) * inv_temp) / sum_exp
+        p_best := ptr_read_f32(probs_ptr, best_tok) * inv_sum
         nuc_mass = nuc_mass + p_best
 
         heap_n -= 1
@@ -320,7 +321,7 @@ fn llama_sample_top_p(logits_ptr: i64, vocab_size: i64, temperature: f64 = 0.7, 
     mut k := 0
     while k < nuc_len {
         tok := ptr_read_i64(nuc_idx, k)
-        p_tok := exp_f64((ptr_read_f32(logits_ptr, tok) - max_l) * inv_temp) / sum_exp
+        p_tok := ptr_read_f32(probs_ptr, tok) * inv_sum
         cum = cum + p_tok
         if cum >= target_cum {
             chosen = tok
@@ -330,6 +331,7 @@ fn llama_sample_top_p(logits_ptr: i64, vocab_size: i64, temperature: f64 = 0.7, 
     }
 
     mem_free_aligned(idx_ptr)
+    mem_free_aligned(probs_ptr)
     mem_free_aligned(nuc_idx)
     return chosen
     }

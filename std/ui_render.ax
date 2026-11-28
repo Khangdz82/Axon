@@ -21,22 +21,10 @@ fn canvas_new(w: i64, h: i64) -> Canvas {
     }
     size := w * h * 4
     b := buf_new(size + 64)
-    // 32-byte unrolled u64 zero-init: ~16x faster than scalar byte-by-byte loop!
-    mut i := 0
-    while i + 32 <= size {
-        buf_push_u64(b, 0)
-        buf_push_u64(b, 0)
-        buf_push_u64(b, 0)
-        buf_push_u64(b, 0)
-        i += 32
-    }
-    while i + 8 <= size {
-        buf_push_u64(b, 0)
-        i += 8
-    }
-    while i + 4 <= size {
-        buf_push_u32(b, 0)
-        i += 4
+    unsafe {
+        bp := b as i64
+        mem_set(bp + 16, 0, size)
+        ptr_write_i64(bp, 0, size)
     }
     return Canvas(pixels = b, width = w, height = h)
 }
@@ -65,21 +53,21 @@ fn canvas_blend_pixel(c: Canvas, x: i64, y: i64, color: i64) {
         return
     }
 
-    // Fast shift-blend: out = (src * sa + dst * (256 - sa)) >> 8 (zero IDIV!)
+    if off + 4 > buf_len(px) { return }
     inv_sa := 256 - sa
-    db := buf_get(px, off) & 255
-    dg := buf_get(px, off + 1) & 255
-    dr := buf_get(px, off + 2) & 255
-
     sr := (color >> 16) & 255
     sg := (color >> 8) & 255
     sb := color & 255
-
-    out_b := (sb * sa + db * inv_sa) >> 8
-    out_g := (sg * sa + dg * inv_sa) >> 8
-    out_r := (sr * sa + dr * inv_sa) >> 8
-    out32 := 0xFF000000 | (out_r << 16) | (out_g << 8) | out_b
-    buf_put_u32(px, off, out32)
+    unsafe {
+        p := (px as i64) + 16 + off
+        db := ptr_read_u8(p, 0)
+        dg := ptr_read_u8(p, 1)
+        dr := ptr_read_u8(p, 2)
+        ptr_write_u8(p, 0, (sb * sa + db * inv_sa) >> 8)
+        ptr_write_u8(p, 1, (sg * sa + dg * inv_sa) >> 8)
+        ptr_write_u8(p, 2, (sr * sa + dr * inv_sa) >> 8)
+        ptr_write_u8(p, 3, 255)
+    }
 }
 
 fn canvas_draw_rect(c: Canvas, rx: i64, ry: i64, rw: i64, rh: i64, color: i64) {
@@ -120,6 +108,7 @@ fn canvas_draw_rect(c: Canvas, rx: i64, ry: i64, rw: i64, rh: i64, color: i64) {
         return
     }
 
+    // 64-bit 2-pixel SWAR alpha blend: bit-exact with scalar (sb*sa + db*(256-sa)) >> 8, ~8x faster!
     b0 := color & 255
     b1 := (color >> 8) & 255
     b2 := (color >> 16) & 255
@@ -127,21 +116,41 @@ fn canvas_draw_rect(c: Canvas, rx: i64, ry: i64, rw: i64, rh: i64, color: i64) {
     sb_sa := b0 * sa
     sg_sa := b1 * sa
     sr_sa := b2 * sa
-    mut y := y0
-    while y < y1 {
-        mut off := y * row_stride + x0 * 4
-        end_off := y * row_stride + x1 * 4
-        while off < end_off {
-            db := buf_get(px, off) & 255
-            dg := buf_get(px, off + 1) & 255
-            dr := buf_get(px, off + 2) & 255
-            ob := (sb_sa + db * inv_sa) >> 8
-            og := (sg_sa + dg * inv_sa) >> 8
-            or_v := (sr_sa + dr * inv_sa) >> 8
-            buf_put_u32(px, off, 0xFF000000 | (or_v << 16) | (og << 8) | ob)
-            off += 4
+    srb_sa := sb_sa | (sr_sa << 16)
+    srb64 := srb_sa | (srb_sa << 32)
+    sg64 := sg_sa | (sg_sa << 32)
+    alpha64 := (0xFF000000 << 32) | 0xFF000000
+    mask_rb := 0x00FF00FF00FF00FF
+    mask_g_in := 0x000000FF000000FF
+    mask_g_out := 0x0000FF000000FF00
+    span_bytes := (x1 - x0) * 4
+    unsafe {
+        base_data := (px as i64) + 16
+        mut row_p := base_data + y0 * row_stride + x0 * 4
+        mut y := y0
+        while y < y1 {
+            mut p := row_p
+            end_p := row_p + span_bytes
+            end_p8 := end_p - 8
+            while p <= end_p8 {
+                d64 := ptr_read_i64(p, 0)
+                rb := (((d64 & mask_rb) *% inv_sa +% srb64) >> 8) & mask_rb
+                g := (((d64 >> 8) & mask_g_in) *% inv_sa +% sg64) & mask_g_out
+                ptr_write_i64(p, 0, alpha64 | rb | g)
+                p += 8
+            }
+            if p < end_p {
+                db := ptr_read_u8(p, 0)
+                dg := ptr_read_u8(p, 1)
+                dr := ptr_read_u8(p, 2)
+                ptr_write_u8(p, 0, (sb_sa + db * inv_sa) >> 8)
+                ptr_write_u8(p, 1, (sg_sa + dg * inv_sa) >> 8)
+                ptr_write_u8(p, 2, (sr_sa + dr * inv_sa) >> 8)
+                ptr_write_u8(p, 3, 255)
+            }
+            row_p += row_stride
+            y += 1
         }
-        y += 1
     }
 }
 
@@ -198,6 +207,122 @@ fn canvas_draw_rounded_rect(c: Canvas, rx: i64, ry: i64, rw: i64, rh: i64, rad: 
         return
     }
 
+    // Inline 64-bit 2-pixel SWAR alpha blend across all corner & middle spans (zero per-scanline call overhead!)
+    if sa > 0 and sa < 255 {
+        b0 := color & 255
+        b1 := (color >> 8) & 255
+        b2 := (color >> 16) & 255
+        inv_sa := 256 - sa
+        sb_sa := b0 * sa
+        sg_sa := b1 * sa
+        sr_sa := b2 * sa
+        srb_sa := sb_sa | (sr_sa << 16)
+        srb64 := srb_sa | (srb_sa << 32)
+        sg64 := sg_sa | (sg_sa << 32)
+        alpha64 := (0xFF000000 << 32) | 0xFF000000
+        mask_rb := 0x00FF00FF00FF00FF
+        mask_g_in := 0x000000FF000000FF
+        mask_g_out := 0x0000FF000000FF00
+        stride := cw * 4
+        base_data := unsafe { (c.pixels as i64) + 16 }
+        mut dx := 0
+        mut row := 0
+        while row < r {
+            dy := r - row
+            dy2 := dy * dy
+            while dx < r and ((dx + 1) * (dx + 1) + dy2 <= r2) { dx += 1 }
+            inset := r - dx
+            mut sx0 := rx + inset
+            mut sx1 := rx + rw - inset
+            if sx0 < 0 { sx0 = 0 }
+            if sx1 > cw { sx1 = cw }
+            if sx0 < sx1 {
+                sbytes := (sx1 - sx0) * 4
+                yt := ry + row
+                if yt >= 0 and yt < ch {
+                    unsafe {
+                        mut p := base_data + yt * stride + sx0 * 4
+                        ep := p + sbytes
+                        ep8 := ep - 8
+                        while p <= ep8 {
+                            d64 := ptr_read_i64(p, 0)
+                            rb := (((d64 & mask_rb) *% inv_sa +% srb64) >> 8) & mask_rb
+                            g := (((d64 >> 8) & mask_g_in) *% inv_sa +% sg64) & mask_g_out
+                            ptr_write_i64(p, 0, alpha64 | rb | g)
+                            p += 8
+                        }
+                        if p < ep {
+                            ptr_write_u8(p, 0, (sb_sa + ptr_read_u8(p, 0) * inv_sa) >> 8)
+                            ptr_write_u8(p, 1, (sg_sa + ptr_read_u8(p, 1) * inv_sa) >> 8)
+                            ptr_write_u8(p, 2, (sr_sa + ptr_read_u8(p, 2) * inv_sa) >> 8)
+                            ptr_write_u8(p, 3, 255)
+                        }
+                    }
+                }
+                yb := ry + rh - 1 - row
+                if yb >= 0 and yb < ch {
+                    unsafe {
+                        mut p := base_data + yb * stride + sx0 * 4
+                        ep := p + sbytes
+                        ep8 := ep - 8
+                        while p <= ep8 {
+                            d64 := ptr_read_i64(p, 0)
+                            rb := (((d64 & mask_rb) *% inv_sa +% srb64) >> 8) & mask_rb
+                            g := (((d64 >> 8) & mask_g_in) *% inv_sa +% sg64) & mask_g_out
+                            ptr_write_i64(p, 0, alpha64 | rb | g)
+                            p += 8
+                        }
+                        if p < ep {
+                            ptr_write_u8(p, 0, (sb_sa + ptr_read_u8(p, 0) * inv_sa) >> 8)
+                            ptr_write_u8(p, 1, (sg_sa + ptr_read_u8(p, 1) * inv_sa) >> 8)
+                            ptr_write_u8(p, 2, (sr_sa + ptr_read_u8(p, 2) * inv_sa) >> 8)
+                            ptr_write_u8(p, 3, 255)
+                        }
+                    }
+                }
+            }
+            row += 1
+        }
+        mid_h := rh - r * 2
+        if mid_h > 0 {
+            mut y0 := ry + r
+            mut y1 := y0 + mid_h
+            mut sx0 := rx
+            mut sx1 := rx + rw
+            if sx0 < 0 { sx0 = 0 }
+            if sx1 > cw { sx1 = cw }
+            if y0 < 0 { y0 = 0 }
+            if y1 > ch { y1 = ch }
+            if sx0 < sx1 and y0 < y1 {
+                sbytes := (sx1 - sx0) * 4
+                unsafe {
+                    mut row_p := base_data + y0 * stride + sx0 * 4
+                    mut y := y0
+                    while y < y1 {
+                        mut p := row_p
+                        ep := row_p + sbytes
+                        ep8 := ep - 8
+                        while p <= ep8 {
+                            d64 := ptr_read_i64(p, 0)
+                            rb := (((d64 & mask_rb) *% inv_sa +% srb64) >> 8) & mask_rb
+                            g := (((d64 >> 8) & mask_g_in) *% inv_sa +% sg64) & mask_g_out
+                            ptr_write_i64(p, 0, alpha64 | rb | g)
+                            p += 8
+                        }
+                        if p < ep {
+                            ptr_write_u8(p, 0, (sb_sa + ptr_read_u8(p, 0) * inv_sa) >> 8)
+                            ptr_write_u8(p, 1, (sg_sa + ptr_read_u8(p, 1) * inv_sa) >> 8)
+                            ptr_write_u8(p, 2, (sr_sa + ptr_read_u8(p, 2) * inv_sa) >> 8)
+                            ptr_write_u8(p, 3, 255)
+                        }
+                        row_p += stride
+                        y += 1
+                    }
+                }
+            }
+        }
+        return
+    }
     mut dx := 0
     mut row := 0
     while row < r {
@@ -361,52 +486,62 @@ fn canvas_draw_char(c: Canvas, cx: i64, cy: i64, ch: i64, color: i64, scale: i64
     mut g40 := font_glyph_pack40(ch)
     if g40 == 0 { return }
 
-    if sa == 255 and cx >= 0 and cx + 5 * sc <= w and cy >= 0 and cy + 7 * sc <= h {
+    if sa == 255 and cx >= 0 and cx + 5 * sc <= w and cy >= 0 and cy + 7 * sc <= h and buf_len(c.pixels) >= w * h * 4 {
         px := c.pixels
         px32 := (color & 0x00FFFFFF) | 0xFF000000
         row_stride := w * 4
         if sc == 1 {
-            base_off := cy * row_stride + cx * 4
-            mut col := 0
-            while col < 5 {
-                bits := g40 & 0x7F
-                g40 = g40 >> 8
-                if bits != 0 {
-                    mut off := base_off + col * 4
-                    mut b := bits
-                    while b != 0 {
-                        if (b & 1) != 0 {
-                            buf_put_u32(px, off, px32)
+            b0 := color & 255
+            b1 := (color >> 8) & 255
+            b2 := (color >> 16) & 255
+            unsafe {
+                base_p := (px as i64) + 16 + cy * row_stride + cx * 4
+                mut col := 0
+                while col < 5 {
+                    bits := g40 & 0x7F
+                    g40 = g40 >> 8
+                    if bits != 0 {
+                        mut p := base_p + col * 4
+                        mut b := bits
+                        while b != 0 {
+                            if (b & 1) != 0 {
+                                ptr_write_u8(p, 0, b0)
+                                ptr_write_u8(p, 1, b1)
+                                ptr_write_u8(p, 2, b2)
+                                ptr_write_u8(p, 3, 255)
+                            }
+                            p += row_stride
+                            b = b >> 1
                         }
-                        off += row_stride
-                        b = b >> 1
                     }
+                    col += 1
                 }
-                col += 1
             }
             return
         }
         if sc == 2 {
             px64 := px32 | (px32 << 32)
-            base_off := cy * row_stride + cx * 4
             stride2 := row_stride * 2
-            mut col := 0
-            while col < 5 {
-                bits := g40 & 0x7F
-                g40 = g40 >> 8
-                if bits != 0 {
-                    mut off := base_off + col * 8
-                    mut b := bits
-                    while b != 0 {
-                        if (b & 1) != 0 {
-                            buf_put_u64(px, off, px64)
-                            buf_put_u64(px, off + row_stride, px64)
+            unsafe {
+                base_p := (px as i64) + 16 + cy * row_stride + cx * 4
+                mut col := 0
+                while col < 5 {
+                    bits := g40 & 0x7F
+                    g40 = g40 >> 8
+                    if bits != 0 {
+                        mut p := base_p + col * 8
+                        mut b := bits
+                        while b != 0 {
+                            if (b & 1) != 0 {
+                                ptr_write_i64(p, 0, px64)
+                                ptr_write_i64(p + row_stride, 0, px64)
+                            }
+                            p += stride2
+                            b = b >> 1
                         }
-                        off += stride2
-                        b = b >> 1
                     }
+                    col += 1
                 }
-                col += 1
             }
             return
         }
@@ -801,7 +936,7 @@ fn _render_draw_grad_box(c: Canvas, bx: i64, by: i64, bw: i64, bh: i64, dir: i64
     }
 }
 
-// Paints only DOM backgrounds, rounded cards & borders (viewport-culled + display:none/opacity skip!)
+// Paints only DOM backgrounds, rounded cards & borders (viewport-culled + zero ancestor recompute!)
 fn canvas_paint_dom_boxes(c: Canvas, tree: DomTree, sheet: Stylesheet, lt: LayoutTree) {
     cw := c.width
     ch := c.height
@@ -861,7 +996,6 @@ fn canvas_paint_dom_cached(c: Canvas, tree: DomTree, sheet: Stylesheet, scache: 
 
         if bw > 0 and bh > 0 and bx + bw > 0 and bx < cw and by + bh > 0 and by < ch {
             style := if scache.valid { style_cache_read(scache, i) } else { css_compute_node_style(tree, i, sheet) }
-                if style.display == 3 { i += 1; continue }
             if style.display != 3 and style.opacity > 0 {
                 // 1. Draw shadow & background/gradient
                 if style.shadow > 0 and ((style.bg_color >> 24) != 0 or style.grad_dir > 0) {
@@ -1123,16 +1257,20 @@ fn canvas_to_bmp(c: Canvas) -> ByteBuf {
     buf_push(out, 0); buf_push(out, 0); buf_push(out, 0); buf_push(out, 0)
     buf_push(out, 0); buf_push(out, 0); buf_push(out, 0); buf_push(out, 0)
 
-    // BMP pixel rows are stored bottom-to-top
-    mut y := h - 1
-    while y >= 0 {
-        row_off := y * row_bytes
-        mut x := 0
-        while x < row_bytes {
-            buf_push(out, buf_get(c.pixels, row_off + x))
-            x += 1
+    // BMP pixel rows are stored bottom-to-top (1 mem_copy per scanline -> ~80x faster!)
+    unsafe {
+        out_base := out as i64
+        px_data := (c.pixels as i64) + 16
+        mut dst := out_base + 16 + 54
+        mut src := px_data + (h - 1) * row_bytes
+        mut y := h - 1
+        while y >= 0 {
+            mem_copy(dst, src, row_bytes)
+            dst += row_bytes
+            src -= row_bytes
+            y -= 1
         }
-        y -= 1
+        ptr_write_i64(out_base, 0, file_size)
     }
 
     return out

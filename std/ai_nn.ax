@@ -41,14 +41,12 @@ fn linear_layer_fwd(l: LinearLayer, x_ptr: i64, out_ptr: i64, batch: i64) {
     unsafe {
     gemm_f32(x_ptr, l.w.data_ptr, out_ptr, batch, l.in_dim, l.out_dim, false, true, 1.0, 0.0)
     if l.has_bias {
+        od := l.out_dim
+        bp := l.b.data_ptr
+        stride_b := od * 4
         mut r := 0
         while r < batch {
-            row := r * l.out_dim
-            mut j := 0
-            while j < l.out_dim {
-                ptr_write_f32(out_ptr, row + j, ptr_read_f32(out_ptr, row + j) + ptr_read_f32(l.b.data_ptr, j))
-                j += 1
-            }
+            dlpack_scale_add_f32(out_ptr + r * stride_b, bp, 1.0, od)
             r += 1
         }
     }
@@ -61,14 +59,12 @@ fn linear_layer_bwd(l: LinearLayer, x_ptr: i64, dout_ptr: i64, dx_ptr: i64, batc
     unsafe {
     gemm_f32(dout_ptr, x_ptr, l.w.grad_ptr, l.out_dim, batch, l.in_dim, true, false, 1.0, 1.0)
     if l.has_bias {
+        od := l.out_dim
+        bgp := l.b.grad_ptr
+        stride_b := od * 4
         mut r := 0
         while r < batch {
-            row := r * l.out_dim
-            mut j := 0
-            while j < l.out_dim {
-                ptr_write_f32(l.b.grad_ptr, j, ptr_read_f32(l.b.grad_ptr, j) + ptr_read_f32(dout_ptr, row + j))
-                j += 1
-            }
+            dlpack_scale_add_f32(bgp, dout_ptr + r * stride_b, 1.0, od)
             r += 1
         }
     }
@@ -122,18 +118,16 @@ fn embedding_free(move e: EmbeddingTable) {
 @no_alloc
 fn embedding_fwd(e: EmbeddingTable, token_ids_ptr: i64, out_ptr: i64, seq_len: i64) {
     unsafe {
+    dim := e.dim
+    row_bytes := dim * 4
+    wp := e.weight.data_ptr
+    vs := e.vocab_size
     mut t := 0
     while t < seq_len {
         mut tid := ptr_read_i64(token_ids_ptr, t)
         if tid < 0 { tid = 0 }
-        if tid >= e.vocab_size { tid = e.vocab_size - 1 }
-        src_off := tid * e.dim
-        dst_off := t * e.dim
-        mut d := 0
-        while d < e.dim {
-            ptr_write_f32(out_ptr, dst_off + d, ptr_read_f32(e.weight.data_ptr, src_off + d))
-            d += 1
-        }
+        if tid >= vs { tid = vs - 1 }
+        mem_copy(out_ptr + t * row_bytes, wp + tid * row_bytes, row_bytes)
         t += 1
     }
     }
@@ -143,17 +137,15 @@ fn embedding_fwd(e: EmbeddingTable, token_ids_ptr: i64, out_ptr: i64, seq_len: i
 @nan_guard
 fn embedding_bwd(e: EmbeddingTable, token_ids_ptr: i64, dout_ptr: i64, seq_len: i64) {
     unsafe {
+    dim := e.dim
+    row_bytes := dim * 4
+    gp := e.weight.grad_ptr
+    vs := e.vocab_size
     mut t := 0
     while t < seq_len {
-        mut tid := ptr_read_i64(token_ids_ptr, t)
-        if tid >= 0 and tid < e.vocab_size {
-            g_off := tid * e.dim
-            do_off := t * e.dim
-            mut d := 0
-            while d < e.dim {
-                ptr_write_f32(e.weight.grad_ptr, g_off + d, ptr_read_f32(e.weight.grad_ptr, g_off + d) + ptr_read_f32(dout_ptr, do_off + d))
-                d += 1
-            }
+        tid := ptr_read_i64(token_ids_ptr, t)
+        if tid >= 0 and tid < vs {
+            dlpack_scale_add_f32(gp + tid * row_bytes, dout_ptr + t * row_bytes, 1.0, dim)
         }
         t += 1
     }
@@ -243,11 +235,7 @@ fn paged_kv_append_vec(kv: PagedKvCache, vec_ptr: i64) -> i64 {
         phys_blk = ptr_read_i64(kv.block_table_ptr, logical_blk)
     }
     base_float := (phys_blk * kv.block_tokens + slot_in_blk) * kv.head_dim
-    mut d := 0
-    while d < kv.head_dim {
-        ptr_write_f32(kv.pool_ptr, base_float + d, ptr_read_f32(vec_ptr, d))
-        d += 1
-    }
+    mem_copy(kv.pool_ptr + base_float * 4, vec_ptr, kv.head_dim * 4)
     ptr_write_i64(kv.meta_ptr, 1, tok_idx + 1)
     return phys_blk
     }
@@ -289,57 +277,61 @@ fn transformer_block_decode_step(tb: TransformerBlock, x_ptr: i64, pos: i64, k_c
     _vb := paged_kv_append_vec(v_cache, v)
     seq_len := paged_kv_num_tokens(k_cache)
 
-    // 3. Online-Softmax Grouped-Query Attention across PagedKvCache blocks (O(1) score memory!)
+    // 3. Online-Softmax Grouped-Query Attention across PagedKvCache blocks (AVX2 dot + AXPY, 0 IDIV!)
     gqa_ratio := tb.n_heads / tb.n_kv_heads
-    inv_sqrt_hd := 1.0 / sqrt_f64(tb.head_dim as f64)
+    hd := tb.head_dim
+    hd_bytes := hd * 4
+    inv_sqrt_hd := 1.0 / sqrt_f64(hd as f64)
+    k_bt := k_cache.block_table_ptr
+    v_bt := v_cache.block_table_ptr
+    k_pool := k_cache.pool_ptr
+    v_pool := v_cache.pool_ptr
+    bt_toks := k_cache.block_tokens
+    k_stride := k_cache.head_dim
+    v_stride := v_cache.head_dim
     mut h := 0
     while h < tb.n_heads {
         kv_h := h / gqa_ratio
-        q_off := h * tb.head_dim
-        kv_off := kv_h * tb.head_dim
-        mut d := 0
-        while d < tb.head_dim {
-            ptr_write_f32(attn_out, q_off + d, 0.0)
-            d += 1
-        }
+        q_off_b := h * hd_bytes
+        q_head_p := q + q_off_b
+        out_head_p := attn_out + q_off_b
+        kv_off := kv_h * hd
+        mem_set(out_head_p, 0, hd_bytes)
         mut m_prev := -1000000.0
         mut l_prev := 0.0
+        mut lblk := 0
+        mut slot := 0
+        mut k_pblk := ptr_read_i64(k_bt, 0)
+        mut v_pblk := ptr_read_i64(v_bt, 0)
         mut t := 0
         while t < seq_len {
-            lblk := t / k_cache.block_tokens
-            slot := t % k_cache.block_tokens
-            k_pblk := ptr_read_i64(k_cache.block_table_ptr, lblk)
-            v_pblk := ptr_read_i64(v_cache.block_table_ptr, lblk)
-            k_base := (k_pblk * k_cache.block_tokens + slot) * k_cache.head_dim + kv_off
-            v_base := (v_pblk * v_cache.block_tokens + slot) * v_cache.head_dim + kv_off
-            mut dot := 0.0
-            d = 0
-            while d < tb.head_dim {
-                dot = dot + ptr_read_f32(q, q_off + d) * ptr_read_f32(k_cache.pool_ptr, k_base + d)
-                d += 1
-            }
-            score := dot * inv_sqrt_hd
+            k_base := (k_pblk * bt_toks + slot) * k_stride + kv_off
+            v_base := (v_pblk * bt_toks + slot) * v_stride + kv_off
+            score := dlpack_dot_f32(q_head_p, k_pool + k_base * 4, hd) * inv_sqrt_hd
             mut m_new := m_prev
             if score > m_new { m_new = score }
-            alpha := exp_f64(m_prev - m_new)
-            beta := exp_f64(score - m_new)
+            alpha := if m_prev == m_new { 1.0 } else { exp_f64(m_prev - m_new) }
+            beta := if score == m_new { 1.0 } else { exp_f64(score - m_new) }
             l_new := l_prev * alpha + beta
-            d = 0
-            while d < tb.head_dim {
-                vv := ptr_read_f32(v_cache.pool_ptr, v_base + d)
-                ptr_write_f32(attn_out, q_off + d, ptr_read_f32(attn_out, q_off + d) * alpha + beta * vv)
-                d += 1
+            if alpha != 1.0 {
+                vec_scale_f32(out_head_p, out_head_p, alpha, hd)
             }
+            dlpack_scale_add_f32(out_head_p, v_pool + v_base * 4, beta, hd)
             m_prev = m_new
             l_prev = l_new
             t += 1
+            slot += 1
+            if slot == bt_toks {
+                slot = 0
+                lblk += 1
+                if t < seq_len {
+                    k_pblk = ptr_read_i64(k_bt, lblk)
+                    v_pblk = ptr_read_i64(v_bt, lblk)
+                }
+            }
         }
         inv_l := 1.0 / (l_prev + 0.000000000001)
-        d = 0
-        while d < tb.head_dim {
-            ptr_write_f32(attn_out, q_off + d, ptr_read_f32(attn_out, q_off + d) * inv_l)
-            d += 1
-        }
+        vec_scale_f32(out_head_p, out_head_p, inv_l, hd)
         h += 1
     }
 
@@ -427,16 +419,13 @@ fn sample_greedy(logits_ptr: i64, vocab_size: i64) -> i64 {
 fn apply_repetition_penalty(logits_ptr: i64, vocab_size: i64, recent_ptr: i64, n_recent: i64, penalty: f64) {
     unsafe {
     if penalty == 1.0 or n_recent <= 0 { return }
+    inv_pen := 1.0 / penalty
     mut i := 0
     while i < n_recent {
         tid := ptr_read_i64(recent_ptr, i)
         if tid >= 0 and tid < vocab_size {
             v := ptr_read_f32(logits_ptr, tid)
-            if v > 0.0 {
-                ptr_write_f32(logits_ptr, tid, v / penalty)
-            } else {
-                ptr_write_f32(logits_ptr, tid, v * penalty)
-            }
+            ptr_write_f32(logits_ptr, tid, if v > 0.0 { v * inv_pen } else { v * penalty })
         }
         i += 1
     }
@@ -586,16 +575,11 @@ fn logistic_regression_fit_gd(x_ptr: i64, y_ptr: i64, w_ptr: i64, grad_scratch: 
 fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i64, n_samples: i64, dim: i64, k: i64, max_iters: i64) -> f64 {
     unsafe {
     // Deterministic spaced initialization from samples
+    row_bytes := dim * 4
     mut c := 0
     while c < k {
         src_idx := (c * n_samples) / k
-        src_off := src_idx * dim
-        dst_off := c * dim
-        mut d := 0
-        while d < dim {
-            ptr_write_f32(centroids_ptr, dst_off + d, ptr_read_f32(data_ptr, src_off + d))
-            d += 1
-        }
+        mem_copy(centroids_ptr + c * row_bytes, data_ptr + src_idx * row_bytes, row_bytes)
         c += 1
     }
     mut inertia := 0.0
@@ -610,11 +594,20 @@ fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i6
             c = 0
             while c < k {
                 c_off := c * dim
-                mut dist := 0.0
+                mut d0 := 0.0; mut d1 := 0.0; mut d2 := 0.0; mut d3 := 0.0
                 mut d := 0
+                while d + 3 < dim {
+                    df0 := ptr_read_f32(data_ptr, x_off + d) - ptr_read_f32(centroids_ptr, c_off + d)
+                    df1 := ptr_read_f32(data_ptr, x_off + d + 1) - ptr_read_f32(centroids_ptr, c_off + d + 1)
+                    df2 := ptr_read_f32(data_ptr, x_off + d + 2) - ptr_read_f32(centroids_ptr, c_off + d + 2)
+                    df3 := ptr_read_f32(data_ptr, x_off + d + 3) - ptr_read_f32(centroids_ptr, c_off + d + 3)
+                    d0 += df0 * df0; d1 += df1 * df1; d2 += df2 * df2; d3 += df3 * df3
+                    d += 4
+                }
+                mut dist := (d0 + d1) + (d2 + d3)
                 while d < dim {
                     diff := ptr_read_f32(data_ptr, x_off + d) - ptr_read_f32(centroids_ptr, c_off + d)
-                    dist = dist + diff * diff
+                    dist += diff * diff
                     d += 1
                 }
                 if dist < best_dist {
@@ -627,23 +620,13 @@ fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i6
             inertia = inertia + best_dist
             i += 1
         }
-        vec_zero_f32(centroids_ptr, k * dim)
-        c = 0
-        while c < k {
-            ptr_write_i64(counts_ptr, c, 0)
-            c += 1
-        }
+        mem_set(centroids_ptr, 0, k * row_bytes)
+        mem_set(counts_ptr, 0, k * 8)
         i = 0
         while i < n_samples {
             cid := ptr_read_i64(assign_ptr, i)
             ptr_write_i64(counts_ptr, cid, ptr_read_i64(counts_ptr, cid) + 1)
-            x_off := i * dim
-            c_off := cid * dim
-            mut d := 0
-            while d < dim {
-                ptr_write_f32(centroids_ptr, c_off + d, ptr_read_f32(centroids_ptr, c_off + d) + ptr_read_f32(data_ptr, x_off + d))
-                d += 1
-            }
+            dlpack_scale_add_f32(centroids_ptr + cid * row_bytes, data_ptr + i * row_bytes, 1.0, dim)
             i += 1
         }
         c = 0
@@ -651,12 +634,7 @@ fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i6
             cnt := ptr_read_i64(counts_ptr, c)
             if cnt > 0 {
                 inv := 1.0 / (cnt as f64)
-                c_off := c * dim
-                mut d := 0
-                while d < dim {
-                    ptr_write_f32(centroids_ptr, c_off + d, ptr_read_f32(centroids_ptr, c_off + d) * inv)
-                    d += 1
-                }
+                vec_scale_f32(centroids_ptr + c * row_bytes, centroids_ptr + c * row_bytes, inv, dim)
             }
             c += 1
         }
@@ -671,23 +649,24 @@ fn kmeans_fit(data_ptr: i64, centroids_ptr: i64, assign_ptr: i64, counts_ptr: i6
 @nan_guard
 fn top_k_cosine_search(query_ptr: i64, db_ptr: i64, n_docs: i64, dim: i64, top_k: i64, out_ids_ptr: i64, out_scores_ptr: i64) {
     unsafe {
-    q_norm := sqrt_f64(dlpack_dot_f32(query_ptr, query_ptr, dim) + 0.000000000001)
+    inv_q := 1.0 / sqrt_f64(dlpack_dot_f32(query_ptr, query_ptr, dim) + 0.000000000001)
     mut r := 0
     while r < top_k {
         ptr_write_i64(out_ids_ptr, r, -1)
         ptr_write_f32(out_scores_ptr, r, -2.0)
         r += 1
     }
+    mut min_top := -2.0
+    last_slot := top_k - 1
     mut i := 0
     stride_b := dim * 4
     while i < n_docs {
         doc_ptr := db_ptr + i * stride_b
         dot := dlpack_dot_f32(query_ptr, doc_ptr, dim)
         d_norm := sqrt_f64(dlpack_dot_f32(doc_ptr, doc_ptr, dim) + 0.000000000001)
-        sim := dot / (q_norm * d_norm)
-        // Insert into sorted top-k list
-        mut pos := top_k - 1
-        if sim > ptr_read_f32(out_scores_ptr, pos) {
+        sim := (dot * inv_q) / d_norm
+        if sim > min_top {
+            mut pos := last_slot
             while pos > 0 and sim > ptr_read_f32(out_scores_ptr, pos - 1) {
                 ptr_write_i64(out_ids_ptr, pos, ptr_read_i64(out_ids_ptr, pos - 1))
                 ptr_write_f32(out_scores_ptr, pos, ptr_read_f32(out_scores_ptr, pos - 1))
@@ -695,6 +674,7 @@ fn top_k_cosine_search(query_ptr: i64, db_ptr: i64, n_docs: i64, dim: i64, top_k
             }
             ptr_write_i64(out_ids_ptr, pos, i)
             ptr_write_f32(out_scores_ptr, pos, sim)
+            min_top = ptr_read_f32(out_scores_ptr, last_slot)
         }
         i += 1
     }

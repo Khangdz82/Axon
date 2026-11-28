@@ -16,13 +16,12 @@ struct SqlBuilder {
     table: str
     select_cols: str
     where_sql: ByteBuf
-    set_sql: ByteBuf
-    ins_cols: StrVec
-    order_clause: str
+    order_col: str
+    order_asc: bool
     limit_val: i64
-    param_types: IntBuf
-    param_ints: IntBuf
-    param_strs: StrVec
+    param_meta: IntBuf  // 3 ints/param: [type (1=i64,2=str), val_or_off, str_len]
+    ins_meta: IntBuf    // 2 ints/col: [off, len] (only populated on INSERT)
+    str_arena: ByteBuf  // shared arena for param_strs and ins_cols
     valid: bool
 }
 
@@ -37,39 +36,79 @@ struct SqlitePool {
 fn _sqlb_ident_ok(ident: str) -> bool {
     n := str_len(ident)
     if n <= 0 or n > 128 { return false }
-    mut i := 0
-    while i < n {
-        ch := str_byte(ident, i)
-        ok_ch := (ch >= 65 and ch <= 90)
-              or (ch >= 97 and ch <= 122)
-              or (ch >= 48 and ch <= 57 and i > 0)
-              or ch == 95 or ch == 46 or ch == 42
-        if not ok_ch { return false }
-        i += 1
+    unsafe {
+        p := ident as i64
+        mut i := 0
+        while i < n {
+            ch := ptr_read_u8(p, i)
+            ok_ch := (ch >= 65 and ch <= 90)
+                  or (ch >= 97 and ch <= 122)
+                  or (ch >= 48 and ch <= 57 and i > 0)
+                  or ch == 95 or ch == 46 or ch == 42
+            if not ok_ch { return false }
+            i += 1
+        }
     }
     return true
 }
 
 fn _sqlb_placeholder(dialect: i64, idx_1based: i64) -> str {
-    if dialect == 2 { return "$" + str_from_i64(idx_1based) }
-    return "?"
+    if dialect != 2 { return "?" }
+    if idx_1based == 1 { return "$1" }
+    if idx_1based == 2 { return "$2" }
+    if idx_1based == 3 { return "$3" }
+    if idx_1based == 4 { return "$4" }
+    if idx_1based == 5 { return "$5" }
+    if idx_1based == 6 { return "$6" }
+    if idx_1based == 7 { return "$7" }
+    if idx_1based == 8 { return "$8" }
+    return "$" + str_from_i64(idx_1based)
+}
+
+fn _sqlb_cols_ok(cols: str) -> bool {
+    n := str_len(cols)
+    if n == 0 or n > 512 { return false }
+    if n == 1 and str_byte(cols, 0) == 42 { return true }
+    unsafe {
+        p := cols as i64
+        mut i := 0
+        mut in_tok := false
+        mut tok_len := 0
+        while i < n {
+            c := ptr_read_u8(p, i)
+            if c == 44 {
+                if tok_len == 0 { return false }
+                in_tok = false
+                tok_len = 0
+            } else if c == 32 or c == 9 {
+                if tok_len > 0 { in_tok = false }
+            } else {
+                ok_c := (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or (tok_len > 0 and ((c >= 48 and c <= 57) or c == 46))
+                if not ok_c { return false }
+                if tok_len > 0 and not in_tok { return false }
+                in_tok = true
+                tok_len += 1
+            }
+            i += 1
+        }
+        return tok_len > 0
+    }
 }
 
 fn sqlb_select(table: str, cols: str = "*", dialect: i64 = 1) -> SqlBuilder {
-    ok_id := _sqlb_ident_ok(table)
+    ok_id := _sqlb_ident_ok(table) and _sqlb_cols_ok(cols)
     return SqlBuilder(
         dialect = dialect,
         kind = 1,
         table = table,
         select_cols = cols,
         where_sql = buf_new(128),
-        set_sql = buf_new(64),
-        ins_cols = svec_new(8, 64),
-        order_clause = "",
+        order_col = "",
+        order_asc = true,
         limit_val = -1,
-        param_types = ibuf_new(16),
-        param_ints = ibuf_new(16),
-        param_strs = svec_new(16, 256),
+        param_meta = ibuf_new(24),
+        ins_meta = ibuf_new(4),
+        str_arena = buf_new(128),
         valid = ok_id
     )
 }
@@ -82,74 +121,144 @@ fn sqlb_insert(table: str, dialect: i64 = 1) -> SqlBuilder {
         table = table,
         select_cols = "",
         where_sql = buf_new(64),
-        set_sql = buf_new(64),
-        ins_cols = svec_new(16, 128),
-        order_clause = "",
+        order_col = "",
+        order_asc = true,
         limit_val = -1,
-        param_types = ibuf_new(16),
-        param_ints = ibuf_new(16),
-        param_strs = svec_new(16, 256),
+        param_meta = ibuf_new(24),
+        ins_meta = ibuf_new(16),
+        str_arena = buf_new(128),
         valid = ok_id
     )
 }
 
 fn sqlb_free(move b: SqlBuilder) {
     buf_free(b.where_sql)
-    buf_free(b.set_sql)
-    svec_free(b.ins_cols)
-    buf_free(b.param_types)
-    buf_free(b.param_ints)
-    svec_free(b.param_strs)
+    buf_free(b.param_meta)
+    buf_free(b.ins_meta)
+    buf_free(b.str_arena)
+}
+
+fn _sqlb_ensure_buf(mut b: ByteBuf, add: i64) -> bool {
+    cur := buf_len(b)
+    cap := unsafe { ptr_read_i64((b as i64), 1) }
+    if cur + add <= cap { return true }
+    if cur + add > 65536 { return false }
+    mut nc := cap * 2
+    while nc < cur + add { nc = nc * 2 }
+    if nc > 65536 { nc = 65536 }
+    nb := buf_new(nc)
+    if cur > 0 {
+        unsafe {
+            mem_copy((nb as i64) + 16, (b as i64) + 16, cur)
+            ptr_write_i64((nb as i64), 0, cur)
+        }
+    }
+    buf_free(move b)
+    b = nb
+    return true
+}
+
+fn _sqlb_ensure_ibuf(mut b: IntBuf, add: i64) -> bool {
+    cur := ibuf_len(b)
+    cap := unsafe { ptr_read_i64((b as i64), 1) }
+    if cur + add <= cap { return true }
+    if cur + add > 16384 { return false }
+    mut nc := cap * 2
+    while nc < cur + add { nc = nc * 2 }
+    if nc > 16384 { nc = 16384 }
+    nb := ibuf_new(nc)
+    if cur > 0 {
+        unsafe {
+            mem_copy((nb as i64) + 16, (b as i64) + 16, cur * 8)
+            ptr_write_i64((nb as i64), 0, cur)
+        }
+    }
+    buf_free(move b)
+    b = nb
+    return true
 }
 
 fn _sqlb_add_param_i64(mut b: SqlBuilder, val: i64) -> str {
-    ibuf_push(b.param_types, 1)
-    ibuf_push(b.param_ints, val)
-    svec_push(mut b.param_strs, "")
-    return _sqlb_placeholder(b.dialect, ibuf_len(b.param_types))
+    if not _sqlb_ensure_ibuf(mut b.param_meta, 3) { b.valid = false; return "?" }
+    ibuf_push(b.param_meta, 1)
+    ibuf_push(b.param_meta, val)
+    ibuf_push(b.param_meta, 0)
+    return _sqlb_placeholder(b.dialect, ibuf_len(b.param_meta) / 3)
 }
 
 fn _sqlb_add_param_str(mut b: SqlBuilder, val: str) -> str {
-    ibuf_push(b.param_types, 2)
-    ibuf_push(b.param_ints, 0)
-    svec_push(mut b.param_strs, val)
-    return _sqlb_placeholder(b.dialect, ibuf_len(b.param_types))
+    vl := str_len(val)
+    if not _sqlb_ensure_ibuf(mut b.param_meta, 3) or not _sqlb_ensure_buf(mut b.str_arena, vl) {
+        b.valid = false
+        return "?"
+    }
+    off := buf_len(b.str_arena)
+    if vl > 0 { buf_push_str(b.str_arena, val) }
+    ibuf_push(b.param_meta, 2)
+    ibuf_push(b.param_meta, off)
+    ibuf_push(b.param_meta, vl)
+    return _sqlb_placeholder(b.dialect, ibuf_len(b.param_meta) / 3)
 }
 
 fn sqlb_insert_i64(mut b: SqlBuilder, col: str, val: i64) {
     if not _sqlb_ident_ok(col) { b.valid = false; return }
-    svec_push(mut b.ins_cols, col)
+    cl := str_len(col)
+    if not _sqlb_ensure_ibuf(mut b.ins_meta, 2) or not _sqlb_ensure_buf(mut b.str_arena, cl) { b.valid = false; return }
+    off := buf_len(b.str_arena)
+    buf_push_str(b.str_arena, col)
+    ibuf_push(b.ins_meta, off); ibuf_push(b.ins_meta, cl)
     _ := _sqlb_add_param_i64(mut b, val)
 }
 
 fn sqlb_insert_str(mut b: SqlBuilder, col: str, val: str) {
     if not _sqlb_ident_ok(col) { b.valid = false; return }
-    svec_push(mut b.ins_cols, col)
+    cl := str_len(col)
+    if not _sqlb_ensure_ibuf(mut b.ins_meta, 2) or not _sqlb_ensure_buf(mut b.str_arena, cl) { b.valid = false; return }
+    off := buf_len(b.str_arena)
+    buf_push_str(b.str_arena, col)
+    ibuf_push(b.ins_meta, off); ibuf_push(b.ins_meta, cl)
     _ := _sqlb_add_param_str(mut b, val)
 }
 
 fn _sqlb_op_ok(op: str) -> bool {
-    return str_eq(op, "=") or str_eq(op, "!=") or str_eq(op, ">")
-        or str_eq(op, ">=") or str_eq(op, "<") or str_eq(op, "<=") or str_eq(op, "LIKE")
+    n := str_len(op)
+    if n == 1 {
+        c := str_byte(op, 0)
+        return c == 61 or c == 62 or c == 60
+    }
+    if n == 2 {
+        c0 := str_byte(op, 0); c1 := str_byte(op, 1)
+        return c1 == 61 and (c0 == 33 or c0 == 62 or c0 == 60)
+    }
+    return str_eq(op, "LIKE")
 }
 
 fn sqlb_where_i64(mut b: SqlBuilder, col: str, op: str, val: i64) {
     if not _sqlb_ident_ok(col) or not _sqlb_op_ok(op) { b.valid = false; return }
     ph := _sqlb_add_param_i64(mut b, val)
+    need := 7 + str_len(col) + str_len(op) + str_len(ph)
+    if not _sqlb_ensure_buf(mut b.where_sql, need) { b.valid = false; return }
     if buf_len(b.where_sql) > 0 { buf_push_str(b.where_sql, " AND ") }
-    buf_push_str(b.where_sql, col + " " + op + " " + ph)
+    buf_push_str(b.where_sql, col); buf_push(b.where_sql, 32)
+    buf_push_str(b.where_sql, op); buf_push(b.where_sql, 32)
+    buf_push_str(b.where_sql, ph)
 }
 
 fn sqlb_where_str(mut b: SqlBuilder, col: str, op: str, val: str) {
     if not _sqlb_ident_ok(col) or not _sqlb_op_ok(op) { b.valid = false; return }
     ph := _sqlb_add_param_str(mut b, val)
+    need := 7 + str_len(col) + str_len(op) + str_len(ph)
+    if not _sqlb_ensure_buf(mut b.where_sql, need) { b.valid = false; return }
     if buf_len(b.where_sql) > 0 { buf_push_str(b.where_sql, " AND ") }
-    buf_push_str(b.where_sql, col + " " + op + " " + ph)
+    buf_push_str(b.where_sql, col); buf_push(b.where_sql, 32)
+    buf_push_str(b.where_sql, op); buf_push(b.where_sql, 32)
+    buf_push_str(b.where_sql, ph)
 }
 
 fn sqlb_order_by(mut b: SqlBuilder, col: str, asc: bool = true) {
     if not _sqlb_ident_ok(col) { b.valid = false; return }
-    b.order_clause = col + (if asc { " ASC" } else { " DESC" })
+    b.order_col = col
+    b.order_asc = asc
 }
 
 fn sqlb_limit(mut b: SqlBuilder, n: i64) {
@@ -158,29 +267,35 @@ fn sqlb_limit(mut b: SqlBuilder, n: i64) {
 
 fn sqlb_build_sql(b: SqlBuilder) -> str ! i64 {
     if not b.valid { return err(400) }
-    out := buf_new(256)
+    nc := ibuf_len(b.ins_meta) / 2
+    est_cap := str_len(b.select_cols) + str_len(b.table) + buf_len(b.where_sql)
+        + str_len(b.order_col) + buf_len(b.str_arena) + nc * 16 + 128
+    out := buf_new(est_cap)
     if b.kind == 1 {
-        buf_push_str(out, "SELECT " + b.select_cols + " FROM " + b.table)
+        buf_push_str(out, "SELECT "); buf_push_str(out, b.select_cols)
+        buf_push_str(out, " FROM "); buf_push_str(out, b.table)
         if buf_len(b.where_sql) > 0 {
             buf_push_str(out, " WHERE ")
             buf_push_str(out, buf_slice_str(b.where_sql, 0, buf_len(b.where_sql)))
         }
-        if str_len(b.order_clause) > 0 {
-            buf_push_str(out, " ORDER BY " + b.order_clause)
+        if str_len(b.order_col) > 0 {
+            buf_push_str(out, " ORDER BY "); buf_push_str(out, b.order_col)
+            buf_push_str(out, if b.order_asc { " ASC" } else { " DESC" })
         }
         if b.limit_val >= 0 {
-            buf_push_str(out, " LIMIT " + str_from_i64(b.limit_val))
+            buf_push_str(out, " LIMIT "); buf_append_i64(out, b.limit_val)
         }
         return ok(buf_to_owned_str(move out))
     }
     if b.kind == 2 {
-        nc := svec_len(b.ins_cols)
         if nc <= 0 { buf_free(move out); return err(400) }
-        buf_push_str(out, "INSERT INTO " + b.table + " (")
+        buf_push_str(out, "INSERT INTO "); buf_push_str(out, b.table); buf_push_str(out, " (")
         mut i := 0
         while i < nc {
             if i > 0 { buf_push_str(out, ", ") }
-            buf_push_str(out, svec_get(b.ins_cols, i))
+            off := ibuf_get(b.ins_meta, i * 2)
+            ln  := ibuf_get(b.ins_meta, i * 2 + 1)
+            buf_push_str(out, buf_slice_str(b.str_arena, off, off + ln))
             i += 1
         }
         buf_push_str(out, ") VALUES (")
@@ -201,14 +316,16 @@ fn sqlb_build_sql(b: SqlBuilder) -> str ! i64 {
 fn sqlb_prepare_sqlite(db: SqliteDb, b: SqlBuilder) -> SqliteStmt ! i64 {
     sql := sqlb_build_sql(b) or return err(400)
     stmt := sqlite_prepare(db, sql) or return err(500)
-    np := ibuf_len(b.param_types)
+    np := ibuf_len(b.param_meta) / 3
     mut i := 0
     while i < np {
-        pt := ibuf_get(b.param_types, i)
+        pt := ibuf_get(b.param_meta, i * 3)
+        pv := ibuf_get(b.param_meta, i * 3 + 1)
+        pl := ibuf_get(b.param_meta, i * 3 + 2)
         ok_b := if pt == 1 {
-            sqlite_bind_i64(stmt, i + 1, ibuf_get(b.param_ints, i))
+            sqlite_bind_i64(stmt, i + 1, pv)
         } else {
-            sqlite_bind_text(stmt, i + 1, svec_get(b.param_strs, i))
+            sqlite_bind_text(stmt, i + 1, if pl > 0 { buf_slice_str(b.str_arena, pv, pv + pl) } else { "" })
         }
         if not ok_b {
             sqlite_finalize(stmt)

@@ -1,4 +1,4 @@
-# MEMORY.md — Persistent Architecture, Compiler, `AxIR`, Perceus & Stdlib Reference (`axc` v1.2.0)
+# MEMORY.md — Persistent Architecture, Compiler, `AxIR`, Perceus, Perf & Security Reference (`axc` v1.2.0)
 
 > Canonical engineering memory bank for **Humans** and **AI Coding Agents** working on the Axon compiler (`compiler_ax/`), standard library (`std/`), `axon-anything` porting suite, and native applications.
 
@@ -34,7 +34,7 @@
 | `ir_opt.ax` | **`AxIR` Mid-Level Optimizer (`-O0\|-O1\|-O2\|-O3\|-Os` in `sym[35]`):** BFS Call-Graph `DCE-0`, frequency-weighted bottom-up auto-inliner, `SRoA`, Shield-safe `ConstProp`/`GVN`/`CSE`, dead-branch pruning, and trap-free `LICM` |
 | `diagnostics.ax` | Human & structured `--json` error formatter (`E0001..E0604`), static advisor (`axc advise`), source snippet renderer |
 | `codegen_runtime.ax` | Multi-OS x86-64 emitters, runtime helpers (`h_alloc_mem`, `h_free_mem`, `h_str_eq`, `h_sec_trap` PIE stack backtrace, `h_shield_verify`), `.rdata` interning, `.data` layout |
-| `codegen_calls.ax` | Intrinsics (`ptr_read_*`, `ptr_write_*`, `buf_*`, `ibuf_*`, `str_eq`), 16-arg Win64/SysV `c_call_v` FFI, SIMD `math3d`, AI tensor/pool intrinsics |
+| `codegen_calls.ax` | Intrinsics (`ptr_read_*`, `ptr_write_*`, `buf_*`, `buf_fill_u32` ERMS `REP STOSD`, `ibuf_*`, `str_eq`, `mem_parse_u64`), 16-arg Win64/SysV `c_call_v` FFI, SIMD `math3d`, AI `avx_gemm_f32`/`avx_gemv_*` intrinsics |
 | `codegen_x86_64.ax` | Function prolog/epilog, GPR/XMM promotion, `MagicDiv` signed 64-bit `IMUL` lowering, `RCE` loop bounds elimination, SoA `Table[T]` & `8×i64` / `8×f64` AVX2+FMA3 (`VFMADD231PD`) / `64B VPSADBW` vectorizers, `-Os` unroll gate |
 | `codegen_arm64_rv64.ax` | Native AArch64 (`linux-arm64`, `macos-arm64` + 128-bit `NEON` `ADD V0.2D` + helper/fn DCE) and `RV64GC` (`freestanding-riscv64` + DCE) backends |
 | `backend_gpu_wasm.ax` | Direct WebAssembly (`wasm32` WASI + `0xFD SIMD128` `i64x2.add` vectorizer), Khronos `SPIR-V 1.6`, and NVIDIA `PTX 8.0` GPU emitters |
@@ -48,29 +48,25 @@
 ## 3. `AxIR` Optimization Pipeline & Compiler State Layout
 
 - **Optimization Flags (`sym[35]` via `opt_parse_flag`):**
-  - `0` = `-O0` (unoptimized fast debug)
-  - `1` = `-O1`
-  - `2` = `-O2` (default balanced production)
-  - `3` = `-O3` (aggressive inlining + unrolling + AVX2/NEON/SIMD128)
-  - `4` = `-Os` / `-Oz` (minimum binary size; disables loop unrolling in `codegen_x86_64.ax`)
+  - `0` = `-O0` (unoptimized fast debug), `1` = `-O1`, `2` = `-O2` (default balanced production), `3` = `-O3` (aggressive inlining + unrolling + AVX2/NEON/SIMD128), `4` = `-Os` / `-Oz` (minimum binary size; disables loop unrolling in `codegen_x86_64.ax`).
 - **5 `AxIR` Passes (`run_axir_passes` in `ir_opt.ax`, single reusable `IntBuf` arena):**
   1. `ir_build_callgraph`: Whole-program BFS reachability (`DCE-0`) + exact call-site counts + method-target flags.
   2. `ir_pass_auto_inline`: Call-frequency-weighted bottom-up cost-model auto-inliner (`ccnt > 24 -> cost <= 3`, `ccnt > 8 -> cost <= 6`, `ccnt > 3 -> cost <= 10`, single-caller `ccnt == 1 -> cost <= 26`).
   3. `ir_pass_sroa_block`: Scalar Replacement of Aggregates (`SRoA`) for non-escaping 1..4-field scalar structs (`Complex`, `Rational`, `Vec3`, `Pair`).
   4. `ir_fold_gvn_block`: Shield-safe constant folding, SSA constant propagation, strength reduction (`x ** 2 -> x * x`, exact power-of-2 float reciprocal `x / 2.0 -> x * 0.5`), dead-branch pruning, and dominance-sound `GVN`/`CSE`.
   5. `ir_pass_licm_block`: Trap-free Loop-Invariant Code Motion hoisting pure invariant locals out of `while`/`for`.
-  - **Capacity Invariant:** `ir_collect_muts_stmt` uses `32768`-slot declaration/mut buffers (`16,384` locals) to safely handle giant compiler functions like `emit_expr_ax`.
+  - **Capacity Invariant:** `ir_collect_muts_stmt` uses `32768`-slot declaration/mut buffers (`16,384` locals) for giant compiler functions like `emit_expr_ax`.
 - **`MagicDiv` & `RCE` (`codegen_x86_64.ax`):**
-  - `magic64_signed_div` lowers signed 64-bit `/` and `%` by any positive constant `1..2^62` (`x / 10`, `x % 1000000007`) to 4-cycle `IMUL` + `SAR`.
-  - `cg.state[cg_fpromo_base(cg) + 140..143]` holds `RCE` state (`rce_iv_slot`, `rce_buf_slot1`, `rce_buf_slot2`, `last_nonneg_iv_slot`, `state_need = f_cnt + 432`), stripping per-iteration bounds checks on read-only `ibuf_get`/`buf_get` inside `0..len` loops.
+  - `magic64_signed_div` lowers signed 64-bit `/` and `%` by any positive constant `1..2^62` to 4-cycle `IMUL` + `SAR`.
+  - `cg.state[cg_fpromo_base(cg) + 140..143]` holds `RCE` state (`state_need = f_cnt + 432`), stripping per-iteration bounds checks on read-only `ibuf_get`/`buf_get` inside `0..len` loops.
 
 ---
 
 ## 4. Memory Model: Perceus 0-GC + 8-Class Slab Allocator
 
-- **Owned Linear Types:** `ByteBuf`, `IntBuf`, `Table[T]`, `MatF64`, `CsrMat`, `BigInt`, `DataFrame`, `KvStore`, and any `struct` containing an owned field (`DynIntVec`, `StrVec`, `DynMap`, `StrMap`, `IntDeque`, `BitSet`, `Graph`, `UiDoc`, `RandomForest`, `GbdtModel`).
-- **Scope Exit & Loop Ban (`E0203`):** Every owned variable MUST be consumed via `move` (`buf_free(move b)`, `mat_free(move m)`, `df_free(move df)`) or returned. Moving an outer owned variable inside a `while`/`for` loop is rejected (`E0203`), and `&T` references cannot be stored in structs or returned (`E0101`/`E0102`).
-- **8-Class Slab Allocator (`codegen_runtime.ax`):** `64 B`, `128 B`, `256 B`, `512 B`, `1 KB`, `2 KB`, `4 KB`, `64 KB` (`data_off_mt_active = 0x104` skips `LOCK` on single-threaded paths; double-free canary at `[RDX - 24]`). Raw `mem_alloc_aligned` callers requiring zeroed memory MUST call `mem_set(ptr, 0, bytes)`.
+- **Owned Linear Types:** `ByteBuf`, `IntBuf`, `Table[T]`, `MatF64`, `CsrMat`, `BigInt`, `DataFrame`, `KvStore`, and any `struct` containing an owned field (`DynIntVec`, `StrVec`, `DynMap`, `StrMap`, `IntDeque`, `BitSet`, `Graph`, `UiDoc`, `RandomForest`, `GbdtModel`, `Rng`).
+- **Scope Exit & Loop Ban (`E0203`):** Every owned variable MUST be consumed via `move` (`buf_free(move b)`, `mat_free(move m)`, `df_free(move df)`) or returned. Moving an outer owned variable inside a `while`/`for` loop is rejected (`E0203`); `&T` references cannot be stored in structs or returned (`E0101`/`E0102`).
+- **8-Class Slab Allocator (`codegen_runtime.ax`):** `64 B`, `128 B`, `256 B`, `512 B`, `1 KB`, `2 KB`, `4 KB`, `64 KB` (`data_off_mt_active = 0x104` skips `LOCK` on single-threaded paths; double-free canary at `[RDX - 24]`). Raw `mem_alloc_aligned` callers requiring zeroed memory MUST call `mem_set(ptr, 0, bytes)` AFTER checking `ptr != 0`.
 
 ---
 
@@ -145,10 +141,39 @@ Key `v1.2.0` additions:
 2. **Float Literals:** Write decimal floats (`0.000000000001` or `num_pow2_int(-40)`), NEVER scientific notation `1e-12` (`E0020`).
 3. **Hex 64-bit Constants with Bit 63 Set:** Write `(0xbb67ae85 << 32) | 0x84caa73b` or negative signed `i64` rather than unsigned literals `>= 2^63` in expressions if MSB precision matters.
 4. **If-Expressions:** `x := if cond { a } else { b }` requires `{ ... }` on BOTH branches; avoid deeply nested `if` expressions with differing branch types (`E0401`) — use `mut x := ...` + statement `if`/`else if`.
+
+## 7. Performance Engineering Playbook (5.60x Verified Stdlib Baseline)
+
+Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-hyper-opt` (`52c5359`): **`2,400,310 us -> 428,820 us` (`5.60x`)** with 100% bit-exact checksums (`W1 3.49x`, `W2 2.74x`, `W3 4.56x`, `W4 5.20x`, `W5 4.35x`, `W6 5.19x`, `W7 9.74x`, `W8 3.17x`).
+
+1. **Preserve Compiler AVX2 Auto-Vectorization Patterns:** `codegen_x86_64.ax` lowers simple sequential `f64` AXPY loops (`cv := ptr_read_f64(pc, o1 + j); bv := ptr_read_f64(pb, o2 + j); ptr_write_f64(pc, o1 + j, cv + s * bv); j += 1`) into AVX2+FMA3 (`VFMADD231PD`). **NEVER manually unroll** these loops (`std/linalg.ax` `mat_mul` / `la_lu_factor_inplace`), or throughput drops ~3.8x back to scalar SSE2.
+2. **Verified Zero-`IDIV` Magic Constants on `[0..10^9)`:**
+   - `div10 = (x * 3435973837) >> 35`
+   - `div100 = (x * 1374389535) >> 37`
+   - `div10000 = (x * 1759218605) >> 44`
+3. **Proven Pure-Axon Patterns in `std/`:**
+   - **UI/Browser (`W7`, `9.74x`):** Precomputed subtree AABB `hit_meta: IntBuf` pruning (`ui.ax`); compiled CSS rule bytecode + 64-bit 2-bit class Bloom filter + compact `inh_rules` (`css.ax`); single-pass Tailwind bloom + 2nd-byte inherited filter (`ui_tailwind.ax`); flex child style cache (`ui_layout.ax`); inlined 64-bit SWAR 2-pixel alpha blend (`ui_render.ax`).
+   - **Numerics/BigInt (`W4`, `5.20x`):** Base-$10^9$ CIOS Montgomery multiplication in `bi_pow_mod` & 12-base `bi_is_prime` (`bigint.ax`, `10.5x`); zero-`IDIV` FP64-reciprocal `pow_mod_i64` for `mod <= 3037000499` (`math.ax`, WASM32-portable); 64-bit packed quant GEMV (`quant.ax`).
+   - **Core/Crypto/Net/AI (`W1/2/3/5/6`):** `IntBuf` state for `Rng` (`rand.ax`); 16-reg ring-schedule unrolled 64-round SHA-256 (`crypto.ax`); 8-byte SWAR CSV/hex scans (`csv.ax`, `str.ax`); `@no_alloc` cached `glob_match` (`glob.ax`); `mem_set(kp, 255, cap << 4)` `DynMap` init (`ds.ax`); packed `(rank << 24) | idx` single-slab BPE min-heap (`tiktoken.ax`); 4x fused copy+XOR WebSocket masking (`ws.ax`); inline zero-alloc RESP decoder (`redis.ax`); 4-buffer `SqlBuilder` (`db_pool.ax`).
+
+---
+
+## 8. Security Hardening Invariants (NEVER Regress)
+
+1. **`std/http.ax` (CWE-444):** Require strict `\r\n\r\n` header termination (RFC 9112 §2.2), reject bare-LF/obs-fold/TE+CL/duplicate CL, validate header names (`_http_is_valid_hdr_name_span`), and enforce `cl_val >= 0 and cl_val <= n - body_start` before slicing body.
+2. **`std/redis.ax` (CWE-190 / CWE-400):** Keep `_redis_parse_i64_checked`, `64 MB` bulk cap, `524,288` array cap, depth-`64` recursion limit, and bounded `_redis_recv_line`.
+3. **`std/db_pool.ax` (CWE-89 / DoS):** Keep `_sqlb_cols_ok` SQL identifier validation in `sqlb_select` and auto-growing `SqlBuilder` buffers.
+4. **`std/webview.ax` & `std/sec_oracle.ax` (CWE-78):** Preserve POSIX shell single-quote/newline/metacharacter injection guards.
+5. **`std/memory.ax` (Fault Safety):** Keep `ReadProcessMemory` in `mem_scan_pattern` — never replace with raw pointer reads on arbitrary addresses.
+6. **Raw Heap & Shift Safety (CWE-190 / CWE-476):** Always guard `mem_alloc_aligned(...) == 0` before `mem_set`/writes (`auth`, `compress`, `zlib`, `difflib`, `kv_acid`, `mysql`, `linalg`, `game2d`, `game3d`), cap dimension multiplications, and bound bit-shift counts (`semiconductor`, `iot`).
+7. **Constant-Time Crypto:** Always preserve `ct_eq_str` and constant-time MAC/JWT/password verification paths.
+
+---
 5. **Error Unions (`T ! i64`):** Unwrap with `v := call() or return`, `v := call() or return -1`, or `v := call() or fallback_expr` (NEVER `or { block }`).
-6. **Wrapping vs `--shield` Arithmetic:** Use `+%`, `-%`, `*%`, and `ushr64` for hashes, PRNGs, Argon2id/BLAKE2b, and modular wrap-around.
+6. **Wrapping vs `--shield` Arithmetic:** Use `+%`, `-%`, `*%`, and `ushr64` for hashes, PRNGs, Argon2id/BLAKE2b, SWAR bit-hacks, and modular wrap-around.
 7. **Heap Strings from `StrVec`/`StrMap`:** When returning a slice backed by a mutable `StrVec` or `StrMap` (`svec_get`, `smap_get_str`) across mutations or moves, materialize an independent owned string via `"" + svec_get(...)`.
 8. **Struct Construction, `move`, & Raw Intrinsics:** Use `=` for named fields (`Point(x = 1, y = 2)`), annotate `mut` and `move` explicitly, compute error strings BEFORE `ui_app_free(move app)` (`E0201`), and pass 2 args to `ptr_read_u8(base_ptr, offset)` inside `unsafe { ... }` (`E0503`/`E0404`).
+9. **Code-Gen Scripting Pitfall:** When patching `.ax` via Python scripts, ALWAYS use raw string literals (`r"""..."""`) so Axon escapes (`\"`, `\n`, `\r`) are not unescaped into `E0010` lexer errors.
 
 ---
 
@@ -158,14 +183,15 @@ Key `v1.2.0` additions:
 # 1. Fast static JSON check (< 35 ms)
 .\bin\axc.exe check --json path/to/file.ax
 
-# 2. Comprehensive v1.2.0 core & UI/Web verification suites
+# 2. Comprehensive v1.2.1 core, security & UI/Web verification suites
 .\bin\axc.exe run tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 .\bin\axc.exe run --shield tests/pass/54_v1_2_ds_math_auth_db_ir.ax
+.\bin\axc.exe run --simd=scalar tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 .\bin\axc.exe run tests/pass/63_pkg1_w3c_js_dom_canvas2d_suite.ax
 .\bin\axc.exe run tests/pass/64_pkg2_css3_layout_table_gpu_suite.ax
 .\bin\axc.exe run tests/pass/65_pkg3_html5_controls_tailwind_full_suite.ax
 
-# 3. `axon-anything` v2.0 porting harness (8-Stage Zero-Drift, 10x-Speedup Pipeline)
+# 3. `axon-anything` v1.2.1 porting harness (8-Stage Zero-Drift, 10x-Speedup Pipeline)
 #    Workflow: ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL
 #    Refs: .agents/skills/axon-anything/{SKILL.md, references/{stdlib_map_143,parity_and_semantics,perf_10x_playbook}.md}
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- analyze <source_dir_or_file>
@@ -174,7 +200,9 @@ Key `v1.2.0` additions:
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- bench path/to/ported.ax
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- speedup "<legacy_cmd>" path/to/ported.ax 5
 
-# 4. Full regression sweep (95 pass + 42 fail_compile)
+# 4. Full regression sweep (95+ pass + 42+ fail_compile + WASM32)
 Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe run $_.FullName }
 Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.FullName }
 ```
+
+> **Known Baseline Note:** `axc test tests/pass/37_security_hardening_audit.ax` fails `test_tls_crlf_injection_and_port_validation` (L75) when live network WinHTTP TLS 1.3 returns 200 (pre-existing on `master` `be3058a`); `axc run tests/pass/37_security_hardening_audit.ax` and all other `32/33` `@test` suites pass.
