@@ -170,9 +170,12 @@ fn compute_all_struct_abi_layouts(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, s
         }
     }
 
-    // Fixed-point layout pass (supports nested structs up to depth 12)
+    // Fixed-point layout pass (converges up to depth 64; rejects CWE-190 size overflow > 1 GiB or non-converging cycles!)
+    max_abi_bytes := 0x3FFFFFFF
     mut it := 0
-    while it < 12 {
+    mut any_changed := true
+    while it < 64 and any_changed {
+        any_changed = false
         mut si := 0
         while si < s_cnt {
             s_off := s_meta_base + si * 6
@@ -183,6 +186,8 @@ fn compute_all_struct_abi_layouts(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, s
             a_off := abi_base + si * 4
             rm := ibuf_get(sym, a_off)
             f_abi_base := ibuf_get(sym, a_off + 3)
+            prev_sz := ibuf_get(sym, a_off + 1)
+            prev_al := ibuf_get(sym, a_off + 2)
 
             if rm == repr_none() {
                 // Default Axon struct layout: 8-byte slots from `sema_perceus`
@@ -210,10 +215,12 @@ fn compute_all_struct_abi_layouts(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, s
                     ibuf_set(sym, fb + 3, ak)
                     fi += 1
                 }
+                if bsz != prev_sz or 8 != prev_al { any_changed = true }
             } else {
                 // Explicit `@repr(std430)` / `@repr(std140)` / `@repr(C)` byte-exact layout
                 mut cur_off := 0
                 mut max_align := 1
+                mut ovf_err := false
                 mut fi := 0
                 while fi < fl_cnt {
                     fd := ibuf_get(extra, fl_off + fi)
@@ -256,12 +263,17 @@ fn compute_all_struct_abi_layouts(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, s
                         f_al = 4
                     }
                     aligned_off := align_up(cur_off, f_al)
+                    if aligned_off < cur_off or f_sz < 0 or aligned_off > max_abi_bytes or f_sz > max_abi_bytes - aligned_off {
+                        ovf_err = true
+                        cur_off = max_abi_bytes
+                    } else {
+                        cur_off = aligned_off + f_sz
+                    }
                     fb := f_abi_base + fi * 4
                     ibuf_set(sym, fb, aligned_off)
                     ibuf_set(sym, fb + 1, f_sz)
                     ibuf_set(sym, fb + 2, f_al)
                     ibuf_set(sym, fb + 3, ak)
-                    cur_off = aligned_off + f_sz
                     if f_al > max_align { max_align = f_al }
                     fi += 1
                 }
@@ -271,15 +283,33 @@ fn compute_all_struct_abi_layouts(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, s
                 mut tot_sz := 0
                 if fl_cnt > 0 {
                     tot_sz = align_up(cur_off, max_align)
+                    if ovf_err or tot_sz < cur_off or tot_sz > max_abi_bytes {
+                        if validate_repr {
+                            abi_record_sema_err(sym, 409, ast_span(nodes, snid))
+                        }
+                        tot_sz = max_abi_bytes
+                    }
                 } else if validate_repr and it == 0 and (rm == repr_std430() or rm == repr_std140()) {
                     abi_record_sema_err(sym, 409, ast_span(nodes, snid))
                 }
                 ibuf_set(sym, a_off + 1, tot_sz)
                 ibuf_set(sym, a_off + 2, max_align)
+                if tot_sz != prev_sz or max_align != prev_al { any_changed = true }
             }
             si += 1
         }
         it += 1
+    }
+    if any_changed and validate_repr {
+        // Unconverged nested `@repr(...)` cycle or depth > 64 -> fail closed with E0409
+        mut si := 0
+        while si < s_cnt {
+            if ibuf_get(sym, abi_base + si * 4) != repr_none() {
+                abi_record_sema_err(sym, 409, ast_span(nodes, ibuf_get(sym, s_meta_base + si * 6 + 5)))
+                break
+            }
+            si += 1
+        }
     }
 }
 
@@ -394,9 +424,10 @@ fn spv_is_terminator_op(op: i64) -> bool {
 }
 
 fn spv_type_std430_size_align(tkind: IntBuf, ta: IntBuf, tb: IntBuf, sm_off: IntBuf, sm_cnt: IntBuf, sm_list: IntBuf, tid: i64, bound: i64, depth: i64) -> i64 {
-    // Returns `(align << 32) | size` for SPIR-V type ID `tid`, or `-1` if unsized/unknown
+    // Returns `(align << 32) | size` for SPIR-V type ID `tid`, `-2` if OpTypeBool found, or `-1` if unsized/unknown
     if tid <= 0 or tid >= bound or depth > 16 { return -1 }
     k := ibuf_get(tkind, tid)
+    if k == 20 { return -2 } // OpTypeBool is illegal anywhere inside Vulkan Block layouts!
     if k == 21 or k == 22 { // OpTypeInt / OpTypeFloat: ta = bit width
         w := ibuf_get(ta, tid)
         if w == 32 { return (4 << 32) | 4 }
@@ -439,7 +470,7 @@ fn spv_type_std430_size_align(tkind: IntBuf, ta: IntBuf, tb: IntBuf, sm_off: Int
         while m < mc {
             mt := ibuf_get(sm_list, mo + m)
             mp := spv_type_std430_size_align(tkind, ta, tb, sm_off, sm_cnt, sm_list, mt, bound, depth + 1)
-            if mp < 0 { return -1 }
+            if mp < 0 { return mp }
             msz := mp & 0xFFFFFFFF
             mal := ushr64(mp, 32)
             cur = align_up(cur, mal) + msz
@@ -586,12 +617,18 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                 sp_w += 1
             }
             if not found_nul { status = spv_fail(err_out, -8, "OpEntryPoint name missing NUL terminator"); break }
+            ep_idx := ibuf_len(eps) / 3 + 1
             while sp_w < pos + wc {
                 iv := spv_read_u32(spv, sp_w)
                 if iv <= 0 or iv >= bound { status = spv_fail(err_out, -9, "OpEntryPoint interface ID out of bound"); break }
-                ibuf_set(ep_iface, iv, 1)
+                if ibuf_get(ep_iface, iv) == ep_idx {
+                    status = spv_fail(err_out, -20, "Duplicate interface variable ID in OpEntryPoint (VUID-StandaloneSpirv-OpEntryPoint-08721)")
+                    break
+                }
+                ibuf_set(ep_iface, iv, ep_idx)
                 sp_w += 1
             }
+            if status != 0 { break }
             if ibuf_len(eps) + 3 > 64 {
                 status = spv_fail(err_out, -18, "SPIR-V entry point count exceeds validator limit")
                 break
@@ -745,9 +782,18 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                 status = spv_fail(err_out, -14, "OpVariable result type must be OpTypePointer with matching StorageClass")
                 break
             }
+            if not in_fn and sc == 7 {
+                status = spv_fail(err_out, -14, "Module-scope OpVariable cannot use Function StorageClass")
+                break
+            }
+            if in_fn and (not fn_has_label or sc != 7) {
+                status = spv_fail(err_out, -14, "Function-scope OpVariable must appear after OpLabel with Function StorageClass")
+                break
+            }
             ibuf_set(id_def, rid, op)
             ibuf_set(v_sc, rid, sc)
             ibuf_set(v_ty, rid, rt)
+            if in_fn { last_body_op = op }
         } else if op == 54 { // OpFunction
             if in_fn { status = spv_fail(err_out, -15, "Nested OpFunction without OpFunctionEnd"); break }
             if wc != 5 { status = spv_fail(err_out, -15, "Malformed OpFunction"); break }
@@ -775,8 +821,12 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                 fn_has_label = true
                 last_body_op = op
             } else {
+                if not fn_has_label and op != 55 {
+                    status = spv_fail(err_out, -16, "SPIR-V function body instruction appears before OpLabel")
+                    break
+                }
                 // Track result IDs for common function body ops & mark used global variables
-                if op == 61 or op == 65 or (op >= 128 and op <= 145) {
+                if op == 61 or op == 65 or (op >= 127 and op <= 145) {
                     if wc >= 3 {
                         rid := spv_read_u32(spv, pos + 2)
                         if rid <= 0 or rid >= bound { status = spv_fail(err_out, -9, "Body instruction result ID out of bound"); break }
@@ -797,6 +847,10 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                 } else if op == 62 and wc >= 3 { // OpStore ptr
                     ptr_id := spv_read_u32(spv, pos + 1)
                     if ptr_id > 0 and ptr_id < bound and ibuf_get(v_sc, ptr_id) >= 0 {
+                        if ibuf_get(v_sc, ptr_id) == 1 {
+                            status = spv_fail(err_out, -16, "SPIR-V violation: OpStore cannot write to read-only Input variable")
+                            break
+                        }
                         ibuf_set(var_used, ptr_id, 1)
                     }
                 }
@@ -864,6 +918,10 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
     mut vid := 1
     while status == 0 and vid < bound {
         sc := ibuf_get(v_sc, vid)
+        if ibuf_get(ep_iface, vid) != 0 and (sc < 0 or sc == 7) {
+            status = spv_fail(err_out, -20, "OpEntryPoint interface ID must be a module-scope OpVariable")
+            break
+        }
         if sc >= 0 {
             // SPIR-V 1.4+ interface check: every global var statically used must be in OpEntryPoint
             if ver_min >= 4 and sc != 7 and ibuf_get(var_used, vid) == 1 and ibuf_get(ep_iface, vid) == 0 {
@@ -933,6 +991,20 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                 }
                 mc := ibuf_get(sm_cnt, sid)
                 mo := ibuf_get(sm_off, sid)
+                if mc <= 0 {
+                    status = spv_fail(err_out, -34, "Block/std430 OpTypeStruct cannot be empty (0 members)")
+                    break
+                }
+                // Reject any OpMemberDecorate targeting an out-of-range member index on this struct
+                mut oob_di := 0
+                while oob_di < mdec_cnt {
+                    if ibuf_get(mdec, oob_di * 4) == sid and ibuf_get(mdec, oob_di * 4 + 1) >= mc {
+                        status = spv_fail(err_out, -28, "OpMemberDecorate targets out-of-range struct member index")
+                        break
+                    }
+                    oob_di += 1
+                }
+                if status != 0 { break }
                 mut prev_end := 0
                 mut m := 0
                 while status == 0 and m < mc {
@@ -948,7 +1020,7 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                         status = spv_fail(err_out, -27, "OpTypeRuntimeArray must only be the last member of a Block struct")
                         break
                     }
-                    // Lookup member decorations (Offset, ColMajor/RowMajor, MatrixStride)
+                    // Lookup member decorations (Offset, ColMajor/RowMajor, MatrixStride) — fail on duplicate Offset
                     mut has_off := false
                     mut m_off := 0
                     mut has_maj := false
@@ -959,12 +1031,22 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                         if ibuf_get(mdec, db) == sid and ibuf_get(mdec, db + 1) == m {
                             dk := ibuf_get(mdec, db + 2)
                             dv := ibuf_get(mdec, db + 3)
-                            if dk == 35 { has_off = true; m_off = dv }
-                            else if dk == 4 or dk == 5 { has_maj = true }
-                            else if dk == 7 { m_stride = dv }
+                            if dk == 35 {
+                                if has_off {
+                                    status = spv_fail(err_out, -28, "Duplicate OpMemberDecorate Offset on same struct member")
+                                    break
+                                }
+                                has_off = true
+                                m_off = dv
+                            } else if dk == 4 or dk == 5 {
+                                has_maj = true
+                            } else if dk == 7 {
+                                m_stride = dv
+                            }
                         }
                         di += 1
                     }
+                    if status != 0 { break }
                     if not has_off {
                         status = spv_fail(err_out, -28, "Block/std430 struct member missing OpMemberDecorate Offset")
                         break
@@ -973,30 +1055,50 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                         status = spv_fail(err_out, -29, "Block/std430 struct member Offset overlaps previous member")
                         break
                     }
-                    if mk == 24 { // OpTypeMatrix requires ColMajor/RowMajor + MatrixStride >= 16 aligned to 16
-                        if not has_maj or m_stride < 16 or (m_stride & 15) != 0 {
+                    if mk == 24 { // OpTypeMatrix requires ColMajor/RowMajor + MatrixStride >= col_align aligned to col_align
+                        col_pk := spv_type_std430_size_align(t_kind, t_a, t_b, sm_off, sm_cnt, sm_list, ibuf_get(t_a, mt), bound, 0)
+                        if col_pk < 0 {
+                            status = spv_fail(err_out, -34, "Invalid OpTypeMatrix component/column layout in Block struct")
+                            break
+                        }
+                        col_al := ushr64(col_pk, 32)
+                        if not has_maj or col_al < 8 or m_stride < col_al or (m_stride % col_al) != 0 {
                             status = spv_fail(err_out, -30, "Block/std430 matrix member missing ColMajor/RowMajor or valid MatrixStride")
                             break
                         }
                     }
-                    if mk == 29 or mk == 28 { // RuntimeArray / Array requires valid ArrayStride
+                    if mk == 29 or mk == 28 { // RuntimeArray / Array requires valid ArrayStride and valid sized element type
                         et := ibuf_get(t_a, mt)
                         st := ibuf_get(d_stride, mt)
                         if st <= 0 {
                             status = spv_fail(err_out, -31, "Array inside Block struct missing OpDecorate ArrayStride")
                             break
                         }
+                        if ibuf_get(t_kind, et) == 20 {
+                            status = spv_fail(err_out, -26, "Vulkan violation: OpTypeBool array is forbidden inside Block structs")
+                            break
+                        }
                         if ibuf_get(t_kind, et) == 30 {
                             ibuf_set(s_chk, et, ibuf_get(s_chk, et) | 2)
                         }
                         epk := spv_type_std430_size_align(t_kind, t_a, t_b, sm_off, sm_cnt, sm_list, et, bound, 0)
-                        if epk >= 0 {
-                            esz := epk & 0xFFFFFFFF
-                            eal := ushr64(epk, 32)
-                            if st < esz or (eal > 1 and (st % eal) != 0) or (eal > 1 and (m_off % eal) != 0) {
-                                status = spv_fail(err_out, -32, "SPIR-V ArrayStride or Offset violates std430 alignment/size")
-                                break
-                            }
+                        if epk == -2 {
+                            status = spv_fail(err_out, -26, "Vulkan violation: OpTypeBool is forbidden inside StorageBuffer/Uniform Block structs")
+                            break
+                        }
+                        if epk < 0 {
+                            status = spv_fail(err_out, -34, "Array inside Block struct has illegal or unsized element type")
+                            break
+                        }
+                        esz := epk & 0xFFFFFFFF
+                        eal := ushr64(epk, 32)
+                        if esz <= 0 or st < esz or (eal > 1 and (st % eal) != 0) or (eal > 1 and (m_off % eal) != 0) {
+                            status = spv_fail(err_out, -32, "SPIR-V ArrayStride or Offset violates std430 alignment/size")
+                            break
+                        }
+                        if m_off + st > 0xFFFFFFFF {
+                            status = spv_fail(err_out, -33, "SPIR-V member Offset + ArrayStride exceeds 32-bit limit")
+                            break
                         }
                         prev_end = m_off + st
                     } else {
@@ -1004,17 +1106,25 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
                             ibuf_set(s_chk, mt, ibuf_get(s_chk, mt) | 2)
                         }
                         mpk := spv_type_std430_size_align(t_kind, t_a, t_b, sm_off, sm_cnt, sm_list, mt, bound, 0)
-                        if mpk >= 0 {
-                            msz := mpk & 0xFFFFFFFF
-                            mal := ushr64(mpk, 32)
-                            if mal > 1 and (m_off % mal) != 0 {
-                                status = spv_fail(err_out, -33, "SPIR-V member Offset violates std430 alignment (4-16 byte drift)")
-                                break
-                            }
-                            prev_end = m_off + msz
-                        } else {
-                            prev_end = m_off
+                        if mpk == -2 {
+                            status = spv_fail(err_out, -26, "Vulkan violation: OpTypeBool is forbidden inside StorageBuffer/Uniform Block structs")
+                            break
                         }
+                        if mpk < 0 {
+                            status = spv_fail(err_out, -34, "Block/std430 struct contains illegal or unsized member type")
+                            break
+                        }
+                        msz := mpk & 0xFFFFFFFF
+                        mal := ushr64(mpk, 32)
+                        if msz <= 0 or (mal > 1 and (m_off % mal) != 0) {
+                            status = spv_fail(err_out, -33, "SPIR-V member Offset violates std430 alignment (4-16 byte drift)")
+                            break
+                        }
+                        if m_off + msz > 0xFFFFFFFF {
+                            status = spv_fail(err_out, -33, "SPIR-V member Offset + size exceeds 32-bit limit")
+                            break
+                        }
+                        prev_end = m_off + msz
                     }
                     m += 1
                 }
@@ -1049,21 +1159,181 @@ fn spv_validate_binary(spv: ByteBuf, err_out: ByteBuf) -> i64 {
 }
 
 // ============================================================================
-// PART 3: Safe External `spirv-val` Process Gate (CWE-78 & CWE-377 Hardened)
+// PART 3: Hardened External `spirv-val` Gate (CWE-78 / CWE-377 / CWE-427 / CWE-59)
 // ============================================================================
 
 fn gpu_gate_is_safe_path(p: str) -> bool {
     n := str_len(p)
     if n <= 0 or n > 260 { return false }
+    // Reject UNC network paths (`\\server\share` / `//server/share`) to prevent SMB/NTLM relay (CWE-40/427)
+    if n >= 2 and (str_byte(p, 0) == 92 or str_byte(p, 0) == 47) and (str_byte(p, 1) == 92 or str_byte(p, 1) == 47) {
+        return false
+    }
     mut i := 0
     while i < n {
         b := str_byte(p, i)
-        ok_c := (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 47 or b == 92 or b == 46 or b == 95 or b == 45 or b == 58 or b == 32
+        ok_c := (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 47 or b == 92 or b == 46 or b == 95 or b == 45 or b == 58 or b == 32 or b == 40 or b == 41
         if not ok_c { return false }
         if b == 46 and i + 1 < n and str_byte(p, i + 1) == 46 { return false }
         i += 1
     }
     return true
+}
+
+fn gpu_gate_is_abs_win_dir(p: str) -> bool {
+    n := str_len(p)
+    if n < 3 or not gpu_gate_is_safe_path(p) { return false }
+    c0 := str_byte(p, 0)
+    is_alpha := (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)
+    return is_alpha and str_byte(p, 1) == 58 and (str_byte(p, 2) == 92 or str_byte(p, 2) == 47)
+}
+
+fn gpu_gate_path_ci_eq(a: str, b: str) -> bool {
+    mut na := str_len(a)
+    mut nb := str_len(b)
+    while na > 3 and (str_byte(a, na - 1) == 92 or str_byte(a, na - 1) == 47) { na -= 1 }
+    while nb > 3 and (str_byte(b, nb - 1) == 92 or str_byte(b, nb - 1) == 47) { nb -= 1 }
+    if na != nb { return false }
+    mut i := 0
+    while i < na {
+        mut ca := str_byte(a, i)
+        mut cb := str_byte(b, i)
+        if ca == 47 { ca = 92 }
+        if cb == 47 { cb = 92 }
+        if ca >= 65 and ca <= 90 { ca += 32 }
+        if cb >= 65 and cb <= 90 { cb += 32 }
+        if ca != cb { return false }
+        i += 1
+    }
+    return true
+}
+
+fn gpu_gate_read_env_str(k32: i64, var_name: str, max_len: i64) -> str {
+    vn := str_len(var_name)
+    if k32 == 0 or vn <= 0 or vn > 64 or max_len <= 0 { return "" }
+    unsafe {
+        f_ge := dll_sym(k32, "GetEnvironmentVariableA")
+        if f_ge == 0 { return "" }
+        cname := mem_alloc_aligned(vn + 8)
+        vbuf := mem_alloc_aligned(max_len + 16)
+        av := mem_alloc_aligned(32)
+        mut out_s := ""
+        if cname != 0 and vbuf != 0 and av != 0 {
+            mut i := 0
+            while i < vn { ptr_write_u8(cname, i, str_byte(var_name, i)); i += 1 }
+            ptr_write_u8(cname, vn, 0)
+            ptr_write_i64(av, 0, cname)
+            ptr_write_i64(av, 1, vbuf)
+            ptr_write_i64(av, 2, max_len)
+            r := c_call_v(f_ge, 3, av) & 0xFFFFFFFF
+            if r > 0 and r < max_len {
+                tmp := buf_new(r + 4)
+                mut j := 0
+                while j < r { buf_push(tmp, ptr_read_u8(vbuf, j)); j += 1 }
+                out_s = f"{buf_slice_str(tmp, 0, r)}"
+                buf_free(move tmp)
+            }
+        }
+        if av != 0 { mem_free_aligned(av) }
+        if vbuf != 0 { mem_free_aligned(vbuf) }
+        if cname != 0 { mem_free_aligned(cname) }
+        return out_s
+    }
+}
+
+fn gpu_gate_win_is_regular_file(k32: i64, path: str) -> bool {
+    n := str_len(path)
+    if k32 == 0 or n <= 0 or n > 260 or not gpu_gate_is_safe_path(path) { return false }
+    unsafe {
+        f_attr := dll_sym(k32, "GetFileAttributesA")
+        if f_attr == 0 { return false }
+        cp := mem_alloc_aligned(n + 8)
+        av := mem_alloc_aligned(24)
+        mut ok := false
+        if cp != 0 and av != 0 {
+            mut i := 0
+            while i < n { ptr_write_u8(cp, i, str_byte(path, i)); i += 1 }
+            ptr_write_u8(cp, n, 0)
+            ptr_write_i64(av, 0, cp)
+            attrs := c_call_v(f_attr, 1, av) & 0xFFFFFFFF
+            // Reject missing (0xFFFFFFFF), directories (0x10), and reparse points/symlinks (0x400)
+            if attrs != 0xFFFFFFFF and (attrs & 0x410) == 0 {
+                ok = true
+            }
+        }
+        if av != 0 { mem_free_aligned(av) }
+        if cp != 0 { mem_free_aligned(cp) }
+        return ok
+    }
+}
+
+// CWE-427 Hardened Resolver: resolves `spirv-val.exe` strictly from `%VULKAN_SDK%\Bin` or explicit absolute
+// `%PATH%` directories — NEVER from CWD (`.`) or UNC network shares (`\\server\share`)!
+fn gpu_gate_find_trusted_spirv_val(k32: i64) -> str {
+    if k32 == 0 { return "" }
+    // 1. Prefer official `%VULKAN_SDK%\Bin\spirv-val.exe` when configured
+    vk_sdk := gpu_gate_read_env_str(k32, "VULKAN_SDK", 240)
+    if gpu_gate_is_abs_win_dir(vk_sdk) {
+        mut sep := "\\"
+        if str_byte(vk_sdk, str_len(vk_sdk) - 1) == 92 or str_byte(vk_sdk, str_len(vk_sdk) - 1) == 47 { sep = "" }
+        cand := f"{vk_sdk}{sep}Bin\\spirv-val.exe"
+        if gpu_gate_win_is_regular_file(k32, cand) {
+            return cand
+        }
+    }
+
+    // 2. Capture CWD so we strictly exclude CWD from `%PATH%` lookup (prevents CWE-427 repo-drop binary hijack!)
+    mut cwd := ""
+    unsafe {
+        f_cwd := dll_sym(k32, "GetCurrentDirectoryA")
+        if f_cwd != 0 {
+            cbuf := mem_alloc_aligned(300)
+            av := mem_alloc_aligned(24)
+            if cbuf != 0 and av != 0 {
+                ptr_write_i64(av, 0, 260)
+                ptr_write_i64(av, 1, cbuf)
+                r := c_call_v(f_cwd, 2, av) & 0xFFFFFFFF
+                if r > 0 and r < 260 {
+                    tb := buf_new(r + 4)
+                    mut j := 0
+                    while j < r { buf_push(tb, ptr_read_u8(cbuf, j)); j += 1 }
+                    cwd = f"{buf_slice_str(tb, 0, r)}"
+                    buf_free(move tb)
+                }
+            }
+            if av != 0 { mem_free_aligned(av) }
+            if cbuf != 0 { mem_free_aligned(cbuf) }
+        }
+    }
+
+    // 3. Scan `;`-delimited `%PATH%` entries (absolute local drive paths only, excluding CWD)
+    path_env := gpu_gate_read_env_str(k32, "PATH", 32768)
+    plen := str_len(path_env)
+    mut seg_start := 0
+    mut i := 0
+    while i <= plen {
+        is_end := i == plen or str_byte(path_env, i) == 59
+        if is_end {
+            mut s0 := seg_start
+            mut s1 := i
+            while s0 < s1 and (str_byte(path_env, s0) == 32 or str_byte(path_env, s0) == 34) { s0 += 1 }
+            while s1 > s0 and (str_byte(path_env, s1 - 1) == 32 or str_byte(path_env, s1 - 1) == 34) { s1 -= 1 }
+            if s1 - s0 >= 3 and s1 - s0 <= 230 {
+                dir := str_slice(path_env, s0, s1)
+                if gpu_gate_is_abs_win_dir(dir) and (str_len(cwd) == 0 or not gpu_gate_path_ci_eq(dir, cwd)) {
+                    mut sep := "\\"
+                    if str_byte(dir, str_len(dir) - 1) == 92 or str_byte(dir, str_len(dir) - 1) == 47 { sep = "" }
+                    cand := f"{dir}{sep}spirv-val.exe"
+                    if gpu_gate_win_is_regular_file(k32, cand) {
+                        return cand
+                    }
+                }
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    return ""
 }
 
 fn gpu_gate_env_is_one(var_name: str) -> bool {
@@ -1072,27 +1342,8 @@ fn gpu_gate_env_is_one(var_name: str) -> bool {
     unsafe {
         k := dll_load("kernel32.dll")
         if k != 0 {
-            f_ge := dll_sym(k, "GetEnvironmentVariableA")
-            if f_ge != 0 {
-                cname := mem_alloc_aligned(vn + 8)
-                vbuf := mem_alloc_aligned(32)
-                av := mem_alloc_aligned(32)
-                mut hit := false
-                if cname != 0 and vbuf != 0 and av != 0 {
-                    mut i := 0
-                    while i < vn { ptr_write_u8(cname, i, str_byte(var_name, i)); i += 1 }
-                    ptr_write_u8(cname, vn, 0)
-                    ptr_write_i64(av, 0, cname)
-                    ptr_write_i64(av, 1, vbuf)
-                    ptr_write_i64(av, 2, 16)
-                    r := c_call_v(f_ge, 3, av) & 0xFFFFFFFF
-                    if r >= 1 and ptr_read_u8(vbuf, 0) == 49 { hit = true }
-                }
-                if av != 0 { mem_free_aligned(av) }
-                if vbuf != 0 { mem_free_aligned(vbuf) }
-                if cname != 0 { mem_free_aligned(cname) }
-                return hit
-            }
+            val := gpu_gate_read_env_str(k, var_name, 16)
+            return str_len(val) == 1 and str_byte(val, 0) == 49
         }
     }
     return false
@@ -1122,8 +1373,105 @@ fn gpu_gate_rm_temp(path: str) {
     }
 }
 
+// CWE-377 / CWE-59 Hardened Exclusive Temp Writer: creates a brand-new temp `.spv` inside `%TEMP%`
+// with `CreateFileA(..., CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY)` and `dwShareMode = 0`.
+fn gpu_gate_write_temp_spv_exclusive(k32: i64, host_pid: i64, spv_buf: ByteBuf) -> str {
+    nbytes := buf_len(spv_buf)
+    if k32 == 0 or nbytes <= 0 or nbytes > 16777216 { return "" }
+    mut temp_dir := ""
+    unsafe {
+        f_tp := dll_sym(k32, "GetTempPathA")
+        if f_tp != 0 {
+            tbuf := mem_alloc_aligned(280)
+            av := mem_alloc_aligned(24)
+            if tbuf != 0 and av != 0 {
+                ptr_write_i64(av, 0, 240)
+                ptr_write_i64(av, 1, tbuf)
+                r := c_call_v(f_tp, 2, av) & 0xFFFFFFFF
+                if r > 0 and r < 220 {
+                    tb := buf_new(r + 4)
+                    mut j := 0
+                    while j < r { buf_push(tb, ptr_read_u8(tbuf, j)); j += 1 }
+                    temp_dir = f"{buf_slice_str(tb, 0, r)}"
+                    buf_free(move tb)
+                }
+            }
+            if av != 0 { mem_free_aligned(av) }
+            if tbuf != 0 { mem_free_aligned(tbuf) }
+        }
+    }
+    if not gpu_gate_is_abs_win_dir(temp_dir) { return "" }
+    mut sep := "\\"
+    if str_byte(temp_dir, str_len(temp_dir) - 1) == 92 or str_byte(temp_dir, str_len(temp_dir) - 1) == 47 { sep = "" }
+
+    unsafe {
+        f_cf := dll_sym(k32, "CreateFileA")
+        f_wf := dll_sym(k32, "WriteFile")
+        f_ch := dll_sym(k32, "CloseHandle")
+        if f_cf == 0 or f_wf == 0 or f_ch == 0 { return "" }
+
+        raw_bytes := mem_alloc_aligned(nbytes + 16)
+        if raw_bytes == 0 { return "" }
+        mut bi := 0
+        while bi < nbytes { ptr_write_u8(raw_bytes, bi, buf_get(spv_buf, bi)); bi += 1 }
+
+        av := mem_alloc_aligned(64)
+        written_box := mem_alloc_aligned(16)
+        mut result_path := ""
+        if av != 0 and written_box != 0 {
+            mut attempt := 0
+            while attempt < 8 {
+                tag := (clock_ns() ^ cpu_rdtsc() ^ (host_pid << 16) ^ (attempt * 2654435761)) & 0x7FFFFFFF
+                cand := f"{temp_dir}{sep}axon_spv_{host_pid}_{tag}_{attempt}.spv"
+                clen := str_len(cand)
+                if clen <= 255 and gpu_gate_is_safe_path(cand) {
+                    cp := mem_alloc_aligned(clen + 8)
+                    if cp != 0 {
+                        mut k := 0
+                        while k < clen { ptr_write_u8(cp, k, str_byte(cand, k)); k += 1 }
+                        ptr_write_u8(cp, clen, 0)
+                        // CreateFileA(cp, GENERIC_WRITE, 0, NULL, CREATE_NEW=1, FILE_ATTRIBUTE_TEMPORARY=0x100, NULL)
+                        ptr_write_i64(av, 0, cp)
+                        ptr_write_i64(av, 1, 0x40000000)
+                        ptr_write_i64(av, 2, 0)
+                        ptr_write_i64(av, 3, 0)
+                        ptr_write_i64(av, 4, 1)
+                        ptr_write_i64(av, 5, 0x100)
+                        ptr_write_i64(av, 6, 0)
+                        fh := c_call_v(f_cf, 7, av)
+                        mem_free_aligned(cp)
+                        if fh != -1 and fh != 0 {
+                            ptr_write_i64(written_box, 0, 0)
+                            ptr_write_i64(av, 0, fh)
+                            ptr_write_i64(av, 1, raw_bytes)
+                            ptr_write_i64(av, 2, nbytes)
+                            ptr_write_i64(av, 3, written_box)
+                            ptr_write_i64(av, 4, 0)
+                            w_ok := (c_call_v(f_wf, 5, av) & 0xFFFFFFFF) != 0
+                            w_cnt := ptr_read_i64(written_box, 0) & 0xFFFFFFFF
+                            ptr_write_i64(av, 0, fh)
+                            _cl := c_call_v(f_ch, 1, av)
+                            if w_ok and w_cnt == nbytes {
+                                result_path = cand
+                                break
+                            }
+                            gpu_gate_rm_temp(cand)
+                            break
+                        }
+                    }
+                }
+                attempt += 1
+            }
+        }
+        if written_box != 0 { mem_free_aligned(written_box) }
+        if av != 0 { mem_free_aligned(av) }
+        mem_free_aligned(raw_bytes)
+        return result_path
+    }
+}
+
 // Validates `spv_buf` using (1) built-in Khronos SPIR-V 1.6 + std430 verifier AND
-// (2) external `spirv-val --target-env vulkan1.3` when available (or mandatory if `require_ext` or `AXC_REQUIRE_SPIRV_VAL=1`).
+// (2) external trusted `spirv-val --target-env vulkan1.3` when installed (mandatory if `require_ext` or `AXC_REQUIRE_SPIRV_VAL=1`).
 // Returns `true` if the gate passes; `false` on any validation error.
 fn gpu_gate_validate_spv(spv_buf: ByteBuf, label: str, require_ext_in: bool) -> bool {
     err_buf := buf_new(512)
@@ -1138,12 +1486,11 @@ fn gpu_gate_validate_spv(spv_buf: ByteBuf, label: str, require_ext_in: bool) -> 
 
     require_ext := require_ext_in or gpu_gate_env_is_one("AXC_REQUIRE_SPIRV_VAL")
     // Detect Windows host (`h_os_exec` runs `CreateProcessA`; on static ELF64/Mach-O CI invokes `spirv-val` directly)
-    mut is_win_host := false
+    mut k32 := 0
     mut host_pid := 0
     unsafe {
-        k32 := dll_load("kernel32.dll")
+        k32 = dll_load("kernel32.dll")
         if k32 != 0 {
-            is_win_host = true
             f_pid := dll_sym(k32, "GetCurrentProcessId")
             if f_pid != 0 {
                 av_p := mem_alloc_aligned(16)
@@ -1154,7 +1501,7 @@ fn gpu_gate_validate_spv(spv_buf: ByteBuf, label: str, require_ext_in: bool) -> 
             }
         }
     }
-    if not is_win_host {
+    if k32 == 0 {
         if require_ext {
             println(f"[AXC GPU GATE FAIL] `{label}`: `--require-spirv-val` requested on non-Windows static target; invoke `spirv-val --target-env vulkan1.3` directly on emitted `.spv`")
             return false
@@ -1163,27 +1510,31 @@ fn gpu_gate_validate_spv(spv_buf: ByteBuf, label: str, require_ext_in: bool) -> 
         return true
     }
 
-    // Write unpredictable per-process temp `.spv` (CWE-377 safe) and invoke `spirv-val --target-env vulkan1.3` once
-    spv_tag := (clock_ns() ^ cpu_rdtsc() ^ (host_pid << 16) ^ (buf_len(spv_buf) << 4)) & 0x7FFFFFFF
-    tmp_spv := f".axon_spv_val_{spv_tag}.spv"
-    if not gpu_gate_is_safe_path(tmp_spv) {
-        return false
-    }
-    wr := fs_write_file(tmp_spv, spv_buf) or -1
-    if wr < 0 {
-        println(f"[AXC GPU GATE FAIL] `{label}`: failed to write temp `.spv` for `spirv-val`")
-        return false
-    }
-    val_rc := os_exec(f"spirv-val --target-env vulkan1.3 \"{tmp_spv}\"")
-    gpu_gate_rm_temp(tmp_spv)
-    if val_rc < 0 {
+    // Resolve trusted `spirv-val.exe` strictly from `%VULKAN_SDK%\Bin` or non-CWD `%PATH%` (blocks CWE-427!)
+    spv_exe := gpu_gate_find_trusted_spirv_val(k32)
+    if str_len(spv_exe) == 0 {
         if require_ext {
-            println(f"[AXC GPU GATE FAIL] `{label}`: `--require-spirv-val` / `AXC_REQUIRE_SPIRV_VAL=1` set, but `spirv-val` was not found in PATH")
+            println(f"[AXC GPU GATE FAIL] `{label}`: `--require-spirv-val` / `AXC_REQUIRE_SPIRV_VAL=1` set, but `spirv-val` was not found in trusted PATH / VULKAN_SDK")
             return false
         }
         println(f"[AXC GPU GATE PASS] `{label}` ({buf_len(spv_buf)} bytes): built-in SPIR-V 1.6 + std430 audit clean (external `spirv-val` not in PATH)")
         return true
     }
+
+    // Create exclusive temp `.spv` inside `%TEMP%` with `CREATE_NEW` (blocks CWE-377 / CWE-59!)
+    tmp_spv := gpu_gate_write_temp_spv_exclusive(k32, host_pid, spv_buf)
+    if str_len(tmp_spv) == 0 {
+        println(f"[AXC GPU GATE FAIL] `{label}`: failed to create exclusive temp `.spv` in %TEMP% for `spirv-val`")
+        return false
+    }
+    cmd_line := f"\"{spv_exe}\" --target-env vulkan1.3 \"{tmp_spv}\""
+    if str_len(cmd_line) >= 950 {
+        gpu_gate_rm_temp(tmp_spv)
+        println(f"[AXC GPU GATE FAIL] `{label}`: `spirv-val` command path exceeds safe length limit")
+        return false
+    }
+    val_rc := os_exec(cmd_line)
+    gpu_gate_rm_temp(tmp_spv)
     if val_rc != 0 {
         println(f"[AXC GPU GATE FAIL] `{label}`: `spirv-val --target-env vulkan1.3` rejected module (exit={val_rc})")
         return false
