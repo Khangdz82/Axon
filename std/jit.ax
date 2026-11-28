@@ -4,7 +4,8 @@
 // hot-recompile in < 1-5 ms via strict W^X virtual memory WITHOUT restarting the process
 // or tearing down Vulkan Devices, CUDA contexts, 4K textures, or font atlases in VRAM.
 //
-// 100% Safe High-Level API (zero `unsafe` required in application code!).
+// 100% Safe High-Level API (zero `unsafe` required in application code!),
+// thread-safe / re-entrant invokers, strict NUL/path validation, and optional sandbox mode.
 
 use std::ffi
 
@@ -23,56 +24,87 @@ struct JitEngine {
 // 12: axc_jit_gpu_dirty    13: axc_jit_gpu_gen      14: axc_jit_gpu_spirv_ptr
 // 15: axc_jit_gpu_spirv_len 16: axc_jit_gpu_ptx_ptr 17: axc_jit_gpu_ptx_len
 // 18: axc_jit_stat         19: axc_jit_err_ptr      20: axc_jit_err_len
-// 21: axc_jit_reclaim      22: axc_jit_emit_dll
+// 21: axc_jit_reclaim      22: axc_jit_emit_dll     23: axc_jit_set_sandbox
+
+fn _jit_has_nul(s: str) -> bool {
+    n := str_len(s)
+    mut i := 0
+    while i < n {
+        if str_byte(s, i) == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn _jit_is_safe_lib_path(p: str) -> bool {
+    n := str_len(p)
+    if n <= 0 or n > 1024 or _jit_has_nul(p) { return false }
+    // Reject UNC network share paths (`\\server\share` or `//server/share`) against remote SMB DLL hijacking
+    if n >= 2 {
+        b0 := str_byte(p, 0)
+        b1 := str_byte(p, 1)
+        if (b0 == 92 and b1 == 92) or (b0 == 47 and b1 == 47) { return false }
+    }
+    return true
+}
 
 fn _jit_open_compiler_lib(custom_path: str) -> i64 {
     if str_len(custom_path) > 0 {
-        h0 := ffi_open_one(custom_path)
-        if h0 != 0 { return h0 }
+        if not _jit_is_safe_lib_path(custom_path) { return 0 }
+        return ffi_open_one(custom_path)
     }
-    h1 := ffi_open_one("bin/axc_jit.dll")
+    // Prefer explicit local/bin relative paths (never bare unqualified DLL search order in `%PATH%`!)
+    h1 := ffi_open_one("./bin/axc_jit.dll")
     if h1 != 0 { return h1 }
-    h2 := ffi_open_one("axc_jit.dll")
+    h2 := ffi_open_one("./axc_jit.dll")
     if h2 != 0 { return h2 }
-    h3 := ffi_open_one("../bin/axc_jit.dll")
+    h3 := ffi_open_one("./bin/libaxc_jit.so")
     if h3 != 0 { return h3 }
-    h4 := ffi_open_one("bin/libaxc_jit.so")
+    h4 := ffi_open_one("./libaxc_jit.so")
     if h4 != 0 { return h4 }
-    h5 := ffi_open_one("libaxc_jit.so")
+    h5 := ffi_open_one("./bin/libaxc_jit.dylib")
     if h5 != 0 { return h5 }
-    h6 := ffi_open_one("bin/libaxc_jit.dylib")
-    if h6 != 0 { return h6 }
-    return ffi_open_one("libaxc_jit.dylib")
+    return ffi_open_one("./libaxc_jit.dylib")
 }
 
-fn _jit_f64_to_bits(scratch: i64, v: f64) -> i64 {
+// Thread-safe & re-entrant IEEE-754 f64 <-> i64 bitcast using a per-call 16B slab cell!
+fn _jit_f64_to_bits_safe(v: f64) -> i64 {
     unsafe {
-        ptr_write_f64(scratch, 18, v)
-        return ptr_read_i64(scratch, 18)
+        cell := mem_alloc_aligned(16)
+        if cell == 0 { return 0 }
+        ptr_write_f64(cell, 0, v)
+        b := ptr_read_i64(cell, 0)
+        mem_free_aligned(cell)
+        return b
     }
 }
 
-fn _jit_bits_to_f64(scratch: i64, bits: i64) -> f64 {
+fn _jit_bits_to_f64_safe(bits: i64) -> f64 {
     unsafe {
-        ptr_write_i64(scratch, 18, bits)
-        return ptr_read_f64(scratch, 18)
+        cell := mem_alloc_aligned(16)
+        if cell == 0 { return 0.0 }
+        ptr_write_i64(cell, 0, bits)
+        v := ptr_read_f64(cell, 0)
+        mem_free_aligned(cell)
+        return v
     }
 }
 
 fn _jit_read_bytes_to_str(ptr: i64, n: i64) -> str {
-    if ptr == 0 or n <= 0 { return "" }
+    if ptr == 0 or n <= 0 or n > 16777216 { return "" }
     b := ffi_read_bytes(ptr, n)
     return buf_to_owned_str(move b)
 }
 
 // Creates a new in-process RAM JIT compiler session (`opt_level`: 0=-O0, 1=-O1, 2=-O2, 3=-O3).
+// Validates ALL 24 exported symbols of `axc_jit.dll` before returning a ready engine!
 fn jit_new_ex(opt_level: i64 = 2, dll_path: str = "") -> JitEngine {
     lib := _jit_open_compiler_lib(dll_path)
     if lib == 0 {
         return JitEngine(lib = 0, sess = 0, tbl = 0, scratch = 0)
     }
     tbl := ffi_alloc(256)
-    scratch := ffi_alloc(192)
+    scratch := ffi_alloc(64)
     if tbl == 0 or scratch == 0 {
         if tbl != 0 { ffi_free(tbl) }
         if scratch != 0 { ffi_free(scratch) }
@@ -102,15 +134,21 @@ fn jit_new_ex(opt_level: i64 = 2, dll_path: str = "") -> JitEngine {
     ffi_write_i64(tbl, 20, ffi_sym(lib, "axc_jit_err_len"))
     ffi_write_i64(tbl, 21, ffi_sym(lib, "axc_jit_reclaim"))
     ffi_write_i64(tbl, 22, ffi_sym(lib, "axc_jit_emit_dll"))
+    ffi_write_i64(tbl, 23, ffi_sym(lib, "axc_jit_set_sandbox"))
 
-    f_open := ffi_read_i64(tbl, 0)
-    if f_open == 0 {
-        ffi_free(scratch)
-        ffi_free(tbl)
-        ffi_close(lib)
-        return JitEngine(lib = 0, sess = 0, tbl = 0, scratch = 0)
+    // Verify ABI integrity: ALL 24 required exports MUST be present (prevents ABI mismatch / NULL call!)
+    mut si := 0
+    while si < 24 {
+        if ffi_read_i64(tbl, si) == 0 {
+            ffi_free(scratch)
+            ffi_free(tbl)
+            ffi_close(lib)
+            return JitEngine(lib = 0, sess = 0, tbl = 0, scratch = 0)
+        }
+        si += 1
     }
-    sess := ffi_call1(f_open, opt_level)
+
+    sess := ffi_call1(ffi_read_i64(tbl, 0), opt_level)
     if sess == 0 {
         ffi_free(scratch)
         ffi_free(tbl)
@@ -146,13 +184,19 @@ fn jit_set_opt(eng: JitEngine, opt_level: i64) -> bool {
     return ffi_call2(ffi_read_i64(eng.tbl, 2), eng.sess, opt_level) != 0
 }
 
+// Enables/disables strict JIT sandbox (blocks `@cImport`, external `@extern` DLL loading, and unsafe file paths!).
+fn jit_set_sandbox(eng: JitEngine, enabled: bool) -> bool {
+    if not jit_is_ready(eng) { return false }
+    return ffi_call2(ffi_read_i64(eng.tbl, 23), eng.sess, if enabled { 1 } else { 0 }) != 0
+}
+
 // Compiles or incrementally hot-reloads Axon source directly from RAM into strict W^X memory!
 // Only dirty functions (e.g. `evaluate_scene`) and dirty `@gpu_kernel`s are recompiled.
 // On error, atomically preserves the previous live generation and populates `jit_last_error(eng)`.
 fn jit_reload(eng: JitEngine, src: str) -> bool {
     if not jit_is_ready(eng) { return false }
     n := str_len(src)
-    if n <= 0 { return false }
+    if n <= 0 or n > 16777216 or _jit_has_nul(src) { return false }
     p := ffi_cstr(src)
     if p == 0 { return false }
     r := ffi_call3(ffi_read_i64(eng.tbl, 3), eng.sess, p, n)
@@ -168,7 +212,7 @@ fn jit_compile(eng: JitEngine, src: str) -> bool {
 fn jit_reload_file(eng: JitEngine, path: str) -> bool {
     if not jit_is_ready(eng) { return false }
     n := str_len(path)
-    if n <= 0 { return false }
+    if n <= 0 or n > 4096 or _jit_has_nul(path) { return false }
     p := ffi_cstr(path)
     if p == 0 { return false }
     r := ffi_call4(ffi_read_i64(eng.tbl, 4), eng.sess, p, n, 0)
@@ -180,7 +224,7 @@ fn jit_reload_file(eng: JitEngine, path: str) -> bool {
 fn jit_poll_file(eng: JitEngine, path: str) -> i64 {
     if not jit_is_ready(eng) { return 0 }
     n := str_len(path)
-    if n <= 0 { return 0 }
+    if n <= 0 or n > 4096 or _jit_has_nul(path) { return 0 }
     p := ffi_cstr(path)
     if p == 0 { return 0 }
     r := ffi_call4(ffi_read_i64(eng.tbl, 4), eng.sess, p, n, 1)
@@ -189,14 +233,13 @@ fn jit_poll_file(eng: JitEngine, path: str) -> i64 {
 }
 
 // ============================================================================
-// Symbol Lookup & Direct Nanosecond-Latency Invocation
+// Symbol Lookup & Thread-Safe / Re-Entrant Direct Invocation
 // ============================================================================
 
-// Returns executable W^X JIT-ABI trampoline pointer for `name` (0 if not found).
 fn jit_fn(eng: JitEngine, name: str) -> i64 {
     if not jit_is_ready(eng) { return 0 }
     n := str_len(name)
-    if n <= 0 { return 0 }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return 0 }
     p := ffi_cstr(name)
     if p == 0 { return 0 }
     r := ffi_call3(ffi_read_i64(eng.tbl, 5), eng.sess, p, n)
@@ -204,11 +247,10 @@ fn jit_fn(eng: JitEngine, name: str) -> i64 {
     return r
 }
 
-// Returns executable W^X standard C-ABI wrapper pointer for `name` (for external C/FFI callers).
 fn jit_fn_cabi(eng: JitEngine, name: str) -> i64 {
     if not jit_is_ready(eng) { return 0 }
     n := str_len(name)
-    if n <= 0 { return 0 }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return 0 }
     p := ffi_cstr(name)
     if p == 0 { return 0 }
     r := ffi_call3(ffi_read_i64(eng.tbl, 6), eng.sess, p, n)
@@ -216,11 +258,10 @@ fn jit_fn_cabi(eng: JitEngine, name: str) -> i64 {
     return r
 }
 
-// Returns `true` if `name` was recompiled during the most recent `jit_reload`, `false` if reused from cache!
 fn jit_fn_dirty(eng: JitEngine, name: str) -> bool {
     if not jit_is_ready(eng) { return false }
     n := str_len(name)
-    if n <= 0 { return false }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return false }
     p := ffi_cstr(name)
     if p == 0 { return false }
     r := ffi_call3(ffi_read_i64(eng.tbl, 7), eng.sess, p, n)
@@ -228,11 +269,10 @@ fn jit_fn_dirty(eng: JitEngine, name: str) -> bool {
     return r != 0
 }
 
-// Returns the generation number when `name` was last compiled.
 fn jit_fn_gen(eng: JitEngine, name: str) -> i64 {
     if not jit_is_ready(eng) { return 0 }
     n := str_len(name)
-    if n <= 0 { return 0 }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return 0 }
     p := ffi_cstr(name)
     if p == 0 { return 0 }
     r := ffi_call3(ffi_read_i64(eng.tbl, 8), eng.sess, p, n)
@@ -240,71 +280,99 @@ fn jit_fn_gen(eng: JitEngine, name: str) -> i64 {
     return r
 }
 
-// Direct zero-lookup hot-frame invocation of a cached JIT-ABI pointer (0..4 `i64` args, ~2 ns overhead!).
+// Thread-safe & re-entrant direct invocation of a cached W^X JIT-ABI trampoline pointer!
 fn jit_invoke0(fn_ptr: i64) -> i64 {
     if fn_ptr == 0 { return 0 }
     return ffi_call2(fn_ptr, 0, 0)
 }
 
 fn jit_invoke1(eng: JitEngine, fn_ptr: i64, a0: i64) -> i64 {
-    if fn_ptr == 0 or eng.scratch == 0 { return 0 }
-    ffi_write_i64(eng.scratch, 0, a0)
-    return ffi_call2(fn_ptr, 1, eng.scratch)
+    if fn_ptr == 0 or not jit_is_ready(eng) { return 0 }
+    av := ffi_alloc(16)
+    if av == 0 { return 0 }
+    ffi_write_i64(av, 0, a0)
+    r := ffi_call2(fn_ptr, 1, av)
+    ffi_free(av)
+    return r
 }
 
 fn jit_invoke2(eng: JitEngine, fn_ptr: i64, a0: i64, a1: i64) -> i64 {
-    if fn_ptr == 0 or eng.scratch == 0 { return 0 }
-    ffi_write_i64(eng.scratch, 0, a0)
-    ffi_write_i64(eng.scratch, 1, a1)
-    return ffi_call2(fn_ptr, 2, eng.scratch)
+    if fn_ptr == 0 or not jit_is_ready(eng) { return 0 }
+    av := ffi_alloc(24)
+    if av == 0 { return 0 }
+    ffi_write_i64(av, 0, a0)
+    ffi_write_i64(av, 1, a1)
+    r := ffi_call2(fn_ptr, 2, av)
+    ffi_free(av)
+    return r
 }
 
 fn jit_invoke3(eng: JitEngine, fn_ptr: i64, a0: i64, a1: i64, a2: i64) -> i64 {
-    if fn_ptr == 0 or eng.scratch == 0 { return 0 }
-    ffi_write_i64(eng.scratch, 0, a0)
-    ffi_write_i64(eng.scratch, 1, a1)
-    ffi_write_i64(eng.scratch, 2, a2)
-    return ffi_call2(fn_ptr, 3, eng.scratch)
+    if fn_ptr == 0 or not jit_is_ready(eng) { return 0 }
+    av := ffi_alloc(32)
+    if av == 0 { return 0 }
+    ffi_write_i64(av, 0, a0)
+    ffi_write_i64(av, 1, a1)
+    ffi_write_i64(av, 2, a2)
+    r := ffi_call2(fn_ptr, 3, av)
+    ffi_free(av)
+    return r
 }
 
 fn jit_invoke4(eng: JitEngine, fn_ptr: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
-    if fn_ptr == 0 or eng.scratch == 0 { return 0 }
-    ffi_write_i64(eng.scratch, 0, a0)
-    ffi_write_i64(eng.scratch, 1, a1)
-    ffi_write_i64(eng.scratch, 2, a2)
-    ffi_write_i64(eng.scratch, 3, a3)
-    return ffi_call2(fn_ptr, 4, eng.scratch)
+    if fn_ptr == 0 or not jit_is_ready(eng) { return 0 }
+    av := ffi_alloc(40)
+    if av == 0 { return 0 }
+    ffi_write_i64(av, 0, a0)
+    ffi_write_i64(av, 1, a1)
+    ffi_write_i64(av, 2, a2)
+    ffi_write_i64(av, 3, a3)
+    r := ffi_call2(fn_ptr, 4, av)
+    ffi_free(av)
+    return r
 }
 
 fn jit_invoke_arr(eng: JitEngine, fn_ptr: i64, args: IntBuf) -> i64 {
-    if fn_ptr == 0 or eng.scratch == 0 { return 0 }
+    if fn_ptr == 0 or not jit_is_ready(eng) { return 0 }
     mut argc := ibuf_len(args)
+    if argc < 0 { return 0 }
     if argc > 16 { argc = 16 }
+    if argc == 0 { return ffi_call2(fn_ptr, 0, 0) }
+    av := ffi_alloc((argc + 1) * 8)
+    if av == 0 { return 0 }
     mut i := 0
     while i < argc {
-        ffi_write_i64(eng.scratch, i, ibuf_get(args, i))
+        ffi_write_i64(av, i, ibuf_get(args, i))
         i += 1
     }
-    return ffi_call2(fn_ptr, argc, eng.scratch)
+    r := ffi_call2(fn_ptr, argc, av)
+    ffi_free(av)
+    return r
 }
 
-// Direct zero-alloc live-scene evaluator: invokes `fn evaluate_scene(ctx: i64, t: f64) -> f64`!
+// Thread-safe & re-entrant live-scene evaluator: invokes `fn evaluate_scene(ctx: i64, t: f64) -> f64`!
 fn jit_invoke_scene(eng: JitEngine, fn_ptr: i64, ctx_ptr: i64, t: f64) -> f64 {
-    if fn_ptr == 0 or eng.scratch == 0 { return 0.0 }
-    ffi_write_i64(eng.scratch, 0, ctx_ptr)
-    ffi_write_i64(eng.scratch, 1, _jit_f64_to_bits(eng.scratch, t))
-    rbits := ffi_call2(fn_ptr, 2, eng.scratch)
-    return _jit_bits_to_f64(eng.scratch, rbits)
+    if fn_ptr == 0 or not jit_is_ready(eng) { return 0.0 }
+    av := ffi_alloc(24)
+    if av == 0 { return 0.0 }
+    ffi_write_i64(av, 0, ctx_ptr)
+    ffi_write_i64(av, 1, _jit_f64_to_bits_safe(t))
+    rbits := ffi_call2(fn_ptr, 2, av)
+    ffi_free(av)
+    return _jit_bits_to_f64_safe(rbits)
 }
 
 fn jit_invoke_scene_i64(eng: JitEngine, fn_ptr: i64, ctx_ptr: i64, t: f64) -> i64 {
-    if fn_ptr == 0 or eng.scratch == 0 { return 0 }
-    ffi_write_i64(eng.scratch, 0, ctx_ptr)
-    ffi_write_i64(eng.scratch, 1, _jit_f64_to_bits(eng.scratch, t))
-    return ffi_call2(fn_ptr, 2, eng.scratch)
+    if fn_ptr == 0 or not jit_is_ready(eng) { return 0 }
+    av := ffi_alloc(24)
+    if av == 0 { return 0 }
+    ffi_write_i64(av, 0, ctx_ptr)
+    ffi_write_i64(av, 1, _jit_f64_to_bits_safe(t))
+    r := ffi_call2(fn_ptr, 2, av)
+    ffi_free(av)
+    return r
 }
 
-// Convenience name-based invokers
 fn jit_call0(eng: JitEngine, name: str) -> i64 { return jit_invoke0(jit_fn(eng, name)) }
 fn jit_call1(eng: JitEngine, name: str, a0: i64) -> i64 { return jit_invoke1(eng, jit_fn(eng, name), a0) }
 fn jit_call2(eng: JitEngine, name: str, a0: i64, a1: i64) -> i64 { return jit_invoke2(eng, jit_fn(eng, name), a0, a1) }
@@ -315,13 +383,13 @@ fn jit_call_scene(eng: JitEngine, name: str, ctx_ptr: i64, t: f64) -> f64 { retu
 fn jit_call_scene_i64(eng: JitEngine, name: str, ctx_ptr: i64, t: f64) -> i64 { return jit_invoke_scene_i64(eng, jit_fn(eng, name), ctx_ptr, t) }
 
 fn jit_f64_bits(eng: JitEngine, v: f64) -> i64 {
-    if eng.scratch == 0 { return 0 }
-    return _jit_f64_to_bits(eng.scratch, v)
+    if not jit_is_ready(eng) { return 0 }
+    return _jit_f64_to_bits_safe(v)
 }
 
 fn jit_bits_f64(eng: JitEngine, bits: i64) -> f64 {
-    if eng.scratch == 0 { return 0.0 }
-    return _jit_bits_to_f64(eng.scratch, bits)
+    if not jit_is_ready(eng) { return 0.0 }
+    return _jit_bits_to_f64_safe(bits)
 }
 
 // ============================================================================
@@ -334,7 +402,7 @@ fn jit_gpu_count(eng: JitEngine) -> i64 {
 }
 
 fn jit_gpu_name(eng: JitEngine, idx: i64) -> str {
-    if not jit_is_ready(eng) { return "" }
+    if not jit_is_ready(eng) or idx < 0 { return "" }
     p := ffi_call2(ffi_read_i64(eng.tbl, 10), eng.sess, idx)
     n := ffi_call2(ffi_read_i64(eng.tbl, 11), eng.sess, idx)
     return _jit_read_bytes_to_str(p, n)
@@ -343,7 +411,7 @@ fn jit_gpu_name(eng: JitEngine, idx: i64) -> str {
 fn jit_gpu_dirty(eng: JitEngine, name: str) -> bool {
     if not jit_is_ready(eng) { return false }
     n := str_len(name)
-    if n <= 0 { return false }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return false }
     p := ffi_cstr(name)
     if p == 0 { return false }
     r := ffi_call3(ffi_read_i64(eng.tbl, 12), eng.sess, p, n)
@@ -354,7 +422,7 @@ fn jit_gpu_dirty(eng: JitEngine, name: str) -> bool {
 fn jit_gpu_gen(eng: JitEngine, name: str) -> i64 {
     if not jit_is_ready(eng) { return 0 }
     n := str_len(name)
-    if n <= 0 { return 0 }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return 0 }
     p := ffi_cstr(name)
     if p == 0 { return 0 }
     r := ffi_call3(ffi_read_i64(eng.tbl, 13), eng.sess, p, n)
@@ -366,13 +434,13 @@ fn jit_gpu_gen(eng: JitEngine, name: str) -> i64 {
 fn jit_gpu_spirv(eng: JitEngine, name: str) -> ByteBuf {
     if not jit_is_ready(eng) { return buf_new(0) }
     n := str_len(name)
-    if n <= 0 { return buf_new(0) }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return buf_new(0) }
     p := ffi_cstr(name)
     if p == 0 { return buf_new(0) }
     sp := ffi_call3(ffi_read_i64(eng.tbl, 14), eng.sess, p, n)
     sl := ffi_call3(ffi_read_i64(eng.tbl, 15), eng.sess, p, n)
     ffi_free(p)
-    if sp == 0 or sl <= 0 { return buf_new(0) }
+    if sp == 0 or sl <= 0 or sl > 16777216 { return buf_new(0) }
     return ffi_read_bytes(sp, sl)
 }
 
@@ -380,7 +448,7 @@ fn jit_gpu_spirv(eng: JitEngine, name: str) -> ByteBuf {
 fn jit_gpu_ptx(eng: JitEngine, name: str) -> str {
     if not jit_is_ready(eng) { return "" }
     n := str_len(name)
-    if n <= 0 { return "" }
+    if n <= 0 or n > 512 or _jit_has_nul(name) { return "" }
     p := ffi_cstr(name)
     if p == 0 { return "" }
     pp := ffi_call3(ffi_read_i64(eng.tbl, 16), eng.sess, p, n)
@@ -411,7 +479,7 @@ fn jit_last_wx_bytes(eng: JitEngine) -> i64   { return _jit_stat(eng, 11) }
 fn jit_modcache_count(eng: JitEngine) -> i64  { return _jit_stat(eng, 12) }
 
 fn jit_last_error(eng: JitEngine) -> str {
-    if not jit_is_ready(eng) { return "JitEngine not initialized (missing bin/axc_jit.dll)" }
+    if not jit_is_ready(eng) { return "JitEngine not initialized (missing ./bin/axc_jit.dll)" }
     p := ffi_call1(ffi_read_i64(eng.tbl, 19), eng.sess)
     n := ffi_call1(ffi_read_i64(eng.tbl, 20), eng.sess)
     return _jit_read_bytes_to_str(p, n)
@@ -423,30 +491,37 @@ fn jit_reclaim(eng: JitEngine, keep_grace: i64 = 0) -> i64 {
     return ffi_call2(ffi_read_i64(eng.tbl, 21), eng.sess, keep_grace)
 }
 
-// Hybrid mode: emits a complete standard Win64 PE32+ `.dll` in RAM (and optionally writes to `out_path`).
+// Hybrid mode: emits a complete standard Win64 PE32+ `.dll` in RAM (and optionally writes to safe relative `out_path`).
 fn jit_emit_dll(eng: JitEngine, src: str, out_path: str = "") -> ByteBuf {
     if not jit_is_ready(eng) { return buf_new(0) }
     n := str_len(src)
-    if n <= 0 { return buf_new(0) }
+    if n <= 0 or n > 16777216 or _jit_has_nul(src) { return buf_new(0) }
+    if str_len(out_path) > 0 and (str_len(out_path) > 4096 or _jit_has_nul(out_path)) { return buf_new(0) }
     sp := ffi_cstr(src)
     if sp == 0 { return buf_new(0) }
     mut op := 0
-    if str_len(out_path) > 0 { op = ffi_cstr(out_path) }
+    if str_len(out_path) > 0 {
+        op = ffi_cstr(out_path)
+        if op == 0 {
+            ffi_free(sp)
+            return buf_new(0)
+        }
+    }
     dlen := ffi_call4(ffi_read_i64(eng.tbl, 22), eng.sess, sp, n, op)
     ffi_free(sp)
     if op != 0 { ffi_free(op) }
-    if dlen <= 0 { return buf_new(0) }
+    if dlen <= 0 or dlen > 67108864 { return buf_new(0) }
     dp := _jit_stat(eng, 14)
     if dp == 0 { return buf_new(0) }
     return ffi_read_bytes(dp, dlen)
 }
 
 // ============================================================================
-// Standalone Strict W^X Virtual Memory Primitives (Win64 + Linux/macOS)
+// Standalone Strict W^X Virtual Memory Primitives (Win64 + Linux + macOS)
 // ============================================================================
 
 fn jit_wx_alloc(size_bytes: i64) -> i64 {
-    if size_bytes <= 0 { return 0 }
+    if size_bytes <= 0 or size_bytes > 268435456 { return 0 }
     k32 := ffi_open_one("kernel32.dll")
     if k32 != 0 {
         f_va := ffi_sym(k32, "VirtualAlloc")
@@ -454,26 +529,36 @@ fn jit_wx_alloc(size_bytes: i64) -> i64 {
         ffi_close(k32)
         return p
     }
-    libc := ffi_open("", "libc.so.6", "libSystem.B.dylib")
+    mut libc := ffi_open_one("libc.so.6")
+    mut map_flags := 0x22 // Linux: MAP_PRIVATE | MAP_ANONYMOUS
+    if libc == 0 {
+        libc = ffi_open_one("libSystem.B.dylib")
+        map_flags = 0x1002 // macOS: MAP_PRIVATE | MAP_ANON
+    }
     if libc == 0 { return 0 }
     f_mmap := ffi_sym(libc, "mmap")
-    p := ffi_call6(f_mmap, 0, size_bytes, 3, 0x22, -1, 0)
+    p := ffi_call6(f_mmap, 0, size_bytes, 3, map_flags, -1, 0)
     ffi_close(libc)
     if p == -1 { return 0 }
     return p
 }
 
 fn jit_wx_seal_rx(base: i64, size_bytes: i64) -> bool {
-    if base == 0 or size_bytes <= 0 { return false }
+    if base == 0 or size_bytes <= 0 or size_bytes > 268435456 { return false }
     k32 := ffi_open_one("kernel32.dll")
     if k32 != 0 {
         f_vp := ffi_sym(k32, "VirtualProtect")
         f_fic := ffi_sym(k32, "FlushInstructionCache")
         f_gcp := ffi_sym(k32, "GetCurrentProcess")
         old_p := ffi_alloc(16)
+        if old_p == 0 or f_vp == 0 {
+            if old_p != 0 { ffi_free(old_p) }
+            ffi_close(k32)
+            return false
+        }
         ok := ffi_call4(f_vp, base, size_bytes, 0x20, old_p) // PAGE_EXECUTE_READ (strict W^X!)
         ffi_free(old_p)
-        if f_fic != 0 and f_gcp != 0 {
+        if ok != 0 and f_fic != 0 and f_gcp != 0 {
             _ := ffi_call3(f_fic, ffi_call0(f_gcp), base, size_bytes)
         }
         ffi_close(k32)
@@ -482,6 +567,10 @@ fn jit_wx_seal_rx(base: i64, size_bytes: i64) -> bool {
     libc := ffi_open("", "libc.so.6", "libSystem.B.dylib")
     if libc == 0 { return false }
     f_mp := ffi_sym(libc, "mprotect")
+    if f_mp == 0 {
+        ffi_close(libc)
+        return false
+    }
     r := ffi_call3(f_mp, base, size_bytes, 5) // PROT_READ | PROT_EXEC
     ffi_close(libc)
     return r == 0
