@@ -1,0 +1,1220 @@
+// ==============================================================================
+// Axon Self-Hosted Compiler - AST Source-Span Metadata & Hot-Patching Engine
+// (`compiler_ax/span_patch.ax`)
+//
+// Attaches exact `(file_id, byte_start, byte_end, literal_type, role)` metadata
+// to keyframe, coordinate, color, and easing literals directly from the compiler
+// AST (zero regex, zero full-file reformatting) so Photon-Core / UI studios can
+// surgically patch exact byte spans in `.ax` files and hot-recompile in < 10 ms.
+// ==============================================================================
+
+use compiler_ax::tokens_ast
+use compiler_ax::diagnostics
+use compiler_ax::pkg_mcp
+
+// Semantic UI / Animation Roles
+fn span_role_generic() -> i64  { return 0 }
+fn span_role_keyframe() -> i64 { return 1 }
+fn span_role_coord() -> i64    { return 2 }
+fn span_role_color() -> i64    { return 3 }
+fn span_role_easing() -> i64   { return 4 }
+
+fn span_lit_type_name(lt: i64) -> str {
+    if lt == span_lit_int()        { return "int" }
+    if lt == span_lit_float()      { return "float" }
+    if lt == span_lit_hex_int()    { return "hex_int" }
+    if lt == span_lit_dec()        { return "dec" }
+    if lt == span_lit_bool()       { return "bool" }
+    if lt == span_lit_str_dq()     { return "str_dq" }
+    if lt == span_lit_str_sq()     { return "str_sq" }
+    if lt == span_lit_bin_int()    { return "bin_int" }
+    if lt == span_lit_oct_int()    { return "oct_int" }
+    if lt == span_lit_str_raw()    { return "str_raw" }
+    if lt == span_lit_str_triple() { return "str_triple" }
+    return "unknown"
+}
+
+fn span_role_name(r: i64) -> str {
+    if r == span_role_keyframe() { return "keyframe" }
+    if r == span_role_coord()    { return "coord" }
+    if r == span_role_color()    { return "color" }
+    if r == span_role_easing()   { return "easing" }
+    return "generic"
+}
+
+fn _sp_ascii_lower(b: i64) -> i64 {
+    if b >= 65 and b <= 90 { return b + 32 }
+    return b
+}
+
+fn _sp_is_hex(b: i64) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+}
+
+fn _sp_str_eq_ci(s: str, lit_lower: str) -> bool {
+    n := str_len(s)
+    if n != str_len(lit_lower) { return false }
+    mut i := 0
+    while i < n {
+        if _sp_ascii_lower(str_byte(s, i)) != str_byte(lit_lower, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _sp_str_starts_ci(s: str, pre_lower: str) -> bool {
+    pn := str_len(pre_lower)
+    if str_len(s) < pn { return false }
+    mut i := 0
+    while i < pn {
+        if _sp_ascii_lower(str_byte(s, i)) != str_byte(pre_lower, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _sp_str_ends_ci(s: str, suf_lower: str) -> bool {
+    sn := str_len(s)
+    pn := str_len(suf_lower)
+    if sn < pn { return false }
+    off := sn - pn
+    mut i := 0
+    while i < pn {
+        if _sp_ascii_lower(str_byte(s, off + i)) != str_byte(suf_lower, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _sp_str_contains_ci(s: str, needle_lower: str) -> bool {
+    sn := str_len(s)
+    nn := str_len(needle_lower)
+    if nn == 0 or sn < nn { return false }
+    mut i := 0
+    while i + nn <= sn {
+        mut ok_m := true
+        mut j := 0
+        while j < nn {
+            if _sp_ascii_lower(str_byte(s, i + j)) != str_byte(needle_lower, j) {
+                ok_m = false
+                break
+            }
+            j += 1
+        }
+        if ok_m { return true }
+        i += 1
+    }
+    return false
+}
+
+// Checks whether a raw string literal (with quotes) holds a CSS hex color `#RGB/#RGBA/#RRGGBB/#RRGGBBAA`
+fn _sp_is_css_hex_color_lit(raw: str) -> bool {
+    n := str_len(raw)
+    if n < 6 { return false }
+    q0 := str_byte(raw, 0)
+    q1 := str_byte(raw, n - 1)
+    if (q0 != 34 and q0 != 39) or q0 != q1 { return false }
+    if str_byte(raw, 1) != 35 { return false } // '#'
+    inner_len := n - 2
+    if inner_len != 4 and inner_len != 5 and inner_len != 7 and inner_len != 9 { return false }
+    mut i := 2
+    while i < n - 1 {
+        if not _sp_is_hex(str_byte(raw, i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _sp_is_css_color_fn_lit(raw: str) -> bool {
+    n := str_len(raw)
+    if n < 8 { return false }
+    q0 := str_byte(raw, 0)
+    if q0 != 34 and q0 != 39 { return false }
+    inner := str_slice(raw, 1, n - 1)
+    return _sp_str_starts_ci(inner, "rgb(") or _sp_str_starts_ci(inner, "rgba(") or _sp_str_starts_ci(inner, "hsl(") or _sp_str_starts_ci(inner, "hsla(")
+}
+
+fn _sp_is_easing_str_lit(raw: str) -> bool {
+    n := str_len(raw)
+    if n < 6 { return false }
+    q0 := str_byte(raw, 0)
+    if q0 != 34 and q0 != 39 { return false }
+    inner := str_slice(raw, 1, n - 1)
+    if _sp_str_starts_ci(inner, "cubic-bezier(") or _sp_str_starts_ci(inner, "steps(") { return true }
+    if _sp_str_eq_ci(inner, "linear") or _sp_str_eq_ci(inner, "ease") or _sp_str_eq_ci(inner, "ease-in") or _sp_str_eq_ci(inner, "ease-out") or _sp_str_eq_ci(inner, "ease-in-out") or _sp_str_eq_ci(inner, "spring") or _sp_str_eq_ci(inner, "bounce") {
+        return true
+    }
+    return false
+}
+
+fn _sp_is_user_file_path(fpath: str) -> bool {
+    mut p := fpath
+    mut guard := 0
+    while guard < 16 and str_len(p) >= 2 and str_byte(p, 0) == 46 and (str_byte(p, 1) == 47 or str_byte(p, 1) == 92) {
+        p = str_slice(p, 2, str_len(p))
+        guard += 1
+    }
+    if _sp_str_starts_ci(p, "std/") or _sp_str_starts_ci(p, "std\\") { return false }
+    if _sp_str_starts_ci(p, "compiler_ax/") or _sp_str_starts_ci(p, "compiler_ax\\") { return false }
+    return true
+}
+
+fn _sp_fnv1a_arena(src_arena: ByteBuf, start: i64, end_pos: i64) -> i64 {
+    mut h := 2166136261
+    mut i := start
+    while i < end_pos {
+        h = ((h ^ buf_get(src_arena, i)) *% 16777619) & 0xFFFFFFFF
+        i += 1
+    }
+    return h
+}
+
+// Classifies a literal constant into `(role, extra_flags)` from its literal syntax + AST context.
+fn span_classify_role(lit_type: i64, raw: str, ctx_key: str, callee: str) -> i64 {
+    // 1. Literal-value strong signals first (CSS `#hex` colors, `rgb(...)`, `cubic-bezier(...)`)
+    if lit_type == span_lit_str_dq() or lit_type == span_lit_str_sq() {
+        if _sp_is_css_hex_color_lit(raw) { return span_role_color() | (8 << 8) }
+        if _sp_is_css_color_fn_lit(raw)  { return span_role_color() }
+        if _sp_is_easing_str_lit(raw)    { return span_role_easing() }
+    }
+
+    // 2. Explicit named key / variable / field context
+    if str_len(ctx_key) > 0 {
+        if _sp_str_eq_ci(ctx_key, "color") or _sp_str_eq_ci(ctx_key, "bg") or _sp_str_eq_ci(ctx_key, "background") or
+           _sp_str_eq_ci(ctx_key, "fill") or _sp_str_eq_ci(ctx_key, "stroke") or _sp_str_eq_ci(ctx_key, "tint") or
+           _sp_str_eq_ci(ctx_key, "accent") or _sp_str_eq_ci(ctx_key, "fg") or _sp_str_eq_ci(ctx_key, "border_color") or
+           _sp_str_eq_ci(ctx_key, "argb") or _sp_str_eq_ci(ctx_key, "rgba") or _sp_str_eq_ci(ctx_key, "rgb") or
+           _sp_str_contains_ci(ctx_key, "color") or _sp_str_contains_ci(ctx_key, "_bg") {
+            return span_role_color()
+        }
+        if _sp_str_eq_ci(ctx_key, "easing") or _sp_str_eq_ci(ctx_key, "curve") or
+           _sp_str_eq_ci(ctx_key, "x1") or _sp_str_eq_ci(ctx_key, "y1") or _sp_str_eq_ci(ctx_key, "x2") or _sp_str_eq_ci(ctx_key, "y2") or
+           _sp_str_eq_ci(ctx_key, "p1x") or _sp_str_eq_ci(ctx_key, "p1y") or _sp_str_eq_ci(ctx_key, "p2x") or _sp_str_eq_ci(ctx_key, "p2y") or
+           _sp_str_eq_ci(ctx_key, "cx1") or _sp_str_eq_ci(ctx_key, "cy1") or _sp_str_eq_ci(ctx_key, "cx2") or _sp_str_eq_ci(ctx_key, "cy2") or
+           _sp_str_eq_ci(ctx_key, "stiffness") or _sp_str_eq_ci(ctx_key, "damping") or _sp_str_eq_ci(ctx_key, "mass") or
+           _sp_str_eq_ci(ctx_key, "tension") or _sp_str_eq_ci(ctx_key, "friction") or
+           _sp_str_contains_ci(ctx_key, "ease") or _sp_str_contains_ci(ctx_key, "bezier") {
+            return span_role_easing()
+        }
+        if _sp_str_eq_ci(ctx_key, "x") or _sp_str_eq_ci(ctx_key, "y") or _sp_str_eq_ci(ctx_key, "z") or
+           _sp_str_eq_ci(ctx_key, "w") or _sp_str_eq_ci(ctx_key, "h") or _sp_str_eq_ci(ctx_key, "width") or _sp_str_eq_ci(ctx_key, "height") or
+           _sp_str_eq_ci(ctx_key, "left") or _sp_str_eq_ci(ctx_key, "top") or _sp_str_eq_ci(ctx_key, "right") or _sp_str_eq_ci(ctx_key, "bottom") or
+           _sp_str_eq_ci(ctx_key, "dx") or _sp_str_eq_ci(ctx_key, "dy") or _sp_str_eq_ci(ctx_key, "dz") or
+           _sp_str_eq_ci(ctx_key, "cx") or _sp_str_eq_ci(ctx_key, "cy") or _sp_str_eq_ci(ctx_key, "tx") or _sp_str_eq_ci(ctx_key, "ty") or
+           _sp_str_eq_ci(ctx_key, "rx") or _sp_str_eq_ci(ctx_key, "ry") or _sp_str_eq_ci(ctx_key, "px") or _sp_str_eq_ci(ctx_key, "py") or
+           _sp_str_eq_ci(ctx_key, "pos_x") or _sp_str_eq_ci(ctx_key, "pos_y") or _sp_str_eq_ci(ctx_key, "radius") or
+           _sp_str_eq_ci(ctx_key, "corner_radius") or _sp_str_eq_ci(ctx_key, "border_radius") or _sp_str_eq_ci(ctx_key, "padding") or
+           _sp_str_eq_ci(ctx_key, "margin") or _sp_str_eq_ci(ctx_key, "gap") or
+           _sp_str_ends_ci(ctx_key, "_x") or _sp_str_ends_ci(ctx_key, "_y") or _sp_str_ends_ci(ctx_key, "_z") or
+           _sp_str_ends_ci(ctx_key, "_w") or _sp_str_ends_ci(ctx_key, "_h") {
+            return span_role_coord()
+        }
+        if _sp_str_eq_ci(ctx_key, "at") or _sp_str_eq_ci(ctx_key, "t") or _sp_str_eq_ci(ctx_key, "time") or
+           _sp_str_eq_ci(ctx_key, "frame") or _sp_str_eq_ci(ctx_key, "duration") or _sp_str_eq_ci(ctx_key, "duration_ms") or
+           _sp_str_eq_ci(ctx_key, "delay") or _sp_str_eq_ci(ctx_key, "delay_ms") or _sp_str_eq_ci(ctx_key, "progress") or
+           _sp_str_eq_ci(ctx_key, "pct") or _sp_str_eq_ci(ctx_key, "opacity") or _sp_str_eq_ci(ctx_key, "scale") or
+           _sp_str_eq_ci(ctx_key, "rotation") or _sp_str_eq_ci(ctx_key, "angle") or _sp_str_eq_ci(ctx_key, "start_t") or
+           _sp_str_eq_ci(ctx_key, "end_t") or _sp_str_contains_ci(ctx_key, "keyframe") or _sp_str_starts_ci(ctx_key, "kf_") {
+            return span_role_keyframe()
+        }
+    }
+
+    // 3. Callee-name context (for positional calls like `cubic_bezier(0.25, 0.1, 0.25, 1.0)`, `pos(120, 80)`, `rgb(255, 128, 0)`, `keyframe(0.5, 100.0)`)
+    if str_len(callee) > 0 {
+        if _sp_str_contains_ci(callee, "bezier") or _sp_str_contains_ci(callee, "ease") or _sp_str_contains_ci(callee, "easing") or _sp_str_contains_ci(callee, "spring") or _sp_str_contains_ci(callee, "curve") {
+            return span_role_easing()
+        }
+        if _sp_str_eq_ci(callee, "rgb") or _sp_str_eq_ci(callee, "rgba") or _sp_str_eq_ci(callee, "hsl") or _sp_str_eq_ci(callee, "hsla") or
+           _sp_str_eq_ci(callee, "argb") or _sp_str_eq_ci(callee, "color") or _sp_str_contains_ci(callee, "color") {
+            return span_role_color()
+        }
+        if _sp_str_contains_ci(callee, "keyframe") or _sp_str_eq_ci(callee, "kf") or _sp_str_contains_ci(callee, "tween") or _sp_str_contains_ci(callee, "timeline") or _sp_str_contains_ci(callee, "anim") {
+            return span_role_keyframe()
+        }
+        if _sp_str_eq_ci(callee, "pos") or _sp_str_eq_ci(callee, "point") or _sp_str_eq_ci(callee, "vec2") or _sp_str_eq_ci(callee, "vec3") or
+           _sp_str_eq_ci(callee, "vec4") or _sp_str_eq_ci(callee, "rect") or _sp_str_eq_ci(callee, "bounds") or _sp_str_eq_ci(callee, "size") or
+           _sp_str_eq_ci(callee, "translate") or _sp_str_eq_ci(callee, "move_to") or _sp_str_eq_ci(callee, "line_to") or _sp_str_eq_ci(callee, "offset") or
+           _sp_str_eq_ci(callee, "transform") or _sp_str_eq_ci(callee, "place") {
+            return span_role_coord()
+        }
+    }
+
+    // 4. 6-digit / 8-digit hex literals (0xRRGGBB / 0xAARRGGBB) are commonly ARGB/RGB colors
+    if lit_type == span_lit_hex_int() {
+        rlen := str_len(raw)
+        if rlen == 8 or rlen == 10 {
+            return span_role_color()
+        }
+    }
+
+    return span_role_generic()
+}
+
+// Flat Span Extractor context (13 words per recorded span in `spans` IntBuf):
+// [0]=file_id, [1]=byte_start, [2]=byte_end, [3]=lit_type, [4]=flags, [5]=role,
+// [6]=line, [7]=col, [8]=fn_soff, [9]=fn_slen, [10]=key_soff, [11]=key_slen, [12]=slice_hash
+struct SpanExtractCtx {
+    pool: ByteBuf
+    nodes: IntBuf
+    extra: IntBuf
+    files_meta: IntBuf
+    src_arena: ByteBuf
+    spans: IntBuf
+    key_pool: ByteBuf
+    max_spans: i64
+    only_ui_roles: bool
+    cur_fn_soff: i64
+    cur_fn_slen: i64
+}
+
+fn _sp_record_literal(ctx: SpanExtractCtx, nid: i64, ctx_key: str, callee: str) {
+    bs := ast_bspan(ctx.nodes, nid)
+    if bs <= 0 { return }
+    lt := bspan_type(bs)
+    if lt <= 0 { return }
+    cur_cnt := ibuf_len(ctx.spans) / 13
+    if cur_cnt >= ctx.max_spans { return }
+
+    sp := ast_span(ctx.nodes, nid)
+    fid := span_file(sp)
+    fcnt := ibuf_len(ctx.files_meta) / 4
+    if fid < 0 or fid >= fcnt { return }
+    fpath := diag_file_path(ctx.pool, ctx.files_meta, fid, "")
+    if not _sp_is_user_file_path(fpath) { return }
+
+    f_soff := ibuf_get(ctx.files_meta, fid * 4 + 2)
+    f_slen := ibuf_get(ctx.files_meta, fid * 4 + 3)
+    b_st := bspan_start(bs)
+    b_en := bspan_end(bs)
+    if b_st < 0 or b_en <= b_st or b_en > f_slen { return }
+
+    raw := buf_slice_str(ctx.src_arena, f_soff + b_st, f_soff + b_en)
+    cls := span_classify_role(lt, raw, ctx_key, callee)
+    role := cls & 255
+    flags := bspan_flags(bs) | ((cls >> 8) & 0x7F)
+    if ctx.only_ui_roles and role == span_role_generic() { return }
+
+    shash := _sp_fnv1a_arena(ctx.src_arena, f_soff + b_st, f_soff + b_en)
+
+    // Build readable context key (`callee.ctx_key` or `ctx_key` or `callee`)
+    k_soff := buf_len(ctx.key_pool)
+    if str_len(callee) > 0 and str_len(ctx_key) > 0 {
+        buf_push_str(ctx.key_pool, callee)
+        buf_push(ctx.key_pool, 46)
+        buf_push_str(ctx.key_pool, ctx_key)
+    } else if str_len(ctx_key) > 0 {
+        buf_push_str(ctx.key_pool, ctx_key)
+    } else if str_len(callee) > 0 {
+        buf_push_str(ctx.key_pool, callee)
+    }
+    k_slen := buf_len(ctx.key_pool) - k_soff
+
+    ibuf_push(ctx.spans, fid)
+    ibuf_push(ctx.spans, b_st)
+    ibuf_push(ctx.spans, b_en)
+    ibuf_push(ctx.spans, lt)
+    ibuf_push(ctx.spans, flags)
+    ibuf_push(ctx.spans, role)
+    ibuf_push(ctx.spans, span_line(sp))
+    ibuf_push(ctx.spans, span_col(sp))
+    ibuf_push(ctx.spans, ctx.cur_fn_soff)
+    ibuf_push(ctx.spans, ctx.cur_fn_slen)
+    ibuf_push(ctx.spans, k_soff)
+    ibuf_push(ctx.spans, k_slen)
+    ibuf_push(ctx.spans, shash)
+}
+
+fn _sp_walk_expr(ctx: SpanExtractCtx, enid: i64, ctx_key: str, callee: str, depth: i64) {
+    if enid <= 0 or depth > 128 { return }
+    k := ast_kind(ctx.nodes, enid)
+
+    if k == nk_int() or k == nk_float() or k == nk_dec() or k == nk_bool() or k == nk_str() {
+        _sp_record_literal(ctx, enid, ctx_key, callee)
+        return
+    }
+    if k == nk_unary() {
+        uop := ast_get(ctx.nodes, enid, 1)
+        if uop == uop_neg() and ast_bspan(ctx.nodes, enid) > 0 {
+            // Unified span for negative numeric literal `-42` / `-12.5`: do NOT recurse into inner positive literal!
+            _sp_record_literal(ctx, enid, ctx_key, callee)
+            return
+        }
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 2), ctx_key, callee, depth + 1)
+        return
+    }
+    if k == nk_binary() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 2), ctx_key, callee, depth + 1)
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 3), ctx_key, callee, depth + 1)
+        return
+    }
+    if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_await() or k == nk_comptime_expr() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 1), ctx_key, callee, depth + 1)
+        return
+    }
+    if k == nk_or_return() or k == nk_index() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 1), ctx_key, callee, depth + 1)
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 2), "", "", depth + 1)
+        return
+    }
+    if k == nk_in_range() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 2), "", "", depth + 1)
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 3), "", "", depth + 1)
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 4), "", "", depth + 1)
+        return
+    }
+    if k == nk_table_alloc() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 3), "", "", depth + 1)
+        return
+    }
+    if k == nk_tuple() or k == nk_fstr() {
+        off := ast_get(ctx.nodes, enid, 1)
+        cnt := ast_get(ctx.nodes, enid, 2)
+        mut i := 0
+        while i < cnt {
+            _sp_walk_expr(ctx, ibuf_get(ctx.extra, off + i), ctx_key, callee, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_call() {
+        cs := ast_get(ctx.nodes, enid, 1)
+        cl := ast_get(ctx.nodes, enid, 2)
+        cname := buf_slice_str(ctx.pool, cs, cs + cl)
+        aoff := ast_get(ctx.nodes, enid, 3)
+        acnt := ast_get(ctx.nodes, enid, 4)
+        mut i := 0
+        while i < acnt {
+            an := ibuf_get(ctx.extra, aoff + i)
+            nsoff := ast_get(ctx.nodes, an, 2)
+            nslen := ast_get(ctx.nodes, an, 3)
+            mut akey := ""
+            if nsoff >= 0 and nslen > 0 {
+                akey = buf_slice_str(ctx.pool, nsoff, nsoff + nslen)
+            } else {
+                akey = f"arg{i}"
+            }
+            _sp_walk_expr(ctx, ast_get(ctx.nodes, an, 4), akey, cname, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_method_call() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 1), "", "", depth + 1)
+        ms := ast_get(ctx.nodes, enid, 2)
+        ml := ast_get(ctx.nodes, enid, 3)
+        mname := buf_slice_str(ctx.pool, ms, ms + ml)
+        aoff := ast_get(ctx.nodes, enid, 4)
+        acnt := ast_get(ctx.nodes, enid, 5)
+        mut i := 0
+        while i < acnt {
+            an := ibuf_get(ctx.extra, aoff + i)
+            nsoff := ast_get(ctx.nodes, an, 2)
+            nslen := ast_get(ctx.nodes, an, 3)
+            mut akey := ""
+            if nsoff >= 0 and nslen > 0 {
+                akey = buf_slice_str(ctx.pool, nsoff, nsoff + nslen)
+            } else {
+                akey = f"arg{i}"
+            }
+            _sp_walk_expr(ctx, ast_get(ctx.nodes, an, 4), akey, mname, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_if_expr() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, enid, 1), "", "", depth + 1)
+        tb := ast_get(ctx.nodes, enid, 2)
+        _sp_walk_block(ctx, tb, depth + 1)
+        if tb > 0 and ast_kind(ctx.nodes, tb) == nk_block() {
+            _sp_walk_expr(ctx, ast_get(ctx.nodes, tb, 3), ctx_key, callee, depth + 1)
+        }
+        eb := ast_get(ctx.nodes, enid, 3)
+        if eb > 0 {
+            if ast_kind(ctx.nodes, eb) == nk_if_expr() {
+                _sp_walk_expr(ctx, eb, ctx_key, callee, depth + 1)
+            } else {
+                _sp_walk_block(ctx, eb, depth + 1)
+                if ast_kind(ctx.nodes, eb) == nk_block() {
+                    _sp_walk_expr(ctx, ast_get(ctx.nodes, eb, 3), ctx_key, callee, depth + 1)
+                }
+            }
+        }
+        return
+    }
+    if k == nk_spawn() {
+        _sp_walk_block(ctx, ast_get(ctx.nodes, enid, 1), depth + 1)
+        return
+    }
+    if k == nk_unsafe_block() {
+        ub := ast_get(ctx.nodes, enid, 1)
+        _sp_walk_block(ctx, ub, depth + 1)
+        if ub > 0 and ast_kind(ctx.nodes, ub) == nk_block() {
+            _sp_walk_expr(ctx, ast_get(ctx.nodes, ub, 3), ctx_key, callee, depth + 1)
+        }
+    }
+}
+
+fn _sp_walk_stmt(ctx: SpanExtractCtx, snid: i64, depth: i64) {
+    if snid <= 0 or depth > 128 { return }
+    k := ast_kind(ctx.nodes, snid)
+    if k == nk_var_decl() {
+        vsoff := ast_get(ctx.nodes, snid, 1)
+        vslen := ast_get(ctx.nodes, snid, 2)
+        vname := if vslen > 0 { buf_slice_str(ctx.pool, vsoff, vsoff + vslen) } else { "" }
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 5), vname, "", depth + 1)
+    } else if k == nk_tuple_destruct() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 3), "", "", depth + 1)
+    } else if k == nk_assign() {
+        lhs := ast_get(ctx.nodes, snid, 2)
+        mut lkey := ""
+        if lhs > 0 {
+            lk := ast_kind(ctx.nodes, lhs)
+            if lk == nk_ident() {
+                lkey = buf_slice_str(ctx.pool, ast_get(ctx.nodes, lhs, 1), ast_get(ctx.nodes, lhs, 1) + ast_get(ctx.nodes, lhs, 2))
+            } else if lk == nk_field() {
+                lkey = buf_slice_str(ctx.pool, ast_get(ctx.nodes, lhs, 2), ast_get(ctx.nodes, lhs, 2) + ast_get(ctx.nodes, lhs, 3))
+            }
+        }
+        _sp_walk_expr(ctx, lhs, "", "", depth + 1)
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 3), lkey, "", depth + 1)
+    } else if k == nk_if() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 1), "", "", depth + 1)
+        _sp_walk_block(ctx, ast_get(ctx.nodes, snid, 2), depth + 1)
+        eb := ast_get(ctx.nodes, snid, 3)
+        if eb > 0 {
+            if ast_kind(ctx.nodes, eb) == nk_if() {
+                _sp_walk_stmt(ctx, eb, depth + 1)
+            } else {
+                _sp_walk_block(ctx, eb, depth + 1)
+            }
+        }
+    } else if k == nk_while() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 1), "", "", depth + 1)
+        _sp_walk_block(ctx, ast_get(ctx.nodes, snid, 2), depth + 1)
+    } else if k == nk_for_range() or k == nk_par_for_range() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 3), "", "", depth + 1)
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 4), "", "", depth + 1)
+        _sp_walk_block(ctx, ast_get(ctx.nodes, snid, 5), depth + 1)
+    } else if k == nk_for_each() or k == nk_par_for_each() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 3), "", "", depth + 1)
+        _sp_walk_block(ctx, ast_get(ctx.nodes, snid, 4), depth + 1)
+    } else if k == nk_unsafe_block() {
+        _sp_walk_block(ctx, ast_get(ctx.nodes, snid, 1), depth + 1)
+    } else if k == nk_block() {
+        _sp_walk_block(ctx, snid, depth + 1)
+    } else if k == nk_return() or k == nk_expr_stmt() {
+        _sp_walk_expr(ctx, ast_get(ctx.nodes, snid, 1), "", "", depth + 1)
+    }
+}
+
+fn _sp_walk_block(ctx: SpanExtractCtx, bnid: i64, depth: i64) {
+    if bnid <= 0 or depth > 128 { return }
+    off := ast_get(ctx.nodes, bnid, 1)
+    cnt := ast_get(ctx.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        _sp_walk_stmt(ctx, ibuf_get(ctx.extra, off + i), depth + 1)
+        i += 1
+    }
+}
+
+// Extracts all user-source AST literal spans from a parsed program (call BEFORE `ir_opt` constant folding!).
+fn span_extract_program(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, files_meta: IntBuf, src_arena: ByteBuf, spans_out: IntBuf, key_pool: ByteBuf, only_ui_roles: bool = false) -> i64 {
+    mut ctx := SpanExtractCtx(
+        pool = pool,
+        nodes = nodes,
+        extra = extra,
+        files_meta = files_meta,
+        src_arena = src_arena,
+        spans = spans_out,
+        key_pool = key_pool,
+        max_spans = 32768,
+        only_ui_roles = only_ui_roles,
+        cur_fn_soff = 0,
+        cur_fn_slen = 0
+    )
+
+    // 1. Top-level comptime constants
+    ct_off := ibuf_get(nodes, 12)
+    ct_cnt := ibuf_get(nodes, 13)
+    mut ci := 0
+    while ci < ct_cnt {
+        cn := ibuf_get(extra, ct_off + ci)
+        if cn > 0 and ast_kind(nodes, cn) == nk_comptime_const() {
+            csoff := ast_get(nodes, cn, 1)
+            cslen := ast_get(nodes, cn, 2)
+            cname := if cslen > 0 { buf_slice_str(pool, csoff, csoff + cslen) } else { "" }
+            _sp_walk_expr(ctx, ast_get(nodes, cn, 4), cname, "", 0)
+        }
+        ci += 1
+    }
+
+    // 2. All functions in user `.ax` files (default parameter values + function bodies)
+    fn_off := ibuf_get(nodes, 8)
+    fn_cnt := ibuf_get(nodes, 9)
+    mut fi := 0
+    while fi < fn_cnt {
+        fnid := ibuf_get(extra, fn_off + fi)
+        if fnid > 0 and ast_kind(nodes, fnid) == nk_fn() {
+            fsp := ast_span(nodes, fnid)
+            ffid := span_file(fsp)
+            fpath := diag_file_path(pool, files_meta, ffid, "")
+            if _sp_is_user_file_path(fpath) {
+                ctx.cur_fn_soff = ast_get(nodes, fnid, 1)
+                ctx.cur_fn_slen = ast_get(nodes, fnid, 2)
+                pl_off := ast_get(nodes, fnid, 3)
+                pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
+                mut pi := 0
+                while pi < pcnt {
+                    pn := ibuf_get(extra, pl_off + pi)
+                    def_e := ast_get(nodes, pn, 5)
+                    if def_e > 0 {
+                        psoff := ast_get(nodes, pn, 1)
+                        pslen := ast_get(nodes, pn, 2)
+                        pname := if pslen > 0 { buf_slice_str(pool, psoff, psoff + pslen) } else { "" }
+                        _sp_walk_expr(ctx, def_e, pname, "", 0)
+                    }
+                    pi += 1
+                }
+                body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+                _sp_walk_block(ctx, body, 0)
+            }
+        }
+        fi += 1
+    }
+
+    return ibuf_len(spans_out) / 13
+}
+
+// Emits compiler-verified AST Source-Span metadata as structured JSON (`--emit-spans` / `axc hot-compile --json`)
+fn span_emit_json(pool: ByteBuf, files_meta: IntBuf, src_arena: ByteBuf, spans: IntBuf, key_pool: ByteBuf, patch_us: i64, compile_us: i64, out: ByteBuf) {
+    fcnt := ibuf_len(files_meta) / 4
+    scnt := ibuf_len(spans) / 13
+    buf_push_str(out, "{\"ok\":true,\"version\":\"1.0\",\"patch_us\":")
+    diag_push_int(out, patch_us)
+    buf_push_str(out, ",\"compile_us\":")
+    diag_push_int(out, compile_us)
+    buf_push_str(out, ",\"total_us\":")
+    diag_push_int(out, patch_us + compile_us)
+    buf_push_str(out, ",\"files\":[")
+    mut first_f := true
+    mut fi := 0
+    while fi < fcnt {
+        fpath := diag_file_path(pool, files_meta, fi, "")
+        if _sp_is_user_file_path(fpath) {
+            if not first_f { buf_push(out, 44) }
+            first_f = false
+            f_soff := ibuf_get(files_meta, fi * 4 + 2)
+            f_slen := ibuf_get(files_meta, fi * 4 + 3)
+            f_hash := _sp_fnv1a_arena(src_arena, f_soff, f_soff + f_slen)
+            buf_push_str(out, "{\"file_id\":")
+            diag_push_int(out, fi)
+            buf_push_str(out, ",\"path\":\"")
+            diag_push_json_escaped(out, fpath)
+            buf_push_str(out, "\",\"byte_len\":")
+            diag_push_int(out, f_slen)
+            buf_push_str(out, ",\"hash\":")
+            diag_push_int(out, f_hash)
+            buf_push(out, 125)
+        }
+        fi += 1
+    }
+    buf_push_str(out, "],\"span_count\":")
+    diag_push_int(out, scnt)
+    buf_push_str(out, ",\"spans\":[")
+    mut si := 0
+    while si < scnt {
+        if si > 0 { buf_push(out, 44) }
+        b := si * 13
+        fid := ibuf_get(spans, b + 0)
+        bst := ibuf_get(spans, b + 1)
+        ben := ibuf_get(spans, b + 2)
+        lt := ibuf_get(spans, b + 3)
+        fl := ibuf_get(spans, b + 4)
+        rl := ibuf_get(spans, b + 5)
+        ln := ibuf_get(spans, b + 6)
+        cl := ibuf_get(spans, b + 7)
+        fn_soff := ibuf_get(spans, b + 8)
+        fn_slen := ibuf_get(spans, b + 9)
+        k_soff := ibuf_get(spans, b + 10)
+        k_slen := ibuf_get(spans, b + 11)
+        shash := ibuf_get(spans, b + 12)
+        f_soff := ibuf_get(files_meta, fid * 4 + 2)
+        mut raw_en := ben
+        if raw_en - bst > 160 { raw_en = bst + 160 }
+        raw := buf_slice_str(src_arena, f_soff + bst, f_soff + raw_en)
+        fname := if fn_slen > 0 { buf_slice_str(pool, fn_soff, fn_soff + fn_slen) } else { "" }
+        kname := if k_slen > 0 { buf_slice_str(key_pool, k_soff, k_soff + k_slen) } else { "" }
+
+        buf_push_str(out, "{\"id\":")
+        diag_push_int(out, si)
+        buf_push_str(out, ",\"file_id\":")
+        diag_push_int(out, fid)
+        buf_push_str(out, ",\"byte_start\":")
+        diag_push_int(out, bst)
+        buf_push_str(out, ",\"byte_end\":")
+        diag_push_int(out, ben)
+        buf_push_str(out, ",\"literal_type\":")
+        diag_push_int(out, lt)
+        buf_push_str(out, ",\"literal_type_name\":\"")
+        buf_push_str(out, span_lit_type_name(lt))
+        buf_push_str(out, "\",\"flags\":")
+        diag_push_int(out, fl)
+        buf_push_str(out, ",\"role\":")
+        diag_push_int(out, rl)
+        buf_push_str(out, ",\"role_name\":\"")
+        buf_push_str(out, span_role_name(rl))
+        buf_push_str(out, "\",\"line\":")
+        diag_push_int(out, ln)
+        buf_push_str(out, ",\"col\":")
+        diag_push_int(out, cl)
+        buf_push_str(out, ",\"fn\":\"")
+        diag_push_json_escaped(out, fname)
+        buf_push_str(out, "\",\"key\":\"")
+        diag_push_json_escaped(out, kname)
+        buf_push_str(out, "\",\"raw\":\"")
+        diag_push_json_escaped(out, raw)
+        buf_push_str(out, "\",\"slice_hash\":")
+        diag_push_int(out, shash)
+        buf_push(out, 125)
+        si += 1
+    }
+    buf_push_str(out, "]}")
+}
+
+// ==============================================================================
+// Compiler-Level Safe Exact Byte-Span Patcher (Zero Regex, Atomic Replace)
+// ==============================================================================
+
+fn _sp_is_win_reserved_seg(p: str, st: i64, en: i64) -> bool {
+    mut stem_en := st
+    while stem_en < en and str_byte(p, stem_en) != 46 { stem_en += 1 }
+    sl := stem_en - st
+    if sl == 3 {
+        u0 := _sp_ascii_lower(str_byte(p, st))
+        u1 := _sp_ascii_lower(str_byte(p, st + 1))
+        u2 := _sp_ascii_lower(str_byte(p, st + 2))
+        if u0 == 99 and u1 == 111 and u2 == 110 { return true }  // con
+        if u0 == 112 and u1 == 114 and u2 == 110 { return true } // prn
+        if u0 == 97 and u1 == 117 and u2 == 120 { return true }  // aux
+        if u0 == 110 and u1 == 117 and u2 == 108 { return true } // nul
+    } else if sl == 4 {
+        u0 := _sp_ascii_lower(str_byte(p, st))
+        u1 := _sp_ascii_lower(str_byte(p, st + 1))
+        u2 := _sp_ascii_lower(str_byte(p, st + 2))
+        u3 := str_byte(p, st + 3)
+        if u3 >= 49 and u3 <= 57 {
+            if u0 == 99 and u1 == 111 and u2 == 109 { return true }  // com1-9
+            if u0 == 108 and u1 == 112 and u2 == 116 { return true } // lpt1-9
+        }
+    }
+    return false
+}
+
+fn _sp_is_safe_ax_write_path(p: str) -> bool {
+    n := str_len(p)
+    if n < 4 or n >= 260 { return false }
+    if str_slice(p, n - 3, n) != ".ax" { return false }
+    if not _sp_is_user_file_path(p) { return false }
+    // Reject UNC network paths (`\\server\...` or `//server/...`)
+    if (str_byte(p, 0) == 92 and str_byte(p, 1) == 92) or (str_byte(p, 0) == 47 and str_byte(p, 1) == 47) {
+        return false
+    }
+    mut i := 0
+    while i < n {
+        b := str_byte(p, i)
+        if b == 0 or b < 32 { return false }
+        // Disallow `:` except Windows drive prefix `C:`
+        if b == 58 {
+            c0 := _sp_ascii_lower(str_byte(p, 0))
+            if i != 1 or c0 < 97 or c0 > 122 { return false }
+        }
+        if b == 46 and i + 1 < n and str_byte(p, i + 1) == 46 {
+            // Reject `..` path traversal segment
+            prev_sep := i == 0 or str_byte(p, i - 1) == 47 or str_byte(p, i - 1) == 92
+            next_sep := i + 2 == n or str_byte(p, i + 2) == 47 or str_byte(p, i + 2) == 92
+            if prev_sep and next_sep { return false }
+        }
+        i += 1
+    }
+    mut seg_s := 0
+    mut bi := 0
+    while bi <= n {
+        if bi == n or str_byte(p, bi) == 47 or str_byte(p, bi) == 92 {
+            if bi > seg_s and _sp_is_win_reserved_seg(p, seg_s, bi) {
+                return false
+            }
+            seg_s = bi + 1
+        }
+        bi += 1
+    }
+    return true
+}
+
+// Strict literal syntax validator & canonical formatter (blocks CWE-94 Axon code injection!)
+fn span_format_safe_literal(lit_type: i64, raw_val: str, out: ByteBuf) -> bool {
+    n := str_len(raw_val)
+    if n == 0 or n > 4096 { return false }
+    // Reject NUL bytes universally
+    mut ci := 0
+    while ci < n {
+        if str_byte(raw_val, ci) == 0 { return false }
+        ci += 1
+    }
+
+    if lit_type == span_lit_int() {
+        mut i := 0
+        if str_byte(raw_val, 0) == 45 { i = 1 }
+        if i >= n { return false }
+        while i < n {
+            b := str_byte(raw_val, i)
+            if b < 48 or b > 57 { return false }
+            i += 1
+        }
+        buf_push_str(out, raw_val)
+        return true
+    }
+
+    if lit_type == span_lit_float() {
+        mut i := 0
+        if str_byte(raw_val, 0) == 45 { i = 1 }
+        if i >= n { return false }
+        mut has_digit := false
+        mut has_dot := false
+        while i < n {
+            b := str_byte(raw_val, i)
+            if b >= 48 and b <= 57 {
+                has_digit = true
+            } else if b == 46 and not has_dot {
+                has_dot = true
+            } else {
+                return false
+            }
+            i += 1
+        }
+        if not has_digit { return false }
+        buf_push_str(out, raw_val)
+        // Always ensure `.0` suffix on float literals so Axon static typing never degrades `f64` -> `i64`!
+        if not has_dot {
+            buf_push_str(out, ".0")
+        } else if str_byte(raw_val, n - 1) == 46 {
+            buf_push(out, 48)
+        }
+        return true
+    }
+
+    if lit_type == span_lit_hex_int() {
+        mut start := 0
+        if n >= 2 and str_byte(raw_val, 0) == 48 and (str_byte(raw_val, 1) == 120 or str_byte(raw_val, 1) == 88) {
+            start = 2
+        }
+        if start >= n or (n - start) > 16 { return false }
+        mut i := start
+        while i < n {
+            if not _sp_is_hex(str_byte(raw_val, i)) { return false }
+            i += 1
+        }
+        buf_push_str(out, "0x")
+        buf_push_str(out, str_slice(raw_val, start, n))
+        return true
+    }
+
+    if lit_type == span_lit_dec() {
+        mut end_n := n
+        if str_byte(raw_val, n - 1) == 100 { end_n = n - 1 }
+        if end_n <= 0 { return false }
+        mut i := 0
+        if str_byte(raw_val, 0) == 45 { i = 1 }
+        if i >= end_n { return false }
+        mut has_d := false
+        mut has_dot := false
+        while i < end_n {
+            b := str_byte(raw_val, i)
+            if b >= 48 and b <= 57 { has_d = true }
+            else if b == 46 and not has_dot { has_dot = true }
+            else { return false }
+            i += 1
+        }
+        if not has_d { return false }
+        buf_push_str(out, str_slice(raw_val, 0, end_n))
+        buf_push(out, 100) // 'd'
+        return true
+    }
+
+    if lit_type == span_lit_bool() {
+        if raw_val == "true" or raw_val == "false" {
+            buf_push_str(out, raw_val)
+            return true
+        }
+        return false
+    }
+
+    if lit_type == span_lit_str_dq() or lit_type == span_lit_str_sq() {
+        delim := if lit_type == span_lit_str_sq() { 39 } else { 34 }
+        // Accept either unquoted payload or already-delimited payload matching `delim`
+        mut s0 := 0
+        mut s1 := n
+        if n >= 2 and str_byte(raw_val, 0) == delim and str_byte(raw_val, n - 1) == delim {
+            s0 = 1
+            s1 = n - 1
+        }
+        buf_push(out, delim)
+        mut i := s0
+        while i < s1 {
+            b := str_byte(raw_val, i)
+            if b == 92 {
+                buf_push(out, 92); buf_push(out, 92)
+            } else if b == delim {
+                buf_push(out, 92); buf_push(out, delim)
+            } else if b == 10 {
+                buf_push(out, 92); buf_push(out, 110)
+            } else if b == 13 {
+                buf_push(out, 92); buf_push(out, 114)
+            } else if b == 9 {
+                buf_push(out, 92); buf_push(out, 116)
+            } else if b < 32 {
+                return false
+            } else {
+                buf_push(out, b)
+            }
+            i += 1
+        }
+        buf_push(out, delim)
+        return true
+    }
+
+    return false
+}
+
+// Atomic file replacement using Win32 `MoveFileExA` / POSIX `rename` (zero shell calls, CWE-377 safe)
+fn _sp_atomic_replace_file(target_path: str, data: ByteBuf) -> bool {
+    if not _sp_is_safe_ax_write_path(target_path) { return false }
+    tag := ((clock_ns() *% 2654435761) ^ (cpu_rdtsc() *% 2246822519)) & 0x7FFFFFFFFFFFFFFF
+    tmp_path := f"{target_path}.axpatch.{tag}.tmp"
+    wr := fs_write_file(tmp_path, data) or -1
+    if wr < 0 { return false }
+
+    tn := str_len(tmp_path)
+    dn := str_len(target_path)
+    mut moved := false
+    unsafe {
+        k := dll_load("kernel32.dll")
+        if k != 0 {
+            fn_mv := dll_sym(k, "MoveFileExA")
+            if fn_mv != 0 {
+                cs := mem_alloc_aligned(tn + 8)
+                cd := mem_alloc_aligned(dn + 8)
+                av := mem_alloc_aligned(32)
+                if cs != 0 and cd != 0 and av != 0 {
+                    mut i := 0
+                    while i < tn { ptr_write_u8(cs, i, str_byte(tmp_path, i)); i += 1 }
+                    ptr_write_u8(cs, tn, 0)
+                    i = 0
+                    while i < dn { ptr_write_u8(cd, i, str_byte(target_path, i)); i += 1 }
+                    ptr_write_u8(cd, dn, 0)
+                    ptr_write_i64(av, 0, cs)
+                    ptr_write_i64(av, 1, cd)
+                    ptr_write_i64(av, 2, 3) // MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED
+                    rc := c_call_v(fn_mv, 3, av) & 0xFFFFFFFF
+                    if rc != 0 { moved = true }
+                }
+                if av != 0 { mem_free_aligned(av) }
+                if cd != 0 { mem_free_aligned(cd) }
+                if cs != 0 { mem_free_aligned(cs) }
+            }
+        } else {
+            mut libc := dll_load("libc.so.6")
+            if libc == 0 { libc = dll_load("libSystem.B.dylib") }
+            if libc != 0 {
+                fn_rn := dll_sym(libc, "rename")
+                if fn_rn != 0 {
+                    cs := mem_alloc_aligned(tn + 8)
+                    cd := mem_alloc_aligned(dn + 8)
+                    av := mem_alloc_aligned(24)
+                    if cs != 0 and cd != 0 and av != 0 {
+                        mut i := 0
+                        while i < tn { ptr_write_u8(cs, i, str_byte(tmp_path, i)); i += 1 }
+                        ptr_write_u8(cs, tn, 0)
+                        i = 0
+                        while i < dn { ptr_write_u8(cd, i, str_byte(target_path, i)); i += 1 }
+                        ptr_write_u8(cd, dn, 0)
+                        ptr_write_i64(av, 0, cs)
+                        ptr_write_i64(av, 1, cd)
+                        rc := c_call_v(fn_rn, 2, av) & 0xFFFFFFFF
+                        if rc == 0 { moved = true }
+                    }
+                    if av != 0 { mem_free_aligned(av) }
+                    if cd != 0 { mem_free_aligned(cd) }
+                    if cs != 0 { mem_free_aligned(cs) }
+                }
+            }
+        }
+    }
+    if not moved {
+        ax_remove_file(tmp_path)
+    }
+    return moved
+}
+
+fn _sp_parse_u64_slice(s: str, st: i64, en: i64) -> i64 {
+    if en <= st or (en - st) > 18 { return -1 }
+    mut v := 0
+    mut i := st
+    while i < en {
+        b := str_byte(s, i)
+        if b < 48 or b > 57 { return -1 }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    return v
+}
+
+// Parses a CLI patch spec: `file_id:byte_start:byte_end:lit_type[@expected_hash]=new_value`
+// Writes `[file_id, byte_start, byte_end, lit_type, expect_hash_flag, expect_hash, val_st, val_en]` into `out_rec`.
+fn span_parse_patch_spec(spec: str, out_rec: IntBuf) -> bool {
+    n := str_len(spec)
+    mut eq_pos := -1
+    mut i := 0
+    while i < n {
+        if str_byte(spec, i) == 61 { eq_pos = i; break }
+        i += 1
+    }
+    if eq_pos < 7 or eq_pos + 1 >= n { return false }
+
+    // Find 3 colons before `=`
+    mut c1 := -1
+    mut c2 := -1
+    mut c3 := -1
+    i = 0
+    while i < eq_pos {
+        if str_byte(spec, i) == 58 {
+            if c1 < 0 { c1 = i }
+            else if c2 < 0 { c2 = i }
+            else if c3 < 0 { c3 = i }
+            else { return false }
+        }
+        i += 1
+    }
+    if c1 < 0 or c2 < 0 or c3 < 0 { return false }
+
+    fid := _sp_parse_u64_slice(spec, 0, c1)
+    bst := _sp_parse_u64_slice(spec, c1 + 1, c2)
+    ben := _sp_parse_u64_slice(spec, c2 + 1, c3)
+    if fid < 0 or bst < 0 or ben <= bst { return false }
+
+    // Optional `@hash` between `c3 + 1` and `eq_pos`
+    mut at_pos := -1
+    i = c3 + 1
+    while i < eq_pos {
+        if str_byte(spec, i) == 64 { at_pos = i; break }
+        i += 1
+    }
+    mut lt := -1
+    mut has_h := 0
+    mut exp_h := 0
+    if at_pos >= 0 {
+        lt = _sp_parse_u64_slice(spec, c3 + 1, at_pos)
+        exp_h = _sp_parse_u64_slice(spec, at_pos + 1, eq_pos)
+        if exp_h < 0 { return false }
+        has_h = 1
+    } else {
+        lt = _sp_parse_u64_slice(spec, c3 + 1, eq_pos)
+    }
+    if lt < 1 or lt > 11 { return false }
+
+    ibuf_push(out_rec, fid)
+    ibuf_push(out_rec, bst)
+    ibuf_push(out_rec, ben)
+    ibuf_push(out_rec, lt)
+    ibuf_push(out_rec, has_h)
+    ibuf_push(out_rec, exp_h)
+    ibuf_push(out_rec, eq_pos + 1)
+    ibuf_push(out_rec, n)
+    return true
+}
+
+// Applies a batch of CLI byte-span patches to registered `.ax` source files in a single O(N) pass per file!
+// Rejects overlapping ranges, out-of-bounds spans, stale hashes, unsafe paths, and invalid literal syntax.
+fn span_apply_cli_patches(pool: ByteBuf, files_meta: IntBuf, src_arena: ByteBuf, patch_specs: IntBuf, spec_pool: ByteBuf) -> bool {
+    pcnt := ibuf_len(patch_specs) / 2
+    if pcnt == 0 { return true }
+    fcnt := ibuf_len(files_meta) / 4
+
+    // Parse all patch specs into flat 8-word records:
+    // [0]=fid, [1]=st, [2]=en, [3]=lt, [4]=has_h, [5]=exp_h, [6]=fmt_off, [7]=fmt_len
+    recs := ibuf_new(pcnt * 8 + 16)
+    fmt_pool := buf_new(buf_len(spec_pool) * 2 + pcnt * 16 + 1024)
+    tmp_rec := ibuf_new(16)
+    mut pi := 0
+    while pi < pcnt {
+        s_off := ibuf_get(patch_specs, pi * 2)
+        s_len := ibuf_get(patch_specs, pi * 2 + 1)
+        spec := buf_slice_str(spec_pool, s_off, s_off + s_len)
+        ibuf_truncate(tmp_rec, 0)
+        if not span_parse_patch_spec(spec, tmp_rec) {
+            buf_free(move tmp_rec); buf_free(move fmt_pool); buf_free(move recs)
+            return false
+        }
+        fid := ibuf_get(tmp_rec, 0)
+        bst := ibuf_get(tmp_rec, 1)
+        ben := ibuf_get(tmp_rec, 2)
+        lt := ibuf_get(tmp_rec, 3)
+        has_h := ibuf_get(tmp_rec, 4)
+        exp_h := ibuf_get(tmp_rec, 5)
+        val_raw := str_slice(spec, ibuf_get(tmp_rec, 6), ibuf_get(tmp_rec, 7))
+
+        if fid < 0 or fid >= fcnt {
+            buf_free(move tmp_rec); buf_free(move fmt_pool); buf_free(move recs)
+            return false
+        }
+        fpath := diag_file_path(pool, files_meta, fid, "")
+        if not _sp_is_safe_ax_write_path(fpath) {
+            buf_free(move tmp_rec); buf_free(move fmt_pool); buf_free(move recs)
+            return false
+        }
+        f_soff := ibuf_get(files_meta, fid * 4 + 2)
+        f_slen := ibuf_get(files_meta, fid * 4 + 3)
+        if bst < 0 or ben <= bst or ben > f_slen {
+            buf_free(move tmp_rec); buf_free(move fmt_pool); buf_free(move recs)
+            return false
+        }
+        if has_h != 0 {
+            cur_h := _sp_fnv1a_arena(src_arena, f_soff + bst, f_soff + ben)
+            if cur_h != exp_h {
+                buf_free(move tmp_rec); buf_free(move fmt_pool); buf_free(move recs)
+                return false
+            }
+        }
+        foff := buf_len(fmt_pool)
+        if not span_format_safe_literal(lt, val_raw, fmt_pool) {
+            buf_free(move tmp_rec); buf_free(move fmt_pool); buf_free(move recs)
+            return false
+        }
+        flen := buf_len(fmt_pool) - foff
+
+        ibuf_push(recs, fid)
+        ibuf_push(recs, bst)
+        ibuf_push(recs, ben)
+        ibuf_push(recs, lt)
+        ibuf_push(recs, has_h)
+        ibuf_push(recs, exp_h)
+        ibuf_push(recs, foff)
+        ibuf_push(recs, flen)
+        pi += 1
+    }
+    buf_free(move tmp_rec)
+
+    // Phase 1 (Pre-Flight Validation): verify non-overlapping ranges & size limits across ALL touched files BEFORE writing ANY file!
+    mut all_ok := true
+    mut fi := 0
+    while fi < fcnt and all_ok {
+        f_edits := ibuf_new(pcnt + 4)
+        mut k := 0
+        while k < pcnt {
+            if ibuf_get(recs, k * 8) == fi { ibuf_push(f_edits, k) }
+            k += 1
+        }
+        ecnt := ibuf_len(f_edits)
+        if ecnt > 0 {
+            mut a := 1
+            while a < ecnt {
+                key_idx := ibuf_get(f_edits, a)
+                key_st := ibuf_get(recs, key_idx * 8 + 1)
+                mut b := a - 1
+                while b >= 0 and ibuf_get(recs, ibuf_get(f_edits, b) * 8 + 1) > key_st {
+                    ibuf_set(f_edits, b + 1, ibuf_get(f_edits, b))
+                    b -= 1
+                }
+                ibuf_set(f_edits, b + 1, key_idx)
+                a += 1
+            }
+            f_slen := ibuf_get(files_meta, fi * 4 + 3)
+            mut out_cap := f_slen + 64
+            mut prev_en := 0
+            mut ei := 0
+            while ei < ecnt {
+                ri := ibuf_get(f_edits, ei) * 8
+                est := ibuf_get(recs, ri + 1)
+                een := ibuf_get(recs, ri + 2)
+                elen := ibuf_get(recs, ri + 7)
+                if est < prev_en { all_ok = false; break }
+                out_cap += elen
+                prev_en = een
+                ei += 1
+            }
+            if out_cap > 16777216 { all_ok = false }
+        }
+        buf_free(move f_edits)
+        fi += 1
+    }
+
+    // Phase 2 (Commit): single-pass O(N) splice + atomic replace per touched file!
+    fi = 0
+    while fi < fcnt and all_ok {
+        f_edits := ibuf_new(pcnt + 4)
+        mut k := 0
+        while k < pcnt {
+            if ibuf_get(recs, k * 8) == fi {
+                ibuf_push(f_edits, k)
+            }
+            k += 1
+        }
+        ecnt := ibuf_len(f_edits)
+        if ecnt > 0 {
+            // Sort edit indices by `byte_start` ascending
+            mut a := 1
+            while a < ecnt {
+                key_idx := ibuf_get(f_edits, a)
+                key_st := ibuf_get(recs, key_idx * 8 + 1)
+                mut b := a - 1
+                while b >= 0 and ibuf_get(recs, ibuf_get(f_edits, b) * 8 + 1) > key_st {
+                    ibuf_set(f_edits, b + 1, ibuf_get(f_edits, b))
+                    b -= 1
+                }
+                ibuf_set(f_edits, b + 1, key_idx)
+                a += 1
+            }
+
+            f_soff := ibuf_get(files_meta, fi * 4 + 2)
+            f_slen := ibuf_get(files_meta, fi * 4 + 3)
+            mut out_cap := f_slen + 64
+            mut ei := 0
+            while ei < ecnt {
+                out_cap += ibuf_get(recs, ibuf_get(f_edits, ei) * 8 + 7)
+                ei += 1
+            }
+            out_buf := buf_new(out_cap)
+            mut cur := 0
+            ei = 0
+            while ei < ecnt {
+                ri := ibuf_get(f_edits, ei) * 8
+                est := ibuf_get(recs, ri + 1)
+                een := ibuf_get(recs, ri + 2)
+                foff := ibuf_get(recs, ri + 6)
+                flen := ibuf_get(recs, ri + 7)
+                if est > cur {
+                    buf_push_str(out_buf, buf_slice_str(src_arena, f_soff + cur, f_soff + est))
+                }
+                if flen > 0 {
+                    buf_push_str(out_buf, buf_slice_str(fmt_pool, foff, foff + flen))
+                }
+                cur = een
+                ei += 1
+            }
+            if cur < f_slen {
+                buf_push_str(out_buf, buf_slice_str(src_arena, f_soff + cur, f_soff + f_slen))
+            }
+            fpath := diag_file_path(pool, files_meta, fi, "")
+            if not _sp_atomic_replace_file(fpath, out_buf) {
+                all_ok = false
+            }
+            buf_free(move out_buf)
+        }
+        buf_free(move f_edits)
+        fi += 1
+    }
+
+    buf_free(move fmt_pool)
+    buf_free(move recs)
+    return all_ok
+}

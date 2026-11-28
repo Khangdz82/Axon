@@ -27,11 +27,13 @@ use compiler_ax::codegen_x86_64
 use compiler_ax::codegen_arm64_rv64
 use compiler_ax::backend_gpu_wasm
 use compiler_ax::pkg_mcp
+use compiler_ax::span_patch
 
 fn print_axc_usage() {
     println("Axon v1.2.0 Self-Hosted Multi-OS Native Compiler, AxIR Optimizer, Package Manager & AI MCP Server")
     println("Usage:")
-    println("  axc build [file.ax] [-o out] [-O0|-O2|-O3|-Os] [--target <tgt>] [--shared] [--shield] [--simd=scalar|avx2|avx512] [--link-lib <obj|lib>] [--emit-gpu] [--emit-map] [--timings] [--emit-size-report]")
+    println("  axc build [file.ax] [-o out] [-O0|-O2|-O3|-Os] [--target <tgt>] [--shared] [--shield] [--simd=scalar|avx2|avx512] [--link-lib <obj|lib>] [--emit-gpu] [--emit-map] [--emit-spans] [--timings] [--emit-size-report]")
+    println("  axc hot-compile [file.ax] [--patch fid:st:en:lt=val] [--ui-only] [--json]   Extract AST byte-spans or apply exact byte-span patch & hot-recompile (< 10 ms)")
     println("  axc check [file.ax] [--json]                 Verify types, Perceus FBIP, taint, @no_alloc & shapes")
     println("  axc run   [file.ax] [--simd=...]             Compile and execute immediately")
     println("  axc test  [file.ax]                          Compile and run all @test functions")
@@ -1557,7 +1559,7 @@ fn main() -> i32 {
         return cmd_init_project(init_name)
     }
 
-    if cmd != "check" and cmd != "advise" and cmd != "build" and cmd != "run" and cmd != "test" and cmd != "bundle" and cmd != "specialize" {
+    if cmd != "check" and cmd != "advise" and cmd != "build" and cmd != "run" and cmd != "test" and cmd != "bundle" and cmd != "specialize" and cmd != "hot-compile" and cmd != "spans" {
         println(f"Unknown command `{cmd}`")
         print_axc_usage()
         return 1
@@ -1571,6 +1573,8 @@ fn main() -> i32 {
     mut json_mode := false
     mut emit_gpu := false
     mut emit_map := false
+    mut emit_spans := false
+    mut spans_ui_only := false
     mut show_timings := false
     mut emit_size_report := false
     mut verify_ir := false
@@ -1584,6 +1588,8 @@ fn main() -> i32 {
 
     pool := buf_new(4194304)
     static_libs := ibuf_new(64)
+    patch_specs := ibuf_new(128)
+    spec_pool := buf_new(16384)
     mut run_args_start := argc
 
     mut ai := 2
@@ -1641,6 +1647,21 @@ fn main() -> i32 {
         } else if arg == "--emit-map" {
             emit_map = true
             ai += 1
+        } else if arg == "--emit-spans" {
+            emit_spans = true
+            ai += 1
+        } else if arg == "--ui-only" {
+            spans_ui_only = true
+            ai += 1
+        } else if arg == "--patch" and ai + 1 < argc {
+            ps := args_get(ai + 1)
+            if buf_len(spec_pool) + str_len(ps) + 16 <= 16384 and ibuf_len(patch_specs) + 2 <= 128 {
+                ps_off := buf_len(spec_pool)
+                buf_push_str(spec_pool, ps)
+                ibuf_push(patch_specs, ps_off)
+                ibuf_push(patch_specs, str_len(ps))
+            }
+            ai += 2
         } else if arg == "--timings" {
             show_timings = true
             ai += 1
@@ -1726,6 +1747,86 @@ fn main() -> i32 {
         return 1
     }
     t_sema_us := (clock_ns() - t_sema0) / 1000
+
+    if cmd == "hot-compile" or cmd == "spans" {
+        mut patch_us := 0
+        if ibuf_len(patch_specs) > 0 {
+            tp0 := clock_ns()
+            if not span_apply_cli_patches(pool, files_meta, src_arena, patch_specs, spec_pool) {
+                if json_mode {
+                    println("{\"ok\":false,\"error\":\"Invalid, stale, overlapping, or unsafe byte-span patch\"}")
+                } else {
+                    println("Error: invalid, stale, overlapping, or unsafe byte-span patch")
+                }
+                return 1
+            }
+            patch_us = (clock_ns() - tp0) / 1000
+
+            // Hot-recompile immediately from patched `.ax` sources reusing warm arenas (0 fresh OS pages -> ~1 ms!)
+            tc0 := clock_ns()
+            buf_truncate(pool, 0)
+            ibuf_truncate(nodes, 0)
+            ibuf_truncate(extra, 0)
+            ibuf_truncate(sym, 0)
+            ibuf_truncate(files_meta, 0)
+            buf_truncate(src_arena, 0)
+            ibuf_set(err_out, 0, 0); ibuf_set(err_out, 1, 0); ibuf_set(err_out, 2, 0)
+            if not load_and_merge_program_v7(in_path, pool, nodes, extra, files_meta, src_arena, err_out) {
+                el_us := (clock_ns() - tc0) / 1000
+                diag_emit_error(pool, files_meta, src_arena, in_path, ibuf_get(err_out, 0), ibuf_get(err_out, 1), json_mode, el_us)
+                return 1
+            }
+            if not analyze_semantics_and_perceus(pool, nodes, extra, sym) {
+                el_us := (clock_ns() - tc0) / 1000
+                diag_emit_error(pool, files_meta, src_arena, in_path, ibuf_get(sym, 2), ibuf_get(sym, 1), json_mode, el_us)
+                return 1
+            }
+            r_spans := ibuf_new(32768 * 13)
+            r_kpool := buf_new(262144)
+            r_cnt := span_extract_program(pool, nodes, extra, files_meta, src_arena, r_spans, r_kpool, spans_ui_only)
+            compile_us := (clock_ns() - tc0) / 1000
+            if json_mode {
+                jout := buf_new(r_cnt * 640 + 16384)
+                span_emit_json(pool, files_meta, src_arena, r_spans, r_kpool, patch_us, compile_us, jout)
+                println(buf_slice_str(jout, 0, buf_len(jout)))
+                buf_free(move jout)
+            } else {
+                println(f"[AXC HOT-COMPILE] Patched & hot-compiled `{in_path}` ({r_cnt} spans | patch={patch_us} us | compile={compile_us} us | total={patch_us + compile_us} us)")
+            }
+            buf_free(move r_kpool)
+            buf_free(move r_spans)
+            return 0
+        }
+
+        h_spans := ibuf_new(32768 * 13)
+        h_kpool := buf_new(262144)
+        h_cnt := span_extract_program(pool, nodes, extra, files_meta, src_arena, h_spans, h_kpool, spans_ui_only)
+        h_el_us := (clock_ns() - t0) / 1000
+        if json_mode {
+            jout := buf_new(h_cnt * 640 + 16384)
+            span_emit_json(pool, files_meta, src_arena, h_spans, h_kpool, 0, h_el_us, jout)
+            println(buf_slice_str(jout, 0, buf_len(jout)))
+            buf_free(move jout)
+        } else {
+            println(f"[AXC SPANS] Extracted {h_cnt} AST source spans from `{in_path}` in {h_el_us} us")
+        }
+        buf_free(move h_kpool)
+        buf_free(move h_spans)
+        return 0
+    }
+
+    // Extract AST source-span table BEFORE `ir_opt` folds constants when `--emit-spans` is requested
+    mut emitted_spans_json := buf_new(16)
+    if emit_spans {
+        b_spans := ibuf_new(32768 * 13)
+        b_kpool := buf_new(262144)
+        b_cnt := span_extract_program(pool, nodes, extra, files_meta, src_arena, b_spans, b_kpool, spans_ui_only)
+        buf_free(move emitted_spans_json)
+        emitted_spans_json = buf_new(b_cnt * 640 + 16384)
+        span_emit_json(pool, files_meta, src_arena, b_spans, b_kpool, 0, t_load_us + t_sema_us, emitted_spans_json)
+        buf_free(move b_kpool)
+        buf_free(move b_spans)
+    }
 
     // Update `axon.lock` when building from a workspace with `axon.toml`
     if cmd == "build" {
@@ -1898,6 +1999,13 @@ fn main() -> i32 {
         buf_free(move map_buf)
         println(f"[AXC MAP] Emitted `{map_path}` ({mw} bytes, {mcnt} symbols)")
     }
+
+    if emit_spans and buf_len(emitted_spans_json) > 0 {
+        sp_path := derive_sidecar_ext_path(path_buf, out_path, ".spans.json")
+        sw := fs_write_file(sp_path, emitted_spans_json) or -1
+        println(f"[AXC SPANS] Emitted `{sp_path}` ({sw} bytes)")
+    }
+    buf_free(move emitted_spans_json)
 
     if cmd == "run" or cmd == "test" {
         qbuf := buf_new(str_len(out_path) + 2048)
