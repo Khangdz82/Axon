@@ -81,6 +81,10 @@ fn jit_is_win_reserved_stem(p: str, start: i64, end_pos: i64) -> bool {
     while stem_end < end_pos and str_byte(p, stem_end) != 46 {
         stem_end += 1
     }
+    // Strip trailing ASCII spaces (Win32 CreateFileA canonicalizes `"CON .dll"` -> `"CON"`!)
+    while stem_end > start and str_byte(p, stem_end - 1) == 32 {
+        stem_end -= 1
+    }
     slen := stem_end - start
     if slen == 3 {
         c0 := jit_to_upper_ascii(str_byte(p, start))
@@ -104,7 +108,7 @@ fn jit_is_win_reserved_stem(p: str, start: i64, end_pos: i64) -> bool {
     return false
 }
 
-// Rejects NUL bytes, path traversal (`..`), UNC (`\\`/`//`), drive-letter/ADS (`:`), leading `/` or `\`, and Windows reserved device names!
+// Rejects NUL, traversal (`..`), UNC, drive/ADS (`:`), leading `/` or `\`, Win32 wildcards/trailing dot/space, and reserved device names!
 fn jit_is_safe_rel_path(p: str) -> bool {
     n := str_len(p)
     if n <= 0 or n > jit_max_path_len() { return false }
@@ -115,14 +119,22 @@ fn jit_is_safe_rel_path(p: str) -> bool {
     while i <= n {
         mut b := 47
         if i < n { b = str_byte(p, i) }
-        if b == 0 or b == 58 or b < 32 { return false } // NUL, ':', or control chars
+        if b == 0 or b == 58 or b < 32 or b == 34 or b == 42 or b == 60 or b == 62 or b == 63 or b == 124 {
+            return false // NUL, ':', ctrl, '"', '*', '<', '>', '?', '|'
+        }
         if b == 47 or b == 92 {
             seglen := i - seg_start
             if seglen == 2 and str_byte(p, seg_start) == 46 and str_byte(p, seg_start + 1) == 46 {
                 return false // ".." traversal
             }
-            if seglen > 0 and jit_is_win_reserved_stem(p, seg_start, i) {
-                return false
+            if seglen > 0 {
+                last_b := str_byte(p, i - 1)
+                if last_b == 32 or (last_b == 46 and seglen > 1) {
+                    return false // reject Win32 trailing-space/dot canonicalization tricks
+                }
+                if jit_is_win_reserved_stem(p, seg_start, i) {
+                    return false
+                }
             }
             seg_start = i + 1
         }
@@ -131,15 +143,17 @@ fn jit_is_safe_rel_path(p: str) -> bool {
     return true
 }
 
-// Validates external DLL/SO/Dylib names for `@extern`/`@cImport`: blocks traversal, UNC shares, drive letters, NUL & control chars.
+// Validates external DLL/SO/Dylib names for `@extern`/`@cImport`: blocks traversal, UNC shares, drive letters, wildcards, trailing space/dot, NUL & ctrl.
 fn jit_is_safe_dll_name(name: str) -> bool {
     n := str_len(name)
     if n <= 0 or n > 260 { return false }
+    last_b := str_byte(name, n - 1)
+    if last_b == 32 or last_b == 46 { return false }
     mut i := 0
     while i < n {
         b := str_byte(name, i)
-        if b == 0 or b < 32 or b == 47 or b == 92 or b == 58 {
-            return false // reject slashes, backslashes (UNC/path), colons, NUL, ctrl
+        if b == 0 or b < 32 or b == 47 or b == 92 or b == 58 or b == 34 or b == 42 or b == 60 or b == 62 or b == 63 or b == 124 {
+            return false
         }
         if b == 46 and i + 1 < n and str_byte(name, i + 1) == 46 {
             return false // reject ".."
@@ -2342,10 +2356,13 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
     if code_cap > 33554432 { code_cap = 33554432 }
     mut rdata_cap := buf_len(pool) + 16384
     if rdata_cap < 16384 { rdata_cap = 16384 }
+    if ibuf_get(sym, 21) > 0 and rdata_cap < 1048576 { rdata_cap = 1048576 } // headroom for comptime LUTs
+    if rdata_cap > 16777216 { rdata_cap = 16777216 }
     mut fix_cap := code_cap / 2 + 16384
     if fix_cap < 16384 { fix_cap = 16384 }
-    mut int_cap := live_cnt * 32 + 4096
+    mut int_cap := live_cnt * 32 + ibuf_len(nodes) + 4096
     if int_cap < 4096 { int_cap = 4096 }
+    if int_cap > 1048576 { int_cap = 1048576 }
 
     code := buf_new(code_cap)
     rdata := buf_new(rdata_cap)
@@ -3056,8 +3073,11 @@ fn _jit_core_reload_buf_locked(sess: i64, virt_path: str, entry_src: ByteBuf) ->
     prev_gen := unsafe { ptr_read_i64(sess, 2) }
     prev_schema := unsafe { ptr_read_i64(sess, 8) }
     prev_opt := unsafe { ptr_read_i64(sess, 9) }
+    cur_sandbox := unsafe { ptr_read_i64(sess, 32) }
+    prev_sandbox := unsafe { ptr_read_i64(sess, 34) }
     cur_schema := jit_hash_global_schema(pool, nodes, extra, sym)
-    force_all := (prev_gen == 0) or (cur_schema != prev_schema) or (opt_level != prev_opt)
+    // Force full slab re-emission if sandbox mode toggled (prevents reusing non-sandbox IAT slab after enabling sandbox!)
+    force_all := (prev_gen == 0) or (cur_schema != prev_schema) or (opt_level != prev_opt) or (cur_sandbox != prev_sandbox)
 
     fn_hashes := ibuf_new(f_cnt + 8)
     dirty_flags := ibuf_new(f_cnt + 8)
@@ -3508,6 +3528,7 @@ fn _jit_core_reload_buf_locked(sess: i64, virt_path: str, entry_src: ByteBuf) ->
         ptr_write_i64(sess, 7, cached_gpu)
         ptr_write_i64(sess, 8, cur_schema)
         ptr_write_i64(sess, 9, opt_level)
+        ptr_write_i64(sess, 34, cur_sandbox)
     }
     jit_recompute_slab_refs(sess)
     // Auto-reclaim dead slabs older than 2 generations if slab count > 8 (keeps memory bounded!)
