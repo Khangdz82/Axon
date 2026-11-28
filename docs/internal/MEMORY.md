@@ -83,9 +83,9 @@
 
 ---
 
-## 6. `std/` 115-Module Ecosystem & Symbol Namespace Rules
+## 6. `std/` 143-Module Ecosystem & Symbol Namespace Rules
 
-Because `load_and_merge_program_v7` merges imported modules into a single flat namespace, **new modules MUST use module-prefixed helper names** (`la_*`, `num_*`, `prob_*`, `bi_*`, `rat_*`, `df_*`, `stats_*`, `ml_*`, `os_auth_*`, `auth_*`, `redis_*`, `kv_*`, `dbp_*`) to guarantee `0` symbol collisions when all 115 modules are imported together.
+Because `load_and_merge_program_v7` merges imported modules into a single flat namespace, **new modules MUST use module-prefixed helper names** (`la_*`, `num_*`, `prob_*`, `bi_*`, `rat_*`, `df_*`, `stats_*`, `ml_*`, `os_auth_*`, `auth_*`, `redis_*`, `kv_*`, `dbp_*`) to guarantee `0` symbol collisions when all 143 modules are imported together.
 
 Key `v1.2.0` additions:
 - **Math:** `linalg.ax`, `numeric.ax` (Reverse-Communication `BrentSolver`/`Rk4State`/`LbfgsState` + `Simplex`), `prob.ax`, `bigint.ax` (base-$10^9$ limbs).
@@ -119,9 +119,14 @@ Key `v1.2.0` additions:
 .\bin\axc.exe run --shield tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 .\bin\axc.exe run --simd=scalar tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 
-# 3. `axon-anything` porting harness (Analyze + Gate + Size Matrix)
-.\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- analyze std/ml.ax
-.\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- gate tests/pass/54_v1_2_ds_math_auth_db_ir.ax
+# 3. `axon-anything` v2.0 porting harness (8-Stage Zero-Drift, 10x-Speedup Pipeline)
+#    Workflow: ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL
+#    Refs: .agents/skills/axon-anything/{SKILL.md, references/{stdlib_map_143,parity_and_semantics,perf_10x_playbook}.md}
+.\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- analyze <source_dir_or_file>
+.\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- gate path/to/ported.ax
+.\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- diff oracle.txt path/to/ported.ax
+.\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- bench path/to/ported.ax
+.\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- speedup "<legacy_cmd>" path/to/ported.ax 5
 
 # 4. Full regression sweep (77 pass + 37 fail_compile)
 Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe run $_.FullName }
