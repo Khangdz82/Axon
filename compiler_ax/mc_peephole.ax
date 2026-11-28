@@ -15,6 +15,7 @@
 
 use compiler_ax::tokens_ast
 use compiler_ax::codegen_runtime
+use compiler_ax::mc_cfg
 
 fn br_mov_rr() -> i64        { return 16 }
 fn br_mov_u32() -> i64       { return 17 }
@@ -353,7 +354,7 @@ fn ph_next_clobbers_or_ignores_flags(c: ByteBuf, base: i64, off: i64, ln: i64) -
 // Appends peephole rewrite, non-null trap elim, precision unpinned DSE & hot-slot remap records directly into `recs`
 // (6 words per record, `seq >= 1000000`) for unified compaction & cascading branch relaxation by `mc_relax_fn`.
 // Returns number of new rewrite records added (0 if bailed or no opportunities).
-fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, max_slot: i64, pin_base: i64, stub_rel: i64, epil_rel: i64, is_win64: bool, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf) -> i64 {
+fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen: i64, fix_mark: i64, real_dst: i64, recs: IntBuf, orig_k: i64, has_secret: i64, max_slot: i64, pin_base: i64, stub_rel: i64, epil_rel: i64, is_win64: bool, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf, cfg: CfgArenas) -> i64 {
     if flen <= 4 or flen > 450000 { return 0 }
 
     // 1. Exact instruction boundary walk
@@ -802,7 +803,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                                 ibuf_push(recs, ln)
                                 ibuf_push(recs, (found_r << 4) | rdst)
                                 ibuf_push(recs, 3)
-                                ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 16)
+                                ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 80) // 16 (rewritten) | 64 (LIVE non-empty!)
                                 seq += 1
                                 added += 1
                                 folded = true
@@ -879,7 +880,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                     ibuf_push(recs, 10)
                     ibuf_push(recs, (rdst << 32) | lo32)
                     ibuf_push(recs, new_ln)
-                    ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 16)
+                    ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 80) // 16 (rewritten) | 64 (LIVE non-empty!)
                     seq += 1
                     added += 1
                 }
@@ -1214,10 +1215,69 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
         }
     }
 
-    // 6. Phase 8 + Phase 10 Pass 3: Exact Pinned Hot-Slot Frequency Swap (`1..16` disp8 <-> `17..max_slot` disp32)
-    //    Reuses pre-computed `ph_dinfo[sl * 3 + 1]` (`pinned`) & `has_rbp_escape` (0 duplicate ModRM decoding!),
-    //    counting ONLY surviving pure 64-bit `MOV`s after Pass 1 & Pass 2 DSE!
-    if not has_rbp_escape and max_slot > 16 and max_slot < 1024 and pin_base > 0 {
+    // 5b. Phase 15: True Machine-Level CFG Dataflow Engine (Cross-BB Liveness DSE, Dominator AvailNN,
+    //     Chaitin-Briggs Interference-Graph Coloring into golden `1..16` disp8, & Backward RAX Store-Imm32 Fold!)
+    cfg_res := mc_cfg_optimize_fn(c, fn_start, flen, recs, orig_k, seq, has_secret, has_rbp_escape, max_slot, lim_sl, stub_rel, is_win64, ph_insns, ph_flags, ph_dinfo, cfg)
+    cfg_added := cfg_res & 0xFFFFFFFFFF
+    cfg_colored := ushr64(cfg_res, 40)
+    added += cfg_added
+    seq += cfg_added
+
+    // 6. Phase 8 + Phase 10 + Phase 15 Pass 3: Emit Interference-Colored `1..16` disp8 Remaps (or Fallback Frequency Swap!)
+    if cfg_colored != 0 {
+        ii = 0
+        while ii < icnt {
+            off := ibuf_get(ph_insns, ii * 2)
+            ln := ibuf_get(ph_insns, ii * 2 + 1)
+            fl := ibuf_get(ph_flags, off)
+            if (fl & 48) == 0 and (ln == 7 or ln == 4) {
+                b0 := buf_get(c, fn_start + off) & 255
+                if b0 == 0x48 or b0 == 0x4C {
+                    op1 := buf_get(c, fn_start + off + 1) & 255
+                    if op1 == 0x89 or op1 == 0x8B {
+                        md := buf_get(c, fn_start + off + 2) & 255
+                        m_low := md & 0xC7
+                        if (ln == 7 and m_low == 0x85) or (ln == 4 and m_low == 0x45) {
+                            mut d := 0
+                            if ln == 7 { d = mc_i32_le(c, fn_start + off + 3) }
+                            else { d = mc_i8_at(c, fn_start + off + 3) }
+                            if d < 0 and (d & 7) == 0 {
+                                sl := (0 - d) >> 3
+                                if sl >= 1 and sl <= max_slot {
+                                    nsl := ibuf_get(ph_dinfo, sl * 3 + 2)
+                                    if nsl != sl and ibuf_len(recs) + 6 <= 393210 {
+                                        nd := 0 - (nsl * 8)
+                                        if nsl <= 16 {
+                                            nmd := (md & 0x38) | 0x45
+                                            pk := (b0 << 24) | (op1 << 16) | (nmd << 8) | (nd & 255)
+                                            ibuf_push(recs, off)
+                                            ibuf_push(recs, seq)
+                                            ibuf_push(recs, br_slot_d8())
+                                            ibuf_push(recs, ln)
+                                            ibuf_push(recs, pk)
+                                            ibuf_push(recs, 4)
+                                        } else {
+                                            nmd := (md & 0x38) | 0x85
+                                            pk := (b0 << 48) | (op1 << 40) | (nmd << 32) | (nd & 0xFFFFFFFF)
+                                            ibuf_push(recs, off)
+                                            ibuf_push(recs, seq)
+                                            ibuf_push(recs, br_slot_d32())
+                                            ibuf_push(recs, ln)
+                                            ibuf_push(recs, pk)
+                                            ibuf_push(recs, 7)
+                                        }
+                                        seq += 1
+                                        added += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ii += 1
+        }
+    } else if not has_rbp_escape and max_slot > 16 and max_slot < 1024 and pin_base > 0 {
         mut s := 0
         while s <= max_slot {
             ibuf_set(ph_dinfo, s * 3, 0)
@@ -1299,7 +1359,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
             off1 := ibuf_get(ph_insns, ii4 * 2)
             ln1 := ibuf_get(ph_insns, ii4 * 2 + 1)
             fl1 := ibuf_get(ph_flags, off1)
-            if (fl1 & 60) == 0 and (ln1 == 5 or ln1 == 7) {
+            if (fl1 & 54) == 0 and (ln1 == 5 or ln1 == 7) {
                 b0 := buf_get(c, fn_start + off1) & 255
                 mut is_im := false
                 mut imv := 0
@@ -1314,7 +1374,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                     off2 := ibuf_get(ph_insns, (ii4 + 1) * 2)
                     ln2 := ibuf_get(ph_insns, (ii4 + 1) * 2 + 1)
                     fl2 := ibuf_get(ph_flags, off2)
-                    if (fl2 & 61) == 0 and (ln2 == 4 or ln2 == 7) and (buf_get(c, fn_start + off2) & 255) == 0x48 and (buf_get(c, fn_start + off2 + 1) & 255) == 0x89 {
+                    if (fl2 & 55) == 0 and (ln2 == 4 or ln2 == 7) and (buf_get(c, fn_start + off2) & 255) == 0x48 and (buf_get(c, fn_start + off2 + 1) & 255) == 0x89 {
                         md2 := buf_get(c, fn_start + off2 + 2) & 255
                         if (ln2 == 4 and md2 == 0x45) or (ln2 == 7 and md2 == 0x85) {
                             mut d2 := 0
@@ -1324,10 +1384,10 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                                 sl2 := (0 - d2) >> 3
                                 if sl2 >= 1 and sl2 <= max_slot {
                                     mut kk := ii4 + 2
-                                    while kk < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, kk * 2)) & 16) != 0 {
+                                    while kk < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, kk * 2)) & 80) == 16 {
                                         kk += 1
                                     }
-                                    if kk < icnt and ph_insn_kills_rax(c, fn_start, ibuf_get(ph_insns, kk * 2), ibuf_get(ph_insns, kk * 2 + 1)) and ibuf_len(recs) + 12 <= 393210 {
+                                    if kk < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, kk * 2)) & 64) == 0 and ph_insn_kills_rax(c, fn_start, ibuf_get(ph_insns, kk * 2), ibuf_get(ph_insns, kk * 2 + 1)) and ibuf_len(recs) + 12 <= 393210 {
                                         mut nsl2 := sl2
                                         if swaps > 0 { nsl2 = ibuf_get(ph_dinfo, sl2 * 3 + 2) }
                                         mut clen4 := 11
@@ -1337,7 +1397,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                                         ibuf_push(recs, off2); ibuf_push(recs, seq); ibuf_push(recs, br_mov_m64_imm32()); ibuf_push(recs, ln2); ibuf_push(recs, (nsl2 << 32) | (imv & 0xFFFFFFFF)); ibuf_push(recs, clen4)
                                         seq += 1; added += 1
                                         ibuf_set(ph_flags, off1, fl1 | 16)
-                                        ibuf_set(ph_flags, off2, fl2 | 16)
+                                        ibuf_set(ph_flags, off2, fl2 | 80)
                                         ii4 += 2
                                         continue
                                     }
@@ -1413,7 +1473,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
             off1 := ibuf_get(ph_insns, ii4 * 2)
             ln1 := ibuf_get(ph_insns, ii4 * 2 + 1)
             fl1 := ibuf_get(ph_flags, off1)
-            if (fl1 & 60) == 0 and (ln1 == 5 or ln1 == 7) {
+            if (fl1 & 54) == 0 and (ln1 == 5 or ln1 == 7) {
                 b0 := buf_get(c, fn_start + off1) & 255
                 mut is_im := false
                 mut imv := 0
@@ -1428,7 +1488,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                     off2 := ibuf_get(ph_insns, (ii4 + 1) * 2)
                     ln2 := ibuf_get(ph_insns, (ii4 + 1) * 2 + 1)
                     fl2 := ibuf_get(ph_flags, off2)
-                    if (fl2 & 61) == 0 and (ln2 == 4 or ln2 == 7) and (buf_get(c, fn_start + off2) & 255) == 0x48 and (buf_get(c, fn_start + off2 + 1) & 255) == 0x89 {
+                    if (fl2 & 55) == 0 and (ln2 == 4 or ln2 == 7) and (buf_get(c, fn_start + off2) & 255) == 0x48 and (buf_get(c, fn_start + off2 + 1) & 255) == 0x89 {
                         md2 := buf_get(c, fn_start + off2 + 2) & 255
                         if (ln2 == 4 and md2 == 0x45) or (ln2 == 7 and md2 == 0x85) {
                             mut d2 := 0
@@ -1438,10 +1498,10 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                                 sl2 := (0 - d2) >> 3
                                 if sl2 >= 1 and sl2 < 65535 {
                                     mut kk := ii4 + 2
-                                    while kk < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, kk * 2)) & 16) != 0 {
+                                    while kk < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, kk * 2)) & 80) == 16 {
                                         kk += 1
                                     }
-                                    if kk < icnt and ph_insn_kills_rax(c, fn_start, ibuf_get(ph_insns, kk * 2), ibuf_get(ph_insns, kk * 2 + 1)) and ibuf_len(recs) + 12 <= 393210 {
+                                    if kk < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, kk * 2)) & 64) == 0 and ph_insn_kills_rax(c, fn_start, ibuf_get(ph_insns, kk * 2), ibuf_get(ph_insns, kk * 2 + 1)) and ibuf_len(recs) + 12 <= 393210 {
                                         mut clen4 := 11
                                         if sl2 <= 16 { clen4 = 8 }
                                         ibuf_push(recs, off1); ibuf_push(recs, seq); ibuf_push(recs, 13); ibuf_push(recs, ln1); ibuf_push(recs, 0); ibuf_push(recs, 0)
@@ -1449,7 +1509,7 @@ fn mc_peephole_fn(c: ByteBuf, fixups: IntBuf, state: IntBuf, fn_start: i64, flen
                                         ibuf_push(recs, off2); ibuf_push(recs, seq); ibuf_push(recs, br_mov_m64_imm32()); ibuf_push(recs, ln2); ibuf_push(recs, (sl2 << 32) | (imv & 0xFFFFFFFF)); ibuf_push(recs, clen4)
                                         seq += 1; added += 1
                                         ibuf_set(ph_flags, off1, fl1 | 16)
-                                        ibuf_set(ph_flags, off2, fl2 | 16)
+                                        ibuf_set(ph_flags, off2, fl2 | 80)
                                         ii4 += 2
                                         continue
                                     }
@@ -1486,6 +1546,10 @@ fn ph_insn_kills_rax(c: ByteBuf, fn_start: i64, off: i64, ln: i64) -> bool {
     if ln == 3 and (b0 == 0x48 or b0 == 0x49) and b1 == 0x8B {
         md := buf_get(c, fn_start + off + 2) & 255
         if (md & 0xF8) == 0xC0 and not (b0 == 0x48 and md == 0xC0) { return true } // MOV RAX, reg (!= RAX)
+    }
+    if ln == 3 and (b0 == 0x48 or b0 == 0x4C) and b1 == 0x89 {
+        md := buf_get(c, fn_start + off + 2) & 255
+        if (md & 0xC7) == 0xC0 and not (b0 == 0x48 and md == 0xC0) { return true } // MOV RAX, r64 (`48/4C 89 C8..F8`)
     }
     // MOV RAX, [base_reg + d] where base_reg != RAX (e.g. Phase 13 indirect struct load `[RBX-8]` / `[R12-8]`!)
     if ln >= 3 and (b0 == 0x48 or b0 == 0x49) and b1 == 0x8B {
