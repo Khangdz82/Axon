@@ -9,21 +9,23 @@
 //
 // Memory & Security Design:
 //   Single contiguous 64-byte-aligned backing allocation (`raw_block = mem_alloc_aligned(cap + 128)`):
-//     [raw + 0]  = offset (i64)       -- hot bump cursor (1-instruction reset target!)
-//     [raw + 8]  = cap_bytes (i64)    -- usable payload capacity in bytes (capped at 1 GB)
-//     [raw + 16] = epoch (i64)        -- monotonic frame generation (>= 1; reset_count = epoch - 1)
-//     [raw + 24] = high_water (i64)   -- peak bytes used across all frames
-//     [raw + 32] = alloc_count (i64)  -- cumulative allocations served
-//     [raw + 40] = magic (i64)        -- `ARENA_MAGIC` (located at `[base_ptr - 24]` so accidental
-//                                        `h_free_mem(base_ptr)` NEVER matches `live_flag == 1`!)
-//     [raw + 48] = flags (i64)        -- reserved (0)
-//     [raw + 56] = canary (i64)       -- `ARENA_CANARY` integrity guard
-//     [raw + 64 .. raw + 64 + cap)    -- 64-byte-aligned scratch region (`base_ptr = raw + 64`)
+//     [raw + 0]  = offset (i64)        -- hot bump cursor (1-instruction reset target!)
+//     [raw + 8]  = cap_bytes (i64)     -- authoritative usable payload capacity in bytes (<= 1 GiB)
+//     [raw + 16] = epoch (i64)         -- monotonic frame generation (>= 1; reset_count = epoch - 1)
+//     [raw + 24] = high_water (i64)    -- peak bytes used across all frames
+//     [raw + 32] = alloc_count (i64)   -- strictly monotonic allocation counter (never reset on rewind)
+//     [raw + 40] = magic (i64)         -- `ARENA_MAGIC` (located at `[base_ptr - 24]` so accidental
+//                                         `h_free_mem(base_ptr)` NEVER matches `live_flag == 1`!)
+//     [raw + 48] = live_hdr_head (i64) -- intrusive LIFO head (`hdr_off + 1`, `0` = empty) for O(k)
+//                                         rewind cookie poisoning and O(1) full-frame reset
+//     [raw + 56] = canary (i64)        -- `ARENA_CANARY` integrity guard
+//     [raw + 64 .. raw + 64 + cap)     -- 64-byte-aligned scratch region (`base_ptr = raw + 64`)
 //
 //   Security guarantees:
 //     - CWE-190: Overflow-proof capacity, alignment, and element-count arithmetic.
-//     - CWE-416: Epoch/generation validation on `FrameSlice*` and `FrameMark` blocks Use-After-Reset
-//                and Use-After-Free deterministically.
+//     - CWE-416/CWE-843: Epoch + live-bounds + unique 64-bit cookie validation on `FrameSlice*`,
+//                `FrameDrawList`, and `FrameTileGrid` blocks Use-After-Reset, Use-After-Free,
+//                Rewind-Aliasing type confusion, and forged handle bounds deterministically.
 //     - CWE-763: Every `frame_arena_buf`/`frame_arena_ibuf` carries a 64B guard prefix with
 //                `[ptr - 24] = ARENA_BUF_MAGIC != 1`, neutralizing accidental `buf_free(move b)`.
 //     - CWE-200: `frame_arena_reset_secure` zeroes used scratch bytes before resetting cursor.
@@ -37,11 +39,17 @@ fn _fa_canary() -> i64    { return 0x5343524154434821 } // "SCRATCH!"
 @no_alloc
 fn _fa_max_cap() -> i64   { return 1073741824 }         // 1 GiB hard cap
 
+@inline
+@no_alloc
+fn _fa_is_finite(x: f64) -> bool {
+    return x == x and x >= -1.0e15 and x <= 1.0e15
+}
+
 // --- 1. Core `FrameArena` Value Handle (3 slots -> fits in 3 Fast-ABI registers) ---
 
 struct FrameArena {
     base_ptr: i64   // 64B-aligned usable scratch base (`state_ptr + 64`), or `0` if invalid/OOM
-    cap_bytes: i64  // usable scratch capacity in bytes (cached in-register)
+    cap_bytes: i64  // usable scratch capacity in bytes (cross-checked against `[state_ptr + 8]`)
     state_ptr: i64  // points directly to `[0] = offset` (1-instruction reset target)
 }
 
@@ -61,12 +69,12 @@ fn frame_arena_new(cap_bytes: i64) -> FrameArena {
             return FrameArena(base_ptr = 0, cap_bytes = 0, state_ptr = 0)
         }
         ptr_write_i64(raw, 0, 0)              // offset = 0
-        ptr_write_i64(raw, 1, cap)            // cap_bytes
+        ptr_write_i64(raw, 1, cap)            // authoritative cap_bytes
         ptr_write_i64(raw, 2, 1)              // epoch = 1 (0 is permanently invalid)
         ptr_write_i64(raw, 3, 0)              // high_water = 0
         ptr_write_i64(raw, 4, 0)              // alloc_count = 0
         ptr_write_i64(raw, 5, _fa_magic())    // [raw + 40] == [base_ptr - 24] != 1!
-        ptr_write_i64(raw, 6, 0)              // flags
+        ptr_write_i64(raw, 6, 0)              // live_hdr_head = 0 (empty intrusive handle stack)
         ptr_write_i64(raw, 7, _fa_canary())   // integrity canary
         return FrameArena(base_ptr = raw + 64, cap_bytes = cap, state_ptr = raw)
     }
@@ -76,33 +84,39 @@ fn frame_arena_new(cap_bytes: i64) -> FrameArena {
 @no_alloc
 fn frame_arena_is_valid(a: FrameArena) -> bool {
     unsafe {
-        if a.base_ptr == 0 or a.state_ptr == 0 or a.cap_bytes <= 0 { return false }
-        return ptr_read_i64(a.state_ptr, 5) == _fa_magic() and ptr_read_i64(a.state_ptr, 7) == _fa_canary()
+        st := a.state_ptr
+        if st == 0 or a.base_ptr != st + 64 or a.cap_bytes <= 0 or a.cap_bytes > _fa_max_cap() {
+            return false
+        }
+        return ptr_read_i64(st, 5) == _fa_magic()
+           and ptr_read_i64(st, 7) == _fa_canary()
+           and ptr_read_i64(st, 1) == a.cap_bytes
     }
 }
 
 // Reclaims 100% of frame scratch memory in O(1) (0 syscalls, 0 per-object Perceus frees).
-// Resets bump cursor to 0 and increments generation epoch to invalidate stale `FrameSlice*`/`FrameMark`s.
+// Resets bump cursor & handle stack head to 0 and increments generation epoch to invalidate
+// all stale `FrameSlice*`/`FrameDrawList`/`FrameTileGrid`/`FrameMark` handles.
 @inline
 @no_alloc
 fn frame_arena_reset(a: FrameArena) {
     unsafe {
+        if not frame_arena_is_valid(a) { return }
         st := a.state_ptr
-        if st != 0 {
-            used := ptr_read_i64(st, 0)
-            hw := ptr_read_i64(st, 3)
-            if used > hw { ptr_write_i64(st, 3, used) }
-            ptr_write_i64(st, 0, 0)
-            mut next_ep := ptr_read_i64(st, 2) +% 1
-            if next_ep <= 0 { next_ep = 1 }
-            ptr_write_i64(st, 2, next_ep)
-        }
+        used := ptr_read_i64(st, 0)
+        hw := ptr_read_i64(st, 3)
+        if used > hw and used <= a.cap_bytes { ptr_write_i64(st, 3, used) }
+        ptr_write_i64(st, 0, 0)
+        ptr_write_i64(st, 6, 0)
+        mut next_ep := ptr_read_i64(st, 2) +% 1
+        if next_ep <= 0 { next_ep = 1 }
+        ptr_write_i64(st, 2, next_ep)
     }
 }
 
 // Ultra-fast 1-CPU-instruction reset (`MOV QWORD PTR [state_ptr], 0`).
-// SAFETY: Caller must guarantee `a` is valid (`state_ptr != 0`) and no `FrameSlice*`/`FrameMark`
-// handles from the previous frame will be dereferenced after reset.
+// SAFETY: Caller must guarantee `a` is valid (`state_ptr != 0`) and no pointers or handles
+// from the previous frame will be dereferenced after reset.
 @inline
 @no_alloc
 unsafe fn frame_arena_reset_1cycle(a: FrameArena) {
@@ -118,28 +132,32 @@ fn frame_arena_reset_secure(a: FrameArena) {
     unsafe {
         if not frame_arena_is_valid(a) { return }
         st := a.state_ptr
+        actual_cap := ptr_read_i64(st, 1)
         used := ptr_read_i64(st, 0)
-        if used > 0 and used <= a.cap_bytes {
+        if used > 0 and used <= actual_cap {
             mem_set(a.base_ptr, 0, used)
         }
         hw := ptr_read_i64(st, 3)
-        if used > hw { ptr_write_i64(st, 3, used) }
+        if used > hw and used <= actual_cap { ptr_write_i64(st, 3, used) }
         ptr_write_i64(st, 0, 0)
+        ptr_write_i64(st, 6, 0)
         mut next_ep := ptr_read_i64(st, 2) +% 1
         if next_ep <= 0 { next_ep = 1 }
         ptr_write_i64(st, 2, next_ep)
     }
 }
 
-// Destroys the arena backing block once at shutdown. Wipes magic & epoch and poisons offset
-// past max capacity to neutralize any lingering stale handles or accidental duplicate frees.
+// Destroys the arena backing block once at shutdown. Wipes magic, canary, cap, epoch & handle head,
+// and poisons offset past max capacity to neutralize stale handles or duplicate frees/resets.
 fn frame_arena_free(move a: FrameArena) {
     unsafe {
         st := a.state_ptr
-        if st != 0 and ptr_read_i64(st, 5) == _fa_magic() {
+        if st != 0 and a.base_ptr == st + 64 and ptr_read_i64(st, 5) == _fa_magic() and ptr_read_i64(st, 7) == _fa_canary() {
             ptr_write_i64(st, 0, _fa_max_cap() + 4096)
+            ptr_write_i64(st, 1, 0)
             ptr_write_i64(st, 2, 0)
             ptr_write_i64(st, 5, 0)
+            ptr_write_i64(st, 6, 0)
             ptr_write_i64(st, 7, 0)
             mem_free_aligned(st)
         }
@@ -152,22 +170,27 @@ fn frame_arena_free(move a: FrameArena) {
 @no_alloc
 fn frame_arena_used(a: FrameArena) -> i64 {
     unsafe {
-        if a.state_ptr == 0 { return 0 }
-        return ptr_read_i64(a.state_ptr, 0)
+        if not frame_arena_is_valid(a) { return 0 }
+        u := ptr_read_i64(a.state_ptr, 0)
+        if u < 0 or u > a.cap_bytes { return 0 }
+        return u
     }
 }
 
 @inline
 @no_alloc
 fn frame_arena_capacity(a: FrameArena) -> i64 {
-    return a.cap_bytes
+    unsafe {
+        if not frame_arena_is_valid(a) { return 0 }
+        return a.cap_bytes
+    }
 }
 
 @inline
 @no_alloc
 fn frame_arena_remaining(a: FrameArena) -> i64 {
     unsafe {
-        if a.state_ptr == 0 or a.cap_bytes <= 0 { return 0 }
+        if not frame_arena_is_valid(a) { return 0 }
         rem := a.cap_bytes - ptr_read_i64(a.state_ptr, 0)
         if rem < 0 { return 0 }
         return rem
@@ -178,7 +201,7 @@ fn frame_arena_remaining(a: FrameArena) -> i64 {
 @no_alloc
 fn frame_arena_epoch(a: FrameArena) -> i64 {
     unsafe {
-        if a.state_ptr == 0 { return 0 }
+        if not frame_arena_is_valid(a) { return 0 }
         return ptr_read_i64(a.state_ptr, 2)
     }
 }
@@ -187,10 +210,10 @@ fn frame_arena_epoch(a: FrameArena) -> i64 {
 @no_alloc
 fn frame_arena_high_water(a: FrameArena) -> i64 {
     unsafe {
-        if a.state_ptr == 0 { return 0 }
+        if not frame_arena_is_valid(a) { return 0 }
         cur := ptr_read_i64(a.state_ptr, 0)
         hw := ptr_read_i64(a.state_ptr, 3)
-        if cur > hw { return cur }
+        if cur > hw and cur <= a.cap_bytes { return cur }
         return hw
     }
 }
@@ -199,7 +222,7 @@ fn frame_arena_high_water(a: FrameArena) -> i64 {
 @no_alloc
 fn frame_arena_alloc_count(a: FrameArena) -> i64 {
     unsafe {
-        if a.state_ptr == 0 { return 0 }
+        if not frame_arena_is_valid(a) { return 0 }
         return ptr_read_i64(a.state_ptr, 4)
     }
 }
@@ -208,7 +231,7 @@ fn frame_arena_alloc_count(a: FrameArena) -> i64 {
 @no_alloc
 fn frame_arena_reset_count(a: FrameArena) -> i64 {
     unsafe {
-        if a.state_ptr == 0 { return 0 }
+        if not frame_arena_is_valid(a) { return 0 }
         ep := ptr_read_i64(a.state_ptr, 2)
         if ep <= 1 { return 0 }
         return ep - 1
@@ -238,7 +261,9 @@ fn frame_arena_mark(a: FrameArena) -> FrameMark {
 }
 
 // Rewinds bump pointer to a previously captured `FrameMark` within the SAME frame epoch.
-// Rejects cross-arena, stale-epoch, negative, or forward marks cleanly.
+// Rejects cross-arena, stale-epoch, negative, or forward marks cleanly, AND poisons the 64-bit
+// cookie of every safe handle (`FrameSlice*`/`FrameDrawList`/`FrameTileGrid`) allocated at or
+// after `mark.offset` while leaving handles created before `mark` 100% valid!
 @no_alloc
 fn frame_arena_rewind(a: FrameArena, mark: FrameMark) -> bool {
     unsafe {
@@ -248,11 +273,34 @@ fn frame_arena_rewind(a: FrameArena, mark: FrameMark) -> bool {
             return false
         }
         cur := ptr_read_i64(st, 0)
-        if mark.offset < 0 or mark.offset > cur {
+        if cur < 0 or cur > a.cap_bytes or mark.offset < 0 or mark.offset > cur {
             return false
         }
         hw := ptr_read_i64(st, 3)
         if cur > hw { ptr_write_i64(st, 3, cur) }
+
+        // Poison cookies of all safe handles allocated after `mark.offset` (strictly decreasing walk)
+        mut head := ptr_read_i64(st, 6)
+        mut steps := 0
+        while head > 0 and steps < 16777216 {
+            hdr_off := head - 1
+            if hdr_off < mark.offset { break }
+            if hdr_off + 32 > cur {
+                head = 0
+                break
+            }
+            hdr := a.base_ptr + hdr_off
+            prev := ptr_read_i64(hdr, 3)
+            ptr_write_i64(hdr, 2, 0) // poison cookie -> permanently invalidates handle!
+            ptr_write_i64(hdr, 3, 0)
+            if prev < 0 or prev >= head {
+                head = 0
+                break
+            }
+            head = prev
+            steps += 1
+        }
+        ptr_write_i64(st, 6, head)
         ptr_write_i64(st, 0, mark.offset)
         return true
     }
@@ -267,7 +315,8 @@ fn frame_arena_alloc_align(a: FrameArena, size_bytes: i64, align: i64) -> i64 {
     unsafe {
         st := a.state_ptr
         cap := a.cap_bytes
-        if a.base_ptr == 0 or st == 0 or size_bytes <= 0 or size_bytes > cap or cap > _fa_max_cap() { return 0 }
+        if st == 0 or a.base_ptr != st + 64 or size_bytes <= 0 or size_bytes > cap or cap > _fa_max_cap() { return 0 }
+        if ptr_read_i64(st, 1) != cap { return 0 }
         // Validate power-of-2 alignment in [1 .. 4096]
         if align <= 0 or align > 4096 or (align & (align - 1)) != 0 { return 0 }
 
@@ -296,7 +345,8 @@ fn frame_arena_alloc(a: FrameArena, size_bytes: i64) -> i64 {
     unsafe {
         st := a.state_ptr
         cap := a.cap_bytes
-        if a.base_ptr == 0 or st == 0 or size_bytes <= 0 or size_bytes > cap or cap > _fa_max_cap() { return 0 }
+        if st == 0 or a.base_ptr != st + 64 or size_bytes <= 0 or size_bytes > cap or cap > _fa_max_cap() { return 0 }
+        if ptr_read_i64(st, 1) != cap { return 0 }
 
         cur := ptr_read_i64(st, 0)
         if cur < 0 or cur > cap { return 0 }
@@ -314,6 +364,7 @@ fn frame_arena_alloc(a: FrameArena, size_bytes: i64) -> i64 {
 @no_alloc
 fn frame_arena_alloc_zeroed(a: FrameArena, size_bytes: i64, align: i64 = 64) -> i64 {
     unsafe {
+        if not frame_arena_is_valid(a) { return 0 }
         p := frame_arena_alloc_align(a, size_bytes, align)
         if p != 0 {
             mem_set(p, 0, size_bytes)
@@ -332,7 +383,7 @@ fn frame_arena_alloc_zeroed(a: FrameArena, size_bytes: i64, align: i64 = 64) -> 
 @no_alloc
 fn frame_arena_buf(a: FrameArena, cap_bytes: i64) -> ByteBuf ! i64 {
     unsafe {
-        if cap_bytes < 0 or cap_bytes > _fa_max_cap() - 128 { return err(-1) }
+        if not frame_arena_is_valid(a) or cap_bytes < 0 or cap_bytes > _fa_max_cap() - 128 { return err(-1) }
         mut eff_cap := cap_bytes
         if eff_cap < 64 { eff_cap = 64 }
         // 64B guard prefix + 16B [len, cap] header + eff_cap bytes + 16B tail pad
@@ -354,7 +405,7 @@ fn frame_arena_buf(a: FrameArena, cap_bytes: i64) -> ByteBuf ! i64 {
 @no_alloc
 fn frame_arena_ibuf(a: FrameArena, cap_ints: i64) -> IntBuf ! i64 {
     unsafe {
-        if cap_ints < 0 or cap_ints > (_fa_max_cap() - 128) / 8 { return err(-1) }
+        if not frame_arena_is_valid(a) or cap_ints < 0 or cap_ints > (_fa_max_cap() - 128) / 8 { return err(-1) }
         mut eff_cap := cap_ints
         if eff_cap < 16 { eff_cap = 16 }
         // 64B guard prefix + 16B [len, cap] header + eff_cap * 8 bytes
@@ -375,6 +426,7 @@ fn frame_arena_ibuf(a: FrameArena, cap_ints: i64) -> IntBuf ! i64 {
 @no_alloc
 fn frame_arena_str_copy(a: FrameArena, s: str) -> str ! i64 {
     unsafe {
+        if not frame_arena_is_valid(a) { return err(-1) }
         n := str_len(s)
         if n < 0 or n > _fa_max_cap() - 128 { return err(-1) }
         b := frame_arena_buf(a, n + 1) or return err(-2)
@@ -387,42 +439,82 @@ fn frame_arena_str_copy(a: FrameArena, s: str) -> str ! i64 {
     }
 }
 
-// --- 6. Epoch-Guarded Safe Typed Frame Slices (100% Safe, Use-After-Reset Proof!) ---
-// Layout of each slice's 16B header in arena (`hdr_ptr`): `[0] = len, [1] = cap`, followed by elements.
-// Every operation verifies `epoch == arena.epoch` and `magic == _fa_magic()` in O(1),
-// deterministically rejecting stale slices after `frame_arena_reset` or `frame_arena_free`.
+// --- 6. Epoch + Cookie + Bounds Guarded Safe Typed Frame Slices ---
+// Uniform 32B header in arena (`hdr_ptr`):
+//   [0] = len, [1] = cap, [2] = unique 64-bit cookie, [3] = prev_hdr_off_plus1 (intrusive rewind list)
+// Every operation verifies magic, canary, epoch, live cursor bounds, and unique cookie in O(1),
+// deterministically blocking Use-After-Reset, Use-After-Free, Rewind-Aliasing, and forged handles.
+
+@inline
+@no_alloc
+fn _fa_link_handle(a: FrameArena, hdr_ptr: i64, type_tag: i64) -> i64 {
+    unsafe {
+        st := a.state_ptr
+        hdr_off := hdr_ptr - a.base_ptr
+        ep := ptr_read_i64(st, 2)
+        ac := ptr_read_i64(st, 4)
+        mut cookie := (ep *% 0x9E3779B97F4A7C15)
+            ^ (ac *% 0xBF58476D1CE4E5B9)
+            ^ ((hdr_off +% 1) *% 0x94D049BB133111EB)
+            ^ (type_tag *% 0x517CC1B727220A95)
+            ^ _fa_canary()
+        if cookie == 0 { cookie = type_tag }
+        prev_head := ptr_read_i64(st, 6)
+        ptr_write_i64(hdr_ptr, 2, cookie)
+        ptr_write_i64(hdr_ptr, 3, prev_head)
+        ptr_write_i64(st, 6, hdr_off + 1)
+        return cookie
+    }
+}
+
+@inline
+@no_alloc
+fn _fa_handle_valid(st: i64, hdr_ptr: i64, epoch: i64, cookie: i64, min_bytes: i64) -> bool {
+    unsafe {
+        if st == 0 or hdr_ptr == 0 or epoch <= 0 or cookie == 0 or min_bytes <= 0 { return false }
+        if ptr_read_i64(st, 5) != _fa_magic() or ptr_read_i64(st, 7) != _fa_canary() { return false }
+        if ptr_read_i64(st, 2) != epoch { return false }
+        cur := ptr_read_i64(st, 0)
+        cap := ptr_read_i64(st, 1)
+        if cur < 0 or cur > cap or cap > _fa_max_cap() { return false }
+        off := hdr_ptr - (st + 64)
+        if off < 0 or min_bytes > cur - off { return false }
+        return ptr_read_i64(hdr_ptr, 2) == cookie
+    }
+}
 
 struct FrameSliceI64 {
     state_ptr: i64
     hdr_ptr: i64
     cap: i64
     epoch: i64
+    cookie: i64
 }
 
 @no_alloc
 fn frame_slice_i64_new(a: FrameArena, cap: i64) -> FrameSliceI64 {
     unsafe {
         if not frame_arena_is_valid(a) or cap <= 0 or cap > (_fa_max_cap() - 64) / 8 {
-            return FrameSliceI64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+            return FrameSliceI64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
         }
         ep := ptr_read_i64(a.state_ptr, 2)
-        p := frame_arena_alloc_align(a, 16 + cap * 8, 16)
+        p := frame_arena_alloc_align(a, 32 + cap * 8, 16)
         if p == 0 {
-            return FrameSliceI64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+            return FrameSliceI64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
         }
         ptr_write_i64(p, 0, 0)
         ptr_write_i64(p, 1, cap)
-        return FrameSliceI64(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep)
+        ck := _fa_link_handle(a, p, 1)
+        return FrameSliceI64(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep, cookie = ck)
     }
 }
 
 @inline
 @no_alloc
 fn frame_slice_i64_valid(s: FrameSliceI64) -> bool {
-    unsafe {
-        if s.state_ptr == 0 or s.hdr_ptr == 0 or s.epoch <= 0 { return false }
-        return ptr_read_i64(s.state_ptr, 5) == _fa_magic() and ptr_read_i64(s.state_ptr, 2) == s.epoch
-    }
+    if s.cap <= 0 or s.cap > (_fa_max_cap() - 64) / 8 { return false }
+    if not _fa_handle_valid(s.state_ptr, s.hdr_ptr, s.epoch, s.cookie, 32 + s.cap * 8) { return false }
+    unsafe { return ptr_read_i64(s.hdr_ptr, 1) == s.cap }
 }
 
 @inline
@@ -441,7 +533,7 @@ fn frame_slice_i64_push(s: FrameSliceI64, val: i64) -> bool {
         if not frame_slice_i64_valid(s) { return false }
         n := ptr_read_i64(s.hdr_ptr, 0)
         if n < 0 or n >= s.cap { return false }
-        ptr_write_i64(s.hdr_ptr + 16, n, val)
+        ptr_write_i64(s.hdr_ptr + 32, n, val)
         ptr_write_i64(s.hdr_ptr, 0, n + 1)
         return true
     }
@@ -451,10 +543,10 @@ fn frame_slice_i64_push(s: FrameSliceI64, val: i64) -> bool {
 @no_alloc
 fn frame_slice_i64_get(s: FrameSliceI64, idx: i64) -> i64 ! i64 {
     unsafe {
-        if not frame_slice_i64_valid(s) { return err(-416) } // Stale / Use-After-Reset blocked!
+        if not frame_slice_i64_valid(s) { return err(-416) } // Stale / Use-After-Reset / Rewind blocked!
         n := ptr_read_i64(s.hdr_ptr, 0)
         if idx < 0 or idx >= n { return err(-125) }          // Out-of-bounds blocked!
-        return ok(ptr_read_i64(s.hdr_ptr + 16, idx))
+        return ok(ptr_read_i64(s.hdr_ptr + 32, idx))
     }
 }
 
@@ -465,7 +557,7 @@ fn frame_slice_i64_set(s: FrameSliceI64, idx: i64, val: i64) -> bool {
         if not frame_slice_i64_valid(s) { return false }
         n := ptr_read_i64(s.hdr_ptr, 0)
         if idx < 0 or idx >= n { return false }
-        ptr_write_i64(s.hdr_ptr + 16, idx, val)
+        ptr_write_i64(s.hdr_ptr + 32, idx, val)
         return true
     }
 }
@@ -485,32 +577,33 @@ struct FrameSliceF64 {
     hdr_ptr: i64
     cap: i64
     epoch: i64
+    cookie: i64
 }
 
 @no_alloc
 fn frame_slice_f64_new(a: FrameArena, cap: i64) -> FrameSliceF64 {
     unsafe {
         if not frame_arena_is_valid(a) or cap <= 0 or cap > (_fa_max_cap() - 64) / 8 {
-            return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+            return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
         }
         ep := ptr_read_i64(a.state_ptr, 2)
-        p := frame_arena_alloc_align(a, 16 + cap * 8, 16)
+        p := frame_arena_alloc_align(a, 32 + cap * 8, 16)
         if p == 0 {
-            return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+            return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
         }
         ptr_write_i64(p, 0, 0)
         ptr_write_i64(p, 1, cap)
-        return FrameSliceF64(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep)
+        ck := _fa_link_handle(a, p, 2)
+        return FrameSliceF64(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep, cookie = ck)
     }
 }
 
 @inline
 @no_alloc
 fn frame_slice_f64_valid(s: FrameSliceF64) -> bool {
-    unsafe {
-        if s.state_ptr == 0 or s.hdr_ptr == 0 or s.epoch <= 0 { return false }
-        return ptr_read_i64(s.state_ptr, 5) == _fa_magic() and ptr_read_i64(s.state_ptr, 2) == s.epoch
-    }
+    if s.cap <= 0 or s.cap > (_fa_max_cap() - 64) / 8 { return false }
+    if not _fa_handle_valid(s.state_ptr, s.hdr_ptr, s.epoch, s.cookie, 32 + s.cap * 8) { return false }
+    unsafe { return ptr_read_i64(s.hdr_ptr, 1) == s.cap }
 }
 
 @inline
@@ -529,7 +622,7 @@ fn frame_slice_f64_push(s: FrameSliceF64, val: f64) -> bool {
         if not frame_slice_f64_valid(s) { return false }
         n := ptr_read_i64(s.hdr_ptr, 0)
         if n < 0 or n >= s.cap { return false }
-        ptr_write_f64(s.hdr_ptr + 16, n, val)
+        ptr_write_f64(s.hdr_ptr + 32, n, val)
         ptr_write_i64(s.hdr_ptr, 0, n + 1)
         return true
     }
@@ -542,7 +635,7 @@ fn frame_slice_f64_get(s: FrameSliceF64, idx: i64) -> f64 ! i64 {
         if not frame_slice_f64_valid(s) { return err(-416) }
         n := ptr_read_i64(s.hdr_ptr, 0)
         if idx < 0 or idx >= n { return err(-125) }
-        return ok(ptr_read_f64(s.hdr_ptr + 16, idx))
+        return ok(ptr_read_f64(s.hdr_ptr + 32, idx))
     }
 }
 
@@ -553,7 +646,17 @@ fn frame_slice_f64_set(s: FrameSliceF64, idx: i64, val: f64) -> bool {
         if not frame_slice_f64_valid(s) { return false }
         n := ptr_read_i64(s.hdr_ptr, 0)
         if idx < 0 or idx >= n { return false }
-        ptr_write_f64(s.hdr_ptr + 16, idx, val)
+        ptr_write_f64(s.hdr_ptr + 32, idx, val)
+        return true
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_f64_clear(s: FrameSliceF64) -> bool {
+    unsafe {
+        if not frame_slice_f64_valid(s) { return false }
+        ptr_write_i64(s.hdr_ptr, 0, 0)
         return true
     }
 }
@@ -563,32 +666,33 @@ struct FrameSliceU8 {
     hdr_ptr: i64
     cap: i64
     epoch: i64
+    cookie: i64
 }
 
 @no_alloc
 fn frame_slice_u8_new(a: FrameArena, cap: i64) -> FrameSliceU8 {
     unsafe {
         if not frame_arena_is_valid(a) or cap <= 0 or cap > _fa_max_cap() - 64 {
-            return FrameSliceU8(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+            return FrameSliceU8(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
         }
         ep := ptr_read_i64(a.state_ptr, 2)
-        p := frame_arena_alloc_align(a, 16 + cap, 16)
+        p := frame_arena_alloc_align(a, 32 + cap, 16)
         if p == 0 {
-            return FrameSliceU8(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+            return FrameSliceU8(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
         }
         ptr_write_i64(p, 0, 0)
         ptr_write_i64(p, 1, cap)
-        return FrameSliceU8(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep)
+        ck := _fa_link_handle(a, p, 3)
+        return FrameSliceU8(state_ptr = a.state_ptr, hdr_ptr = p, cap = cap, epoch = ep, cookie = ck)
     }
 }
 
 @inline
 @no_alloc
 fn frame_slice_u8_valid(s: FrameSliceU8) -> bool {
-    unsafe {
-        if s.state_ptr == 0 or s.hdr_ptr == 0 or s.epoch <= 0 { return false }
-        return ptr_read_i64(s.state_ptr, 5) == _fa_magic() and ptr_read_i64(s.state_ptr, 2) == s.epoch
-    }
+    if s.cap <= 0 or s.cap > _fa_max_cap() - 64 { return false }
+    if not _fa_handle_valid(s.state_ptr, s.hdr_ptr, s.epoch, s.cookie, 32 + s.cap) { return false }
+    unsafe { return ptr_read_i64(s.hdr_ptr, 1) == s.cap }
 }
 
 @inline
@@ -607,7 +711,7 @@ fn frame_slice_u8_push(s: FrameSliceU8, val: i64) -> bool {
         if not frame_slice_u8_valid(s) { return false }
         n := ptr_read_i64(s.hdr_ptr, 0)
         if n < 0 or n >= s.cap { return false }
-        ptr_write_u8(s.hdr_ptr + 16, n, val & 255)
+        ptr_write_u8(s.hdr_ptr + 32, n, val & 255)
         ptr_write_i64(s.hdr_ptr, 0, n + 1)
         return true
     }
@@ -620,7 +724,29 @@ fn frame_slice_u8_get(s: FrameSliceU8, idx: i64) -> i64 ! i64 {
         if not frame_slice_u8_valid(s) { return err(-416) }
         n := ptr_read_i64(s.hdr_ptr, 0)
         if idx < 0 or idx >= n { return err(-125) }
-        return ok(ptr_read_u8(s.hdr_ptr + 16, idx))
+        return ok(ptr_read_u8(s.hdr_ptr + 32, idx))
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_u8_set(s: FrameSliceU8, idx: i64, val: i64) -> bool {
+    unsafe {
+        if not frame_slice_u8_valid(s) { return false }
+        n := ptr_read_i64(s.hdr_ptr, 0)
+        if idx < 0 or idx >= n { return false }
+        ptr_write_u8(s.hdr_ptr + 32, idx, val & 255)
+        return true
+    }
+}
+
+@inline
+@no_alloc
+fn frame_slice_u8_clear(s: FrameSliceU8) -> bool {
+    unsafe {
+        if not frame_slice_u8_valid(s) { return false }
+        ptr_write_i64(s.hdr_ptr, 0, 0)
+        return true
     }
 }
 
@@ -631,35 +757,36 @@ fn frame_slice_u8_get(s: FrameSliceU8, idx: i64) -> i64 ! i64 {
 //     [opcode, a0, a1, a2, a3, color_or_flags]
 struct FrameDrawList {
     state_ptr: i64
-    hdr_ptr: i64   // [0] = cmd_count, [1] = max_cmds, followed by `max_cmds * 6` i64s
+    hdr_ptr: i64   // [0] = cmd_count, [1] = max_cmds, [2] = cookie, [3] = prev_head, followed by payload
     max_cmds: i64
     epoch: i64
+    cookie: i64
 }
 
 @no_alloc
 fn frame_draw_list_new(a: FrameArena, max_cmds: i64) -> FrameDrawList {
     unsafe {
         if not frame_arena_is_valid(a) or max_cmds <= 0 or max_cmds > (_fa_max_cap() - 64) / 48 {
-            return FrameDrawList(state_ptr = 0, hdr_ptr = 0, max_cmds = 0, epoch = 0)
+            return FrameDrawList(state_ptr = 0, hdr_ptr = 0, max_cmds = 0, epoch = 0, cookie = 0)
         }
         ep := ptr_read_i64(a.state_ptr, 2)
-        p := frame_arena_alloc_align(a, 16 + max_cmds * 48, 16)
+        p := frame_arena_alloc_align(a, 32 + max_cmds * 48, 16)
         if p == 0 {
-            return FrameDrawList(state_ptr = 0, hdr_ptr = 0, max_cmds = 0, epoch = 0)
+            return FrameDrawList(state_ptr = 0, hdr_ptr = 0, max_cmds = 0, epoch = 0, cookie = 0)
         }
         ptr_write_i64(p, 0, 0)
         ptr_write_i64(p, 1, max_cmds)
-        return FrameDrawList(state_ptr = a.state_ptr, hdr_ptr = p, max_cmds = max_cmds, epoch = ep)
+        ck := _fa_link_handle(a, p, 4)
+        return FrameDrawList(state_ptr = a.state_ptr, hdr_ptr = p, max_cmds = max_cmds, epoch = ep, cookie = ck)
     }
 }
 
 @inline
 @no_alloc
 fn frame_draw_list_valid(dl: FrameDrawList) -> bool {
-    unsafe {
-        if dl.state_ptr == 0 or dl.hdr_ptr == 0 or dl.epoch <= 0 { return false }
-        return ptr_read_i64(dl.state_ptr, 5) == _fa_magic() and ptr_read_i64(dl.state_ptr, 2) == dl.epoch
-    }
+    if dl.max_cmds <= 0 or dl.max_cmds > (_fa_max_cap() - 64) / 48 { return false }
+    if not _fa_handle_valid(dl.state_ptr, dl.hdr_ptr, dl.epoch, dl.cookie, 32 + dl.max_cmds * 48) { return false }
+    unsafe { return ptr_read_i64(dl.hdr_ptr, 1) == dl.max_cmds }
 }
 
 @inline
@@ -678,7 +805,7 @@ fn frame_draw_list_push(dl: FrameDrawList, op: i64, a0: i64, a1: i64, a2: i64, a
         if not frame_draw_list_valid(dl) { return false }
         n := ptr_read_i64(dl.hdr_ptr, 0)
         if n < 0 or n >= dl.max_cmds { return false }
-        base := dl.hdr_ptr + 16
+        base := dl.hdr_ptr + 32
         off := n * 6
         ptr_write_i64(base, off, op)
         ptr_write_i64(base, off + 1, a0)
@@ -698,22 +825,28 @@ fn frame_draw_list_field(dl: FrameDrawList, cmd_idx: i64, field_idx: i64) -> i64
         if not frame_draw_list_valid(dl) { return err(-416) }
         n := ptr_read_i64(dl.hdr_ptr, 0)
         if cmd_idx < 0 or cmd_idx >= n or field_idx < 0 or field_idx >= 6 { return err(-125) }
-        return ok(ptr_read_i64(dl.hdr_ptr + 16, cmd_idx * 6 + field_idx))
+        return ok(ptr_read_i64(dl.hdr_ptr + 32, cmd_idx * 6 + field_idx))
     }
 }
 
 // 7B. Zero-Perceus Bezier Curve Subdivision directly into `FrameSliceF64` (interleaved `[x0, y0, x1, y1, ...]`)
+// Rejects NaN / Inf control points and pins exact endpoints `(x0, y0)` and `(x1, y1)` with zero float drift.
 
 @no_alloc
 fn frame_bezier_subdivide_quad(a: FrameArena, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, steps: i64) -> FrameSliceF64 {
-    if steps <= 0 or steps > 65536 {
-        return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+    if steps <= 0 or steps > 65536
+       or not _fa_is_finite(x0) or not _fa_is_finite(y0)
+       or not _fa_is_finite(cx) or not _fa_is_finite(cy)
+       or not _fa_is_finite(x1) or not _fa_is_finite(y1) {
+        return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
     }
     pts := frame_slice_f64_new(a, (steps + 1) * 2)
     if not frame_slice_f64_valid(pts) { return pts }
     inv := 1.0 / (steps as f64)
-    mut i := 0
-    while i <= steps {
+    _ := frame_slice_f64_push(pts, x0)
+    _ := frame_slice_f64_push(pts, y0)
+    mut i := 1
+    while i < steps {
         t := (i as f64) * inv
         u := 1.0 - t
         uu := u * u
@@ -725,19 +858,27 @@ fn frame_bezier_subdivide_quad(a: FrameArena, x0: f64, y0: f64, cx: f64, cy: f64
         _ := frame_slice_f64_push(pts, py)
         i += 1
     }
+    _ := frame_slice_f64_push(pts, x1)
+    _ := frame_slice_f64_push(pts, y1)
     return pts
 }
 
 @no_alloc
 fn frame_bezier_subdivide_cubic(a: FrameArena, x0: f64, y0: f64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x1: f64, y1: f64, steps: i64) -> FrameSliceF64 {
-    if steps <= 0 or steps > 65536 {
-        return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0)
+    if steps <= 0 or steps > 65536
+       or not _fa_is_finite(x0) or not _fa_is_finite(y0)
+       or not _fa_is_finite(c1x) or not _fa_is_finite(c1y)
+       or not _fa_is_finite(c2x) or not _fa_is_finite(c2y)
+       or not _fa_is_finite(x1) or not _fa_is_finite(y1) {
+        return FrameSliceF64(state_ptr = 0, hdr_ptr = 0, cap = 0, epoch = 0, cookie = 0)
     }
     pts := frame_slice_f64_new(a, (steps + 1) * 2)
     if not frame_slice_f64_valid(pts) { return pts }
     inv := 1.0 / (steps as f64)
-    mut i := 0
-    while i <= steps {
+    _ := frame_slice_f64_push(pts, x0)
+    _ := frame_slice_f64_push(pts, y0)
+    mut i := 1
+    while i < steps {
         t := (i as f64) * inv
         u := 1.0 - t
         u2 := u * u
@@ -752,6 +893,8 @@ fn frame_bezier_subdivide_cubic(a: FrameArena, x0: f64, y0: f64, c1x: f64, c1y: 
         _ := frame_slice_f64_push(pts, py)
         i += 1
     }
+    _ := frame_slice_f64_push(pts, x1)
+    _ := frame_slice_f64_push(pts, y1)
     return pts
 }
 
@@ -762,36 +905,38 @@ struct FrameTileGrid {
     state_ptr: i64
     heads_ptr: i64   // i64[cols * rows]: head node index (-1 = empty)
     nodes_ptr: i64   // 2*i64[max_nodes]: [cmd_id, next_idx]
-    meta_ptr: i64    // [0] = cols, [1] = rows, [2] = node_count, [3] = max_nodes
+    meta_ptr: i64    // [0]=cols, [1]=rows, [2]=cookie, [3]=prev_head, [4]=node_count, [5]=max_nodes
     epoch: i64
+    cookie: i64
 }
 
 @no_alloc
 fn frame_tile_grid_new(a: FrameArena, cols: i64, rows: i64, max_nodes: i64) -> FrameTileGrid {
     unsafe {
         if not frame_arena_is_valid(a) or cols <= 0 or rows <= 0 or cols > 4096 or rows > 4096 or max_nodes <= 0 {
-            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0)
+            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0, cookie = 0)
         }
         tiles := cols * rows
         if tiles <= 0 or tiles > 16777216 or max_nodes > (_fa_max_cap() - 128) / 16 {
-            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0)
+            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0, cookie = 0)
         }
         ep := ptr_read_i64(a.state_ptr, 2)
         mark := frame_arena_mark(a)
-        meta := frame_arena_alloc_align(a, 32, 16)
+        meta := frame_arena_alloc_align(a, 48, 16)
         heads := frame_arena_alloc_align(a, tiles * 8, 64)
         nodes := frame_arena_alloc_align(a, max_nodes * 16, 64)
         if meta == 0 or heads == 0 or nodes == 0 {
             _ := frame_arena_rewind(a, mark)
-            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0)
+            return FrameTileGrid(state_ptr = 0, heads_ptr = 0, nodes_ptr = 0, meta_ptr = 0, epoch = 0, cookie = 0)
         }
         // Initialize all tile heads to -1 (0xFF bytes == -1 in two's complement i64!)
         mem_set(heads, 255, tiles * 8)
         ptr_write_i64(meta, 0, cols)
         ptr_write_i64(meta, 1, rows)
-        ptr_write_i64(meta, 2, 0)
-        ptr_write_i64(meta, 3, max_nodes)
-        return FrameTileGrid(state_ptr = a.state_ptr, heads_ptr = heads, nodes_ptr = nodes, meta_ptr = meta, epoch = ep)
+        ptr_write_i64(meta, 4, 0)
+        ptr_write_i64(meta, 5, max_nodes)
+        ck := _fa_link_handle(a, meta, 5)
+        return FrameTileGrid(state_ptr = a.state_ptr, heads_ptr = heads, nodes_ptr = nodes, meta_ptr = meta, epoch = ep, cookie = ck)
     }
 }
 
@@ -799,8 +944,23 @@ fn frame_tile_grid_new(a: FrameArena, cols: i64, rows: i64, max_nodes: i64) -> F
 @no_alloc
 fn frame_tile_grid_valid(g: FrameTileGrid) -> bool {
     unsafe {
-        if g.state_ptr == 0 or g.meta_ptr == 0 or g.epoch <= 0 { return false }
-        return ptr_read_i64(g.state_ptr, 5) == _fa_magic() and ptr_read_i64(g.state_ptr, 2) == g.epoch
+        if g.heads_ptr == 0 or g.nodes_ptr == 0 { return false }
+        if not _fa_handle_valid(g.state_ptr, g.meta_ptr, g.epoch, g.cookie, 48) { return false }
+        cols := ptr_read_i64(g.meta_ptr, 0)
+        rows := ptr_read_i64(g.meta_ptr, 1)
+        max_n := ptr_read_i64(g.meta_ptr, 5)
+        if cols <= 0 or cols > 4096 or rows <= 0 or rows > 4096 or max_n <= 0 or max_n > (_fa_max_cap() - 128) / 16 {
+            return false
+        }
+        cur := ptr_read_i64(g.state_ptr, 0)
+        base := g.state_ptr + 64
+        h_off := g.heads_ptr - base
+        n_off := g.nodes_ptr - base
+        h_bytes := cols * rows * 8
+        n_bytes := max_n * 16
+        if h_off < 0 or h_bytes > cur - h_off { return false }
+        if n_off < 0 or n_bytes > cur - n_off { return false }
+        return true
     }
 }
 
@@ -812,15 +972,15 @@ fn frame_tile_grid_bin(g: FrameTileGrid, tx: i64, ty: i64, cmd_id: i64) -> bool 
         cols := ptr_read_i64(g.meta_ptr, 0)
         rows := ptr_read_i64(g.meta_ptr, 1)
         if tx < 0 or tx >= cols or ty < 0 or ty >= rows { return false }
-        n := ptr_read_i64(g.meta_ptr, 2)
-        max_n := ptr_read_i64(g.meta_ptr, 3)
+        n := ptr_read_i64(g.meta_ptr, 4)
+        max_n := ptr_read_i64(g.meta_ptr, 5)
         if n < 0 or n >= max_n { return false }
         tidx := ty * cols + tx
         prev := ptr_read_i64(g.heads_ptr, tidx)
         ptr_write_i64(g.nodes_ptr, n * 2, cmd_id)
         ptr_write_i64(g.nodes_ptr, n * 2 + 1, prev)
         ptr_write_i64(g.heads_ptr, tidx, n)
-        ptr_write_i64(g.meta_ptr, 2, n + 1)
+        ptr_write_i64(g.meta_ptr, 4, n + 1)
         return true
     }
 }
@@ -860,7 +1020,7 @@ fn frame_tile_grid_tile_count(g: FrameTileGrid, tx: i64, ty: i64) -> i64 {
         cols := ptr_read_i64(g.meta_ptr, 0)
         rows := ptr_read_i64(g.meta_ptr, 1)
         if tx < 0 or tx >= cols or ty < 0 or ty >= rows { return 0 }
-        max_n := ptr_read_i64(g.meta_ptr, 3)
+        max_n := ptr_read_i64(g.meta_ptr, 5)
         mut cur := ptr_read_i64(g.heads_ptr, ty * cols + tx)
         mut cnt := 0
         while cur >= 0 and cur < max_n and cnt < max_n {
@@ -888,7 +1048,7 @@ fn frame_tile_grid_head(g: FrameTileGrid, tx: i64, ty: i64) -> i64 {
 fn frame_tile_grid_node_cmd(g: FrameTileGrid, node_idx: i64) -> i64 {
     unsafe {
         if not frame_tile_grid_valid(g) { return -1 }
-        if node_idx < 0 or node_idx >= ptr_read_i64(g.meta_ptr, 2) { return -1 }
+        if node_idx < 0 or node_idx >= ptr_read_i64(g.meta_ptr, 4) { return -1 }
         return ptr_read_i64(g.nodes_ptr, node_idx * 2)
     }
 }
@@ -898,7 +1058,7 @@ fn frame_tile_grid_node_cmd(g: FrameTileGrid, node_idx: i64) -> i64 {
 fn frame_tile_grid_node_next(g: FrameTileGrid, node_idx: i64) -> i64 {
     unsafe {
         if not frame_tile_grid_valid(g) { return -1 }
-        if node_idx < 0 or node_idx >= ptr_read_i64(g.meta_ptr, 2) { return -1 }
+        if node_idx < 0 or node_idx >= ptr_read_i64(g.meta_ptr, 4) { return -1 }
         return ptr_read_i64(g.nodes_ptr, node_idx * 2 + 1)
     }
 }
