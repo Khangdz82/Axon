@@ -9,6 +9,7 @@ import math
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import os
 
@@ -328,41 +329,52 @@ PY_BENCHES = [
 
 def main():
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    axc = os.path.join(root, "bin", "axc.exe")
+    is_win = sys.platform == "win32" or os.name == "nt"
+    axc_bin = "axc.exe" if is_win else "axc"
+    axc = os.path.join(root, "bin", axc_bin)
+    if not os.path.exists(axc):
+        alt = os.path.join(root, ".tmp_axc_s1.exe" if is_win else ".tmp_axc_s1")
+        if os.path.exists(alt):
+            axc = alt
     ax_src = os.path.join(root, "benchmarks", "py50_bench", "axon_py50_bench.ax")
-    ax_exe = os.path.join(root, "benchmarks", "py50_bench", ".tmp_py50_bench.exe")
 
-    print("Building Axon -O3 benchmark binary...")
-    t_b = time.perf_counter()
-    cp = subprocess.run([axc, "build", ax_src, "-O3", "-o", ax_exe], cwd=root, capture_output=True, text=True)
-    if cp.returncode != 0:
-        print("BUILD FAILED:", cp.stdout, cp.stderr)
-        sys.exit(1)
-    build_ms = (time.perf_counter() - t_b) * 1000.0
-    exe_bytes = os.path.getsize(ax_exe)
-    print(f"Built {exe_bytes:,} bytes in {build_ms:.1f} ms")
-
-    # Run Axon binary 3 times, take median per benchmark
     ax_times = collections.defaultdict(list)
     ax_chks = {}
-    for rnd in range(3):
-        rp = subprocess.run([ax_exe], cwd=root, capture_output=True, text=True)
-        if rp.returncode != 0:
-            print("AXON RUN FAILED:", rp.stdout, rp.stderr)
+    with tempfile.TemporaryDirectory(prefix="py50_bench_") as tmpdir:
+        ax_exe = os.path.join(tmpdir, "py50_bench.exe" if is_win else "py50_bench")
+
+        print("Building Axon -O3 benchmark binary...")
+        t_b = time.perf_counter()
+        cp = subprocess.run([axc, "build", ax_src, "-O3", "-o", ax_exe], cwd=root, capture_output=True, text=True, timeout=120)
+        if cp.returncode != 0:
+            print("BUILD FAILED:", cp.stdout, cp.stderr)
             sys.exit(1)
-        for line in rp.stdout.splitlines():
-            if line.startswith("BENCH|"):
-                _, bid, ms_s, chk_s = line.split("|")
-                ax_times[bid].append(float(ms_s))
-                ax_chks[bid] = float(chk_s)
-    if os.path.exists(ax_exe):
-        os.remove(ax_exe)
+        build_ms = (time.perf_counter() - t_b) * 1000.0
+        exe_bytes = os.path.getsize(ax_exe)
+        print(f"Built {exe_bytes:,} bytes in {build_ms:.1f} ms")
+
+        # Run Axon binary 3 times, take median per benchmark
+        for rnd in range(3):
+            rp = subprocess.run([ax_exe], cwd=root, capture_output=True, text=True, timeout=120)
+            if rp.returncode != 0:
+                print("AXON RUN FAILED:", rp.stdout, rp.stderr)
+                sys.exit(1)
+            for line in rp.stdout.splitlines():
+                if line.startswith("BENCH|"):
+                    parts = line.split("|")
+                    if len(parts) == 4:
+                        _, bid, ms_s, chk_s = parts
+                        ax_times[bid].append(float(ms_s))
+                        ax_chks[bid] = float(chk_s)
 
     rows = []
     speedups = []
     print(f"\n{'Benchmark':<46} | {'Python ms':>9} | {'Axon ms':>8} | {'Speedup':>8} | {'Parity'}")
     print("-" * 100)
     for bid, desc, fn in PY_BENCHES:
+        if not ax_times[bid]:
+            print(f"MISSING AXON BENCHMARK RESULT: {bid}")
+            sys.exit(1)
         py_t = []
         py_chk = 0.0
         for _ in range(2):

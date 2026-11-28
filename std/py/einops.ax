@@ -23,14 +23,27 @@ struct EinoTensor {
     numel: i64
 }
 
+fn _eino_empty() -> EinoTensor {
+    return EinoTensor(ptr = 0, ndim = 0, shape = ibuf_new(2), strides = ibuf_new(2), numel = 0)
+}
+
 fn eino_new(shape_in: DynIntVec) -> EinoTensor {
     nd := dvec_len(shape_in)
+    if nd < 0 or nd > 64 { return _eino_empty() }
     sh := ibuf_new(nd + 2)
     st := ibuf_new(nd + 2)
     mut numel := 1
     mut i := 0
     while i < nd {
-        d := dvec_get(shape_in, i, 1)
+        d := dvec_get(shape_in, i, -1)
+        if d < 0 {
+            buf_free(move sh); buf_free(move st)
+            return _eino_empty()
+        }
+        if d > 0 and numel > 134217728 / d {
+            buf_free(move sh); buf_free(move st)
+            return _eino_empty()
+        }
         ibuf_push(sh, d)
         ibuf_push(st, 0)
         numel = numel * d
@@ -44,7 +57,14 @@ fn eino_new(shape_in: DynIntVec) -> EinoTensor {
         s = s * ibuf_get(sh, i)
         i -= 1
     }
+    if numel == 0 {
+        return EinoTensor(ptr = 0, ndim = nd, shape = sh, strides = st, numel = 0)
+    }
     p := unsafe { mem_alloc_aligned(numel * 8 + 64) }
+    if p == 0 {
+        buf_free(move sh); buf_free(move st)
+        return _eino_empty()
+    }
     unsafe { mem_set(p, 0, numel * 8) }
     return EinoTensor(ptr = p, ndim = nd, shape = sh, strides = st, numel = numel)
 }
@@ -55,9 +75,18 @@ fn eino_free(move t: EinoTensor) {
     buf_free(move t.strides)
 }
 
-fn eino_get_flat(t: EinoTensor, idx: i64) -> f64 { return unsafe { ptr_read_f64(t.ptr, idx) } }
-fn eino_set_flat(t: EinoTensor, idx: i64, v: f64) { unsafe { ptr_write_f64(t.ptr, idx, v) } }
-fn eino_dim(t: EinoTensor, axis: i64) -> i64 { return ibuf_get(t.shape, axis) }
+fn eino_get_flat(t: EinoTensor, idx: i64) -> f64 {
+    if t.ptr == 0 or idx < 0 or idx >= t.numel { return 0.0 }
+    return unsafe { ptr_read_f64(t.ptr, idx) }
+}
+fn eino_set_flat(t: EinoTensor, idx: i64, v: f64) {
+    if t.ptr == 0 or idx < 0 or idx >= t.numel { return }
+    unsafe { ptr_write_f64(t.ptr, idx, v) }
+}
+fn eino_dim(t: EinoTensor, axis: i64) -> i64 {
+    if axis < 0 or axis >= t.ndim { return 0 }
+    return ibuf_get(t.shape, axis)
+}
 
 // Parse one side of an einops pattern into flat token list + group membership
 // e.g. "b (h d) s" -> names=["b","h","d","s"], group_id=[0, 1, 1, 2], n_groups=3
@@ -93,7 +122,9 @@ fn _eino_parse_side(side_in: str, mut names: StrVec, mut grp_ids: DynIntVec) -> 
 // Universal einops engine: handles rearrange, reduce, AND repeat with arbitrary axis splitting/merging!
 // `axis_hints` maps axis name -> size (needed when splitting composite axes like `(h d)` or repeating new axes).
 fn eino_transform(t: EinoTensor, pattern: str, reduce_op: i64, axis_hints: StrMap) -> EinoTensor {
+    if t.ptr == 0 { return _eino_empty() }
     arrow := str_find(pattern, "->", 0)
+    if arrow < 0 { return _eino_empty() }
     lhs_str := str_trim(str_slice(pattern, 0, arrow))
     rhs_str := str_trim(str_slice(pattern, arrow + 2, str_len(pattern)))
 
@@ -103,54 +134,83 @@ fn eino_transform(t: EinoTensor, pattern: str, reduce_op: i64, axis_hints: StrMa
     n_rgrps := _eino_parse_side(rhs_str, mut r_names, mut r_grps)
     nl := svec_len(l_names)
     nr := svec_len(r_names)
+    if n_lgrps != t.ndim {
+        svec_free(move l_names); dvec_free(move l_grps); svec_free(move r_names); dvec_free(move r_grps)
+        return _eino_empty()
+    }
 
     // 1. Resolve elementary axis sizes on LHS (inferring one unknown inside each parenthesized group!)
     mut ax_sizes := smap_new(32)
+    mut bad_shape := false
     mut g := 0
     while g < n_lgrps {
-        dim_sz := if g < t.ndim { ibuf_get(t.shape, g) } else { 1 }
+        dim_sz := ibuf_get(t.shape, g)
         mut known_prod := 1
         mut unk_idx := -1
+        mut unk_cnt := 0
         mut i := 0
         while i < nl {
             if dvec_get(l_grps, i, -1) == g {
                 nm := "" + svec_get(l_names, i)
                 if smap_has(axis_hints, nm) {
-                    v := smap_get_i64(axis_hints, nm, 1)
+                    v := smap_get_i64(axis_hints, nm, -1)
+                    if v <= 0 or known_prod > 134217728 / v { bad_shape = true; break }
                     smap_set_i64(mut ax_sizes, nm, v)
                     known_prod = known_prod * v
                 } else if str_eq(nm, "1") {
                     smap_set_i64(mut ax_sizes, nm, 1)
                 } else {
                     unk_idx = i
+                    unk_cnt += 1
                 }
             }
             i += 1
         }
+        if bad_shape or unk_cnt > 1 { bad_shape = true; break }
         if unk_idx >= 0 {
+            if known_prod <= 0 or dim_sz % known_prod != 0 { bad_shape = true; break }
             nm := "" + svec_get(l_names, unk_idx)
-            smap_set_i64(mut ax_sizes, nm, if known_prod > 0 { dim_sz / known_prod } else { dim_sz })
+            smap_set_i64(mut ax_sizes, nm, dim_sz / known_prod)
+        } else if known_prod != dim_sz {
+            bad_shape = true; break
         }
         g += 1
+    }
+    if bad_shape {
+        svec_free(move l_names); dvec_free(move l_grps); svec_free(move r_names); dvec_free(move r_grps)
+        smap_free(move ax_sizes)
+        return _eino_empty()
     }
     // Also populate any repeat axes on RHS from axis_hints
     mut i := 0
     while i < nr {
         nm := "" + svec_get(r_names, i)
         if not smap_has(ax_sizes, nm) {
-            if smap_has(axis_hints, nm) { smap_set_i64(mut ax_sizes, nm, smap_get_i64(axis_hints, nm, 1)) }
-            else { smap_set_i64(mut ax_sizes, nm, 1) }
+            if smap_has(axis_hints, nm) {
+                hv := smap_get_i64(axis_hints, nm, -1)
+                if hv <= 0 { bad_shape = true; break }
+                smap_set_i64(mut ax_sizes, nm, hv)
+            } else { smap_set_i64(mut ax_sizes, nm, 1) }
         }
         i += 1
     }
 
     // 2. Compute elementary LHS shapes & strides
     mut l_dims := dvec_new(nl + 2); mut l_strides := dvec_new(nl + 2)
+    mut l_prod := 1
     i = 0
     while i < nl {
-        dvec_push(mut l_dims, smap_get_i64(ax_sizes, svec_get(l_names, i), 1))
+        d_i := smap_get_i64(ax_sizes, svec_get(l_names, i), -1)
+        if d_i <= 0 or l_prod > 134217728 / d_i { bad_shape = true; break }
+        l_prod = l_prod * d_i
+        dvec_push(mut l_dims, d_i)
         dvec_push(mut l_strides, 0)
         i += 1
+    }
+    if bad_shape or l_prod != t.numel {
+        svec_free(move l_names); dvec_free(move l_grps); svec_free(move r_names); dvec_free(move r_grps)
+        smap_free(move ax_sizes); dvec_free(move l_dims); dvec_free(move l_strides)
+        return _eino_empty()
     }
     mut st := 1
     i = nl - 1
@@ -163,13 +223,28 @@ fn eino_transform(t: EinoTensor, pattern: str, reduce_op: i64, axis_hints: StrMa
         mut gp := 1
         i = 0
         while i < nr {
-            if dvec_get(r_grps, i, -1) == g { gp = gp * smap_get_i64(ax_sizes, svec_get(r_names, i), 1) }
+            if dvec_get(r_grps, i, -1) == g {
+                av := smap_get_i64(ax_sizes, svec_get(r_names, i), 1)
+                if av <= 0 or gp > 134217728 / av { bad_shape = true; break }
+                gp = gp * av
+            }
             i += 1
         }
+        if bad_shape { break }
         dvec_push(mut out_shape, gp)
         g += 1
     }
+    if bad_shape {
+        svec_free(move l_names); dvec_free(move l_grps); svec_free(move r_names); dvec_free(move r_grps)
+        smap_free(move ax_sizes); dvec_free(move l_dims); dvec_free(move l_strides); dvec_free(move out_shape)
+        return _eino_empty()
+    }
     out := eino_new(out_shape)
+    if out.ptr == 0 {
+        svec_free(move l_names); dvec_free(move l_grps); svec_free(move r_names); dvec_free(move r_grps)
+        smap_free(move ax_sizes); dvec_free(move l_dims); dvec_free(move l_strides); dvec_free(move out_shape)
+        return out
+    }
     mut r_dims := dvec_new(nr + 2); mut r_strides := dvec_new(nr + 2)
     i = 0
     while i < nr {
@@ -294,12 +369,16 @@ fn eino_repeat(t: EinoTensor, pattern: str, axis_hints: StrMap) -> EinoTensor {
 
 // Exact general 2-operand Einstein summation: `eino_einsum("bij,bjk->bik", a, b)`
 fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
+    if a.ptr == 0 or b.ptr == 0 { return _eino_empty() }
     arrow := str_find(subscripts, "->", 0)
+    if arrow < 0 { return _eino_empty() }
     lhs := str_trim(str_slice(subscripts, 0, arrow))
     rhs := str_trim(str_slice(subscripts, arrow + 2, str_len(subscripts)))
     comma := str_find(lhs, ",", 0)
+    if comma < 0 { return _eino_empty() }
     sa := str_trim(str_slice(lhs, 0, comma))
     sb := str_trim(str_slice(lhs, comma + 1, str_len(lhs)))
+    if str_len(sa) != a.ndim or str_len(sb) != b.ndim { return _eino_empty() }
 
     // Map ASCII letter [0..127] -> size, stride_a, stride_b, stride_out
     mut ax_chars := dvec_new(16)
@@ -310,11 +389,13 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
     char_to_u := ibuf_new(128)
     mut i := 0
     while i < 128 { ibuf_push(char_to_u, -1); i += 1 }
+    mut bad := false
 
     // Register A axes
     i = 0
     while i < str_len(sa) {
         c := str_byte(sa, i)
+        if c < 0 or c >= 128 { bad = true; break }
         mut u := ibuf_get(char_to_u, c)
         if u < 0 {
             u = dvec_len(ax_chars)
@@ -325,14 +406,16 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
             dvec_push(mut ax_sb, 0)
             dvec_push(mut ax_so, 0)
         } else {
+            if dvec_get(ax_sz, u, -1) != ibuf_get(a.shape, i) { bad = true; break }
             dvec_set(mut ax_sa, u, dvec_get(ax_sa, u, 0) + ibuf_get(a.strides, i))
         }
         i += 1
     }
     // Register B axes
     i = 0
-    while i < str_len(sb) {
+    while not bad and i < str_len(sb) {
         c := str_byte(sb, i)
+        if c < 0 or c >= 128 { bad = true; break }
         mut u := ibuf_get(char_to_u, c)
         if u < 0 {
             u = dvec_len(ax_chars)
@@ -343,6 +426,7 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
             dvec_push(mut ax_sb, ibuf_get(b.strides, i))
             dvec_push(mut ax_so, 0)
         } else {
+            if dvec_get(ax_sz, u, -1) != ibuf_get(b.shape, i) { bad = true; break }
             dvec_set(mut ax_sb, u, dvec_get(ax_sb, u, 0) + ibuf_get(b.strides, i))
         }
         i += 1
@@ -350,12 +434,27 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
     // Build output tensor from RHS letters
     mut out_shape := dvec_new(str_len(rhs) + 2)
     i = 0
-    while i < str_len(rhs) {
-        u := ibuf_get(char_to_u, str_byte(rhs, i))
+    while not bad and i < str_len(rhs) {
+        c := str_byte(rhs, i)
+        if c < 0 or c >= 128 { bad = true; break }
+        u := ibuf_get(char_to_u, c)
+        if u < 0 { bad = true; break }
         dvec_push(mut out_shape, dvec_get(ax_sz, u, 1))
         i += 1
     }
+    if bad {
+        dvec_free(move ax_chars); dvec_free(move ax_sz); dvec_free(move ax_sa)
+        dvec_free(move ax_sb); dvec_free(move ax_so); buf_free(move char_to_u)
+        dvec_free(move out_shape)
+        return _eino_empty()
+    }
     out := eino_new(out_shape)
+    if out.ptr == 0 {
+        dvec_free(move ax_chars); dvec_free(move ax_sz); dvec_free(move ax_sa)
+        dvec_free(move ax_sb); dvec_free(move ax_so); buf_free(move char_to_u)
+        dvec_free(move out_shape)
+        return out
+    }
     i = 0
     while i < str_len(rhs) {
         u := ibuf_get(char_to_u, str_byte(rhs, i))
@@ -368,7 +467,14 @@ fn eino_einsum2(subscripts: str, a: EinoTensor, b: EinoTensor) -> EinoTensor {
     mut coords := dvec_new(nu + 2)
     mut tot := 1
     i = 0
-    while i < nu { dvec_push(mut coords, 0); tot = tot * dvec_get(ax_sz, i, 1); i += 1 }
+    while i < nu {
+        sz_i := dvec_get(ax_sz, i, 1)
+        if sz_i <= 0 { tot = 0; break }
+        if tot > 1073741824 / sz_i { tot = 0; break }
+        dvec_push(mut coords, 0)
+        tot = tot * sz_i
+        i += 1
+    }
     mut oa := 0; mut ob := 0; mut oo := 0
     mut it := 0
     while it < tot {

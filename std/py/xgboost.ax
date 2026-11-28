@@ -39,24 +39,43 @@ fn _xgb_sigmoid(x: f64) -> f64 {
     return e / (1.0 + e)
 }
 
+fn _xgb_empty(objective: i64, d: i64, base: f64, lr: f64) -> XgbModel {
+    return XgbModel(
+        objective = objective, n_features = d, n_trees = 0, base_score = base, lr = lr,
+        tree_roots = dvec_new(4), feat_idx = dvec_new(4), left_ch = dvec_new(4), right_ch = dvec_new(4),
+        thresh_ptr = 0, thresh_cap = 0, feat_gain_ptr = 0
+    )
+}
+
 fn _xgb_leaf_weight(g: f64, h: f64, reg_alpha: f64, reg_lambda: f64) -> f64 {
-    if g > reg_alpha { return (0.0 - (g - reg_alpha)) / (h + reg_lambda) }
-    if g < (0.0 - reg_alpha) { return (0.0 - (g + reg_alpha)) / (h + reg_lambda) }
+    den := h + reg_lambda
+    if den <= 0.0 { return 0.0 }
+    if g > reg_alpha { return (0.0 - (g - reg_alpha)) / den }
+    if g < (0.0 - reg_alpha) { return (0.0 - (g + reg_alpha)) / den }
     return 0.0
 }
 
 fn _xgb_score_term(g: f64, h: f64, reg_alpha: f64, reg_lambda: f64) -> f64 {
+    den := h + reg_lambda
+    if den <= 0.0 { return 0.0 }
     ag := abs_f64(g) - reg_alpha
     if ag <= 0.0 { return 0.0 }
-    return (ag * ag) / (h + reg_lambda)
+    return (ag * ag) / den
 }
 
 fn _xgb_push_node(mut m: XgbModel, f: i64, lc: i64, rc: i64, val: f64) -> i64 {
     id := dvec_len(m.feat_idx)
-    if id >= m.thresh_cap {
-        nc := m.thresh_cap * 2
+    if id >= m.thresh_cap or m.thresh_ptr == 0 {
+        mut nc := if m.thresh_cap > 0 { m.thresh_cap * 2 } else { 64 }
+        if nc > 67108864 { return -1 }
         np := unsafe { mem_alloc_aligned(nc * 8 + 64) }
-        unsafe { mem_copy(np, m.thresh_ptr, m.thresh_cap * 8); mem_free_aligned(m.thresh_ptr) }
+        if np == 0 { return -1 }
+        unsafe {
+            if m.thresh_ptr != 0 and m.thresh_cap > 0 {
+                mem_copy(np, m.thresh_ptr, m.thresh_cap * 8)
+                mem_free_aligned(m.thresh_ptr)
+            }
+        }
         m.thresh_ptr = np
         m.thresh_cap = nc
     }
@@ -173,11 +192,16 @@ fn _xgb_build_rec(
 }
 
 fn _xgb_eval_tree_row(m: XgbModel, root: i64, x_ptr: i64, d: i64, row: i64) -> f64 {
+    if m.thresh_ptr == 0 or x_ptr == 0 { return 0.0 }
+    nn := dvec_len(m.feat_idx)
     mut cur := root
     row_off := row * d
-    while cur >= 0 {
+    mut steps := 0
+    while cur >= 0 and cur < nn and steps < 1024 {
+        steps += 1
         f := dvec_get(m.feat_idx, cur, -1)
         if f < 0 { return unsafe { ptr_read_f64(m.thresh_ptr, cur) } }
+        if f >= d { return 0.0 }
         if unsafe { ptr_read_f64(x_ptr, row_off + f) } <= unsafe { ptr_read_f64(m.thresh_ptr, cur) } {
             cur = dvec_get(m.left_ch, cur, -1)
         } else {
@@ -191,21 +215,28 @@ fn xgb_fit(
     x: MatF64,
     y: MatF64,
     objective: i64 = 0,
-    n_estimators: i64 = 50,
-    max_depth: i64 = 4,
+    n_estimators_in: i64 = 50,
+    max_depth_in: i64 = 4,
     lr: f64 = 0.1,
-    reg_lambda: f64 = 1.0,
+    reg_lambda_in: f64 = 1.0,
     reg_alpha: f64 = 0.0,
     gamma: f64 = 0.0,
     min_child_weight: f64 = 1.0,
-    max_bins: i64 = 64
+    max_bins_in: i64 = 64
 ) -> XgbModel {
     n := x.rows
     d := x.cols
+    if n <= 0 or d <= 0 or y.rows * y.cols < n or x.ptr == 0 or y.ptr == 0 {
+        return _xgb_empty(objective, if d > 0 { d } else { 0 }, 0.0, lr)
+    }
+    n_estimators := if n_estimators_in < 0 { 0 } else { n_estimators_in }
+    max_depth := if max_depth_in < 0 { 0 } else if max_depth_in > 64 { 64 } else { max_depth_in }
+    max_bins := if max_bins_in < 2 { 2 } else if max_bins_in > 4096 { 4096 } else { max_bins_in }
+    reg_lambda := if reg_lambda_in < 0.0 { 0.0 } else { reg_lambda_in }
     mut y_mean := 0.0
     mut i := 0
     while i < n { y_mean += unsafe { ptr_read_f64(y.ptr, i) }; i += 1 }
-    if n > 0 { y_mean = y_mean / (n as f64) }
+    y_mean = y_mean / (n as f64)
     mut base := y_mean
     if objective == XGB_OBJ_BINARY_LOG() {
         mut p := y_mean
@@ -215,9 +246,34 @@ fn xgb_fit(
     }
 
     // One-shot global feature binning into raw i64 pointer!
+    init_cap := n_estimators * 32 + 64
     bins_ptr := unsafe { mem_alloc_aligned(n * d * 8 + 64) }
     fmins_ptr := unsafe { mem_alloc_aligned(d * 8 + 64) }
     fscales_ptr := unsafe { mem_alloc_aligned(d * 8 + 64) }
+    tp := unsafe { mem_alloc_aligned(init_cap * 8 + 64) }
+    fg := unsafe { mem_alloc_aligned(d * 8 + 64) }
+    preds := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    grads := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    hess := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    row_perm := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    hist_g := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+    hist_h := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+    if bins_ptr == 0 or fmins_ptr == 0 or fscales_ptr == 0 or tp == 0 or fg == 0 or preds == 0 or grads == 0 or hess == 0 or row_perm == 0 or hist_g == 0 or hist_h == 0 {
+        unsafe {
+            if bins_ptr != 0 { mem_free_aligned(bins_ptr) }
+            if fmins_ptr != 0 { mem_free_aligned(fmins_ptr) }
+            if fscales_ptr != 0 { mem_free_aligned(fscales_ptr) }
+            if tp != 0 { mem_free_aligned(tp) }
+            if fg != 0 { mem_free_aligned(fg) }
+            if preds != 0 { mem_free_aligned(preds) }
+            if grads != 0 { mem_free_aligned(grads) }
+            if hess != 0 { mem_free_aligned(hess) }
+            if row_perm != 0 { mem_free_aligned(row_perm) }
+            if hist_g != 0 { mem_free_aligned(hist_g) }
+            if hist_h != 0 { mem_free_aligned(hist_h) }
+        }
+        return _xgb_empty(objective, d, base, lr)
+    }
     xp := x.ptr
     mut f := 0
     while f < d {
@@ -243,9 +299,6 @@ fn xgb_fit(
         f += 1
     }
 
-    init_cap := n_estimators * 32 + 64
-    tp := unsafe { mem_alloc_aligned(init_cap * 8 + 64) }
-    fg := unsafe { mem_alloc_aligned(d * 8 + 64) }
     unsafe { mem_set(fg, 0, d * 8) }
     mut m := XgbModel(
         objective = objective, n_features = d, n_trees = 0, base_score = base, lr = lr,
@@ -253,12 +306,6 @@ fn xgb_fit(
         feat_idx = dvec_new(init_cap), left_ch = dvec_new(init_cap), right_ch = dvec_new(init_cap),
         thresh_ptr = tp, thresh_cap = init_cap, feat_gain_ptr = fg
     )
-    preds := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    grads := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    hess := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    row_perm := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    hist_g := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
-    hist_h := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
     i = 0
     while i < n { unsafe { ptr_write_f64(preds, i, base) }; i += 1 }
 
@@ -278,6 +325,7 @@ fn xgb_fit(
             i += 1
         }
         root := _xgb_build_rec(mut m, bins_ptr, fmins_ptr, fscales_ptr, d, grads, hess, row_perm, 0, n, 0, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_g, hist_h)
+        if root < 0 { break }
         dvec_push(mut m.tree_roots, root)
         m.n_trees += 1
         i = 0
@@ -298,6 +346,9 @@ fn xgb_fit(
 
 fn xgb_predict(m: XgbModel, x: MatF64) -> MatF64 {
     n := x.rows; d := x.cols; xp := x.ptr
+    if n <= 0 or d < m.n_features or xp == 0 or m.thresh_ptr == 0 {
+        return mat_zeros(if n > 0 { n } else { 1 }, 1)
+    }
     out := mat_zeros(n, 1)
     mut i := 0
     while i < n {
@@ -315,6 +366,6 @@ fn xgb_predict(m: XgbModel, x: MatF64) -> MatF64 {
 }
 
 fn xgb_feature_importance(m: XgbModel, feat: i64) -> f64 {
-    if feat < 0 or feat >= m.n_features { return 0.0 }
+    if m.feat_gain_ptr == 0 or feat < 0 or feat >= m.n_features { return 0.0 }
     return unsafe { ptr_read_f64(m.feat_gain_ptr, feat) }
 }

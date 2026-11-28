@@ -1071,7 +1071,8 @@ fn pl_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_funcs: IntBuf,
         cond_e := c_pk & 0xFFFFFFFF
         is_incl := (c_pk >> 32) & 1
 
-        en_e := if is_incl != 0 { pl_make_bin(nodes, op_add(), en_raw, pl_make_int(nodes, 1, sp), sp) } else { en_raw }
+        // H8: avoid signed overflow on `..=INT64_MAX` by capping inclusive end before `+ 1`
+        en_e := if is_incl != 0 { pl_make_bin(nodes, op_wrap_add(), en_raw, pl_make_int(nodes, 1, sp), sp) } else { en_raw }
 
         uid := pl_next_uid(uid_box)
         vsoff := pl_intern_i64_suffix(pool, "__ax_lc_", uid)
@@ -1136,8 +1137,16 @@ fn pl_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_funcs: IntBuf,
         l_stmts := ibuf_new(8)
         ev_l := pl_lower_expr(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, l_stmts, elem_e)
         push_c := pl_make_call2(pool, nodes, extra, "ibuf_push", pl_make_ident(nodes, vsoff, vslen, sp), ev_l, sp)
-        push_s := ast_alloc(nodes, nk_expr_stmt(), sp)
-        ast_set(nodes, push_s, 1, push_c)
+        push_raw := ast_alloc(nodes, nk_expr_stmt(), sp)
+        ast_set(nodes, push_raw, 1, push_c)
+        // H8: Guard `ibuf_len(v) < cap` before `ibuf_push` (prevents OOB trap on huge capped ranges!)
+        len_call := pl_make_call1(pool, nodes, extra, "ibuf_len", pl_make_ident(nodes, vsoff, vslen, sp), pmode_val(), sp)
+        p_vec := ibuf_new(4)
+        ibuf_push(p_vec, push_raw)
+        push_s := ast_alloc(nodes, nk_if(), sp)
+        ast_set(nodes, push_s, 1, pl_make_bin(nodes, op_lt(), len_call, pl_make_ident(nodes, c_tmp, c_tlen, sp), sp))
+        ast_set(nodes, push_s, 2, pl_make_block_from_vec(nodes, extra, p_vec, 0, sp))
+        buf_free(move p_vec)
         if cond_e > 0 {
             c_pre := ibuf_new(8)
             cl := pl_lower_expr(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, c_pre, cond_e)
@@ -1173,7 +1182,16 @@ fn pl_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_funcs: IntBuf,
     }
 
     if k == nk_match() {
-        return pl_lower_match_expr_to_if(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, pre_stmts, enid)
+        // Owned by `lang_v2.ax`! Only recurse into scrutinee & arm bodies so list/lambda exprs inside match still lower.
+        ast_set(nodes, enid, 1, pl_lower_expr(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, pre_stmts, ast_get(nodes, enid, 1)))
+        aoff_m := ast_get(nodes, enid, 2); acnt_m := ast_get(nodes, enid, 3)
+        mut ai_m := 0
+        while ai_m < acnt_m {
+            arm_m := ibuf_get(extra, aoff_m + ai_m)
+            pl_lower_block_in_place(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, ast_get(nodes, arm_m, 3))
+            ai_m += 1
+        }
+        return enid
     }
 
     // Recurse into sub-expressions
@@ -1263,10 +1281,16 @@ fn pl_lower_block_into(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_funcs: I
         st := ibuf_get(extra, off + i)
         sk := ast_kind(nodes, st)
         if sk == nk_match() {
-            pl_lower_match_stmt(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, out_stmts, st, false)
-        } else if sk == nk_return() and ast_get(nodes, st, 1) > 0 and ast_kind(nodes, ast_get(nodes, st, 1)) == nk_match() {
-            // Direct `return match x { ... }` -> O(1) jump-table eligible statement lowering!
-            pl_lower_match_stmt(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, out_stmts, ast_get(nodes, st, 1), true)
+            // Owned by `lang_v2.ax`! Lower nested list/lambda inside scrutinee & arm bodies, keep nk_match intact.
+            ast_set(nodes, st, 1, pl_lower_expr(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, out_stmts, ast_get(nodes, st, 1)))
+            aoff_m := ast_get(nodes, st, 2); acnt_m := ast_get(nodes, st, 3)
+            mut ai_m := 0
+            while ai_m < acnt_m {
+                arm_m := ibuf_get(extra, aoff_m + ai_m)
+                pl_lower_block_in_place(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, ast_get(nodes, arm_m, 3))
+                ai_m += 1
+            }
+            ibuf_push(out_stmts, st)
         } else if sk == nk_var_decl() {
             ast_set(nodes, st, 5, pl_lower_expr(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, out_stmts, ast_get(nodes, st, 5)))
             ibuf_push(out_stmts, st)
@@ -1508,8 +1532,22 @@ fn pl_expand_defers_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, uid_box: 
 fn pl_node_needs_lower(nodes: IntBuf, extra: IntBuf, nid: i64) -> bool {
     if nid <= 0 { return false }
     k := ast_kind(nodes, nid)
-    if k == nk_defer() or k == nk_match() or k == nk_match() or k == nk_list_lit() or k == nk_list_comp() or k == nk_lambda() {
+    if k == nk_list_lit() or k == nk_list_comp() or k == nk_lambda() {
         return true
+    }
+    if k == nk_match() {
+        if pl_node_needs_lower(nodes, extra, ast_get(nodes, nid, 1)) { return true }
+        aoff_m := ast_get(nodes, nid, 2); acnt_m := ast_get(nodes, nid, 3)
+        mut ai_m := 0
+        while ai_m < acnt_m {
+            arm_m := ibuf_get(extra, aoff_m + ai_m)
+            if pl_node_needs_lower(nodes, extra, ast_get(nodes, arm_m, 3)) { return true }
+            ai_m += 1
+        }
+        return false
+    }
+    if k == nk_defer() {
+        return pl_node_needs_lower(nodes, extra, ast_get(nodes, nid, 1))
     }
     if k == nk_block() {
         off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
@@ -1595,10 +1633,6 @@ fn polyglot_lower_program(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_struc
         body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
         if body > 0 and ast_kind(nodes, body) == nk_block() and pl_node_needs_lower(nodes, extra, body) {
             pl_lower_block_in_place(pool, nodes, extra, all_funcs, enum_reg, enum_fnames, uid_box, body)
-            if pl_block_has_defer(nodes, extra, body) {
-                ibuf_truncate(def_stack, 0)
-                pl_expand_defers_block(pool, nodes, extra, uid_box, body, def_stack, 0)
-            }
         }
         fi += 1
     }

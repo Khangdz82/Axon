@@ -39,12 +39,27 @@ fn _lgb_sigmoid(x: f64) -> f64 {
     return e / (1.0 + e)
 }
 
+fn _lgb_empty(objective: i64, d: i64, base: f64, lr: f64) -> LgbModel {
+    return LgbModel(
+        objective = objective, n_features = d, n_trees = 0, base_score = base, lr = lr,
+        tree_roots = dvec_new(4), feat_idx = dvec_new(4), left_ch = dvec_new(4), right_ch = dvec_new(4),
+        vals_ptr = 0, vals_cap = 0
+    )
+}
+
 fn _lgb_push_node(mut m: LgbModel, f: i64, l: i64, r: i64, val: f64) -> i64 {
     id := dvec_len(m.feat_idx)
-    if id >= m.vals_cap {
-        nc := m.vals_cap * 2
+    if id >= m.vals_cap or m.vals_ptr == 0 {
+        mut nc := if m.vals_cap > 0 { m.vals_cap * 2 } else { 64 }
+        if nc > 67108864 { return -1 }
         np := unsafe { mem_alloc_aligned(nc * 8 + 64) }
-        unsafe { mem_copy(np, m.vals_ptr, m.vals_cap * 8); mem_free_aligned(m.vals_ptr) }
+        if np == 0 { return -1 }
+        unsafe {
+            if m.vals_ptr != 0 and m.vals_cap > 0 {
+                mem_copy(np, m.vals_ptr, m.vals_cap * 8)
+                mem_free_aligned(m.vals_ptr)
+            }
+        }
         m.vals_ptr = np
         m.vals_cap = nc
     }
@@ -80,6 +95,7 @@ fn _lgb_find_best_split_binned(
         h_tot += unsafe { ptr_read_f64(h_ptr, r) }
         i += 1
     }
+    if h_tot + reg_lambda <= 0.0 { return (0.0, -1, -1) }
     parent_sc := (g_tot * g_tot) / (h_tot + reg_lambda)
     mut best_gain := 0.0
     mut best_f := -1
@@ -114,11 +130,13 @@ fn _lgb_find_best_split_binned(
             if cl >= min_data_in_leaf and cr >= min_data_in_leaf {
                 gr := g_tot - gl
                 hr := h_tot - hl
-                gain := (gl * gl) / (hl + reg_lambda) + (gr * gr) / (hr + reg_lambda) - parent_sc
-                if gain > best_gain {
-                    best_gain = gain
-                    best_f = f
-                    best_b = b
+                if hl + reg_lambda > 0.0 and hr + reg_lambda > 0.0 {
+                    gain := (gl * gl) / (hl + reg_lambda) + (gr * gr) / (hr + reg_lambda) - parent_sc
+                    if gain > best_gain {
+                        best_gain = gain
+                        best_f = f
+                        best_b = b
+                    }
                 }
             }
             b += 1
@@ -129,10 +147,15 @@ fn _lgb_find_best_split_binned(
 }
 
 fn _lgb_eval_tree_row(m: LgbModel, root: i64, x: MatF64, row: i64) -> f64 {
+    if m.vals_ptr == 0 { return 0.0 }
+    nn := dvec_len(m.feat_idx)
     mut cur := root
-    while cur >= 0 {
+    mut steps := 0
+    while cur >= 0 and cur < nn and steps < 1024 {
+        steps += 1
         f := dvec_get(m.feat_idx, cur, -1)
         if f < 0 { return unsafe { ptr_read_f64(m.vals_ptr, cur) } }
+        if f >= x.cols { return 0.0 }
         th := unsafe { ptr_read_f64(m.vals_ptr, cur) }
         if mat_get(x, row, f) <= th { cur = dvec_get(m.left_ch, cur, -1) }
         else { cur = dvec_get(m.right_ch, cur, -1) }
@@ -144,19 +167,27 @@ fn lgb_fit(
     x: MatF64,
     y: MatF64,
     objective: i64 = 0,
-    n_estimators: i64 = 50,
-    num_leaves: i64 = 15,
+    n_estimators_in: i64 = 50,
+    num_leaves_in: i64 = 15,
     lr: f64 = 0.1,
-    reg_lambda: f64 = 1.0,
-    min_data_in_leaf: i64 = 4,
-    max_bins: i64 = 64
+    reg_lambda_in: f64 = 1.0,
+    min_data_in_leaf_in: i64 = 4,
+    max_bins_in: i64 = 64
 ) -> LgbModel {
     n := x.rows
     d := x.cols
+    if n <= 0 or d <= 0 or y.rows * y.cols < n or x.ptr == 0 or y.ptr == 0 {
+        return _lgb_empty(objective, if d > 0 { d } else { 0 }, 0.0, lr)
+    }
+    n_estimators := if n_estimators_in < 0 { 0 } else { n_estimators_in }
+    num_leaves := if num_leaves_in < 2 { 2 } else { num_leaves_in }
+    max_bins := if max_bins_in < 2 { 2 } else if max_bins_in > 4096 { 4096 } else { max_bins_in }
+    min_data_in_leaf := if min_data_in_leaf_in < 1 { 1 } else { min_data_in_leaf_in }
+    reg_lambda := if reg_lambda_in < 0.0 { 0.0 } else { reg_lambda_in }
     mut y_mean := 0.0
     mut i := 0
     while i < n { y_mean += unsafe { ptr_read_f64(y.ptr, i) }; i += 1 }
-    if n > 0 { y_mean = y_mean / (n as f64) }
+    y_mean = y_mean / (n as f64)
     mut base := y_mean
     if objective == LGB_OBJ_BINARY() {
         mut p := y_mean
@@ -198,6 +229,26 @@ fn lgb_fit(
 
     init_cap := n_estimators * (num_leaves * 2 + 2) + 64
     vp := unsafe { mem_alloc_aligned(init_cap * 8 + 64) }
+    preds := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    grads := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    hess := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    hist_g := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+    hist_h := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+    max_cand := num_leaves * 2 + 8
+    cand_gain := unsafe { mem_alloc_aligned(max_cand * 8 + 64) }
+    if vp == 0 or preds == 0 or grads == 0 or hess == 0 or hist_g == 0 or hist_h == 0 or cand_gain == 0 {
+        unsafe {
+            if vp != 0 { mem_free_aligned(vp) }
+            if preds != 0 { mem_free_aligned(preds) }
+            if grads != 0 { mem_free_aligned(grads) }
+            if hess != 0 { mem_free_aligned(hess) }
+            if hist_g != 0 { mem_free_aligned(hist_g) }
+            if hist_h != 0 { mem_free_aligned(hist_h) }
+            if cand_gain != 0 { mem_free_aligned(cand_gain) }
+        }
+        mat_free(move f_mins); mat_free(move f_scales); buf_free(move bins)
+        return _lgb_empty(objective, d, base, lr)
+    }
     mut m := LgbModel(
         objective = objective,
         n_features = d,
@@ -212,11 +263,6 @@ fn lgb_fit(
         vals_cap = init_cap
     )
 
-    preds := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    grads := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    hess := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    hist_g := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
-    hist_h := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
     hist_c := ibuf_new(max_bins + 4)
     i = 0
     while i < max_bins { ibuf_push(hist_c, 0); i += 1 }
@@ -229,13 +275,11 @@ fn lgb_fit(
     }
 
     // Active leaf pool for Best-First (Leaf-Wise) growth
-    max_cand := num_leaves * 2 + 8
     cand_nid := ibuf_new(max_cand)
     cand_s := ibuf_new(max_cand)
     cand_e := ibuf_new(max_cand)
     cand_f := ibuf_new(max_cand)
     cand_b := ibuf_new(max_cand)
-    cand_gain := unsafe { mem_alloc_aligned(max_cand * 8 + 64) }
 
     mut t := 0
     while t < n_estimators {
@@ -256,7 +300,9 @@ fn lgb_fit(
         mut gt := 0.0; mut ht := 0.0
         i = 0
         while i < n { gt += unsafe { ptr_read_f64(grads, i) }; ht += unsafe { ptr_read_f64(hess, i) }; i += 1 }
-        root_id := _lgb_push_node(mut m, -1, -1, -1, (0.0 - gt) / (ht + reg_lambda))
+        root_w := if ht + reg_lambda > 0.0 { (0.0 - gt) / (ht + reg_lambda) } else { 0.0 }
+        root_id := _lgb_push_node(mut m, -1, -1, -1, root_w)
+        if root_id < 0 { break }
         ibuf_truncate(cand_nid, 0); ibuf_truncate(cand_s, 0); ibuf_truncate(cand_e, 0)
         ibuf_truncate(cand_f, 0); ibuf_truncate(cand_b, 0)
         (g0, f0, b0) := _lgb_find_best_split_binned(bins, d, max_bins, row_perm, 0, n, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
@@ -321,8 +367,11 @@ fn lgb_fit(
                 gr += unsafe { ptr_read_f64(grads, r) }; hr += unsafe { ptr_read_f64(hess, r) }
                 k += 1
             }
-            lc := _lgb_push_node(mut m, -1, -1, -1, (0.0 - gl) / (hl + reg_lambda))
-            rc := _lgb_push_node(mut m, -1, -1, -1, (0.0 - gr) / (hr + reg_lambda))
+            lw := if hl + reg_lambda > 0.0 { (0.0 - gl) / (hl + reg_lambda) } else { 0.0 }
+            rw := if hr + reg_lambda > 0.0 { (0.0 - gr) / (hr + reg_lambda) } else { 0.0 }
+            lc := _lgb_push_node(mut m, -1, -1, -1, lw)
+            rc := _lgb_push_node(mut m, -1, -1, -1, rw)
+            if lc < 0 or rc < 0 { break }
             dvec_set(mut m.feat_idx, nid, sf)
             dvec_set(mut m.left_ch, nid, lc)
             dvec_set(mut m.right_ch, nid, rc)
@@ -373,6 +422,9 @@ fn lgb_fit(
 
 fn lgb_predict(m: LgbModel, x: MatF64) -> MatF64 {
     n := x.rows
+    if n <= 0 or x.cols < m.n_features or m.vals_ptr == 0 {
+        return mat_zeros(if n > 0 { n } else { 1 }, 1)
+    }
     out := mat_zeros(n, 1)
     mut i := 0
     while i < n {

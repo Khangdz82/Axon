@@ -15,7 +15,10 @@ struct ConcurrentSwissMap {
 }
 
 fn cmap_new(per_shard_cap: i64 = 64) -> ConcurrentSwissMap {
-    c := swm_round_cap(per_shard_cap)
+    mut want := per_shard_cap
+    if want > 2097152 { want = 2097152 }
+    mut c := swm_round_cap(want)
+    if c > 2097152 { c = 2097152 }
     unsafe {
         sh := mem_alloc_aligned(64 * 128)
         if sh == 0 { return ConcurrentSwissMap(shards = 0) }
@@ -42,6 +45,7 @@ fn cmap_new(per_shard_cap: i64 = 64) -> ConcurrentSwissMap {
             ptr_write_i64(hdr, 3, (c * 5) / 8)
             ptr_write_i64(hdr, 4, 0)
             ptr_write_i64(hdr, 5, 0)
+            ptr_write_i64(hdr, 6, _swm_make_seed(hdr))
             i += 1
         }
         return ConcurrentSwissMap(shards = sh)
@@ -77,7 +81,7 @@ unsafe fn _cmap_lock(base: i64) {
 fn cmap_put(cm: ConcurrentSwissMap, key: i64, val: i64) -> bool {
     if cm.shards == 0 { return false }
     h := swm_hash64(key)
-    shard := (ushr64(h, 50)) & 63
+    shard := ushr64(h, 58) & 63
     base := cm.shards + shard * 128
     unsafe {
         _cmap_lock(base)
@@ -90,7 +94,7 @@ fn cmap_put(cm: ConcurrentSwissMap, key: i64, val: i64) -> bool {
 fn cmap_get(cm: ConcurrentSwissMap, key: i64, default_val: i64 = 0) -> i64 {
     if cm.shards == 0 { return default_val }
     h := swm_hash64(key)
-    shard := (ushr64(h, 50)) & 63
+    shard := ushr64(h, 58) & 63
     base := cm.shards + shard * 128
     unsafe {
         _cmap_lock(base)
@@ -103,7 +107,7 @@ fn cmap_get(cm: ConcurrentSwissMap, key: i64, default_val: i64 = 0) -> i64 {
 fn cmap_remove(cm: ConcurrentSwissMap, key: i64) -> bool {
     if cm.shards == 0 { return false }
     h := swm_hash64(key)
-    shard := (ushr64(h, 50)) & 63
+    shard := ushr64(h, 58) & 63
     base := cm.shards + shard * 128
     unsafe {
         _cmap_lock(base)
@@ -119,7 +123,10 @@ fn cmap_len(cm: ConcurrentSwissMap) -> i64 {
     unsafe {
         mut i := 0
         while i < 64 {
-            total += ptr_read_i64(cm.shards + i * 128 + 64, 2)
+            base := cm.shards + i * 128
+            _cmap_lock(base)
+            total += ptr_read_i64(base + 64, 2)
+            atomic_store_rel_i64(base, 0, 0)
             i += 1
         }
     }
@@ -203,22 +210,28 @@ fn s3c_put(mut lc: LruArenaCache, key: i64, val: i64) {
             }
             return
         }
-        mut slot := -1
         if lc.used < lc.cap {
-            slot = lc.used
+            slot := lc.used
+            if not swm_put(mut lc.index, key, slot) { return }
             lc.used += 1
+            ptr_write_i64(lc.nodes, slot * 4, key)
+            ptr_write_i64(lc.nodes, slot * 4 + 1, val)
+            _s3c_push_front(mut lc, slot)
         } else {
             if lc.tail < 0 { return }
-            slot = lc.tail
+            slot := lc.tail
             old_k := ptr_read_i64(lc.nodes, slot * 4)
             _ := swm_remove(mut lc.index, old_k)
+            if not swm_put(mut lc.index, key, slot) {
+                _ := swm_put(mut lc.index, old_k, slot)
+                return
+            }
             _s3c_detach(mut lc, slot)
             lc.evictions += 1
+            ptr_write_i64(lc.nodes, slot * 4, key)
+            ptr_write_i64(lc.nodes, slot * 4 + 1, val)
+            _s3c_push_front(mut lc, slot)
         }
-        ptr_write_i64(lc.nodes, slot * 4, key)
-        ptr_write_i64(lc.nodes, slot * 4 + 1, val)
-        _s3c_push_front(mut lc, slot)
-        _ := swm_put(mut lc.index, key, slot)
     }
 }
 
@@ -257,22 +270,38 @@ fn tb_try_acquire(tb: TokenBucket, permits: i64 = 1) -> bool {
         rate := ptr_read_i64(tb.ptr, 3)
         elapsed := now -% last
         if elapsed > 0 and rate > 0 {
-            // Overflow-free saturating refill: `elapsed_ms * rate + (elapsed_rem * rate) / 1e6`
+            // Overflow-free saturating refill preserving fractional nanosecond remainder
             ms := elapsed / 1000000
             rem := elapsed - ms * 1000000
             mut add := 0
+            mut saturated := false
             if ms > 0 and ms >= cap_s / rate + 1 {
                 add = cap_s
+                saturated = true
             } else {
                 add = ms * rate + (rem * rate) / 1000000
-                if add > cap_s { add = cap_s }
+                if add >= cap_s {
+                    add = cap_s
+                    saturated = true
+                }
             }
-            if add > 0 and atomic_cas_i64(tb.ptr, 1, last, now) == last {
-                mut cur := atomic_load_i64(tb.ptr, 0)
-                while true {
-                    mut nxt := if cur >= cap_s - add { cap_s } else { cur + add }
-                    if atomic_cas_i64(tb.ptr, 0, cur, nxt) == cur { break }
-                    cur = atomic_load_i64(tb.ptr, 0)
+            if add > 0 {
+                mut new_last := now
+                if not saturated {
+                    q := add / rate
+                    r := add - q * rate
+                    consumed_ns := q * 1000000 + (r * 1000000 + rate - 1) / rate
+                    if consumed_ns > 0 and consumed_ns < elapsed {
+                        new_last = last +% consumed_ns
+                    }
+                }
+                if atomic_cas_i64(tb.ptr, 1, last, new_last) == last {
+                    mut cur := atomic_load_i64(tb.ptr, 0)
+                    while true {
+                        nxt := if cur >= cap_s - add { cap_s } else { cur + add }
+                        if atomic_cas_i64(tb.ptr, 0, cur, nxt) == cur { break }
+                        cur = atomic_load_i64(tb.ptr, 0)
+                    }
                 }
             }
         }
@@ -326,12 +355,11 @@ fn cb_allow(cb: CircuitBreaker) -> bool {
         if st == 0 { return true }
         if st == 1 {
             if clock_ns() >= atomic_load_i64(cb.ptr, 2) {
-                _ := atomic_cas_i64(cb.ptr, 0, 1, 2)
-                return true
+                return atomic_cas_i64(cb.ptr, 0, 1, 2) == 1
             }
             return false
         }
-        return true
+        return false
     }
 }
 
@@ -349,8 +377,10 @@ fn cb_record_failure(cb: CircuitBreaker) {
         fails := atomic_add_i64(cb.ptr, 1, 1) + 1
         thresh := ptr_read_i64(cb.ptr, 3)
         if fails >= thresh {
+            now := clock_ns()
             cd := ptr_read_i64(cb.ptr, 4)
-            atomic_store_i64(cb.ptr, 2, clock_ns() + cd)
+            dl := if now > 0 and cd > 9223372036854775807 - now { 9223372036854775807 } else { now +% cd }
+            atomic_store_i64(cb.ptr, 2, dl)
             atomic_store_rel_i64(cb.ptr, 0, 1)
         }
     }

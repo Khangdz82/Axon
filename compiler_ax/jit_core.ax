@@ -44,7 +44,38 @@ fn jit_sess_valid(sess: i64) -> bool {
     unsafe { return ptr_read_i64(sess, 0) == jit_magic() }
 }
 
-// Lightweight TTAS atomic spinlock on `sess[33]` protecting concurrent reload/lookup/reclaim/close!
+// Atomic lifecycle-safe spinlock (`sess[33]` = lock, `sess[34]` = active_callers, `sess[35]` = closing).
+// Prevents spinlock UAF / deadlock when `jit_core_close` races with concurrent API calls!
+fn jit_sess_enter_lock(sess: i64) -> bool {
+    if not jit_sess_valid(sess) { return false }
+    unsafe {
+        if atomic_load_i64(sess + 35 * 8, 0) != 0 { return false }
+        _ := atomic_add_i64(sess + 34 * 8, 0, 1)
+        if atomic_load_i64(sess + 35 * 8, 0) != 0 or ptr_read_i64(sess, 0) != jit_magic() {
+            _ := atomic_add_i64(sess + 34 * 8, 0, -1)
+            return false
+        }
+        lock_addr := sess + 33 * 8
+        while atomic_cas_i64(lock_addr, 0, 0, 1) != 0 {
+            cpu_pause()
+        }
+        if atomic_load_i64(sess + 35 * 8, 0) != 0 or ptr_read_i64(sess, 0) != jit_magic() {
+            atomic_store_rel_i64(lock_addr, 0, 0)
+            _ := atomic_add_i64(sess + 34 * 8, 0, -1)
+            return false
+        }
+    }
+    return true
+}
+
+fn jit_sess_leave_unlock(sess: i64) {
+    if sess == 0 { return }
+    unsafe {
+        atomic_store_rel_i64(sess + 33 * 8, 0, 0)
+        _ := atomic_add_i64(sess + 34 * 8, 0, -1)
+    }
+}
+
 fn jit_sess_lock(sess: i64) {
     if sess == 0 { return }
     unsafe {
@@ -82,8 +113,8 @@ fn jit_is_win_reserved_stem(p: str, start: i64, end_pos: i64) -> bool {
     while stem_end < end_pos and str_byte(p, stem_end) != 46 {
         stem_end += 1
     }
-    // Strip trailing ASCII spaces (Win32 CreateFileA canonicalizes `"CON .dll"` -> `"CON"`!)
-    while stem_end > start and str_byte(p, stem_end - 1) == 32 {
+    // Strip trailing ASCII spaces/dots (Win32 CreateFileA canonicalizes `"CON .dll"` -> `"CON"`!)
+    while stem_end > start and (str_byte(p, stem_end - 1) == 32 or str_byte(p, stem_end - 1) == 46) {
         stem_end -= 1
     }
     slen := stem_end - start
@@ -100,10 +131,35 @@ fn jit_is_win_reserved_stem(p: str, start: i64, end_pos: i64) -> bool {
         c1 := jit_to_upper_ascii(str_byte(p, start + 1))
         c2 := jit_to_upper_ascii(str_byte(p, start + 2))
         c3 := str_byte(p, start + 3)
-        if c3 >= 49 and c3 <= 57 {
+        if c3 >= 48 and c3 <= 57 {
             if (c0 == 67 and c1 == 79 and c2 == 77) or (c0 == 76 and c1 == 80 and c2 == 84) {
                 return true
             }
+        }
+    }
+    if slen == 6 {
+        c0 := jit_to_upper_ascii(str_byte(p, start))
+        c1 := jit_to_upper_ascii(str_byte(p, start + 1))
+        c2 := jit_to_upper_ascii(str_byte(p, start + 2))
+        c3 := jit_to_upper_ascii(str_byte(p, start + 3))
+        c4 := jit_to_upper_ascii(str_byte(p, start + 4))
+        c5 := str_byte(p, start + 5)
+        if c5 == 36 {
+            if (c0 == 67 and c1 == 76 and c2 == 79 and c3 == 67 and c4 == 75) or (c0 == 67 and c1 == 79 and c2 == 78 and c3 == 73 and c4 == 78) {
+                return true // CLOCK$, CONIN$
+            }
+        }
+    }
+    if slen == 7 {
+        c0 := jit_to_upper_ascii(str_byte(p, start))
+        c1 := jit_to_upper_ascii(str_byte(p, start + 1))
+        c2 := jit_to_upper_ascii(str_byte(p, start + 2))
+        c3 := jit_to_upper_ascii(str_byte(p, start + 3))
+        c4 := jit_to_upper_ascii(str_byte(p, start + 4))
+        c5 := jit_to_upper_ascii(str_byte(p, start + 5))
+        c6 := str_byte(p, start + 6)
+        if c0 == 67 and c1 == 79 and c2 == 78 and c3 == 79 and c4 == 85 and c5 == 84 and c6 == 36 {
+            return true // CONOUT$
         }
     }
     return false
@@ -1533,11 +1589,13 @@ fn jit_scan_deps_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, 
         jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 1), depth + 1)
         tb := ast_get(nodes, enid, 2)
         jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, tb, depth + 1)
-        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, tb, 3), depth + 1)
         eb := ast_get(nodes, enid, 3)
         if eb > 0 {
-            jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, eb, depth + 1)
-            jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, eb, 3), depth + 1)
+            if ast_kind(nodes, eb) == nk_if_expr() {
+                jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, eb, depth + 1)
+            } else {
+                jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, eb, depth + 1)
+            }
         }
         return
     }
@@ -1701,7 +1759,7 @@ fn jit_is_sandbox_blocked_builtin(pool: ByteBuf, cs: i64, cl: i64, allow_gpu_ptr
     if pool_str_eq_lit(pool, cs, cl, "fs_read_file") or pool_str_eq_lit(pool, cs, cl, "fs_write_file") or pool_str_eq_lit(pool, cs, cl, "sys_fs_read") or pool_str_eq_lit(pool, cs, cl, "sys_fs_write") or pool_str_eq_lit(pool, cs, cl, "sys_net_connect") or pool_str_eq_lit(pool, cs, cl, "ambient_open") {
         return true
     }
-    if pool_str_eq_lit(pool, cs, cl, "exit_process") or pool_str_eq_lit(pool, cs, cl, "stdin_read_line") or pool_str_eq_lit(pool, cs, cl, "args_get") or pool_str_eq_lit(pool, cs, cl, "args_count") or pool_str_eq_lit(pool, cs, cl, "fn_addr") or pool_str_eq_lit(pool, cs, cl, "anti_debug_check") or pool_str_eq_lit(pool, cs, cl, "sleep_ms") {
+    if pool_str_eq_lit(pool, cs, cl, "exit_process") or pool_str_eq_lit(pool, cs, cl, "stdin_read_line") or pool_str_eq_lit(pool, cs, cl, "args_get") or pool_str_eq_lit(pool, cs, cl, "args_count") or pool_str_eq_lit(pool, cs, cl, "fn_addr") or pool_str_eq_lit(pool, cs, cl, "callback_ptr") or pool_str_eq_lit(pool, cs, cl, "anti_debug_check") or pool_str_eq_lit(pool, cs, cl, "sleep_ms") {
         return true
     }
     if pool_str_eq_lit(pool, cs, cl, "iocp_create") or pool_str_eq_lit(pool, cs, cl, "iocp_post") or pool_str_eq_lit(pool, cs, cl, "iocp_wait") or pool_str_eq_lit(pool, cs, cl, "iocp_close") {
@@ -1800,7 +1858,11 @@ fn jit_sandbox_scan_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64,
         if r1 != 0 { return r1 }
         r2 := jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, enid, 2), allow_gpu_ptr, depth + 1)
         if r2 != 0 { return r2 }
-        return jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, enid, 3), allow_gpu_ptr, depth + 1)
+        eb := ast_get(nodes, enid, 3)
+        if eb > 0 and ast_kind(nodes, eb) == nk_if_expr() {
+            return jit_sandbox_scan_expr(pool, nodes, extra, eb, allow_gpu_ptr, depth + 1)
+        }
+        return jit_sandbox_scan_block(pool, nodes, extra, eb, allow_gpu_ptr, depth + 1)
     }
     if k == nk_block() {
         return jit_sandbox_scan_block(pool, nodes, extra, enid, allow_gpu_ptr, depth + 1)
@@ -1835,7 +1897,11 @@ fn jit_sandbox_scan_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, snid: i64,
         if r1 != 0 { return r1 }
         r2 := jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, snid, 2), allow_gpu_ptr, depth + 1)
         if r2 != 0 { return r2 }
-        return jit_sandbox_scan_block(pool, nodes, extra, ast_get(nodes, snid, 3), allow_gpu_ptr, depth + 1)
+        eb := ast_get(nodes, snid, 3)
+        if eb > 0 and ast_kind(nodes, eb) == nk_if() {
+            return jit_sandbox_scan_stmt(pool, nodes, extra, eb, allow_gpu_ptr, depth + 1)
+        }
+        return jit_sandbox_scan_block(pool, nodes, extra, eb, allow_gpu_ptr, depth + 1)
     }
     if k == nk_while() {
         r1 := jit_sandbox_scan_expr(pool, nodes, extra, ast_get(nodes, snid, 1), allow_gpu_ptr, depth + 1)
@@ -1870,7 +1936,7 @@ fn jit_sandbox_scan_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, snid: i64,
 fn jit_sandbox_scan_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, bnid: i64, allow_gpu_ptr: bool, depth: i64) -> i64 {
     if bnid <= 0 { return 0 }
     sp := ast_span(nodes, bnid)
-    if depth > 64 { return if sp != 0 { sp } else { span_pack(1, 1, 0) } }
+    if depth > 64 or ast_kind(nodes, bnid) != nk_block() { return if sp != 0 { sp } else { span_pack(1, 1, 0) } }
     off := ast_get(nodes, bnid, 1)
     cnt := ast_get(nodes, bnid, 2)
     mut i := 0
@@ -1920,7 +1986,7 @@ fn jit_verify_sandbox_ast(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntB
         fo := f_base + fi * 10
         fnid := ibuf_get(sym, fo + 2)
         flags := ibuf_get(sym, fo + 9)
-        if (flags & (fnflag_unsafe() | fnflag_extern() | fnflag_shield() | fnflag_whitebox() | fnflag_async() | fnflag_frame_arena())) != 0 {
+        if (flags & (fnflag_unsafe() | fnflag_extern() | fnflag_extern_callback() | fnflag_c_abi() | fnflag_shield() | fnflag_whitebox() | fnflag_async() | fnflag_frame_arena())) != 0 {
             ibuf_set(err_out, 0, 501)
             ibuf_set(err_out, 1, ast_span(nodes, fnid))
             return false
@@ -2084,6 +2150,12 @@ fn jit_is_trampoline_safe_params(cg: CodegenCtx, fni: i64) -> bool {
     fnid := ibuf_get(cg.sym, f_off + 2)
     flags := ibuf_get(cg.sym, f_off + 9)
     if (flags & fnflag_async()) != 0 { return false }
+    rty := ibuf_get(cg.sym, f_off + 5)
+    rslots := ibuf_get(cg.sym, f_off + 6)
+    rty_ok := rty == ty_int() or rty == ty_float() or rty == ty_dec() or rty == ty_bool() or rty == ty_unit() or (ty_tag(rty) == 10 and not type_is_linear_com(cg.sym, rty) and rslots >= 0 and rslots <= 64)
+    if not rty_ok {
+        return false
+    }
     p_base := ibuf_get(cg.sym, f_off + 3)
     p_cnt := ibuf_get(cg.sym, f_off + 4)
     pl_off := ast_get(cg.nodes, fnid, 3)
@@ -2377,7 +2449,7 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
     fixups := ibuf_new(fix_cap)
     fn_ranges := ibuf_new(live_cnt * 6 + 256)
     interns := ibuf_new(int_cap)
-    state_need := f_cnt + 464
+    state_need := f_cnt * 2 + 576
     state := ibuf_new(state_need + 64)
     mut zi := 0
     while zi < state_need {
@@ -2599,7 +2671,7 @@ fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: Int
             }
         } else if fxk == fx_fn() {
             if fxt >= 10000000 {
-                h_idx := 170 + (fxt - 10000000)
+                h_idx := cg_helper_off_slot(cg, fxt)
                 if h_idx >= 170 and h_idx < ibuf_len(cg.state) {
                     h_off := ibuf_get(cg.state, h_idx)
                     if h_off > 0 { target_off = h_off }
@@ -2930,23 +3002,33 @@ fn _jit_core_reclaim_locked(sess: i64, keep_grace: i64 = 0) -> i64 {
 
 // Reclaims all retired W^X slabs with `live_refs == 0` (`keep_grace_gen`: optionally preserve newest retired gen).
 fn jit_core_reclaim(sess: i64, keep_grace: i64 = 0) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     freed := _jit_core_reclaim_locked(sess, keep_grace)
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return freed
 }
 
 fn jit_core_close(sess: i64) {
     if not jit_sess_valid(sess) { return }
+    unsafe {
+        // Atomically claim close ownership via `sess[35]` (0 -> 1)
+        if atomic_cas_i64(sess + 35 * 8, 0, 0, 1) != 0 {
+            return
+        }
+    }
     jit_sess_lock(sess)
     unsafe {
         if ptr_read_i64(sess, 0) != jit_magic() {
             jit_sess_unlock(sess)
             return
         }
-        // Clear magic FIRST to prevent re-entrant / double-close UAF
+        // Clear magic FIRST so no new callers can enter
         ptr_write_i64(sess, 0, 0)
+        jit_sess_unlock(sess)
+        // Drain all in-flight callers holding active references before freeing memory!
+        while atomic_load_i64(sess + 34 * 8, 0) > 0 {
+            cpu_pause()
+        }
         os_tbl := ptr_read_i64(sess, 10)
         // Free all W^X slabs
         slabs := ptr_read_i64(sess, 11)
@@ -3595,19 +3677,19 @@ fn _jit_core_reload_buf_locked(sess: i64, virt_path: str, entry_src: ByteBuf) ->
 }
 
 fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     r := _jit_core_reload_buf_locked(sess, virt_path, entry_src)
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return r
 }
 
 fn jit_core_reload_raw(sess: i64, src_ptr: i64, src_len: i64, virt_path: str = "<jit_ram>.ax") -> i64 {
     if not jit_sess_valid(sess) { return 0 }
     if src_ptr == 0 or src_len <= 0 or src_len > jit_max_src_bytes() {
-        jit_sess_lock(sess)
-        jit_set_error_str(sess, "JIT reload received empty or oversized source buffer (1..4 MB)")
-        jit_sess_unlock(sess)
+        if jit_sess_enter_lock(sess) {
+            jit_set_error_str(sess, "JIT reload received empty or oversized source buffer (1..4 MB)")
+            jit_sess_leave_unlock(sess)
+        }
         return 0
     }
     src := jit_raw_to_bytebuf(src_ptr, src_len)
@@ -3620,9 +3702,10 @@ fn jit_core_reload_str(sess: i64, src_str: str, virt_path: str = "<jit_ram>.ax")
     if not jit_sess_valid(sess) { return 0 }
     n := str_len(src_str)
     if n <= 0 or n > jit_max_src_bytes() {
-        jit_sess_lock(sess)
-        jit_set_error_str(sess, "JIT reload received empty or oversized source string (1..4 MB)")
-        jit_sess_unlock(sess)
+        if jit_sess_enter_lock(sess) {
+            jit_set_error_str(sess, "JIT reload received empty or oversized source string (1..4 MB)")
+            jit_sess_leave_unlock(sess)
+        }
         return 0
     }
     b := buf_new(n + 16)
@@ -3646,33 +3729,38 @@ fn jit_fnv1a_bytebuf(b: ByteBuf) -> i64 {
 fn jit_core_reload_file_str(sess: i64, path: str, poll_only_if_changed: bool = false) -> i64 {
     if not jit_sess_valid(sess) { return 0 }
     if str_len(path) == 0 or str_len(path) > jit_max_path_len() or jit_str_has_nul(path) {
-        jit_sess_lock(sess)
-        jit_set_error_str(sess, "JIT reload_file received invalid path")
-        jit_sess_unlock(sess)
+        if jit_sess_enter_lock(sess) {
+            jit_set_error_str(sess, "JIT reload_file received invalid path")
+            jit_sess_leave_unlock(sess)
+        }
         return 0
     }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     sb_on := unsafe { ptr_read_i64(sess, 32) != 0 }
     if sb_on and not jit_is_safe_rel_path(path) {
         jit_set_error_str(sess, f"error[E501]: JIT sandbox blocked unsafe file path `{path}`")
-        jit_sess_unlock(sess)
+        jit_sess_leave_unlock(sess)
         return 0
     }
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     raw := fs_read_file(path) or buf_new(0)
     if buf_len(raw) == 0 or buf_len(raw) > jit_max_src_bytes() {
         buf_free(move raw)
-        jit_sess_lock(sess)
-        jit_set_error_str(sess, f"JIT cannot read source file `{path}` (missing, empty, or >4 MB)")
-        jit_sess_unlock(sess)
+        if jit_sess_enter_lock(sess) {
+            jit_set_error_str(sess, f"JIT cannot read source file `{path}` (missing, empty, or >4 MB)")
+            jit_sess_leave_unlock(sess)
+        }
         return 0
     }
     h := jit_fnv1a_bytebuf(raw)
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) {
+        buf_free(move raw)
+        return 0
+    }
     if poll_only_if_changed {
         prev_h := unsafe { ptr_read_i64(sess, 25) }
         if prev_h == h and unsafe { ptr_read_i64(sess, 2) } > 0 {
-            jit_sess_unlock(sess)
+            jit_sess_leave_unlock(sess)
             buf_free(move raw)
             return 2 // unchanged (0 ms poll hit!)
         }
@@ -3681,7 +3769,7 @@ fn jit_core_reload_file_str(sess: i64, path: str, poll_only_if_changed: bool = f
     if ok == 1 {
         unsafe { ptr_write_i64(sess, 25, h) }
     }
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     buf_free(move raw)
     return ok
 }
@@ -3800,10 +3888,9 @@ fn _jit_core_compile_dll_buf_locked(sess: i64, virt_path: str, entry_src: ByteBu
 }
 
 fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_path: str) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     r := _jit_core_compile_dll_buf_locked(sess, virt_path, entry_src, out_path)
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return r
 }
 
@@ -3812,42 +3899,38 @@ fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_p
 // ============================================================================
 
 fn jit_core_sym_tramp_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
     mut r := 0
     if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 3) } }
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return r
 }
 
 fn jit_core_sym_cabi_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
     mut r := 0
     if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 4) } }
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return r
 }
 
 fn jit_core_sym_dirty_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
     mut r := 0
     if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 8) } }
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return r
 }
 
 fn jit_core_sym_gen_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     idx := jit_find_sym_raw(sess, name_ptr, name_len)
     mut r := 0
     if idx >= 0 { unsafe { r = ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 7) } }
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return r
 }
 
@@ -3872,8 +3955,7 @@ fn jit_core_active_slab_count(sess: i64) -> i64 {
 }
 
 fn jit_core_stat(sess: i64, stat_id: i64) -> i64 {
-    if not jit_sess_valid(sess) { return 0 }
-    jit_sess_lock(sess)
+    if not jit_sess_enter_lock(sess) { return 0 }
     mut r := 0
     unsafe {
         if ptr_read_i64(sess, 0) == jit_magic() {
@@ -3895,6 +3977,6 @@ fn jit_core_stat(sess: i64, stat_id: i64) -> i64 {
             else if stat_id == 15 { r = ptr_read_i64(sess, 27) }
         }
     }
-    jit_sess_unlock(sess)
+    jit_sess_leave_unlock(sess)
     return r
 }

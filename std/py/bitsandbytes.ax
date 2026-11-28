@@ -56,8 +56,12 @@ fn bnb_nf4_free(move t: BnbNf4Tensor) {
     buf_free(move t.q_scales)
 }
 
-fn bnb_nf4_quantize(w: MatF64, blocksize: i64 = 64) -> BnbNf4Tensor {
+fn bnb_nf4_quantize(w: MatF64, blocksize_in: i64 = 64) -> BnbNf4Tensor {
+    blocksize := if blocksize_in < 1 { 64 } else { blocksize_in }
     n := w.rows * w.cols
+    if n <= 0 or w.ptr == 0 {
+        return BnbNf4Tensor(rows = 0, cols = 0, blocksize = blocksize, n_blocks = 0, packed = buf_new(4), q_scales = buf_new(4), dq_offset = 0.0, dq_scale = 1.0)
+    }
     n_blocks := (n + blocksize - 1) / blocksize
     packed_len := (n + 1) / 2
     packed := buf_new(packed_len + 4)
@@ -120,32 +124,47 @@ fn bnb_nf4_quantize(w: MatF64, blocksize: i64 = 64) -> BnbNf4Tensor {
 }
 
 fn bnb_nf4_dequantize(t: BnbNf4Tensor) -> MatF64 {
+    if t.rows <= 0 or t.cols <= 0 or t.blocksize <= 0 or t.n_blocks <= 0 { return mat_zeros(1, 1) }
     out := mat_zeros(t.rows, t.cols)
     n := t.rows * t.cols
-    mut i := 0
-    while i < n {
-        blk := i / t.blocksize
-        sc := t.dq_offset + (buf_get(t.q_scales, blk) as f64) * t.dq_scale
-        byte_v := buf_get(t.packed, i >> 1)
-        code := if (i & 1) == 0 { byte_v & 15 } else { (byte_v >> 4) & 15 }
-        unsafe { ptr_write_f64(out.ptr, i, bnb_nf4_lut(code) * sc) }
-        i += 1
+    mut b := 0
+    while b < t.n_blocks {
+        sc := t.dq_offset + (buf_get(t.q_scales, b) as f64) * t.dq_scale
+        mut i := b * t.blocksize
+        mut e := i + t.blocksize
+        if e > n { e = n }
+        while i < e {
+            byte_v := buf_get(t.packed, i >> 1)
+            code := if (i & 1) == 0 { byte_v & 15 } else { (byte_v >> 4) & 15 }
+            unsafe { ptr_write_f64(out.ptr, i, bnb_nf4_lut(code) * sc) }
+            i += 1
+        }
+        b += 1
     }
     return out
 }
 
-// Fused NF4 GEMV y = W_nf4 @ x (zero weight decompression buffer!)
+// Fused NF4 GEMV y = W_nf4 @ x (zero weight decompression buffer + hoisted block scale!)
 fn bnb_nf4_gemv(t: BnbNf4Tensor, x: MatF64) -> MatF64 {
+    if t.rows <= 0 or t.cols <= 0 or t.blocksize <= 0 or t.n_blocks <= 0 or x.rows * x.cols < t.cols {
+        return mat_zeros(if t.rows > 0 { t.rows } else { 1 }, 1)
+    }
     y := mat_zeros(t.rows, 1)
     mut r := 0
     while r < t.rows {
         mut acc := 0.0
         base := r * t.cols
+        mut blk := base / t.blocksize
+        mut blk_end := (blk + 1) * t.blocksize
+        mut sc := t.dq_offset + (buf_get(t.q_scales, blk) as f64) * t.dq_scale
         mut c := 0
         while c < t.cols {
             idx := base + c
-            blk := idx / t.blocksize
-            sc := t.dq_offset + (buf_get(t.q_scales, blk) as f64) * t.dq_scale
+            if idx >= blk_end {
+                blk += 1
+                blk_end += t.blocksize
+                sc = t.dq_offset + (buf_get(t.q_scales, blk) as f64) * t.dq_scale
+            }
             byte_v := buf_get(t.packed, idx >> 1)
             code := if (idx & 1) == 0 { byte_v & 15 } else { (byte_v >> 4) & 15 }
             acc += (bnb_nf4_lut(code) * sc) * unsafe { ptr_read_f64(x.ptr, c) }
@@ -161,6 +180,7 @@ fn bnb_nf4_gemv(t: BnbNf4Tensor, x: MatF64) -> MatF64 {
 // Computes Y = X @ W^T: feature cols with max(|X[:,j]|) > threshold go to exact FP64, bulk uses Int8 quantization!
 fn bnb_llm_int8_linear(x: MatF64, w: MatF64, threshold: f64 = 6.0) -> MatF64 {
     b := x.rows; k := x.cols; out_d := w.rows
+    if b <= 0 or k <= 0 or out_d <= 0 or w.cols != k { return mat_zeros(1, 1) }
     is_out := ibuf_new(k + 2)
     mut j := 0
     while j < k {

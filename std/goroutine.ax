@@ -75,7 +75,7 @@ fn gchan_len(ch: GoChan) -> i64 {
     unsafe {
         enq := atomic_load_i64(ch.meta, 0)
         deq := atomic_load_i64(ch.meta, 8)
-        d := enq - deq
+        d := enq -% deq
         return if d < 0 { 0 } else { d }
     }
 }
@@ -88,12 +88,12 @@ fn gchan_try_send(ch: GoChan, val: i64) -> bool {
     slots := ch.slots
     mask := ch.mask
     unsafe {
-        if atomic_load_i64(meta, 16) != 0 { return false }
         mut pos := atomic_load_i64(meta, 0)
         while true {
+            if atomic_load_i64(meta, 16) != 0 { return false }
             idx := pos & mask
             seq := atomic_load_i64(slots, idx * 2)
-            diff := seq - pos
+            diff := seq -% pos
             if diff == 0 {
                 prev := atomic_cas_i64(meta, 0, pos, pos +% 1)
                 if prev == pos {
@@ -139,7 +139,12 @@ fn _gchan_try_recv_res(ch: GoChan) -> _GChanRecvRes {
                 }
                 pos = prev
             } else if diff < 0 {
-                if atomic_load_i64(meta, 16) != 0 { return _GChanRecvRes(status = -1, val = 0) }
+                if atomic_load_i64(meta, 16) != 0 {
+                    enq := atomic_load_i64(meta, 0)
+                    if (enq -% pos) <= 0 {
+                        return _GChanRecvRes(status = -1, val = 0)
+                    }
+                }
                 return _GChanRecvRes(status = 0, val = 0)
             } else {
                 pos = atomic_load_i64(meta, 8)
@@ -194,7 +199,7 @@ fn gchan_recv(ch: GoChan) -> i64 ! i64 {
 // ============================================================================
 // 2. Multi-Channel Go `select` Multiplexer (`gchan_select_try` / `gchan_select_wait`)
 // ============================================================================
-// `SelectSet` stores up to 32 cases in a flat IntBuf (5 words/case):
+// `SelectSet` stores up to 256 cases in a flat IntBuf (5 words/case):
 //   [op (0=recv, 1=send), meta_ptr, slots_ptr, mask, val_to_send_or_received]
 
 struct SelectSet {
@@ -240,16 +245,19 @@ fn gselect_add_send(mut ss: SelectSet, ch: GoChan, val: i64) -> i64 {
 }
 
 fn gselect_recv_val(ss: SelectSet, case_idx: i64) -> i64 {
+    cnt := ibuf_len(ss.cases) / 5
+    if case_idx < 0 or case_idx >= cnt { return 0 }
     return ibuf_get(ss.cases, case_idx * 5 + 4)
 }
 
-// Non-blocking Go `select { ... default: }`: returns winning case index `0..n-1`, or `-1` (default)
-fn gselect_try(mut ss: SelectSet) -> i64 {
+// Internal: returns `>= 0` (winning case), `-1` (retry), or `-2` (0 cases or all closed+empty)
+fn _gselect_try_state(mut ss: SelectSet) -> i64 {
     cnt := ibuf_len(ss.cases) / 5
-    if cnt <= 0 { return -1 }
+    if cnt <= 0 { return -2 }
     // Pseudo-random fairness rotation (matches Go runtime `selectgo` fair poll order!)
     ss.seed = ss.seed *% 6364136223846793005 +% 1442695040888963407
     start := (ushr64(ss.seed, 33)) % cnt
+    mut dead := 0
     mut k := 0
     while k < cnt {
         ci := (start + k) % cnt
@@ -257,31 +265,40 @@ fn gselect_try(mut ss: SelectSet) -> i64 {
         op := ibuf_get(ss.cases, base)
         ch := GoChan(meta = ibuf_get(ss.cases, base + 1), slots = ibuf_get(ss.cases, base + 2), mask = ibuf_get(ss.cases, base + 3))
         if op == 0 {
-            // Lossless sentinel-free try recv
             rr := _gchan_try_recv_res(ch)
             if rr.status == 1 {
                 ibuf_set(ss.cases, base + 4, rr.val)
                 return ci
             }
+            if rr.status < 0 { dead += 1 }
         } else {
-            // Try send
             if gchan_try_send(ch, ibuf_get(ss.cases, base + 4)) {
                 return ci
             }
+            if gchan_is_closed(ch) { dead += 1 }
         }
         k += 1
     }
+    if dead >= cnt { return -2 }
     return -1
 }
 
-// Blocking Go `select` with nanosecond timeout (`timeout_ns <= 0` waits indefinitely): returns case index or `-1` on timeout
+// Non-blocking Go `select { ... default: }`: returns winning case index `0..n-1`, or `-1` (default)
+fn gselect_try(mut ss: SelectSet) -> i64 {
+    r := _gselect_try_state(mut ss)
+    return if r >= 0 { r } else { -1 }
+}
+
+// Blocking Go `select` with nanosecond timeout (`timeout_ns <= 0` waits indefinitely): returns case index or `-1` on timeout/all-closed
 fn gselect_wait(mut ss: SelectSet, timeout_ns: i64) -> i64 {
+    if (ibuf_len(ss.cases) / 5) <= 0 { return -1 }
     t0 := clock_ns()
     mut spins := 0
     while true {
-        hit := gselect_try(mut ss)
+        hit := _gselect_try_state(mut ss)
         if hit >= 0 { return hit }
-        if timeout_ns > 0 and (clock_ns() - t0) >= timeout_ns { return -1 }
+        if hit == -2 { return -1 }
+        if timeout_ns > 0 and (clock_ns() -% t0) >= timeout_ns { return -1 }
         if spins < 256 {
             cpu_pause()
             spins += 1
@@ -337,10 +354,15 @@ fn gctx_with_timeout_ns(parent: GoContext, timeout_ns: i64) -> GoContext {
                 atomic_store_i64(p, 0, 2)
                 ptr_write_i64(p, 1, 1)
             } else {
-                mut t := timeout_ns
-                if t > 4611686018427387903 { t = 4611686018427387903 }
+                now := clock_ns()
+                mut dl := 9223372036854775807
+                if now >= 0 and timeout_ns < 9223372036854775807 - now {
+                    dl = now + timeout_ns
+                } else if now < 0 {
+                    dl = 1
+                }
                 atomic_store_i64(p, 0, 0)
-                ptr_write_i64(p, 1, clock_ns() +% t)
+                ptr_write_i64(p, 1, dl)
             }
             ptr_write_i64(p, 2, parent.ptr)
         }
@@ -368,6 +390,7 @@ fn gctx_err(ctx: GoContext) -> i64 {
             depth += 1
         }
     }
+    if cur != 0 { return 1 }
     return 0
 }
 
@@ -424,7 +447,10 @@ fn gpool_put(p: GoSyncPool, item: i64, shard_hint: i64 = 0) -> bool {
     base := p.shards + (shard_hint & 15) * 64
     unsafe {
         mut spins := 0
-        while atomic_cas_i64(base, 0, 0, 1) != 0 {
+        while true {
+            if atomic_load_i64(base, 0) == 0 {
+                if atomic_cas_i64(base, 0, 0, 1) == 0 { break }
+            }
             if spins < 1024 { cpu_pause(); spins += 1 }
             else { sleep_ms(0); spins = 0 }
         }
@@ -447,7 +473,10 @@ fn gpool_get(p: GoSyncPool, shard_hint: i64 = 0) -> i64 {
     base := p.shards + (shard_hint & 15) * 64
     unsafe {
         mut spins := 0
-        while atomic_cas_i64(base, 0, 0, 1) != 0 {
+        while true {
+            if atomic_load_i64(base, 0) == 0 {
+                if atomic_cas_i64(base, 0, 0, 1) == 0 { break }
+            }
             if spins < 1024 { cpu_pause(); spins += 1 }
             else { sleep_ms(0); spins = 0 }
         }
@@ -483,16 +512,19 @@ fn gpool_free(move p: GoSyncPool) {
 // Scheduler state block (`256` bytes):
 //   [0] = num_workers
 //   [1] = shutdown flag (0=running, 1=stop)
-//   [2] = pending_tasks (cache line 1: offset idx 8!)
-//   [16] = rr_cursor (round-robin submit cursor, cache line 2!)
+//   [8] = pending_tasks (cache line 1)
+//   [16] = rr_cursor (round-robin submit cursor, cache line 2)
 //   [24] = deque_ptrs_array (`num_workers` i64s)
 //   [25] = chan_meta, [26] = chan_slots, [27] = chan_mask (global MPMC overflow queue)
 //   [28] = err_atomic (first non-zero return for ErrGroup mode!)
 
 struct GoSched {
     state: i64
-    workers: IntBuf // stores packed Thread handles? Uses `Thread` handles via flat ptr array
+    workers: IntBuf
     num_workers: i64
+    api_is_win: bool
+    api_fn_join: i64
+    api_fn_close: i64
 }
 
 fn _go_worker_entry(arg_packed: i64) -> i64 {
@@ -532,7 +564,6 @@ fn _go_worker_entry(arg_packed: i64) -> i64 {
                     spins += 1
                 } else {
                     sleep_ms(1)
-                    spins = 32768
                 }
             }
         }
@@ -548,13 +579,13 @@ fn go_sched_new(num_workers: i64 = 0, queue_cap: i64 = 4096) -> GoSched {
     if nw > 32 { nw = 32 }
     q := gchan_new(queue_cap)
     if q.meta == 0 {
-        return GoSched(state = 0, workers = ibuf_new(2), num_workers = 0)
+        return GoSched(state = 0, workers = ibuf_new(2), num_workers = 0, api_is_win = true, api_fn_join = 0, api_fn_close = 0)
     }
     unsafe {
         st := mem_alloc_aligned(256)
         if st == 0 {
             gchan_free(move q)
-            return GoSched(state = 0, workers = ibuf_new(2), num_workers = 0)
+            return GoSched(state = 0, workers = ibuf_new(2), num_workers = 0, api_is_win = true, api_fn_join = 0, api_fn_close = 0)
         }
         ptr_write_i64(st, 0, nw)
         atomic_store_i64(st, 1, 0)
@@ -567,6 +598,9 @@ fn go_sched_new(num_workers: i64 = 0, queue_cap: i64 = 4096) -> GoSched {
         wbuf := ibuf_new(nw * 4 + 8)
         entry_fp := fn_addr(_go_worker_entry)
         mut spawned := 0
+        mut api_is_win := true
+        mut api_fn_join := 0
+        mut api_fn_close := 0
         mut i := 0
         while i < nw {
             p := mem_alloc_raw(16)
@@ -580,6 +614,11 @@ fn go_sched_new(num_workers: i64 = 0, queue_cap: i64 = 4096) -> GoSched {
                 if th.handle == 0 {
                     mem_free_aligned(p)
                 } else {
+                    if spawned == 0 {
+                        api_is_win = th.api.is_win
+                        api_fn_join = th.api.fn_join
+                        api_fn_close = th.api.fn_close
+                    }
                     spawned += 1
                 }
                 ibuf_push(wbuf, th.handle)
@@ -591,30 +630,28 @@ fn go_sched_new(num_workers: i64 = 0, queue_cap: i64 = 4096) -> GoSched {
             if q.meta != 0 { mem_free_aligned(q.meta) }
             if q.slots != 0 { mem_free_aligned(q.slots) }
             mem_free_aligned(st)
-            return GoSched(state = 0, workers = wbuf, num_workers = 0)
+            return GoSched(state = 0, workers = wbuf, num_workers = 0, api_is_win = true, api_fn_join = 0, api_fn_close = 0)
         }
-        return GoSched(state = st, workers = wbuf, num_workers = nw)
+        return GoSched(state = st, workers = wbuf, num_workers = nw, api_is_win = api_is_win, api_fn_join = api_fn_join, api_fn_close = api_fn_close)
     }
 }
 
-fn go_spawn(sched: GoSched, fn_ptr: i64, arg: i64) -> bool {
+unsafe fn go_spawn(sched: GoSched, fn_ptr: i64, arg: i64) -> bool {
     if sched.state == 0 or fn_ptr == 0 { return false }
-    unsafe {
-        st := sched.state
-        if atomic_load_i64(st, 1) != 0 { return false }
-        tptr := mem_alloc_raw(16)
-        if tptr == 0 { return false }
-        ptr_write_i64(tptr, 0, fn_ptr)
-        ptr_write_i64(tptr, 1, arg)
-        _ := atomic_add_i64(st, 8, 1)
-        qch := GoChan(meta = ptr_read_i64(st, 25), slots = ptr_read_i64(st, 26), mask = ptr_read_i64(st, 27))
-        if atomic_load_i64(st, 1) != 0 or not gchan_send(qch, tptr) {
-            _ := atomic_add_i64(st, 8, -1)
-            mem_free_aligned(tptr)
-            return false
-        }
-        return true
+    st := sched.state
+    if atomic_load_i64(st, 1) != 0 { return false }
+    tptr := mem_alloc_raw(16)
+    if tptr == 0 { return false }
+    ptr_write_i64(tptr, 0, fn_ptr)
+    ptr_write_i64(tptr, 1, arg)
+    _ := atomic_add_i64(st, 8, 1)
+    qch := GoChan(meta = ptr_read_i64(st, 25), slots = ptr_read_i64(st, 26), mask = ptr_read_i64(st, 27))
+    if atomic_load_i64(st, 1) != 0 or not gchan_send(qch, tptr) {
+        _ := atomic_add_i64(st, 8, -1)
+        mem_free_aligned(tptr)
+        return false
     }
+    return true
 }
 
 fn go_sched_wait_all(sched: GoSched) -> i64 {
@@ -625,39 +662,58 @@ fn go_sched_wait_all(sched: GoSched) -> i64 {
             if spins < 65536 { cpu_pause(); spins += 1 }
             else { sleep_ms(0); spins = 0 }
         }
-        return atomic_load_i64(sched.state, 28)
+        err_v := atomic_load_i64(sched.state, 28)
+        atomic_store_rel_i64(sched.state, 28, 0)
+        return err_v
     }
 }
 
 fn go_sched_shutdown(move sched: GoSched) {
     if sched.state == 0 { buf_free(move sched.workers); return }
-    _ := go_sched_wait_all(sched)
     unsafe {
         st := sched.state
         atomic_store_rel_i64(st, 1, 1)
         q_meta_cl := ptr_read_i64(st, 25)
         if q_meta_cl != 0 { atomic_store_rel_i64(q_meta_cl, 16, 1) }
-        api := thread_init() or ThreadApi(is_win = true, fn_create = 0, fn_join = 0, fn_close = 0, fn_yield = 0, fn_self = 0)
+    }
+    _ := go_sched_wait_all(sched)
+    unsafe {
+        st := sched.state
+        mut all_joined := true
         mut i := 0
         while i < sched.num_workers {
             h := ibuf_get(sched.workers, i * 2)
             ctx := ibuf_get(sched.workers, i * 2 + 1)
-            if h != 0 and api.fn_join != 0 {
-                if api.is_win {
-                    _ := ffi_call2(api.fn_join, h, 0xFFFFFFFF)
-                    if api.fn_close != 0 { _ := ffi_call1(api.fn_close, h) }
+            mut joined_ok := true
+            if h != 0 {
+                if sched.api_fn_join == 0 {
+                    joined_ok = false
+                } else if sched.api_is_win {
+                    wr := ffi_call2(sched.api_fn_join, h, 0xFFFFFFFF) & 0xFFFFFFFF
+                    if wr != 0 {
+                        joined_ok = false
+                    } else if sched.api_fn_close != 0 {
+                        _ := ffi_call1(sched.api_fn_close, h)
+                    }
                 } else {
-                    _ := ffi_call2(api.fn_join, h, 0)
+                    rc := ffi_sext32(ffi_call2(sched.api_fn_join, h, 0))
+                    if rc != 0 { joined_ok = false }
                 }
             }
-            if ctx != 0 { ffi_free(ctx) }
+            if joined_ok {
+                if ctx != 0 { ffi_free(ctx) }
+            } else {
+                all_joined = false
+            }
             i += 1
         }
-        q_meta := ptr_read_i64(st, 25)
-        q_slots := ptr_read_i64(st, 26)
-        if q_meta != 0 { mem_free_aligned(q_meta) }
-        if q_slots != 0 { mem_free_aligned(q_slots) }
-        mem_free_aligned(st)
+        if all_joined {
+            q_meta := ptr_read_i64(st, 25)
+            q_slots := ptr_read_i64(st, 26)
+            if q_meta != 0 { mem_free_aligned(q_meta) }
+            if q_slots != 0 { mem_free_aligned(q_slots) }
+            mem_free_aligned(st)
+        }
     }
     buf_free(move sched.workers)
 }
