@@ -78,6 +78,9 @@ fn h_chkstk() -> i64          { return 10000051 }
 fn h_ai_bnn_popcnt() -> i64   { return 10000052 }
 fn h_alloc_mem_raw() -> i64   { return 10000053 }
 fn h_thread_trampoline() -> i64 { return 10000054 }
+fn h_frame_buf_new() -> i64     { return 10000055 }
+fn h_frame_ibuf_new() -> i64    { return 10000056 }
+fn h_frame_ovf_free() -> i64    { return 10000057 }
 
 // Fixup Kinds
 fn fx_iat() -> i64    { return 1 }
@@ -91,13 +94,17 @@ fn data_off_simd_tier() -> i64   { return 0x00 }
 fn data_off_cpu_threads() -> i64 { return 0x08 }
 fn data_off_unix_rsp() -> i64    { return 0x10 }
 fn data_off_arena_ptr() -> i64   { return 0x18 }
-fn data_off_arena_off() -> i64   { return 0x20 }
 fn data_off_qpf() -> i64         { return 0x20 }
 fn data_off_bare_heap() -> i64   { return 0x28 }
 fn data_off_ai_pool() -> i64     { return 0x30 }
 fn data_off_par_ctx() -> i64     { return 0x40 }
 fn data_off_slab_lock() -> i64   { return 0x100 }
 fn data_off_mt_active() -> i64   { return 0x104 }
+// Dedicated 64B cache line (`0x1C0..0x1FF`) for `@frame_arena` 1-cycle bump allocator
+fn data_off_frame_base() -> i64  { return 0x1C0 }
+fn data_off_frame_off() -> i64   { return 0x1C8 }
+fn data_off_arena_off() -> i64   { return 0x1C8 }
+fn data_off_frame_cap() -> i64   { return 0x1D0 }
 
 fn mc_b1(code: ByteBuf, b0: i64) {
     buf_push(code, b0 & 255)
@@ -821,17 +828,21 @@ fn emit_v7_core_helpers_used(cg: CodegenCtx) {
     if cg_is_helper_used(cg, h_jbuf_raw()) or cg_is_helper_used(cg, h_jbuf_i64()) or cg_is_helper_used(cg, h_jbuf_qstr()) {
         cg_mark_helper_used(cg, h_jbuf_ensure())
     }
-    if cg_is_helper_used(cg, h_buf_new()) or cg_is_helper_used(cg, h_ibuf_new()) or cg_is_helper_used(cg, h_jbuf_ensure()) {
+    if cg_is_helper_used(cg, h_buf_new()) or cg_is_helper_used(cg, h_ibuf_new()) or cg_is_helper_used(cg, h_jbuf_ensure()) or cg_is_helper_used(cg, h_frame_buf_new()) or cg_is_helper_used(cg, h_frame_ibuf_new()) {
         if ibuf_get(cg.state, 0) == 0 {
             cg_mark_helper_used(cg, h_alloc_mem_raw())
         } else {
             cg_mark_helper_used(cg, h_alloc_mem())
         }
     }
+    if cg_is_helper_used(cg, h_frame_buf_new()) or cg_is_helper_used(cg, h_frame_ibuf_new()) {
+        cg_mark_helper_used(cg, h_sec_trap())
+        cg_mark_helper_used(cg, h_frame_ovf_free())
+    }
     if cg_is_helper_used(cg, h_fs_read()) {
         cg_mark_helper_used(cg, h_alloc_mem())
     }
-    if cg_is_helper_used(cg, h_jbuf_ensure()) {
+    if cg_is_helper_used(cg, h_jbuf_ensure()) or cg_is_helper_used(cg, h_frame_ovf_free()) {
         cg_mark_helper_used(cg, h_free_mem())
     }
 
@@ -881,6 +892,145 @@ fn emit_v7_core_helpers_used(cg: CodegenCtx) {
         mc_b1(c, 0x5B)
         mc_b1(c, 0xC3)
         cg_reg_helper(cg, h_ibuf_new(), s_ibn, buf_len(c))
+    }
+
+    // 0b. Per-Frame Scratch Arena Runtime Helpers (`h_frame_buf_new`, `h_frame_ibuf_new`, `h_frame_ovf_free`)
+    //     Calling convention: `RCX = cap`, `RDX = &fa_ctx.ovf_head` -> `RAX = 64B-aligned ByteBuf/IntBuf`
+    //     Hot path (single-thread): O(1) bump-pointer increment on `.data[0x1C8]`, `[ptr - 24] = 2` (arena tag != 1).
+    //     Cold path (> 8 MiB overflow OR multithreaded `mt_active != 0`): private per-frame stack-linked slab chunk.
+    mut fa_pass := 0
+    while fa_pass < 2 {
+        fa_hid := if fa_pass == 0 { h_frame_buf_new() } else { h_frame_ibuf_new() }
+        fa_is_ib := fa_pass == 1
+        if cg_is_helper_used(cg, fa_hid) {
+            mc_align16(c)
+            s_fb := buf_len(c)
+            mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA) // ENDBR64 (Intel CET)
+            mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x88, h_sec_trap()) // cap < 0 -> trap
+            if fa_is_ib {
+                mc_b3(c, 0x48, 0x81, 0xF9); mc_u32(c, 0x0FFFFFF0)
+                cg_jmp_fn(cg, 0x8F, h_sec_trap())
+                mc_b4(c, 0x48, 0x83, 0xF9, 16)
+                mc_b2(c, 0x7D, 0x05)
+                mc_b1(c, 0xB9); mc_u32(c, 16)
+                mc_b3(c, 0x49, 0x89, 0xC8)                   // MOV R8, RCX (eff_cap)
+                mc_b4(c, 0x4C, 0x8D, 0x0C, 0xCD); mc_u32(c, 143) // LEA R9, [RCX*8 + 80 + 63]
+                mc_b4(c, 0x49, 0x83, 0xE1, 0xC0)             // AND R9, -64 (total_bytes)
+            } else {
+                mc_b3(c, 0x48, 0x81, 0xF9); mc_u32(c, 0x7FFFFFF0)
+                cg_jmp_fn(cg, 0x8F, h_sec_trap())
+                mc_b4(c, 0x48, 0x83, 0xF9, 64)
+                mc_b2(c, 0x7D, 0x05)
+                mc_b1(c, 0xB9); mc_u32(c, 64)
+                mc_b3(c, 0x49, 0x89, 0xC8)                   // MOV R8, RCX (eff_cap)
+                mc_b3(c, 0x4C, 0x8D, 0x89); mc_u32(c, 159)   // LEA R9, [RCX + 96 + 63]
+                mc_b4(c, 0x49, 0x83, 0xE1, 0xC0)             // AND R9, -64 (total_bytes)
+            }
+            // Multithreaded guard: if `mt_active != 0`, isolate allocation onto caller's private stack overflow chain
+            cg_lea_rax_data(cg, data_off_mt_active())
+            mc_b3(c, 0x83, 0x38, 0x00)                       // CMP DWORD PTR [RAX], 0
+            jnz_fa_ovf := mc_jcc32(c, 0x85)
+
+            cg_lea_rax_data(cg, data_off_frame_base())
+            mc_b3(c, 0x49, 0x89, 0xC2)                       // MOV R10, &g_frame_base
+            mc_b3(c, 0x49, 0x8B, 0x02)                       // MOV RAX, [R10]
+            mc_b3(c, 0x48, 0x85, 0xC0)                       // TEST RAX, RAX
+            jz_fa_init := mc_jcc32(c, 0x84)
+
+            fa_bump_lbl := buf_len(c)
+            mc_b4(c, 0x4D, 0x8B, 0x5A, 0x08)                 // MOV R11, [R10 + 8] (cur_off)
+            mc_b3(c, 0x4C, 0x89, 0xD9)                       // MOV RCX, R11
+            mc_b3(c, 0x4C, 0x01, 0xC9)                       // ADD RCX, R9 (next_off)
+            jc_fa_ovf := mc_jcc32(c, 0x82)                   // unsigned overflow -> slow_ovf
+            mc_b4(c, 0x49, 0x3B, 0x4A, 0x10)                 // CMP RCX, [R10 + 16] (cap)
+            ja_fa_ovf := mc_jcc32(c, 0x87)                   // > cap -> slow_ovf
+            mc_b4(c, 0x49, 0x89, 0x4A, 0x08)                 // MOV [R10 + 8], RCX (bump!)
+            mc_b4(c, 0x4A, 0x8D, 0x44, 0x18); mc_b1(c, 0x40) // LEA RAX, [RAX + R11 + 64]
+            mc_b4(c, 0x48, 0xC7, 0x40, 0xE8); mc_u32(c, 2)   // MOV QWORD PTR [RAX - 24], 2 (arena tag != 1)
+            mc_b3(c, 0x48, 0xC7, 0x00); mc_u32(c, 0)         // MOV QWORD PTR [RAX], 0 (len = 0)
+            mc_b4(c, 0x4C, 0x89, 0x40, 0x08)                 // MOV [RAX + 8], R8 (cap = eff_cap)
+            if not fa_is_ib {
+                mc_b4(c, 0xC6, 0x40, 0x10, 0x00)             // NUL-terminate empty ByteBuf payload[0]
+            }
+            mc_b1(c, 0xC3)                                   // RET
+
+            // Cold lazy-init: allocate 8 MiB backing slab once for process lifetime
+            mc_patch_rel32(c, jz_fa_init, buf_len(c))
+            mc_b1(c, 0x53); mc_b2(c, 0x41, 0x54); mc_b2(c, 0x41, 0x55) // PUSH RBX, R12, R13 (RSP 16B aligned)
+            mc_b4(c, 0x48, 0x83, 0xEC, 0x20)                 // SUB RSP, 0x20
+            mc_b3(c, 0x4C, 0x89, 0xC3)                       // MOV RBX, R8 (eff_cap)
+            mc_b3(c, 0x4D, 0x89, 0xCC)                       // MOV R12, R9 (total_bytes)
+            mc_b3(c, 0x49, 0x89, 0xD5)                       // MOV R13, RDX (&ovf_head)
+            mc_b1(c, 0xB9); mc_u32(c, 8388608)               // MOV ECX, 8 MiB
+            cg_call_fn(cg, alloc_buf_hid)
+            mc_b3(c, 0x48, 0x85, 0xC0); cg_jmp_fn(cg, 0x84, h_sec_trap())
+            mc_b3(c, 0x48, 0x89, 0xC2)                       // MOV RDX, RAX (save slab ptr)
+            cg_lea_rax_data(cg, data_off_frame_base())
+            mc_b3(c, 0x49, 0x89, 0xC2)                       // MOV R10, &g_frame_base
+            mc_b3(c, 0x48, 0x89, 0xD0)                       // MOV RAX, RDX (slab ptr)
+            mc_b3(c, 0x49, 0x89, 0x02)                       // MOV [R10], RAX
+            mc_b4(c, 0x49, 0xC7, 0x42, 0x08); mc_u32(c, 0)   // MOV QWORD PTR [R10 + 8], 0
+            mc_b4(c, 0x49, 0xC7, 0x42, 0x10); mc_u32(c, 8388608) // MOV QWORD PTR [R10 + 16], 8 MiB
+            mc_b3(c, 0x49, 0x89, 0xD8)                       // MOV R8, RBX
+            mc_b3(c, 0x4D, 0x89, 0xE1)                       // MOV R9, R12
+            mc_b3(c, 0x4C, 0x89, 0xEA)                       // MOV RDX, R13
+            mc_b4(c, 0x48, 0x83, 0xC4, 0x20)                 // ADD RSP, 0x20
+            mc_b2(c, 0x41, 0x5D); mc_b2(c, 0x41, 0x5C); mc_b1(c, 0x5B) // POP R13, R12, RBX
+            jmp_fa_go := mc_jmp32(c)
+            mc_patch_rel32(c, jmp_fa_go, fa_bump_lbl)
+
+            // Cold overflow / multithreaded path: allocate via slab/OS and link onto caller's private `[RDX]` chain
+            fa_ovf_lbl := buf_len(c)
+            mc_patch_rel32(c, jnz_fa_ovf, fa_ovf_lbl)
+            mc_patch_rel32(c, jc_fa_ovf, fa_ovf_lbl)
+            mc_patch_rel32(c, ja_fa_ovf, fa_ovf_lbl)
+            mc_b1(c, 0x53); mc_b2(c, 0x41, 0x54); mc_b2(c, 0x41, 0x55) // PUSH RBX, R12, R13 (RSP 16B aligned)
+            mc_b4(c, 0x48, 0x83, 0xEC, 0x20)                 // SUB RSP, 0x20
+            mc_b3(c, 0x4C, 0x89, 0xC3)                       // MOV RBX, R8 (eff_cap)
+            mc_b3(c, 0x4D, 0x89, 0xCC)                       // MOV R12, R9 (total_bytes)
+            mc_b3(c, 0x49, 0x89, 0xD5)                       // MOV R13, RDX (&ovf_head)
+            mc_b4(c, 0x49, 0x8D, 0x4C, 0x24); mc_b1(c, 0x40) // LEA RCX, [R12 + 64] (node hdr + total_bytes)
+            mc_b3(c, 0x48, 0x85, 0xC9); cg_jmp_fn(cg, 0x88, h_sec_trap())
+            cg_call_fn(cg, alloc_buf_hid)
+            mc_b3(c, 0x48, 0x85, 0xC0); cg_jmp_fn(cg, 0x84, h_sec_trap())
+            mc_b4(c, 0x49, 0x8B, 0x4D, 0x00)                 // MOV RCX, [R13 + 0] (prev ovf_head)
+            mc_b3(c, 0x48, 0x89, 0x08)                       // MOV [RAX], RCX (node.next = prev)
+            mc_b4(c, 0x49, 0x89, 0x45, 0x00)                 // MOV [R13 + 0], RAX (ovf_head = node)
+            mc_b2(c, 0x48, 0x05); mc_u32(c, 128)             // ADD RAX, 128 (64B node + 64B guard prefix)
+            mc_b4(c, 0x48, 0xC7, 0x40, 0xE8); mc_u32(c, 2)   // MOV QWORD PTR [RAX - 24], 2 (arena tag != 1)
+            mc_b3(c, 0x48, 0xC7, 0x00); mc_u32(c, 0)         // MOV QWORD PTR [RAX], 0
+            mc_b4(c, 0x48, 0x89, 0x58, 0x08)                 // MOV [RAX + 8], RBX (cap)
+            if not fa_is_ib {
+                mc_b4(c, 0xC6, 0x40, 0x10, 0x00)
+            }
+            mc_b4(c, 0x48, 0x83, 0xC4, 0x20)
+            mc_b2(c, 0x41, 0x5D); mc_b2(c, 0x41, 0x5C); mc_b1(c, 0x5B)
+            mc_b1(c, 0xC3)
+            cg_reg_helper(cg, fa_hid, s_fb, buf_len(c))
+        }
+        fa_pass += 1
+    }
+
+    if cg_is_helper_used(cg, h_frame_ovf_free()) {
+        mc_align16(c)
+        s_fof := buf_len(c)
+        mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA)                     // ENDBR64 (Intel CET)
+        mc_b1(c, 0x53)                                       // PUSH RBX (RSP 16B aligned)
+        mc_b4(c, 0x48, 0x83, 0xEC, 0x20)                     // SUB RSP, 0x20
+        mc_b3(c, 0x48, 0x89, 0xCB)                           // MOV RBX, RCX
+        fof_lp := buf_len(c)
+        mc_b3(c, 0x48, 0x85, 0xDB)                           // TEST RBX, RBX
+        jz_fof_done := mc_jcc8(c, 0x74)
+        mc_b3(c, 0x48, 0x89, 0xD9)                           // MOV RCX, RBX
+        mc_b3(c, 0x48, 0x8B, 0x1B)                           // MOV RBX, [RBX] (next)
+        cg_call_fn(cg, h_free_mem())
+        jmp_fof := mc_jcc8(c, 0xEB)
+        mc_patch_jcc8(c, jmp_fof, fof_lp)
+        mc_patch_jcc8(c, jz_fof_done, buf_len(c))
+        mc_b4(c, 0x48, 0x83, 0xC4, 0x20)
+        mc_b1(c, 0x5B)
+        mc_b1(c, 0xC3)
+        cg_reg_helper(cg, h_frame_ovf_free(), s_fof, buf_len(c))
     }
 
     if cg_is_helper_used(cg, h_buf_get()) {
@@ -1742,9 +1892,10 @@ fn emit_v7_core_helpers_used(cg: CodegenCtx) {
         } else if osm == 2 or osm == 3 {
             mc_b3(c, 0xF6, 0xC1, 0x3F)       // TEST CL, 63 (verify 64B alignment)
             jnz_ubad := mc_jcc8(c, 0x75)
-            mc_b2(c, 0x31, 0xC0)             // XOR EAX, EAX
-            mc_b4(c, 0x48, 0x87, 0x41, 0xE8) // XCHG [RCX - 24], RAX (atomic double-free guard)
-            mc_b4(c, 0x48, 0x83, 0xF8, 0x01) // CMP RAX, 1
+            // Atomic CAS `1 -> 0` guard: never mutates arena-tagged blocks (`[RCX - 24] != 1`) or double-frees!
+            mc_b1(c, 0xB8); mc_u32(c, 1)     // MOV EAX, 1
+            mc_b2(c, 0x31, 0xD2)             // XOR EDX, EDX
+            mc_b4(c, 0xF0, 0x48, 0x0F, 0xB1); mc_b2(c, 0x51, 0xE8) // LOCK CMPXCHG [RCX - 24], RDX
             jne_udf := mc_jcc8(c, 0x75)
             mc_b2(c, 0x56, 0x57)             // preserve RSI, RDI
             mc_b4(c, 0x48, 0x8B, 0x71, 0xF0) // MOV RSI, [RCX - 16] (mapped_len)
