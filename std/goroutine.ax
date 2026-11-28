@@ -28,6 +28,7 @@ struct GoChan {
 fn gchan_new(pow2_cap: i64 = 1024) -> GoChan {
     mut c := 16
     mut want := pow2_cap
+    if want < 16 { want = 16 }
     if want > 4194304 { want = 4194304 }
     while c < want { c = c << 1 }
     unsafe {
@@ -111,10 +112,15 @@ fn gchan_try_send(ch: GoChan, val: i64) -> bool {
     return false
 }
 
-// Lock-free Vyukov MPMC non-blocking recv: returns `ok(val)` or `err(0)` (empty) / `err(1)` (closed+empty)
+struct _GChanRecvRes {
+    status: i64 // 1 = ok, 0 = empty, -1 = closed+empty
+    val: i64
+}
+
+// Lossless sentinel-free non-blocking recv supporting ALL 2^64 i64 values!
 @inline
-fn gchan_try_recv(ch: GoChan) -> i64 ! i64 {
-    if ch.meta == 0 { return err(1) }
+fn _gchan_try_recv_res(ch: GoChan) -> _GChanRecvRes {
+    if ch.meta == 0 { return _GChanRecvRes(status = -1, val = 0) }
     meta := ch.meta
     slots := ch.slots
     mask := ch.mask
@@ -123,23 +129,32 @@ fn gchan_try_recv(ch: GoChan) -> i64 ! i64 {
         while true {
             idx := pos & mask
             seq := atomic_load_i64(slots, idx * 2)
-            diff := seq - (pos +% 1)
+            diff := seq -% (pos +% 1)
             if diff == 0 {
                 prev := atomic_cas_i64(meta, 8, pos, pos +% 1)
                 if prev == pos {
                     val := ptr_read_i64(slots, idx * 2 + 1)
                     atomic_store_rel_i64(slots, idx * 2, pos +% mask +% 1)
-                    return ok(val)
+                    return _GChanRecvRes(status = 1, val = val)
                 }
                 pos = prev
             } else if diff < 0 {
-                if atomic_load_i64(meta, 16) != 0 { return err(1) }
-                return err(0)
+                if atomic_load_i64(meta, 16) != 0 { return _GChanRecvRes(status = -1, val = 0) }
+                return _GChanRecvRes(status = 0, val = 0)
             } else {
                 pos = atomic_load_i64(meta, 8)
             }
         }
     }
+    return _GChanRecvRes(status = 0, val = 0)
+}
+
+// Lock-free Vyukov MPMC non-blocking recv: returns `ok(val)` or `err(0)` (empty) / `err(1)` (closed+empty)
+@inline
+fn gchan_try_recv(ch: GoChan) -> i64 ! i64 {
+    r := _gchan_try_recv_res(ch)
+    if r.status == 1 { return ok(r.val) }
+    if r.status < 0 { return err(1) }
     return err(0)
 }
 
@@ -162,10 +177,9 @@ fn gchan_send(ch: GoChan, val: i64) -> bool {
 fn gchan_recv(ch: GoChan) -> i64 ! i64 {
     mut spins := 0
     while true {
-        v := gchan_try_recv(ch) or -9223372036854775807
-        if v != -9223372036854775807 { return ok(v) }
-        // Distinguish real sentinel vs empty/closed by retrying when closed
-        if gchan_is_closed(ch) and gchan_len(ch) == 0 { return err(1) }
+        r := _gchan_try_recv_res(ch)
+        if r.status == 1 { return ok(r.val) }
+        if r.status < 0 { return err(1) }
         if spins < 256 {
             cpu_pause()
             spins += 1
@@ -186,10 +200,13 @@ fn gchan_recv(ch: GoChan) -> i64 ! i64 {
 struct SelectSet {
     cases: IntBuf
     seed: i64
+    max_cases: i64
 }
 
 fn gselect_new(cap: i64 = 16) -> SelectSet {
-    return SelectSet(cases = ibuf_new(cap * 5 + 8), seed = 1)
+    mut c := if cap < 4 { 4 } else { cap }
+    if c > 256 { c = 256 }
+    return SelectSet(cases = ibuf_new(c * 5 + 8), seed = 1, max_cases = c)
 }
 
 fn gselect_free(move ss: SelectSet) {
@@ -202,6 +219,7 @@ fn gselect_clear(mut ss: SelectSet) {
 
 fn gselect_add_recv(mut ss: SelectSet, ch: GoChan) -> i64 {
     idx := ibuf_len(ss.cases) / 5
+    if idx >= ss.max_cases { return -1 }
     ibuf_push(ss.cases, 0)
     ibuf_push(ss.cases, ch.meta)
     ibuf_push(ss.cases, ch.slots)
@@ -212,6 +230,7 @@ fn gselect_add_recv(mut ss: SelectSet, ch: GoChan) -> i64 {
 
 fn gselect_add_send(mut ss: SelectSet, ch: GoChan, val: i64) -> i64 {
     idx := ibuf_len(ss.cases) / 5
+    if idx >= ss.max_cases { return -1 }
     ibuf_push(ss.cases, 1)
     ibuf_push(ss.cases, ch.meta)
     ibuf_push(ss.cases, ch.slots)
@@ -238,10 +257,10 @@ fn gselect_try(mut ss: SelectSet) -> i64 {
         op := ibuf_get(ss.cases, base)
         ch := GoChan(meta = ibuf_get(ss.cases, base + 1), slots = ibuf_get(ss.cases, base + 2), mask = ibuf_get(ss.cases, base + 3))
         if op == 0 {
-            // Try recv
-            r := gchan_try_recv(ch) or -9223372036854775807
-            if r != -9223372036854775807 {
-                ibuf_set(ss.cases, base + 4, r)
+            // Lossless sentinel-free try recv
+            rr := _gchan_try_recv_res(ch)
+            if rr.status == 1 {
+                ibuf_set(ss.cases, base + 4, rr.val)
                 return ci
             }
         } else {
@@ -314,8 +333,15 @@ fn gctx_with_timeout_ns(parent: GoContext, timeout_ns: i64) -> GoContext {
     unsafe {
         p := mem_alloc_aligned(64)
         if p != 0 {
-            atomic_store_i64(p, 0, 0)
-            ptr_write_i64(p, 1, clock_ns() + timeout_ns)
+            if timeout_ns <= 0 {
+                atomic_store_i64(p, 0, 2)
+                ptr_write_i64(p, 1, 1)
+            } else {
+                mut t := timeout_ns
+                if t > 4611686018427387903 { t = 4611686018427387903 }
+                atomic_store_i64(p, 0, 0)
+                ptr_write_i64(p, 1, clock_ns() +% t)
+            }
             ptr_write_i64(p, 2, parent.ptr)
         }
         return GoContext(ptr = p)
@@ -364,7 +390,8 @@ struct GoSyncPool {
 }
 
 fn gpool_new(per_shard_cap: i64 = 64) -> GoSyncPool {
-    cap := if per_shard_cap < 8 { 8 } else { per_shard_cap }
+    mut cap := if per_shard_cap < 8 { 8 } else { per_shard_cap }
+    if cap > 1048576 { cap = 1048576 }
     unsafe {
         sh := mem_alloc_aligned(16 * 64)
         if sh == 0 { return GoSyncPool(shards = 0, per_shard_cap = 0) }
@@ -372,6 +399,16 @@ fn gpool_new(per_shard_cap: i64 = 64) -> GoSyncPool {
         while i < 16 {
             base := sh + i * 64
             arr := mem_alloc_raw(cap * 8)
+            if arr == 0 {
+                mut j := 0
+                while j < i {
+                    a_prev := ptr_read_i64(sh + j * 64, 3)
+                    if a_prev != 0 { mem_free_aligned(a_prev) }
+                    j += 1
+                }
+                mem_free_aligned(sh)
+                return GoSyncPool(shards = 0, per_shard_cap = 0)
+            }
             atomic_store_i64(base, 0, 0)
             ptr_write_i64(base, 1, 0)
             ptr_write_i64(base, 2, cap)
@@ -386,12 +423,16 @@ fn gpool_put(p: GoSyncPool, item: i64, shard_hint: i64 = 0) -> bool {
     if p.shards == 0 or item == 0 { return false }
     base := p.shards + (shard_hint & 15) * 64
     unsafe {
-        while atomic_cas_i64(base, 0, 0, 1) != 0 { cpu_pause() }
+        mut spins := 0
+        while atomic_cas_i64(base, 0, 0, 1) != 0 {
+            if spins < 1024 { cpu_pause(); spins += 1 }
+            else { sleep_ms(0); spins = 0 }
+        }
         cnt := ptr_read_i64(base, 1)
         cap := ptr_read_i64(base, 2)
+        arr := ptr_read_i64(base, 3)
         mut ok_put := false
-        if cnt < cap {
-            arr := ptr_read_i64(base, 3)
+        if cnt < cap and arr != 0 {
             ptr_write_i64(arr, cnt, item)
             ptr_write_i64(base, 1, cnt + 1)
             ok_put = true
@@ -405,11 +446,15 @@ fn gpool_get(p: GoSyncPool, shard_hint: i64 = 0) -> i64 {
     if p.shards == 0 { return 0 }
     base := p.shards + (shard_hint & 15) * 64
     unsafe {
-        while atomic_cas_i64(base, 0, 0, 1) != 0 { cpu_pause() }
+        mut spins := 0
+        while atomic_cas_i64(base, 0, 0, 1) != 0 {
+            if spins < 1024 { cpu_pause(); spins += 1 }
+            else { sleep_ms(0); spins = 0 }
+        }
         cnt := ptr_read_i64(base, 1)
+        arr := ptr_read_i64(base, 3)
         mut out := 0
-        if cnt > 0 {
-            arr := ptr_read_i64(base, 3)
+        if cnt > 0 and arr != 0 {
             out = ptr_read_i64(arr, cnt - 1)
             ptr_write_i64(base, 1, cnt - 1)
         }
@@ -432,38 +477,8 @@ fn gpool_free(move p: GoSyncPool) {
 }
 
 // ============================================================================
-// 5. Lock-Free Chase-Lev Work-Stealing Deque (`GoDeque`) & M:N Scheduler (`GoSched`)
+// 5. Lock-Free M:N Task Scheduler (`GoSched`) & ErrGroup
 // ============================================================================
-// Deque header (`128` bytes = 2 cache lines):
-//   line 0 (idx 0): top (stolen index)
-//   line 1 (idx 8): bottom (owner push/pop index)
-//   idx 9: mask (`cap - 1`), idx 10: ring_ptr (`cap * 16` bytes: `[fn_ptr, arg]`)
-
-fn _gdeque_alloc(pow2_cap: i64) -> i64 {
-    mut c := 64
-    while c < pow2_cap { c = c << 1 }
-    unsafe {
-        hdr := mem_alloc_aligned(128)
-        ring := mem_alloc_raw(c * 16)
-        if hdr == 0 or ring == 0 {
-            if hdr != 0 { mem_free_aligned(hdr) }
-            if ring != 0 { mem_free_aligned(ring) }
-            return 0
-        }
-        atomic_store_i64(hdr, 0, 0)
-        atomic_store_i64(hdr, 8, 0)
-        ptr_write_i64(hdr, 9, c - 1)
-        ptr_write_i64(hdr, 10, ring)
-        return hdr
-    }
-}
-
-unsafe fn _gdeque_free(hdr: i64) {
-    if hdr == 0 { return }
-    ring := ptr_read_i64(hdr, 10)
-    if ring != 0 { mem_free_aligned(ring) }
-    mem_free_aligned(hdr)
-}
 
 // Scheduler state block (`256` bytes):
 //   [0] = num_workers
@@ -532,8 +547,15 @@ fn go_sched_new(num_workers: i64 = 0, queue_cap: i64 = 4096) -> GoSched {
     if nw < 1 { nw = 1 }
     if nw > 32 { nw = 32 }
     q := gchan_new(queue_cap)
+    if q.meta == 0 {
+        return GoSched(state = 0, workers = ibuf_new(2), num_workers = 0)
+    }
     unsafe {
         st := mem_alloc_aligned(256)
+        if st == 0 {
+            gchan_free(move q)
+            return GoSched(state = 0, workers = ibuf_new(2), num_workers = 0)
+        }
         ptr_write_i64(st, 0, nw)
         atomic_store_i64(st, 1, 0)
         atomic_store_i64(st, 8, 0)
@@ -544,15 +566,32 @@ fn go_sched_new(num_workers: i64 = 0, queue_cap: i64 = 4096) -> GoSched {
         atomic_store_i64(st, 28, 0)
         wbuf := ibuf_new(nw * 4 + 8)
         entry_fp := fn_addr(_go_worker_entry)
+        mut spawned := 0
         mut i := 0
         while i < nw {
             p := mem_alloc_raw(16)
-            ptr_write_i64(p, 0, st)
-            ptr_write_i64(p, 1, i)
-            th := thread_spawn(entry_fp, p) or Thread(api = ThreadApi(is_win = true, fn_create = 0, fn_join = 0, fn_close = 0, fn_yield = 0, fn_self = 0), handle = 0, tid = 0, ctx = 0, joined = 1)
-            ibuf_push(wbuf, th.handle)
-            ibuf_push(wbuf, th.ctx)
+            if p == 0 {
+                ibuf_push(wbuf, 0)
+                ibuf_push(wbuf, 0)
+            } else {
+                ptr_write_i64(p, 0, st)
+                ptr_write_i64(p, 1, i)
+                th := thread_spawn(entry_fp, p) or Thread(api = ThreadApi(is_win = true, fn_create = 0, fn_join = 0, fn_close = 0, fn_yield = 0, fn_self = 0), handle = 0, tid = 0, ctx = 0, joined = 1)
+                if th.handle == 0 {
+                    mem_free_aligned(p)
+                } else {
+                    spawned += 1
+                }
+                ibuf_push(wbuf, th.handle)
+                ibuf_push(wbuf, th.ctx)
+            }
             i += 1
+        }
+        if spawned == 0 {
+            if q.meta != 0 { mem_free_aligned(q.meta) }
+            if q.slots != 0 { mem_free_aligned(q.slots) }
+            mem_free_aligned(st)
+            return GoSched(state = 0, workers = wbuf, num_workers = 0)
         }
         return GoSched(state = st, workers = wbuf, num_workers = nw)
     }
@@ -562,13 +601,14 @@ fn go_spawn(sched: GoSched, fn_ptr: i64, arg: i64) -> bool {
     if sched.state == 0 or fn_ptr == 0 { return false }
     unsafe {
         st := sched.state
+        if atomic_load_i64(st, 1) != 0 { return false }
         tptr := mem_alloc_raw(16)
         if tptr == 0 { return false }
         ptr_write_i64(tptr, 0, fn_ptr)
         ptr_write_i64(tptr, 1, arg)
         _ := atomic_add_i64(st, 8, 1)
         qch := GoChan(meta = ptr_read_i64(st, 25), slots = ptr_read_i64(st, 26), mask = ptr_read_i64(st, 27))
-        if not gchan_send(qch, tptr) {
+        if atomic_load_i64(st, 1) != 0 or not gchan_send(qch, tptr) {
             _ := atomic_add_i64(st, 8, -1)
             mem_free_aligned(tptr)
             return false
@@ -595,6 +635,8 @@ fn go_sched_shutdown(move sched: GoSched) {
     unsafe {
         st := sched.state
         atomic_store_rel_i64(st, 1, 1)
+        q_meta_cl := ptr_read_i64(st, 25)
+        if q_meta_cl != 0 { atomic_store_rel_i64(q_meta_cl, 16, 1) }
         api := thread_init() or ThreadApi(is_win = true, fn_create = 0, fn_join = 0, fn_close = 0, fn_yield = 0, fn_self = 0)
         mut i := 0
         while i < sched.num_workers {

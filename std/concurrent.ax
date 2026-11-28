@@ -24,6 +24,16 @@ fn cmap_new(per_shard_cap: i64 = 64) -> ConcurrentSwissMap {
             base := sh + i * 128
             hdr := base + 64
             slots := mem_alloc_raw(c << 4)
+            if slots == 0 {
+                mut j := 0
+                while j < i {
+                    prev_s := ptr_read_i64(sh + j * 128 + 64, 0)
+                    if prev_s != 0 { mem_free_aligned(prev_s) }
+                    j += 1
+                }
+                mem_free_aligned(sh)
+                return ConcurrentSwissMap(shards = 0)
+            }
             _swm_fill_empty(slots, c)
             atomic_store_i64(base, 0, 0)
             ptr_write_i64(hdr, 0, slots)
@@ -54,11 +64,13 @@ fn cmap_free(move cm: ConcurrentSwissMap) {
 
 @inline
 unsafe fn _cmap_lock(base: i64) {
+    mut spins := 0
     while true {
         if atomic_load_i64(base, 0) == 0 {
             if atomic_cas_i64(base, 0, 0, 1) == 0 { return }
         }
-        cpu_pause()
+        if spins < 1024 { cpu_pause(); spins += 1 }
+        else { sleep_ms(0); spins = 0 }
     }
 }
 
@@ -131,10 +143,17 @@ struct LruArenaCache {
 }
 
 fn s3c_new(capacity: i64) -> LruArenaCache {
-    c := if capacity < 4 { 4 } else { capacity }
+    mut c := if capacity < 4 { 4 } else { capacity }
+    if c > 16777216 { c = 16777216 }
+    idx := swm_new(c * 2)
     unsafe {
         nd := mem_alloc_raw(c * 32)
-        return LruArenaCache(index = swm_new(c * 2), nodes = nd, cap = if nd != 0 { c } else { 0 }, used = 0, head = -1, tail = -1, hits = 0, misses = 0, evictions = 0)
+        if nd == 0 or idx.hdr == 0 {
+            if nd != 0 { mem_free_aligned(nd) }
+            swm_free(move idx)
+            return LruArenaCache(index = SwissMap(hdr = 0), nodes = 0, cap = 0, used = 0, head = -1, tail = -1, hits = 0, misses = 0, evictions = 0)
+        }
+        return LruArenaCache(index = idx, nodes = nd, cap = c, used = 0, head = -1, tail = -1, hits = 0, misses = 0, evictions = 0)
     }
 }
 
@@ -173,7 +192,7 @@ fn s3c_get(mut lc: LruArenaCache, key: i64, default_val: i64 = 0) -> i64 {
 }
 
 fn s3c_put(mut lc: LruArenaCache, key: i64, val: i64) {
-    if lc.nodes == 0 { return }
+    if lc.nodes == 0 or lc.index.hdr == 0 or lc.cap <= 0 { return }
     existing := swm_get(lc.index, key, -1)
     unsafe {
         if existing >= 0 {
@@ -189,6 +208,7 @@ fn s3c_put(mut lc: LruArenaCache, key: i64, val: i64) {
             slot = lc.used
             lc.used += 1
         } else {
+            if lc.tail < 0 { return }
             slot = lc.tail
             old_k := ptr_read_i64(lc.nodes, slot * 4)
             _ := swm_remove(mut lc.index, old_k)
@@ -211,34 +231,46 @@ struct TokenBucket {
 }
 
 fn tb_new(capacity: i64, refill_per_sec: i64) -> TokenBucket {
+    mut cap := if capacity < 1 { 1 } else { capacity }
+    if cap > 1000000000000 { cap = 1000000000000 }
+    mut rate := if refill_per_sec < 0 { 0 } else { refill_per_sec }
+    if rate > 1000000000000 { rate = 1000000000000 }
     unsafe {
         p := mem_alloc_aligned(64)
         if p != 0 {
-            atomic_store_i64(p, 0, capacity * 1000)
+            atomic_store_i64(p, 0, cap * 1000)
             atomic_store_i64(p, 1, clock_ns())
-            ptr_write_i64(p, 2, capacity * 1000)
-            ptr_write_i64(p, 3, refill_per_sec)
+            ptr_write_i64(p, 2, cap * 1000)
+            ptr_write_i64(p, 3, rate)
         }
         return TokenBucket(ptr = p)
     }
 }
 
 fn tb_try_acquire(tb: TokenBucket, permits: i64 = 1) -> bool {
-    if tb.ptr == 0 or permits <= 0 { return false }
+    if tb.ptr == 0 or permits <= 0 or permits > 1000000000000 { return false }
     cost := permits * 1000
     unsafe {
         now := clock_ns()
         last := atomic_load_i64(tb.ptr, 1)
         cap_s := ptr_read_i64(tb.ptr, 2)
         rate := ptr_read_i64(tb.ptr, 3)
-        elapsed := now - last
+        elapsed := now -% last
         if elapsed > 0 and rate > 0 {
-            add := (elapsed * rate) / 1000000
+            // Overflow-free saturating refill: `elapsed_ms * rate + (elapsed_rem * rate) / 1e6`
+            ms := elapsed / 1000000
+            rem := elapsed - ms * 1000000
+            mut add := 0
+            if ms > 0 and ms >= cap_s / rate + 1 {
+                add = cap_s
+            } else {
+                add = ms * rate + (rem * rate) / 1000000
+                if add > cap_s { add = cap_s }
+            }
             if add > 0 and atomic_cas_i64(tb.ptr, 1, last, now) == last {
                 mut cur := atomic_load_i64(tb.ptr, 0)
                 while true {
-                    mut nxt := cur + add
-                    if nxt > cap_s { nxt = cap_s }
+                    mut nxt := if cur >= cap_s - add { cap_s } else { cur + add }
                     if atomic_cas_i64(tb.ptr, 0, cur, nxt) == cur { break }
                     cur = atomic_load_i64(tb.ptr, 0)
                 }
@@ -266,14 +298,17 @@ struct CircuitBreaker {
 }
 
 fn cb_new(fail_threshold: i64 = 5, cooldown_ms: i64 = 1000) -> CircuitBreaker {
+    ft := if fail_threshold < 1 { 1 } else { fail_threshold }
+    mut cd := if cooldown_ms < 0 { 0 } else { cooldown_ms }
+    if cd > 1000000000000 { cd = 1000000000000 }
     unsafe {
         p := mem_alloc_aligned(64)
         if p != 0 {
             atomic_store_i64(p, 0, 0)
             atomic_store_i64(p, 1, 0)
             atomic_store_i64(p, 2, 0)
-            ptr_write_i64(p, 3, fail_threshold)
-            ptr_write_i64(p, 4, cooldown_ms * 1000000)
+            ptr_write_i64(p, 3, ft)
+            ptr_write_i64(p, 4, cd * 1000000)
         }
         return CircuitBreaker(ptr = p)
     }
