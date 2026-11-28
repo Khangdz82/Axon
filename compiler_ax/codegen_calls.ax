@@ -167,6 +167,252 @@ fn mc_f64_slot_to_f32_eax(c: ByteBuf, slot: i64) {
     mc_b4(c, 0x66, 0x0F, 0x7E, 0xC0)                 // MOVD EAX, XMM0
 }
 
+// Converts `f64`, `i64`, or `dual_f32` slot into `f32` bits in `EAX` (and `XMM0[0]`)
+fn mc_scalar_slot_to_f32_eax(c: ByteBuf, slot: i64, off: i64, ty: i64) {
+    mc_load_rax(c, slot, off)
+    if ty == ty_float() {
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0) // MOVQ XMM0, RAX
+        mc_b4(c, 0xF2, 0x0F, 0x5A, 0xC0)                 // CVTSD2SS XMM0, XMM0
+        mc_b4(c, 0x66, 0x0F, 0x7E, 0xC0)                 // MOVD EAX, XMM0
+    } else if ty == ty_dual_f32() {
+        mc_b2(c, 0x89, 0xC0)                             // MOV EAX, EAX (zero-ext low 32-bit f32)
+        mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0)                 // MOVD XMM0, EAX
+    } else {
+        mc_b4(c, 0xF3, 0x48, 0x0F, 0x2A); mc_b1(c, 0xC0) // CVTSI2SS XMM0, RAX
+        mc_b4(c, 0x66, 0x0F, 0x7E, 0xC0)                 // MOVD EAX, XMM0
+    }
+}
+
+// Converts `f64` or `i64` slot into `XMM1 = [f32, 0, 0, 0]` WITHOUT clobbering `XMM0`
+fn mc_scalar_slot_to_xmm1_f32(c: ByteBuf, slot: i64, off: i64, ty: i64) {
+    mc_load_rax(c, slot, off)
+    if ty == ty_float() {
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8) // MOVQ XMM1, RAX
+        mc_b4(c, 0xF2, 0x0F, 0x5A, 0xC9)                 // CVTSD2SS XMM1, XMM1
+    } else {
+        mc_b4(c, 0xF3, 0x48, 0x0F, 0x2A); mc_b1(c, 0xC8) // CVTSI2SS XMM1, RAX
+    }
+    mc_b4(c, 0x66, 0x0F, 0x7E, 0xC8)                     // MOVD EAX, XMM1
+    mc_b4(c, 0x66, 0x0F, 0x6E, 0xC8)                     // MOVD XMM1, EAX (zeros lanes 1..3!)
+}
+
+// `@nan_guard` check for BOTH `f32` lanes (`val` low 32b and `deriv` high 32b) in `RAX`
+fn emit_nan_guard_dual_f32_rax(cg: CodegenCtx) {
+    if (ibuf_get(cg.state, 18) & fnflag_nan_guard()) == 0 {
+        return
+    }
+    c := cg.code
+    // Lane 0 (`val`)
+    mc_b2(c, 0x89, 0xC2)
+    mc_b2(c, 0x81, 0xE2); mc_u32(c, 0x7F800000)
+    mc_b2(c, 0x81, 0xFA); mc_u32(c, 0x7F800000)
+    jne_ok1 := mc_jcc8(c, 0x75)
+    mc_b1(c, 0xB9); mc_u32(c, ibuf_get(cg.state, 20))
+    cg_call_fn(cg, h_nan_trap())
+    cg_patch_jcc8(cg.code, cg.fixups, jne_ok1, buf_len(c))
+    // Lane 1 (`deriv`)
+    mc_b3(c, 0x48, 0x89, 0xC2)
+    mc_b4(c, 0x48, 0xC1, 0xEA, 0x20)
+    mc_b2(c, 0x81, 0xE2); mc_u32(c, 0x7F800000)
+    mc_b2(c, 0x81, 0xFA); mc_u32(c, 0x7F800000)
+    jne_ok2 := mc_jcc8(c, 0x75)
+    mc_b1(c, 0xB9); mc_u32(c, ibuf_get(cg.state, 20))
+    cg_call_fn(cg, h_nan_trap())
+    cg_patch_jcc8(cg.code, cg.fixups, jne_ok2, buf_len(c))
+}
+
+// Hardware SSE2 `dual_f32` binary ops (`+`, `-`, `*`, `/`, `<, <=, >, >=, ==, !=`)
+// Supports both `dual op dual` AND mixed `dual op scalar` / `scalar op dual` with 2-insn scalar fastpaths
+// and overflow-free quotient rule `q = va / vb; dq = (da - q * db) / vb`!
+fn emit_dual_f32_binop_ax(cg: CodegenCtx, op: i64, lslot: i64, loff: i64, lty: i64, rslot: i64, roff: i64, rty: i64) -> i64 {
+    c := cg.code
+    dst := cg_alloc_slots(cg, 1)
+
+    if op >= op_eq() and op <= op_gte() {
+        if lty == ty_dual_f32() {
+            mc_load_rax(c, lslot, loff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0) // MOVQ XMM0, RAX
+        } else {
+            mc_scalar_slot_to_f32_eax(c, lslot, loff, lty)
+        }
+        if rty == ty_dual_f32() {
+            mc_load_rax(c, rslot, roff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8) // MOVQ XMM1, RAX
+        } else {
+            mc_scalar_slot_to_xmm1_f32(c, rslot, roff, rty)
+        }
+        mc_b3(c, 0x0F, 0x2E, 0xC1) // UCOMISS XMM0, XMM1
+        mut setcc := 0x94
+        if op == op_neq() { setcc = 0x95 }
+        else if op == op_lt() { setcc = 0x92 }
+        else if op == op_lte() { setcc = 0x96 }
+        else if op == op_gt() { setcc = 0x97 }
+        else if op == op_gte() { setcc = 0x93 }
+        mc_b3(c, 0x0F, setcc, 0xC0)
+        if op == op_eq() or op == op_lt() or op == op_lte() {
+            mc_b3(c, 0x0F, 0x9B, 0xC2) // SETNP DL
+            mc_b2(c, 0x20, 0xD0)       // AND AL, DL
+        } else if op == op_neq() {
+            mc_b3(c, 0x0F, 0x9A, 0xC2) // SETP DL
+            mc_b2(c, 0x08, 0xD0)       // OR AL, DL
+        }
+        mc_b3(c, 0x0F, 0xB6, 0xC0)
+        mc_store_rax(c, dst, 0)
+        return dst
+    }
+
+    if op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() {
+        if lty == ty_dual_f32() {
+            mc_load_rax(c, lslot, loff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+        } else {
+            mc_scalar_slot_to_f32_eax(c, lslot, loff, lty)
+            mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0) // MOVD XMM0, EAX ([c, 0, 0, 0])
+        }
+        if rty == ty_dual_f32() {
+            mc_load_rax(c, rslot, roff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8)
+        } else {
+            mc_scalar_slot_to_xmm1_f32(c, rslot, roff, rty)
+        }
+        if op == op_add() or op == op_wrap_add() { mc_b3(c, 0x0F, 0x58, 0xC1) } // ADDPS XMM0, XMM1
+        else                                     { mc_b3(c, 0x0F, 0x5C, 0xC1) } // SUBPS XMM0, XMM1
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0)
+        emit_nan_guard_dual_f32_rax(cg)
+        mc_store_rax(c, dst, 0)
+        return dst
+    }
+
+    if op == op_mul() or op == op_wrap_mul() {
+        if lty == ty_dual_f32() and rty != ty_dual_f32() {
+            // 2-insn SSE2 scalar-dual fastpath: [va, da] * [c, c]
+            mc_scalar_slot_to_xmm1_f32(c, rslot, roff, rty)
+            mc_b4(c, 0x0F, 0xC6, 0xC9, 0x00) // SHUFPS XMM1, XMM1, 0x00
+            mc_load_rax(c, lslot, loff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+            mc_b3(c, 0x0F, 0x59, 0xC1)       // MULPS XMM0, XMM1
+        } else if lty != ty_dual_f32() and rty == ty_dual_f32() {
+            mc_scalar_slot_to_f32_eax(c, lslot, loff, lty)
+            mc_b4(c, 0x0F, 0xC6, 0xC0, 0x00) // SHUFPS XMM0, XMM0, 0x00
+            mc_load_rax(c, rslot, roff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8)
+            mc_b3(c, 0x0F, 0x59, 0xC1)       // MULPS XMM0, XMM1
+        } else {
+            // General product rule: [va*vb, va*db + da*vb] with zero `0*Inf` hazard on lane 0
+            mc_load_rax(c, lslot, loff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0) // XMM0 = [va, da, 0, 0]
+            mc_load_rax(c, rslot, roff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8) // XMM1 = [vb, db, 0, 0]
+            mc_b3(c, 0x0F, 0x28, 0xD0)                       // MOVAPS XMM2, XMM0
+            mc_b4(c, 0x0F, 0xC6, 0xC0, 0x00)                 // SHUFPS XMM0, XMM0, 0x00 ([va, va, ...])
+            mc_b3(c, 0x0F, 0x59, 0xC1)                       // MULPS  XMM0, XMM1 ([va*vb, va*db, ...])
+            mc_b4(c, 0x0F, 0xC6, 0xD2, 0x55)                 // SHUFPS XMM2, XMM2, 0x55 ([da, da, ...])
+            mc_b4(c, 0xF3, 0x0F, 0x59, 0xD1)                 // MULSS  XMM2, XMM1 ([da*vb, ...])
+            mc_b4(c, 0x66, 0x0F, 0x73, 0xFA); mc_b1(c, 0x04) // PSLLDQ XMM2, 4 ([0.0f, da*vb, ...])
+            mc_b3(c, 0x0F, 0x58, 0xC2)                       // ADDPS  XMM0, XMM2
+        }
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0)
+        emit_nan_guard_dual_f32_rax(cg)
+        mc_store_rax(c, dst, 0)
+        return dst
+    }
+
+    // Division (`op_div`)
+    if lty == ty_dual_f32() and rty != ty_dual_f32() {
+        // 2-insn SSE2 dual / scalar fastpath: [va, da] / [c, c]
+        mc_scalar_slot_to_xmm1_f32(c, rslot, roff, rty)
+        mc_b4(c, 0x0F, 0xC6, 0xC9, 0x00) // SHUFPS XMM1, XMM1, 0x00
+        mc_load_rax(c, lslot, loff)
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+        mc_b3(c, 0x0F, 0x5E, 0xC1)       // DIVPS XMM0, XMM1
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0)
+    } else {
+        // Overflow-free quotient rule: q = va / vb; dq = (da - q * db) / vb
+        if lty == ty_dual_f32() {
+            mc_load_rax(c, lslot, loff)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+        } else {
+            mc_scalar_slot_to_f32_eax(c, lslot, loff, lty)
+            mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0)
+        }
+        mc_load_rax(c, rslot, roff)
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8) // XMM1 = [vb, db]
+        mc_b3(c, 0x0F, 0x28, 0xD0)                       // MOVAPS XMM2, XMM0
+        mc_b4(c, 0xF3, 0x0F, 0x5E, 0xD1)                 // DIVSS  XMM2, XMM1 (q = va / vb)
+        mc_b4(c, 0x0F, 0xC6, 0xC0, 0x55)                 // SHUFPS XMM0, XMM0, 0x55 (da)
+        mc_b3(c, 0x0F, 0x28, 0xD9)                       // MOVAPS XMM3, XMM1
+        mc_b4(c, 0x0F, 0xC6, 0xDB, 0x55)                 // SHUFPS XMM3, XMM3, 0x55 (db)
+        mc_b4(c, 0xF3, 0x0F, 0x59, 0xDA)                 // MULSS  XMM3, XMM2 (q * db)
+        mc_b4(c, 0xF3, 0x0F, 0x5C, 0xC3)                 // SUBSS  XMM0, XMM3 (da - q * db)
+        mc_b4(c, 0xF3, 0x0F, 0x5E, 0xC1)                 // DIVSS  XMM0, XMM1 (dq)
+        mc_b3(c, 0x0F, 0x14, 0xD0)                       // UNPCKLPS XMM2, XMM0 ([q, dq, ...])
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xD0) // MOVQ RAX, XMM2
+    }
+    emit_nan_guard_dual_f32_rax(cg)
+    mc_store_rax(c, dst, 0)
+    return dst
+}
+
+// Emits `dual_sqrt` on slot `(slot, ty)` -> returns `er_pack(dst, ty_dual_f32())`
+fn emit_dual_sqrt_slot_ax(cg: CodegenCtx, slot: i64, ty: i64) -> i64 {
+    c := cg.code
+    if ty == ty_dual_f32() {
+        mc_load_rax(c, slot, 0)
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+    } else {
+        mc_scalar_slot_to_f32_eax(c, slot, 0, ty)
+        mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0)
+    }
+    mc_b3(c, 0x0F, 0x57, 0xC9)       // XORPS XMM1, XMM1 (0.0f)
+    mc_b3(c, 0x0F, 0x2E, 0xC1)       // UCOMISS XMM0, XMM1
+    ja_pos := mc_jcc8(c, 0x77)       // JA pos (strictly > 0.0f and not NaN)
+    mc_b2(c, 0x31, 0xC0)             // XOR EAX, EAX -> (0.0f, 0.0f)
+    jmp_done := mc_jcc8(c, 0xEB)
+    cg_patch_jcc8(cg.code, cg.fixups, ja_pos, buf_len(c))
+    mc_b4(c, 0xF3, 0x0F, 0x51, 0xD0) // SQRTSS XMM2, XMM0 (s = sqrt(v))
+    mc_b4(c, 0x0F, 0xC6, 0xC0, 0x55) // SHUFPS XMM0, XMM0, 0x55 (d)
+    mc_b3(c, 0x0F, 0x28, 0xCA)       // MOVAPS XMM1, XMM2
+    mc_b4(c, 0xF3, 0x0F, 0x58, 0xCA) // ADDSS  XMM1, XMM2 (2 * s)
+    mc_b4(c, 0xF3, 0x0F, 0x5E, 0xC1) // DIVSS  XMM0, XMM1 (d / (2 * s))
+    mc_b3(c, 0x0F, 0x14, 0xD0)       // UNPCKLPS XMM2, XMM0 ([s, ds, ...])
+    mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xD0) // MOVQ RAX, XMM2
+    cg_patch_jcc8(cg.code, cg.fixups, jmp_done, buf_len(c))
+    emit_nan_guard_dual_f32_rax(cg)
+    dst := cg_alloc_slots(cg, 1)
+    mc_store_rax(c, dst, 0)
+    return er_pack(dst, ty_dual_f32())
+}
+
+// Emits `dual_abs` on slot `(slot, ty)` -> `v > 0: a, v < 0: -a, v == 0: (0,0), NaN: preserved`
+fn emit_dual_abs_slot_ax(cg: CodegenCtx, slot: i64, ty: i64) -> i64 {
+    c := cg.code
+    if ty == ty_dual_f32() {
+        mc_load_rax(c, slot, 0)
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
+    } else {
+        mc_scalar_slot_to_f32_eax(c, slot, 0, ty)
+        mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0)
+    }
+    mc_b3(c, 0x0F, 0x57, 0xC9) // XORPS XMM1, XMM1
+    mc_b3(c, 0x0F, 0x2E, 0xC1) // UCOMISS XMM0, XMM1
+    jp_nan := mc_jcc8(c, 0x7A) // JP done (preserve NaN)
+    ja_pos := mc_jcc8(c, 0x77) // JA done (v > 0 -> keep RAX)
+    je_zero := mc_jcc8(c, 0x74) // JE zero (v == 0 -> (0,0))
+    // v < 0: flip sign bits of both val and deriv
+    mc_b2(c, 0x48, 0xB9); mc_u64(c, (1 << 63) | (1 << 31))
+    mc_b3(c, 0x48, 0x31, 0xC8)
+    jmp_done := mc_jcc8(c, 0xEB)
+    cg_patch_jcc8(cg.code, cg.fixups, je_zero, buf_len(c))
+    mc_b2(c, 0x31, 0xC0) // XOR EAX, EAX
+    cg_patch_jcc8(cg.code, cg.fixups, jp_nan, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, ja_pos, buf_len(c))
+    cg_patch_jcc8(cg.code, cg.fixups, jmp_done, buf_len(c))
+    emit_nan_guard_dual_f32_rax(cg)
+    dst := cg_alloc_slots(cg, 1)
+    mc_store_rax(c, dst, 0)
+    return er_pack(dst, ty_dual_f32())
+}
+
 // Emits `XMM0 = M * XMM1` where `M` is an 8-slot `mat4` at `mslot` (`4` columns x `2` slots)
 fn mc_emit_mat4_mul_xmm1(c: ByteBuf, mslot: i64) {
     // Save `v` in `XMM3`
@@ -1255,6 +1501,10 @@ fn try_emit_v7_domain_intrinsic(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, bre
     }
     if pool_str_eq_lit(p, csoff, cslen, "sqrt_f64") and acnt == 1 {
         vr := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        if er_ty(vr) == ty_dual_f32() {
+            ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+            return emit_dual_sqrt_slot_ax(cg, er_slot(vr), ty_dual_f32())
+        }
         mc_load_rax(c, er_slot(vr), 0)
         mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0)
         mc_b4(c, 0xF2, 0x0F, 0x51, 0xC0) // SQRTSD XMM0, XMM0
@@ -1265,6 +1515,10 @@ fn try_emit_v7_domain_intrinsic(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, bre
     }
     if pool_str_eq_lit(p, csoff, cslen, "abs_f64") and acnt == 1 {
         vr := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        if er_ty(vr) == ty_dual_f32() {
+            ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+            return emit_dual_abs_slot_ax(cg, er_slot(vr), ty_dual_f32())
+        }
         mc_load_rax(c, er_slot(vr), 0)
         mc_b2(c, 0x48, 0xB9); mc_u64(c, 0x7FFFFFFFFFFFFFFF)
         mc_b3(c, 0x48, 0x21, 0xC8)
@@ -2049,6 +2303,146 @@ fn try_emit_v7_math_tensor(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: 
     cslen := ast_get(cg.nodes, call_nid, 2)
     aoff := ast_get(cg.nodes, call_nid, 3)
     acnt := ast_get(cg.nodes, call_nid, 4)
+
+    // --- 7A. Forward-Mode Auto-Diff Hardware SSE2 Intrinsics (`dual_f32`) ---
+    if pool_str_eq_lit(p, csoff, cslen, "dual_f32") and acnt == 2 {
+        rv := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        rd := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 1), 4))
+        mc_scalar_slot_to_f32_eax(c, er_slot(rv), 0, er_ty(rv))
+        mc_b3(c, 0x49, 0x89, 0xC0) // MOV R8, RAX (low 32-bit val)
+        mc_scalar_slot_to_f32_eax(c, er_slot(rd), 0, er_ty(rd))
+        mc_b4(c, 0x48, 0xC1, 0xE0, 0x20) // SHL RAX, 32
+        mc_b3(c, 0x4C, 0x09, 0xC0)       // OR  RAX, R8
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        emit_nan_guard_dual_f32_rax(cg)
+        dst := cg_alloc_slots(cg, 1)
+        mc_store_rax(c, dst, 0)
+        return er_pack(dst, ty_dual_f32())
+    }
+    if pool_str_eq_lit(p, csoff, cslen, "dual_var") and acnt == 1 {
+        rv := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        mc_scalar_slot_to_f32_eax(c, er_slot(rv), 0, er_ty(rv))
+        mc_b2(c, 0x48, 0xB9); mc_u64(c, 0x3F800000 << 32) // 1.0f in high 32 bits
+        mc_b3(c, 0x48, 0x09, 0xC8)
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        emit_nan_guard_dual_f32_rax(cg)
+        dst := cg_alloc_slots(cg, 1)
+        mc_store_rax(c, dst, 0)
+        return er_pack(dst, ty_dual_f32())
+    }
+    if pool_str_eq_lit(p, csoff, cslen, "dual_const") and acnt == 1 {
+        rv := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        mc_scalar_slot_to_f32_eax(c, er_slot(rv), 0, er_ty(rv))
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        emit_nan_guard_dual_f32_rax(cg)
+        dst := cg_alloc_slots(cg, 1)
+        mc_store_rax(c, dst, 0)
+        return er_pack(dst, ty_dual_f32())
+    }
+    if pool_str_eq_lit(p, csoff, cslen, "__ax_to_dual") and acnt == 1 {
+        rx := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        if er_ty(rx) == ty_dual_f32() {
+            if (ibuf_get(cg.state, 18) & fnflag_nan_guard()) != 0 {
+                mc_load_rax(c, er_slot(rx), 0)
+                ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+                emit_nan_guard_dual_f32_rax(cg)
+            }
+            return rx
+        }
+        mc_scalar_slot_to_f32_eax(c, er_slot(rx), 0, er_ty(rx))
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        emit_nan_guard_dual_f32_rax(cg)
+        dst := cg_alloc_slots(cg, 1)
+        mc_store_rax(c, dst, 0)
+        return er_pack(dst, ty_dual_f32())
+    }
+    if (pool_str_eq_lit(p, csoff, cslen, "dual_val") or pool_str_eq_lit(p, csoff, cslen, "dual_deriv")) and acnt == 1 {
+        is_d := pool_str_eq_lit(p, csoff, cslen, "dual_deriv")
+        rd := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        mc_load_rax(c, er_slot(rd), 0)
+        if is_d { mc_b4(c, 0x48, 0xC1, 0xE8, 0x20) } // SHR RAX, 32
+        mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0)             // MOVD XMM0, EAX
+        mc_b4(c, 0xF3, 0x0F, 0x5A, 0xC0)             // CVTSS2SD XMM0, XMM0
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0) // MOVQ RAX, XMM0
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        emit_nan_guard_rax(cg)
+        dst := cg_alloc_slots(cg, 1)
+        mc_store_rax(c, dst, 0)
+        return er_pack(dst, ty_float())
+    }
+    if pool_str_eq_lit(p, csoff, cslen, "dual_sqrt") and acnt == 1 {
+        ra := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        return emit_dual_sqrt_slot_ax(cg, er_slot(ra), er_ty(ra))
+    }
+    if pool_str_eq_lit(p, csoff, cslen, "dual_abs") and acnt == 1 {
+        ra := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        return emit_dual_abs_slot_ax(cg, er_slot(ra), er_ty(ra))
+    }
+    if (pool_str_eq_lit(p, csoff, cslen, "dual_min") or pool_str_eq_lit(p, csoff, cslen, "dual_max")) and acnt == 2 {
+        is_max := pool_str_eq_lit(p, csoff, cslen, "dual_max")
+        ra := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4))
+        rb := emit_expr_ax(cg, vars, drops, breaks, ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 1), 4))
+        if er_ty(rb) == ty_dual_f32() {
+            mc_load_rax(c, er_slot(rb), 0)
+            mc_b3(c, 0x48, 0x89, 0xC1) // MOV RCX, RAX
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC8) // MOVQ XMM1, RAX
+        } else {
+            mc_scalar_slot_to_xmm1_f32(c, er_slot(rb), 0, er_ty(rb))
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC9) // MOVQ RCX, XMM1
+        }
+        if er_ty(ra) == ty_dual_f32() {
+            mc_load_rax(c, er_slot(ra), 0)
+            mc_b4(c, 0x66, 0x48, 0x0F, 0x6E); mc_b1(c, 0xC0) // MOVQ XMM0, RAX
+        } else {
+            mc_scalar_slot_to_f32_eax(c, er_slot(ra), 0, er_ty(ra))
+            mc_b4(c, 0x66, 0x0F, 0x6E, 0xC0) // MOVD XMM0, EAX
+        }
+        mc_b3(c, 0x0F, 0x2E, 0xC1) // UCOMISS XMM0, XMM1
+        j_keep := mc_jcc8(c, if is_max { 0x73 } else { 0x76 }) // JAE for max, JBE for min
+        mc_b3(c, 0x48, 0x89, 0xC8) // MOV RAX, RCX
+        cg_patch_jcc8(cg.code, cg.fixups, j_keep, buf_len(c))
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        emit_nan_guard_dual_f32_rax(cg)
+        dst := cg_alloc_slots(cg, 1)
+        mc_store_rax(c, dst, 0)
+        return er_pack(dst, ty_dual_f32())
+    }
+    if pool_str_eq_lit(p, csoff, cslen, "ptr_read_dual_f32") and acnt == 2 {
+        e0 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4)
+        e1 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 1), 4)
+        pr := emit_expr_ax(cg, vars, drops, breaks, e0)
+        s1 := emit_fast_val_arg(cg, vars, drops, breaks, e1)
+        mc_load_rcx(c, er_slot(pr), 0)
+        if s1 < 0 {
+            idx := eval_const_int_val(p, cg.nodes, cg.sym, e1)
+            if idx == 0 { mc_b3(c, 0x48, 0x8B, 0x01) }
+            else if idx >= -15 and idx <= 15 { mc_b4(c, 0x48, 0x8B, 0x41, (idx * 8) & 255) }
+            else { mc_mov_reg_imm(c, 1, idx); mc_b4(c, 0x48, 0x8B, 0x04, 0xD1) }
+        } else {
+            mc_load_rdx(c, s1, 0)
+            mc_b4(c, 0x48, 0x8B, 0x04, 0xD1) // MOV RAX, [RCX + RDX*8]
+        }
+        ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, call_nid)))
+        emit_nan_guard_dual_f32_rax(cg)
+        dst := cg_alloc_slots(cg, 1)
+        mc_store_rax(c, dst, 0)
+        return er_pack(dst, ty_dual_f32())
+    }
+    if pool_str_eq_lit(p, csoff, cslen, "ptr_write_dual_f32") and acnt == 3 {
+        e0 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4)
+        e1 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 1), 4)
+        e2 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 2), 4)
+        pr := emit_expr_ax(cg, vars, drops, breaks, e0)
+        s1 := emit_fast_val_arg(cg, vars, drops, breaks, e1)
+        vr := emit_expr_ax(cg, vars, drops, breaks, e2)
+        mc_load_rax(c, er_slot(vr), 0)
+        mc_load_rcx(c, er_slot(pr), 0)
+        emit_load_or_imm_reg(cg, s1, e1, 1)
+        mc_b4(c, 0x48, 0x89, 0x04, 0xD1) // MOV [RCX + RDX*8], RAX
+        return er_pack(cg_unit_slot(cg), ty_unit())
+    }
 
     // --- 7. Hardware 128-bit `XMM` Game 3D Math (`vec3`, `vec4`, `quat`, `mat4`) ---
     if pool_str_eq_lit(p, csoff, cslen, "vec3_new") and acnt == 3 {
