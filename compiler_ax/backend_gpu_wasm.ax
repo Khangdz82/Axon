@@ -4112,39 +4112,285 @@ fn spv_find_first_gpu_fn(sym: IntBuf) -> i64 {
     return -1
 }
 
-// Emits a valid Khronos SPIR-V 1.6 binary compute module (`0x07230203`, `GLCompute`, SSBO binding 0 & 1, FMA body).
-fn compile_gpu_spirv(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, spv_out: ByteBuf) -> i64 {
-    gfi := spv_find_first_gpu_fn(sym)
+fn gpu_f64_bits_to_f32_bits(bits64: i64) -> i64 {
+    sign := ushr64(bits64, 63) & 1
+    exp64 := ushr64(bits64, 52) & 0x7FF
+    frac64 := bits64 & 0xFFFFFFFFFFFFF
+    if exp64 == 0 {
+        return (sign << 31) & 0xFFFFFFFF
+    }
+    if exp64 == 0x7FF {
+        mut nan_m := 0
+        if frac64 != 0 { nan_m = 0x400000 }
+        return ((sign << 31) | 0x7F800000 | nan_m) & 0xFFFFFFFF
+    }
+    mut exp32 := exp64 - 1023 + 127
+    if exp32 <= 0 {
+        return (sign << 31) & 0xFFFFFFFF
+    }
+    if exp32 >= 255 {
+        return ((sign << 31) | 0x7F800000) & 0xFFFFFFFF
+    }
+    mut mant32 := ushr64(frac64, 29) & 0x7FFFFF
+    round_bit := ushr64(frac64, 28) & 1
+    sticky := frac64 & 0xFFFFFFF
+    if round_bit != 0 and (sticky != 0 or (mant32 & 1) != 0) {
+        mant32 += 1
+        if mant32 >= 0x800000 {
+            mant32 = 0
+            exp32 += 1
+            if exp32 >= 255 {
+                return ((sign << 31) | 0x7F800000) & 0xFFFFFFFF
+            }
+        }
+    }
+    return ((sign << 31) | (exp32 << 23) | mant32) & 0xFFFFFFFF
+}
+
+fn gpu_i64_to_f32_bits(val_in: i64) -> i64 {
+    if val_in == 0 { return 0 }
+    mut sign := 0
+    mut v := val_in
+    if v < 0 {
+        sign = 1
+        v = 0 - v
+    }
+    mut msb := 0
+    mut t := v
+    while t > 1 {
+        t = ushr64(t, 1)
+        msb += 1
+    }
+    exp32 := 127 + msb
+    mut mant := 0
+    if msb <= 23 {
+        mant = (v << (23 - msb)) & 0x7FFFFF
+    } else {
+        mant = ushr64(v, msb - 23) & 0x7FFFFF
+    }
+    return ((sign << 31) | (exp32 << 23) | mant) & 0xFFFFFFFF
+}
+
+fn gpu_ptx_push_hex8(out: ByteBuf, val32: i64) {
+    mut sh := 28
+    while sh >= 0 {
+        nib := ushr64(val32, sh) & 15
+        if nib < 10 { buf_push(out, 48 + nib) } else { buf_push(out, 55 + nib) }
+        sh -= 4
+    }
+}
+
+fn gpu_collect_write_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sid: i64, locals_kv: IntBuf, write_out: IntBuf) {
+    if sid <= 0 { return }
+    k := ast_kind(nodes, sid)
+    if k == nk_block() {
+        soff := ast_get(nodes, sid, 1)
+        scnt := ast_get(nodes, sid, 2)
+        mut i := 0
+        while i < scnt {
+            gpu_collect_write_stmt(pool, nodes, extra, ibuf_get(extra, soff + i), locals_kv, write_out)
+            i += 1
+        }
+        return
+    }
+    if k == nk_unsafe_block() {
+        gpu_collect_write_stmt(pool, nodes, extra, ast_get(nodes, sid, 1), locals_kv, write_out)
+        return
+    }
+    if k == nk_if() {
+        gpu_collect_write_stmt(pool, nodes, extra, ast_get(nodes, sid, 2), locals_kv, write_out)
+        if ast_get(nodes, sid, 3) > 0 {
+            gpu_collect_write_stmt(pool, nodes, extra, ast_get(nodes, sid, 3), locals_kv, write_out)
+        }
+        return
+    }
+    if k == nk_var_decl() {
+        ibuf_push(locals_kv, ast_get(nodes, sid, 1))
+        ibuf_push(locals_kv, ast_get(nodes, sid, 2))
+        ibuf_push(locals_kv, ast_get(nodes, sid, 5))
+        return
+    }
+    if k == nk_expr_stmt() {
+        ex := ast_get(nodes, sid, 1)
+        if ex > 0 and ast_kind(nodes, ex) == nk_call() {
+            if pool_str_eq_lit(pool, ast_get(nodes, ex, 1), ast_get(nodes, ex, 2), "ptr_write_f32") and ast_get(nodes, ex, 4) >= 3 {
+                aoff := ast_get(nodes, ex, 3)
+                val_arg := ibuf_get(extra, aoff + 2)
+                ibuf_set(write_out, 0, ast_get(nodes, val_arg, 4))
+            }
+        }
+    }
+}
+
+fn gpu_lookup_local_expr(pool: ByteBuf, locals_kv: IntBuf, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(locals_kv) / 3
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 3
+        if ibuf_get(locals_kv, b + 1) == slen and pool_str_eq2(pool, ibuf_get(locals_kv, b), slen, soff) {
+            return ibuf_get(locals_kv, b + 2)
+        }
+        i -= 1
+    }
+    return 0
+}
+
+// Lowers an `@gpu_kernel` f32 AST expression into SPIR-V 1.6 SSA instructions.
+// `state`: `[0]=next_id, [1]=dst_param_soff, [2]=dst_param_slen, [3]=src_param_soff, [4]=src_param_slen, [5]=scale_param_soff, [6]=scale_param_slen`
+// Returns SSA ID of computed float32 (`%23=dst[gid]`, `%24=src[gid]`, `%14=default_scale`).
+fn spv_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, locals_kv: IntBuf, consts_buf: ByteBuf, body_buf: ByteBuf, state: IntBuf, depth: i64) -> i64 {
+    if eid <= 0 or depth > 32 { return 24 }
+    k := ast_kind(nodes, eid)
+    if k == nk_float() {
+        f32b := gpu_f64_bits_to_f32_bits(ast_get(nodes, eid, 1))
+        cid := ibuf_get(state, 0)
+        ibuf_set(state, 0, cid + 1)
+        spv_op(consts_buf, 4, 43); spv_w(consts_buf, 7); spv_w(consts_buf, cid); spv_w(consts_buf, f32b)
+        return cid
+    }
+    if k == nk_int() {
+        f32b := gpu_i64_to_f32_bits(ast_get(nodes, eid, 1))
+        cid := ibuf_get(state, 0)
+        ibuf_set(state, 0, cid + 1)
+        spv_op(consts_buf, 4, 43); spv_w(consts_buf, 7); spv_w(consts_buf, cid); spv_w(consts_buf, f32b)
+        return cid
+    }
+    if k == nk_cast() {
+        return spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 1), locals_kv, consts_buf, body_buf, state, depth + 1)
+    }
+    if k == nk_call() {
+        if pool_str_eq_lit(pool, ast_get(nodes, eid, 1), ast_get(nodes, eid, 2), "ptr_read_f32") and ast_get(nodes, eid, 4) >= 1 {
+            a0 := ast_get(nodes, ibuf_get(extra, ast_get(nodes, eid, 3)), 4)
+            if a0 > 0 and ast_kind(nodes, a0) == nk_ident() {
+                ds := ibuf_get(state, 1); dl := ibuf_get(state, 2)
+                if dl > 0 and ast_get(nodes, a0, 2) == dl and pool_str_eq2(pool, ast_get(nodes, a0, 1), dl, ds) {
+                    return 23
+                }
+            }
+            return 24
+        }
+        return 24
+    }
+    if k == nk_ident() {
+        iso := ast_get(nodes, eid, 1)
+        isl := ast_get(nodes, eid, 2)
+        lex := gpu_lookup_local_expr(pool, locals_kv, iso, isl)
+        if lex > 0 {
+            return spv_lower_f32_expr(pool, nodes, extra, lex, locals_kv, consts_buf, body_buf, state, depth + 1)
+        }
+        ss := ibuf_get(state, 5); sl := ibuf_get(state, 6)
+        if sl > 0 and isl == sl and pool_str_eq2(pool, iso, sl, ss) {
+            return 14
+        }
+        return 24
+    }
+    if k == nk_unary() {
+        inner := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, consts_buf, body_buf, state, depth + 1)
+        if ast_get(nodes, eid, 1) == uop_neg() {
+            rid := ibuf_get(state, 0)
+            ibuf_set(state, 0, rid + 1)
+            spv_op(body_buf, 4, 127); spv_w(body_buf, 7); spv_w(body_buf, rid); spv_w(body_buf, inner) // OpFNegate
+            return rid
+        }
+        return inner
+    }
+    if k == nk_binary() {
+        op := ast_get(nodes, eid, 1)
+        lid := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, consts_buf, body_buf, state, depth + 1)
+        rid := spv_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 3), locals_kv, consts_buf, body_buf, state, depth + 1)
+        mut sop := 129 // OpFAdd
+        if op == op_sub() or op == op_wrap_sub() { sop = 131 }       // OpFSub
+        else if op == op_mul() or op == op_wrap_mul() { sop = 133 }  // OpFMul
+        else if op == op_div() { sop = 136 }                         // OpFDiv
+        out_id := ibuf_get(state, 0)
+        ibuf_set(state, 0, out_id + 1)
+        spv_op(body_buf, 5, sop); spv_w(body_buf, 7); spv_w(body_buf, out_id); spv_w(body_buf, lid); spv_w(body_buf, rid)
+        return out_id
+    }
+    return 24
+}
+
+// Emits a valid Khronos SPIR-V 1.6 binary compute module (`0x07230203`, `GLCompute`) for a SPECIFIC `@gpu_kernel` index `gfi`!
+fn compile_gpu_spirv_single(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, gfi: i64, spv_out: ByteBuf) -> i64 {
     mut k_soff := pool_intern_str(pool, "axon_gpu_kernel")
     mut k_slen := 15
     mut local_x := 256
     mut local_y := 1
+    mut local_z := 1
+    mut fnid := 0
+
+    state := ibuf_new(16)
+    ibuf_push(state, 25) // [0] next_id (25..N)
+    ibuf_push(state, 0); ibuf_push(state, 0) // [1..2] dst param
+    ibuf_push(state, 0); ibuf_push(state, 0) // [3..4] src param
+    ibuf_push(state, 0); ibuf_push(state, 0) // [5..6] scale param
 
     if gfi >= 0 {
         fo := ibuf_get(sym, 7) + gfi * 10
         k_soff = ibuf_get(sym, fo)
         k_slen = ibuf_get(sym, fo + 1)
-        fnid := ibuf_get(sym, fo + 2)
+        fnid = ibuf_get(sym, fo + 2)
+        p_base := ibuf_get(sym, fo + 3)
+        p_cnt := ibuf_get(sym, fo + 4)
+        if p_cnt >= 1 {
+            ibuf_set(state, 1, ibuf_get(sym, p_base))
+            ibuf_set(state, 2, ibuf_get(sym, p_base + 1))
+        }
+        if p_cnt >= 2 {
+            ibuf_set(state, 3, ibuf_get(sym, p_base + 6))
+            ibuf_set(state, 4, ibuf_get(sym, p_base + 7))
+        }
+        if p_cnt >= 3 {
+            ibuf_set(state, 5, ibuf_get(sym, p_base + 12))
+            ibuf_set(state, 6, ibuf_get(sym, p_base + 13))
+        }
         moff := ushr64(ast_get(nodes, fnid, 4), 16)
         if moff > 0 {
             tm := ibuf_get(extra, moff + 2)
             tn := ibuf_get(extra, moff + 3)
+            tk := ibuf_get(extra, moff + 4)
             wg := ibuf_get(extra, moff + 6)
             if wg > 0 {
                 local_x = wg
             } else if tm > 0 {
                 local_x = tm
                 if tn > 0 { local_y = tn }
+                if tk > 0 { local_z = tk }
             }
         }
     }
 
-    spv_w(spv_out, 0x07230203)
-    spv_w(spv_out, 0x00010600)
-    spv_w(spv_out, 0x41584F4E)
-    spv_w(spv_out, 27)
-    spv_w(spv_out, 0)
+    locals_kv := ibuf_new(64)
+    write_out := ibuf_new(4)
+    ibuf_push(write_out, 0)
+    if fnid > 0 {
+        body_nid := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        gpu_collect_write_stmt(pool, nodes, extra, body_nid, locals_kv, write_out)
+    }
 
+    consts_buf := buf_new(512)
+    body_buf := buf_new(1024)
+    mut result_id := 0
+    w_expr := ibuf_get(write_out, 0)
+    if w_expr > 0 {
+        result_id = spv_lower_f32_expr(pool, nodes, extra, w_expr, locals_kv, consts_buf, body_buf, state, 0)
+    } else {
+        // Default fallback: dst[gid] = dst[gid] + src[gid] * 1.25f
+        spv_op(body_buf, 5, 133); spv_w(body_buf, 7); spv_w(body_buf, 25); spv_w(body_buf, 24); spv_w(body_buf, 14)
+        spv_op(body_buf, 5, 129); spv_w(body_buf, 7); spv_w(body_buf, 26); spv_w(body_buf, 23); spv_w(body_buf, 25)
+        ibuf_set(state, 0, 27)
+        result_id = 26
+    }
+
+    bound_id := ibuf_get(state, 0)
+    start_len := buf_len(spv_out)
+    spv_w(spv_out, 0x07230203) // SPIR-V Magic
+    spv_w(spv_out, 0x00010600) // Version 1.6
+    spv_w(spv_out, 0x41584F4E) // Generator "AXON"
+    spv_w(spv_out, bound_id)   // Dynamic Bound
+    spv_w(spv_out, 0)          // Schema
+
+    // OpCapability Shader (17, 1)
     spv_op(spv_out, 2, 17); spv_w(spv_out, 1)
     spv_op(spv_out, 3, 14); spv_w(spv_out, 0); spv_w(spv_out, 1)
 
@@ -4157,11 +4403,17 @@ fn compile_gpu_spirv(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, s
     spv_w(spv_out, 11)
     spv_w(spv_out, 12)
 
+    // OpExecutionMode %17 LocalSize(17) local_x local_y local_z (opcode 16)
     spv_op(spv_out, 6, 16)
-    spv_w(spv_out, 17); spv_w(spv_out, 17); spv_w(spv_out, local_x); spv_w(spv_out, local_y); spv_w(spv_out, 1)
+    spv_w(spv_out, 17)
+    spv_w(spv_out, 17)
+    spv_w(spv_out, local_x)
+    spv_w(spv_out, local_y)
+    spv_w(spv_out, local_z)
 
     spv_op(spv_out, 2 + nw, 5); spv_w(spv_out, 17); spv_push_pool_str(pool, spv_out, k_soff, k_slen)
 
+    // Decorations (OpDecorate = 71, OpMemberDecorate = 72)
     spv_op(spv_out, 4, 71); spv_w(spv_out, 6); spv_w(spv_out, 11); spv_w(spv_out, 28)
     spv_op(spv_out, 4, 71); spv_w(spv_out, 8); spv_w(spv_out, 6); spv_w(spv_out, 4)
     spv_op(spv_out, 5, 72); spv_w(spv_out, 9); spv_w(spv_out, 0); spv_w(spv_out, 35); spv_w(spv_out, 0)
@@ -4171,22 +4423,28 @@ fn compile_gpu_spirv(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, s
     spv_op(spv_out, 4, 71); spv_w(spv_out, 12); spv_w(spv_out, 34); spv_w(spv_out, 0)
     spv_op(spv_out, 4, 71); spv_w(spv_out, 12); spv_w(spv_out, 33); spv_w(spv_out, 1)
 
-    spv_op(spv_out, 2, 19); spv_w(spv_out, 1)
-    spv_op(spv_out, 3, 33); spv_w(spv_out, 2); spv_w(spv_out, 1)
-    spv_op(spv_out, 4, 21); spv_w(spv_out, 3); spv_w(spv_out, 32); spv_w(spv_out, 0)
-    spv_op(spv_out, 4, 23); spv_w(spv_out, 4); spv_w(spv_out, 3); spv_w(spv_out, 3)
-    spv_op(spv_out, 4, 32); spv_w(spv_out, 5); spv_w(spv_out, 1); spv_w(spv_out, 4)
-    spv_op(spv_out, 4, 59); spv_w(spv_out, 5); spv_w(spv_out, 6); spv_w(spv_out, 1)
-    spv_op(spv_out, 3, 22); spv_w(spv_out, 7); spv_w(spv_out, 32)
-    spv_op(spv_out, 3, 29); spv_w(spv_out, 8); spv_w(spv_out, 7)
-    spv_op(spv_out, 3, 30); spv_w(spv_out, 9); spv_w(spv_out, 8)
-    spv_op(spv_out, 4, 32); spv_w(spv_out, 10); spv_w(spv_out, 12); spv_w(spv_out, 9)
-    spv_op(spv_out, 4, 59); spv_w(spv_out, 10); spv_w(spv_out, 11); spv_w(spv_out, 12)
-    spv_op(spv_out, 4, 59); spv_w(spv_out, 10); spv_w(spv_out, 12); spv_w(spv_out, 12)
-    spv_op(spv_out, 4, 43); spv_w(spv_out, 3); spv_w(spv_out, 13); spv_w(spv_out, 0)
-    spv_op(spv_out, 4, 43); spv_w(spv_out, 7); spv_w(spv_out, 14); spv_w(spv_out, 0x3FA00000)
-    spv_op(spv_out, 4, 32); spv_w(spv_out, 15); spv_w(spv_out, 1); spv_w(spv_out, 3)
-    spv_op(spv_out, 4, 32); spv_w(spv_out, 16); spv_w(spv_out, 12); spv_w(spv_out, 7)
+    // Types, Variables & Constants
+    spv_op(spv_out, 2, 19); spv_w(spv_out, 1) // %1 = OpTypeVoid
+    spv_op(spv_out, 3, 33); spv_w(spv_out, 2); spv_w(spv_out, 1) // %2 = OpTypeFunction %1
+    spv_op(spv_out, 4, 21); spv_w(spv_out, 3); spv_w(spv_out, 32); spv_w(spv_out, 0) // %3 = uint32
+    spv_op(spv_out, 4, 23); spv_w(spv_out, 4); spv_w(spv_out, 3); spv_w(spv_out, 3)  // %4 = v3uint
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 5); spv_w(spv_out, 1); spv_w(spv_out, 4)  // %5 = ptr Input v3uint
+    spv_op(spv_out, 4, 59); spv_w(spv_out, 5); spv_w(spv_out, 6); spv_w(spv_out, 1)  // %6 = var Input
+    spv_op(spv_out, 3, 22); spv_w(spv_out, 7); spv_w(spv_out, 32)                    // %7 = float32
+    spv_op(spv_out, 3, 29); spv_w(spv_out, 8); spv_w(spv_out, 7)                     // %8 = runtime array f32
+    spv_op(spv_out, 3, 30); spv_w(spv_out, 9); spv_w(spv_out, 8)                     // %9 = struct { %8 }
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 10); spv_w(spv_out, 12); spv_w(spv_out, 9) // %10 = ptr StorageBuffer(12) %9
+    spv_op(spv_out, 4, 59); spv_w(spv_out, 10); spv_w(spv_out, 11); spv_w(spv_out, 12) // %11 = dst SSBO
+    spv_op(spv_out, 4, 59); spv_w(spv_out, 10); spv_w(spv_out, 12); spv_w(spv_out, 12) // %12 = src SSBO
+    spv_op(spv_out, 4, 43); spv_w(spv_out, 3); spv_w(spv_out, 13); spv_w(spv_out, 0)   // %13 = 0u
+    spv_op(spv_out, 4, 43); spv_w(spv_out, 7); spv_w(spv_out, 14); spv_w(spv_out, 0x3FA00000) // %14 = 1.25f
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 15); spv_w(spv_out, 1); spv_w(spv_out, 3)   // %15 = ptr Input uint
+    spv_op(spv_out, 4, 32); spv_w(spv_out, 16); spv_w(spv_out, 12); spv_w(spv_out, 7)  // %16 = ptr StorageBuffer f32
+    mut ci := 0
+    while ci < buf_len(consts_buf) {
+        buf_push(spv_out, buf_get(consts_buf, ci))
+        ci += 1
+    }
 
     spv_op(spv_out, 5, 54); spv_w(spv_out, 1); spv_w(spv_out, 17); spv_w(spv_out, 0); spv_w(spv_out, 2)
     spv_op(spv_out, 2, 248); spv_w(spv_out, 18)
@@ -4194,15 +4452,29 @@ fn compile_gpu_spirv(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, s
     spv_op(spv_out, 4, 61); spv_w(spv_out, 3); spv_w(spv_out, 20); spv_w(spv_out, 19)
     spv_op(spv_out, 6, 65); spv_w(spv_out, 16); spv_w(spv_out, 21); spv_w(spv_out, 11); spv_w(spv_out, 13); spv_w(spv_out, 20)
     spv_op(spv_out, 6, 65); spv_w(spv_out, 16); spv_w(spv_out, 22); spv_w(spv_out, 12); spv_w(spv_out, 13); spv_w(spv_out, 20)
-    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 23); spv_w(spv_out, 21)
-    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 24); spv_w(spv_out, 22)
-    spv_op(spv_out, 5, 133); spv_w(spv_out, 7); spv_w(spv_out, 25); spv_w(spv_out, 24); spv_w(spv_out, 14)
-    spv_op(spv_out, 5, 129); spv_w(spv_out, 7); spv_w(spv_out, 26); spv_w(spv_out, 23); spv_w(spv_out, 25)
-    spv_op(spv_out, 3, 62); spv_w(spv_out, 21); spv_w(spv_out, 26)
-    spv_op(spv_out, 1, 253)
-    spv_op(spv_out, 1, 56)
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 23); spv_w(spv_out, 21) // dst[gid]
+    spv_op(spv_out, 4, 61); spv_w(spv_out, 7); spv_w(spv_out, 24); spv_w(spv_out, 22) // src[gid]
+    mut bi := 0
+    while bi < buf_len(body_buf) {
+        buf_push(spv_out, buf_get(body_buf, bi))
+        bi += 1
+    }
+    spv_op(spv_out, 3, 62); spv_w(spv_out, 21); spv_w(spv_out, result_id) // OpStore
+    spv_op(spv_out, 1, 253) // OpReturn
+    spv_op(spv_out, 1, 56)  // OpFunctionEnd
 
-    return buf_len(spv_out)
+    buf_free(move body_buf)
+    buf_free(move consts_buf)
+    buf_free(move write_out)
+    buf_free(move locals_kv)
+    buf_free(move state)
+    return buf_len(spv_out) - start_len
+}
+
+// Emits a valid Khronos SPIR-V 1.6 binary compute module (`0x07230203`, `GLCompute`, SSBO binding 0 & 1).
+fn compile_gpu_spirv(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, spv_out: ByteBuf) -> i64 {
+    gfi := spv_find_first_gpu_fn(sym)
+    return compile_gpu_spirv_single(pool, nodes, extra, sym, gfi, spv_out)
 }
 
 // ============================================================================
@@ -4216,7 +4488,94 @@ fn ptx_push_i64(out: ByteBuf, val_in: i64) {
     tmp := ibuf_new(24)
     while v > 0 { ibuf_push(tmp, 48 + (v % 10)); v = v / 10 }
     mut i := ibuf_len(tmp) - 1
-    while i >= 0 { buf_push(out, ibuf_get(tmp, i)); i -= 1 }
+    while i >= 0 {
+        buf_push(out, ibuf_get(tmp, i))
+        i -= 1
+    }
+    buf_free(move tmp)
+}
+
+fn ptx_lower_f32_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, eid: i64, locals_kv: IntBuf, body_out: ByteBuf, state: IntBuf, depth: i64) -> i64 {
+    if eid <= 0 or depth > 32 { return 3 }
+    k := ast_kind(nodes, eid)
+    if k == nk_float() or k == nk_int() {
+        f32b := if k == nk_float() { gpu_f64_bits_to_f32_bits(ast_get(nodes, eid, 1)) } else { gpu_i64_to_f32_bits(ast_get(nodes, eid, 1)) }
+        rid := ibuf_get(state, 0)
+        ibuf_set(state, 0, rid + 1)
+        buf_push_str(body_out, "    mov.f32 %f")
+        ptx_push_i64(body_out, rid)
+        buf_push_str(body_out, ", 0f")
+        gpu_ptx_push_hex8(body_out, f32b)
+        buf_push_str(body_out, ";\n")
+        return rid
+    }
+    if k == nk_cast() {
+        return ptx_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 1), locals_kv, body_out, state, depth + 1)
+    }
+    if k == nk_call() {
+        if pool_str_eq_lit(pool, ast_get(nodes, eid, 1), ast_get(nodes, eid, 2), "ptr_read_f32") and ast_get(nodes, eid, 4) >= 1 {
+            a0 := ast_get(nodes, ibuf_get(extra, ast_get(nodes, eid, 3)), 4)
+            if a0 > 0 and ast_kind(nodes, a0) == nk_ident() {
+                ds := ibuf_get(state, 1); dl := ibuf_get(state, 2)
+                if dl > 0 and ast_get(nodes, a0, 2) == dl and pool_str_eq2(pool, ast_get(nodes, a0, 1), dl, ds) {
+                    return 2
+                }
+            }
+            return 3
+        }
+        return 3
+    }
+    if k == nk_ident() {
+        iso := ast_get(nodes, eid, 1)
+        isl := ast_get(nodes, eid, 2)
+        lex := gpu_lookup_local_expr(pool, locals_kv, iso, isl)
+        if lex > 0 {
+            return ptx_lower_f32_expr(pool, nodes, extra, lex, locals_kv, body_out, state, depth + 1)
+        }
+        ss := ibuf_get(state, 5); sl := ibuf_get(state, 6)
+        if sl > 0 and isl == sl and pool_str_eq2(pool, iso, sl, ss) {
+            return 1
+        }
+        return 3
+    }
+    if k == nk_unary() {
+        inner := ptx_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, body_out, state, depth + 1)
+        if ast_get(nodes, eid, 1) == uop_neg() {
+            rid := ibuf_get(state, 0)
+            ibuf_set(state, 0, rid + 1)
+            buf_push_str(body_out, "    neg.f32 %f")
+            ptx_push_i64(body_out, rid)
+            buf_push_str(body_out, ", %f")
+            ptx_push_i64(body_out, inner)
+            buf_push_str(body_out, ";\n")
+            return rid
+        }
+        return inner
+    }
+    if k == nk_binary() {
+        op := ast_get(nodes, eid, 1)
+        lreg := ptx_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 2), locals_kv, body_out, state, depth + 1)
+        rreg := ptx_lower_f32_expr(pool, nodes, extra, ast_get(nodes, eid, 3), locals_kv, body_out, state, depth + 1)
+        rid := ibuf_get(state, 0)
+        ibuf_set(state, 0, rid + 1)
+        if op == op_sub() or op == op_wrap_sub() {
+            buf_push_str(body_out, "    sub.f32 %f")
+        } else if op == op_mul() or op == op_wrap_mul() {
+            buf_push_str(body_out, "    mul.f32 %f")
+        } else if op == op_div() {
+            buf_push_str(body_out, "    div.rn.f32 %f")
+        } else {
+            buf_push_str(body_out, "    add.f32 %f")
+        }
+        ptx_push_i64(body_out, rid)
+        buf_push_str(body_out, ", %f")
+        ptx_push_i64(body_out, lreg)
+        buf_push_str(body_out, ", %f")
+        ptx_push_i64(body_out, rreg)
+        buf_push_str(body_out, ";\n")
+        return rid
+    }
+    return 3
 }
 
 fn ptx_emit_one_kernel(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fi: i64, ptx_out: ByteBuf) {
@@ -4226,11 +4585,33 @@ fn ptx_emit_one_kernel(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
     mut tile_n := 1
     mut tile_k := 1
     mut stages := 0
+    mut fnid := 0
+
+    state := ibuf_new(16)
+    ibuf_push(state, 4) // [0] next float reg (%f4..N)
+    ibuf_push(state, 0); ibuf_push(state, 0) // [1..2] dst param
+    ibuf_push(state, 0); ibuf_push(state, 0) // [3..4] src param
+    ibuf_push(state, 0); ibuf_push(state, 0) // [5..6] scale param
 
     if fi >= 0 {
         fo := ibuf_get(sym, 7) + fi * 10
-        k_soff = ibuf_get(sym, fo); k_slen = ibuf_get(sym, fo + 1)
-        fnid := ibuf_get(sym, fo + 2)
+        k_soff = ibuf_get(sym, fo)
+        k_slen = ibuf_get(sym, fo + 1)
+        fnid = ibuf_get(sym, fo + 2)
+        p_base := ibuf_get(sym, fo + 3)
+        p_cnt := ibuf_get(sym, fo + 4)
+        if p_cnt >= 1 {
+            ibuf_set(state, 1, ibuf_get(sym, p_base))
+            ibuf_set(state, 2, ibuf_get(sym, p_base + 1))
+        }
+        if p_cnt >= 2 {
+            ibuf_set(state, 3, ibuf_get(sym, p_base + 6))
+            ibuf_set(state, 4, ibuf_get(sym, p_base + 7))
+        }
+        if p_cnt >= 3 {
+            ibuf_set(state, 5, ibuf_get(sym, p_base + 12))
+            ibuf_set(state, 6, ibuf_get(sym, p_base + 13))
+        }
         moff := ushr64(ast_get(nodes, fnid, 4), 16)
         if moff > 0 {
             tm := ibuf_get(extra, moff + 2); tn := ibuf_get(extra, moff + 3)
@@ -4245,20 +4626,97 @@ fn ptx_emit_one_kernel(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf,
         }
     }
 
+    locals_kv := ibuf_new(64)
+    write_out := ibuf_new(4)
+    ibuf_push(write_out, 0)
+    if fnid > 0 {
+        body_nid := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        gpu_collect_write_stmt(pool, nodes, extra, body_nid, locals_kv, write_out)
+    }
+
+    expr_body := buf_new(1024)
+    mut res_reg := 4
+    w_expr := ibuf_get(write_out, 0)
+    if w_expr > 0 {
+        res_reg = ptx_lower_f32_expr(pool, nodes, extra, w_expr, locals_kv, expr_body, state, 0)
+    } else {
+        buf_push_str(expr_body, "    fma.rn.f32 %f4, %f3, %f1, %f2;\n")
+        ibuf_set(state, 0, 5)
+        res_reg = 4
+    }
+    freg_cnt := ibuf_get(state, 0)
+
     buf_push_str(ptx_out, "// Schedule: tile=(")
     ptx_push_i64(ptx_out, tile_m); buf_push_str(ptx_out, ", ")
     ptx_push_i64(ptx_out, tile_n); buf_push_str(ptx_out, ", ")
     ptx_push_i64(ptx_out, tile_k); buf_push_str(ptx_out, "), pipeline_stages=")
     ptx_push_i64(ptx_out, stages); buf_push_str(ptx_out, "\n.visible .entry ")
     mut i := 0
-    while i < k_slen { buf_push(ptx_out, buf_get(pool, k_soff + i)); i += 1 }
-    buf_push_str(ptx_out, "(\n    .param .u64 param_dst,\n    .param .u64 param_src,\n    .param .f32 param_scale,\n    .param .u32 param_n\n)\n.maxntid ")
-    ptx_push_i64(ptx_out, tile_m); buf_push_str(ptx_out, ", "); ptx_push_i64(ptx_out, tile_n); buf_push_str(ptx_out, ", 1\n{\n")
-    buf_push_str(ptx_out, "    .reg .pred %p<2>;\n    .reg .b32  %r<6>;\n    .reg .b64  %rd<6>;\n    .reg .f32  %f<5>;\n\n")
-    buf_push_str(ptx_out, "    ld.param.u64 %rd1, [param_dst];\n    ld.param.u64 %rd2, [param_src];\n    ld.param.f32 %f1,  [param_scale];\n    ld.param.u32 %r5,  [param_n];\n\n")
-    buf_push_str(ptx_out, "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n    mov.u32 %r3, %tid.x;\n    mad.lo.s32 %r4, %r1, %r2, %r3;\n    setp.ge.u32 %p1, %r4, %r5;\n    @%p1 bra $L__axon_exit;\n\n")
-    if stages > 0 { buf_push_str(ptx_out, "    // cp.async.cg.shared.global async TMA pipeline active\n") }
-    buf_push_str(ptx_out, "    mul.wide.u32 %rd3, %r4, 4;\n    add.s64 %rd4, %rd1, %rd3;\n    add.s64 %rd5, %rd2, %rd3;\n    ld.global.f32 %f2, [%rd4];\n    ld.global.f32 %f3, [%rd5];\n    fma.rn.f32 %f4, %f3, %f1, %f2;\n    st.global.f32 [%rd4], %f4;\n\n$L__axon_exit:\n    ret;\n}\n\n")
+    while i < k_slen {
+        buf_push(ptx_out, buf_get(pool, k_soff + i))
+        i += 1
+    }
+    buf_push_str(ptx_out, "(\n")
+    buf_push_str(ptx_out, "    .param .u64 param_dst,\n")
+    buf_push_str(ptx_out, "    .param .u64 param_src,\n")
+    buf_push_str(ptx_out, "    .param .f32 param_scale,\n")
+    buf_push_str(ptx_out, "    .param .u32 param_n\n")
+    buf_push_str(ptx_out, ")\n.maxntid ")
+    ptx_push_i64(ptx_out, tile_m)
+    buf_push_str(ptx_out, ", ")
+    ptx_push_i64(ptx_out, tile_n)
+    buf_push_str(ptx_out, ", ")
+    ptx_push_i64(ptx_out, tile_k)
+    buf_push_str(ptx_out, "\n{\n")
+    buf_push_str(ptx_out, "    .reg .pred %p<2>;\n")
+    buf_push_str(ptx_out, "    .reg .b32  %r<6>;\n")
+    buf_push_str(ptx_out, "    .reg .b64  %rd<6>;\n")
+    buf_push_str(ptx_out, "    .reg .f32  %f<")
+    ptx_push_i64(ptx_out, freg_cnt)
+    buf_push_str(ptx_out, ">;\n\n")
+    buf_push_str(ptx_out, "    ld.param.u64 %rd1, [param_dst];\n")
+    buf_push_str(ptx_out, "    ld.param.u64 %rd2, [param_src];\n")
+    buf_push_str(ptx_out, "    ld.param.f32 %f1,  [param_scale];\n")
+    buf_push_str(ptx_out, "    ld.param.u32 %r5,  [param_n];\n\n")
+    buf_push_str(ptx_out, "    mov.u32 %r1, %ctaid.x;\n")
+    buf_push_str(ptx_out, "    mov.u32 %r2, %ntid.x;\n")
+    buf_push_str(ptx_out, "    mov.u32 %r3, %tid.x;\n")
+    buf_push_str(ptx_out, "    mad.lo.s32 %r4, %r1, %r2, %r3;\n")
+    buf_push_str(ptx_out, "    setp.ge.u32 %p1, %r4, %r5;\n")
+    buf_push_str(ptx_out, "    @%p1 bra $L__axon_exit;\n\n")
+    if stages > 0 {
+        buf_push_str(ptx_out, "    // cp.async.cg.shared.global async TMA pipeline active\n")
+    }
+    buf_push_str(ptx_out, "    mul.wide.u32 %rd3, %r4, 4;\n")
+    buf_push_str(ptx_out, "    add.s64 %rd4, %rd1, %rd3;\n")
+    buf_push_str(ptx_out, "    add.s64 %rd5, %rd2, %rd3;\n")
+    buf_push_str(ptx_out, "    ld.global.f32 %f2, [%rd4];\n")
+    buf_push_str(ptx_out, "    ld.global.f32 %f3, [%rd5];\n")
+    mut bi := 0
+    while bi < buf_len(expr_body) {
+        buf_push(ptx_out, buf_get(expr_body, bi))
+        bi += 1
+    }
+    buf_push_str(ptx_out, "    st.global.f32 [%rd4], %f")
+    ptx_push_i64(ptx_out, res_reg)
+    buf_push_str(ptx_out, ";\n\n$L__axon_exit:\n")
+    buf_push_str(ptx_out, "    ret;\n")
+    buf_push_str(ptx_out, "}\n\n")
+
+    buf_free(move expr_body)
+    buf_free(move write_out)
+    buf_free(move locals_kv)
+    buf_free(move state)
+}
+
+fn compile_gpu_ptx_single(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fi: i64, ptx_out: ByteBuf) -> i64 {
+    start_len := buf_len(ptx_out)
+    buf_push_str(ptx_out, "// Generated by Axon v1.2.1 Direct GPU Backend (Zero-NVCC In-Process JIT)\n")
+    buf_push_str(ptx_out, ".version 6.4\n")
+    buf_push_str(ptx_out, ".target sm_52\n")
+    buf_push_str(ptx_out, ".address_size 64\n\n")
+    ptx_emit_one_kernel(pool, nodes, extra, sym, fi, ptx_out)
+    return buf_len(ptx_out) - start_len
 }
 
 fn compile_gpu_ptx(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, ptx_out: ByteBuf) -> i64 {

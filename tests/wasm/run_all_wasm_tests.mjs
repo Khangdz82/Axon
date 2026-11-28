@@ -26,6 +26,7 @@ const NATIVE_ONLY = new Set([
   "60_phase3_fonts_3d_tex_aot_full_suite.ax",
   "61_security_phase4_hostile.ax",
   "61_ultra_perf_fidelity_deep_sec_audit.ax",
+  "66_in_process_jit_hot_reload.ax",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {

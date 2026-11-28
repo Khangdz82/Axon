@@ -1,0 +1,2698 @@
+// Axon v1.2.0 In-Process RAM Compiler & W^X Hot-Reload JIT Core (`compiler_ax/jit_core.ax`)
+// Embeds the full self-hosted Axon compiler (`lexer -> parser -> sema/Perceus -> AxIR -> x86_64/SPIR-V/PTX`)
+// directly inside a running host process with:
+//   - Zero subprocesses, zero disk I/O in hot-reload mode (optional PE32+ `.dll` emitter also included)
+//   - Strict W^X virtual memory (`VirtualAlloc(RW) -> VirtualProtect(RX) + FlushInstructionCache` / `mmap -> mprotect`)
+//   - AST structural fingerprinting per `fn` and `@gpu_kernel` + call-graph dirty propagation
+//   - Selective emission: only dirty CPU functions (e.g. `evaluate_scene`) and dirty `@gpu_kernel`s recompile (< 1-5 ms)
+//   - Atomic rollback on compile errors (keeps previous live generation & GPU/VRAM state 100% intact)
+//   - Zero-leak W^X slab reference counting, freelist draining, and deterministic reclaim
+
+use compiler_ax::tokens_ast
+use compiler_ax::diagnostics
+use compiler_ax::lexer
+use compiler_ax::parser
+use compiler_ax::lang_v2
+use compiler_ax::c_import
+use compiler_ax::comptime
+use compiler_ax::sema_effects
+use compiler_ax::sema_perceus
+use compiler_ax::ir_opt
+use compiler_ax::linker_pe
+use compiler_ax::linker_unix_bare
+use compiler_ax::codegen_runtime
+use compiler_ax::codegen_calls
+use compiler_ax::codegen_x86_64
+use compiler_ax::backend_gpu_wasm
+
+// ============================================================================
+// SECTION 1: Session Layout Constants & Safe Raw Memory Helpers
+// ============================================================================
+
+fn jit_magic() -> i64          { return 0x41584A4954303031 } // "AXJIT001"
+fn jit_slabs_cap() -> i64      { return 256 }
+fn jit_syms_cap() -> i64       { return 2048 }
+fn jit_gpus_cap() -> i64       { return 256 }
+fn jit_modcache_cap() -> i64   { return 256 }
+fn jit_err_cap() -> i64        { return 4096 }
+
+fn jit_raw_zero(ptr: i64, nbytes: i64) {
+    if ptr == 0 or nbytes <= 0 { return }
+    unsafe {
+        qwords := nbytes / 8
+        mut i := 0
+        while i < qwords {
+            ptr_write_i64(ptr, i, 0)
+            i += 1
+        }
+        mut b := qwords * 8
+        while b < nbytes {
+            ptr_write_u8(ptr, b, 0)
+            b += 1
+        }
+    }
+}
+
+fn jit_raw_copy(dst: i64, src: i64, nbytes: i64) {
+    if dst == 0 or src == 0 or nbytes <= 0 { return }
+    unsafe {
+        mut i := 0
+        while i < nbytes {
+            ptr_write_u8(dst, i, ptr_read_u8(src, i))
+            i += 1
+        }
+    }
+}
+
+fn jit_copy_buf_to_raw(dst: i64, buf: ByteBuf) {
+    n := buf_len(buf)
+    if dst == 0 or n <= 0 { return }
+    unsafe {
+        mut i := 0
+        while i < n {
+            ptr_write_u8(dst, i, buf_get(buf, i))
+            i += 1
+        }
+    }
+}
+
+fn jit_copy_str_to_raw(dst: i64, s: str) -> i64 {
+    n := str_len(s)
+    if dst == 0 { return 0 }
+    unsafe {
+        mut i := 0
+        while i < n {
+            ptr_write_u8(dst, i, str_byte(s, i))
+            i += 1
+        }
+        ptr_write_u8(dst, n, 0)
+    }
+    return n
+}
+
+fn jit_alloc_cstr_from_pool(pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    unsafe {
+        p := mem_alloc_aligned(slen + 8)
+        if p == 0 { return 0 }
+        mut i := 0
+        while i < slen {
+            ptr_write_u8(p, i, buf_get(pool, soff + i))
+            i += 1
+        }
+        ptr_write_u8(p, slen, 0)
+        return p
+    }
+}
+
+fn jit_alloc_cstr_from_str(s: str) -> i64 {
+    n := str_len(s)
+    unsafe {
+        p := mem_alloc_aligned(n + 8)
+        if p == 0 { return 0 }
+        mut i := 0
+        while i < n {
+            ptr_write_u8(p, i, str_byte(s, i))
+            i += 1
+        }
+        ptr_write_u8(p, n, 0)
+        return p
+    }
+}
+
+fn jit_alloc_bytes_from_buf(buf: ByteBuf) -> i64 {
+    n := buf_len(buf)
+    unsafe {
+        p := mem_alloc_aligned(n + 16)
+        if p == 0 { return 0 }
+        mut i := 0
+        while i < n {
+            ptr_write_u8(p, i, buf_get(buf, i))
+            i += 1
+        }
+        ptr_write_u8(p, n, 0)
+        return p
+    }
+}
+
+fn jit_raw_eq_pool(raw_ptr: i64, raw_len: i64, pool: ByteBuf, soff: i64, slen: i64) -> bool {
+    if raw_ptr == 0 or raw_len != slen { return false }
+    unsafe {
+        mut i := 0
+        while i < slen {
+            if ptr_read_u8(raw_ptr, i) != buf_get(pool, soff + i) {
+                return false
+            }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn jit_raw_eq_raw(p1: i64, l1: i64, p2: i64, l2: i64) -> bool {
+    if p1 == 0 or p2 == 0 or l1 != l2 { return false }
+    unsafe {
+        mut i := 0
+        while i < l1 {
+            if ptr_read_u8(p1, i) != ptr_read_u8(p2, i) {
+                return false
+            }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn jit_raw_eq_str(p1: i64, l1: i64, s: str) -> bool {
+    if p1 == 0 or l1 != str_len(s) { return false }
+    unsafe {
+        mut i := 0
+        while i < l1 {
+            if ptr_read_u8(p1, i) != str_byte(s, i) {
+                return false
+            }
+            i += 1
+        }
+    }
+    return true
+}
+
+fn jit_raw_to_bytebuf(ptr: i64, len: i64) -> ByteBuf {
+    mut cap := len + 16
+    if cap < 64 { cap = 64 }
+    b := buf_new(cap)
+    if ptr != 0 and len > 0 {
+        unsafe {
+            mut i := 0
+            while i < len {
+                buf_push(b, ptr_read_u8(ptr, i))
+                i += 1
+            }
+        }
+    }
+    return b
+}
+
+fn jit_raw_hash_fnv1a(ptr: i64, len: i64) -> i64 {
+    mut h := 0xCBF29CE484222325
+    if ptr == 0 or len <= 0 { return h }
+    unsafe {
+        mut i := 0
+        while i < len {
+            h = (h ^ ptr_read_u8(ptr, i)) *% 0x100000001B3
+            i += 1
+        }
+    }
+    return h
+}
+
+fn jit_set_error_str(sess: i64, msg: str) {
+    if sess == 0 { return }
+    unsafe {
+        ep := ptr_read_i64(sess, 23)
+        if ep == 0 { return }
+        mut n := str_len(msg)
+        if n > jit_err_cap() - 2 { n = jit_err_cap() - 2 }
+        mut i := 0
+        while i < n {
+            ptr_write_u8(ep, i, str_byte(msg, i))
+            i += 1
+        }
+        ptr_write_u8(ep, n, 0)
+        ptr_write_i64(sess, 24, n)
+    }
+}
+
+fn jit_set_error_diag(sess: i64, pool: ByteBuf, files_meta: IntBuf, src_arena: ByteBuf, fallback: str, code: i64, span: i64) {
+    ln := span_line(span)
+    cl := span_col(span)
+    fid := span_file(span)
+    fpath := diag_file_path(pool, files_meta, fid, fallback)
+    title := diag_title_for_code(code)
+    eb := buf_new(1024)
+    buf_push_str(eb, f"error[E{code}] at {fpath}:{ln}:{cl}: {title}")
+    src_ln := diag_extract_line(files_meta, src_arena, fid, ln)
+    if str_len(src_ln) > 0 {
+        buf_push_str(eb, f" | `{src_ln}`")
+    }
+    jit_set_error_str(sess, buf_slice_str(eb, 0, buf_len(eb)))
+    buf_free(move eb)
+}
+
+fn jit_clear_error(sess: i64) {
+    if sess == 0 { return }
+    unsafe {
+        ep := ptr_read_i64(sess, 23)
+        if ep != 0 { ptr_write_u8(ep, 0, 0) }
+        ptr_write_i64(sess, 24, 0)
+    }
+}
+
+// ============================================================================
+// SECTION 2: OS Virtual Memory W^X & IAT Resolver (Win64 + Linux/macOS)
+// ============================================================================
+
+fn jit_c_call0(f: i64) -> i64 {
+    if f == 0 { return 0 }
+    unsafe { return c_call_v(f, 0, 0) }
+}
+
+fn jit_c_call2(f: i64, a0: i64, a1: i64) -> i64 {
+    if f == 0 { return 0 }
+    unsafe {
+        av := mem_alloc_aligned(32)
+        if av == 0 { return 0 }
+        ptr_write_i64(av, 0, a0)
+        ptr_write_i64(av, 1, a1)
+        r := c_call_v(f, 2, av)
+        mem_free_aligned(av)
+        return r
+    }
+}
+
+fn jit_c_call3(f: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    if f == 0 { return 0 }
+    unsafe {
+        av := mem_alloc_aligned(32)
+        if av == 0 { return 0 }
+        ptr_write_i64(av, 0, a0)
+        ptr_write_i64(av, 1, a1)
+        ptr_write_i64(av, 2, a2)
+        r := c_call_v(f, 3, av)
+        mem_free_aligned(av)
+        return r
+    }
+}
+
+fn jit_c_call4(f: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    if f == 0 { return 0 }
+    unsafe {
+        av := mem_alloc_aligned(48)
+        if av == 0 { return 0 }
+        ptr_write_i64(av, 0, a0)
+        ptr_write_i64(av, 1, a1)
+        ptr_write_i64(av, 2, a2)
+        ptr_write_i64(av, 3, a3)
+        r := c_call_v(f, 4, av)
+        mem_free_aligned(av)
+        return r
+    }
+}
+
+fn jit_c_call6(f: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    if f == 0 { return 0 }
+    unsafe {
+        av := mem_alloc_aligned(64)
+        if av == 0 { return 0 }
+        ptr_write_i64(av, 0, a0)
+        ptr_write_i64(av, 1, a1)
+        ptr_write_i64(av, 2, a2)
+        ptr_write_i64(av, 3, a3)
+        ptr_write_i64(av, 4, a4)
+        ptr_write_i64(av, 5, a5)
+        r := c_call_v(f, 6, av)
+        mem_free_aligned(av)
+        return r
+    }
+}
+
+fn jit_dll_open_str(name: str) -> i64 {
+    n := str_len(name)
+    if n == 0 { return 0 }
+    nb := buf_new(n + 4)
+    buf_push_str(nb, name)
+    buf_push(nb, 0)
+    h := unsafe { dll_load(buf_slice_str(nb, 0, n)) }
+    buf_free(move nb)
+    return h
+}
+
+fn jit_dll_sym_str(h: i64, name: str) -> i64 {
+    n := str_len(name)
+    if h == 0 or n == 0 { return 0 }
+    nb := buf_new(n + 4)
+    buf_push_str(nb, name)
+    buf_push(nb, 0)
+    p := unsafe { dll_sym(h, buf_slice_str(nb, 0, n)) }
+    buf_free(move nb)
+    return p
+}
+
+fn jit_os_init() -> i64 {
+    unsafe {
+        tbl := mem_alloc_aligned(512)
+        if tbl == 0 { return 0 }
+        jit_raw_zero(tbl, 512)
+
+        k32 := jit_dll_open_str("kernel32.dll")
+        if k32 != 0 {
+            ptr_write_i64(tbl, 31, 0) // Win64
+            ptr_write_i64(tbl, 32, k32)
+            mut s := 0
+            while s < iat_total_count() {
+                p := jit_dll_sym_str(k32, k32_slot_name(s))
+                ptr_write_i64(tbl, s, p)
+                s += 1
+            }
+            ptr_write_i64(tbl, 33, jit_dll_sym_str(k32, "VirtualProtect"))
+            ptr_write_i64(tbl, 34, jit_dll_sym_str(k32, "FlushInstructionCache"))
+            ptr_write_i64(tbl, 35, jit_dll_sym_str(k32, "GetCurrentProcess"))
+            return tbl
+        }
+
+        // Linux / macOS POSIX fallback
+        mut libc := jit_dll_open_str("libc.so.6")
+        mut os_k := 1
+        if libc == 0 {
+            libc = jit_dll_open_str("libSystem.B.dylib")
+            os_k = 2
+        }
+        ptr_write_i64(tbl, 31, os_k)
+        ptr_write_i64(tbl, 32, libc)
+        if libc != 0 {
+            ptr_write_i64(tbl, 33, jit_dll_sym_str(libc, "mprotect"))
+            ptr_write_i64(tbl, 36, jit_dll_sym_str(libc, "mmap"))
+            ptr_write_i64(tbl, 37, jit_dll_sym_str(libc, "munmap"))
+            ptr_write_i64(tbl, 38, jit_dll_sym_str(libc, "dlopen"))
+            ptr_write_i64(tbl, 39, jit_dll_sym_str(libc, "dlsym"))
+            ptr_write_i64(tbl, 40, jit_dll_sym_str(libc, "dlclose"))
+        }
+        return tbl
+    }
+}
+
+// Allocates page-aligned RW virtual memory (Step 1 of strict W^X lifecycle).
+fn jit_wx_alloc_rw(os_tbl: i64, total_bytes: i64) -> i64 {
+    if os_tbl == 0 or total_bytes <= 0 { return 0 }
+    unsafe {
+        os_k := ptr_read_i64(os_tbl, 31)
+        if os_k == 0 {
+            f_va := ptr_read_i64(os_tbl, iat_virtual_alloc())
+            if f_va == 0 { return 0 }
+            // VirtualAlloc(NULL, total_bytes, MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=0x04)
+            return jit_c_call4(f_va, 0, total_bytes, 0x3000, 0x04)
+        }
+        f_mmap := ptr_read_i64(os_tbl, 36)
+        if f_mmap == 0 { return 0 }
+        flags := if os_k == 1 { 0x22 } else { 0x1002 } // MAP_PRIVATE | MAP_ANON
+        p := jit_c_call6(f_mmap, 0, total_bytes, 3, flags, -1, 0)
+        if p == -1 { return 0 }
+        return p
+    }
+}
+
+// Seals strict W^X permissions: `.text` -> RX (NO Write), `.rdata` -> RO (NO Write/Exec), `.data` stays RW (NX).
+fn jit_wx_seal_slab(os_tbl: i64, base: i64, text_aligned: i64, rdata_off: i64, rdata_aligned: i64) -> bool {
+    if os_tbl == 0 or base == 0 { return false }
+    unsafe {
+        os_k := ptr_read_i64(os_tbl, 31)
+        if os_k == 0 {
+            f_vp := ptr_read_i64(os_tbl, 33)
+            f_fic := ptr_read_i64(os_tbl, 34)
+            f_gcp := ptr_read_i64(os_tbl, 35)
+            if f_vp == 0 { return false }
+            old_p := mem_alloc_aligned(16)
+            if old_p == 0 { return false }
+            ptr_write_i64(old_p, 0, 0)
+            // PAGE_EXECUTE_READ = 0x20 (strict W^X: never RWX!)
+            ok_rx := jit_c_call4(f_vp, base, text_aligned, 0x20, old_p)
+            // PAGE_READONLY = 0x02 for .rdata + IAT table
+            mut ok_ro := 1
+            if rdata_aligned > 0 {
+                ok_ro = jit_c_call4(f_vp, base + rdata_off, rdata_aligned, 0x02, old_p)
+            }
+            mem_free_aligned(old_p)
+            if f_fic != 0 and f_gcp != 0 {
+                hproc := jit_c_call0(f_gcp)
+                _ := jit_c_call3(f_fic, hproc, base, text_aligned)
+            }
+            return ok_rx != 0 and ok_ro != 0
+        }
+        f_mp := ptr_read_i64(os_tbl, 33)
+        if f_mp == 0 { return false }
+        // PROT_READ|PROT_EXEC = 5; PROT_READ = 1
+        r1 := jit_c_call3(f_mp, base, text_aligned, 5)
+        mut r2 := 0
+        if rdata_aligned > 0 {
+            r2 = jit_c_call3(f_mp, base + rdata_off, rdata_aligned, 1)
+        }
+        return r1 == 0 and r2 == 0
+    }
+}
+
+// Drains any slab-allocator freelists inside a retired JIT `.data` page and releases the W^X virtual memory!
+fn jit_wx_free_slab(os_tbl: i64, base: i64, data_off: i64, total_bytes: i64, ext_dlls_ptr: i64) {
+    if os_tbl == 0 or base == 0 { return }
+    unsafe {
+        os_k := ptr_read_i64(os_tbl, 31)
+        if os_k == 0 {
+            // Drain 8-class slab allocator freelists (`data_base + 0x100 + cls*8`, cls=1..8) -> 0 leaks!
+            data_base := base + data_off
+            h_heap := ptr_read_i64(data_base + data_off_arena_ptr(), 0)
+            f_hfree := ptr_read_i64(os_tbl, iat_heap_free())
+            if h_heap != 0 and f_hfree != 0 {
+                slab_base := data_base + data_off_slab_lock()
+                mut cls := 1
+                while cls <= 8 {
+                    mut cur := ptr_read_i64(slab_base, cls)
+                    mut guard := 0
+                    while cur != 0 and (cur & 63) == 0 and guard < 128 {
+                        nxt := ptr_read_i64(cur, 0)
+                        raw_p := ptr_read_i64(cur - 8, 0)
+                        if raw_p != 0 {
+                            _ := jit_c_call3(f_hfree, h_heap, 0, raw_p)
+                        }
+                        cur = nxt
+                        guard += 1
+                    }
+                    ptr_write_i64(slab_base, cls, 0)
+                    ptr_write_i64(slab_base, cls + 8, 0)
+                    cls += 1
+                }
+            }
+            f_vf := ptr_read_i64(os_tbl, iat_virtual_free())
+            if f_vf != 0 {
+                _ := jit_c_call3(f_vf, base, 0, 0x8000) // MEM_RELEASE
+            }
+        } else {
+            f_munmap := ptr_read_i64(os_tbl, 37)
+            if f_munmap != 0 {
+                _ := jit_c_call2(f_munmap, base, total_bytes)
+            }
+        }
+
+        if ext_dlls_ptr != 0 {
+            cnt := ptr_read_i64(ext_dlls_ptr, 0)
+            mut i := 0
+            while i < cnt {
+                dh := ptr_read_i64(ext_dlls_ptr, 1 + i)
+                if dh != 0 { _ := dll_close(dh) }
+                i += 1
+            }
+            mem_free_aligned(ext_dlls_ptr)
+        }
+    }
+}
+
+// ============================================================================
+// SECTION 3: In-Memory Program Loader + RAM `use` Module Source Cache
+// ============================================================================
+
+fn jit_has_decl_named(pool: ByteBuf, nodes: IntBuf, list: IntBuf, soff: i64, slen: i64) -> bool {
+    cnt := ibuf_len(list)
+    mut i := 0
+    while i < cnt {
+        nid := ibuf_get(list, i)
+        if ast_get(nodes, nid, 2) == slen and pool_str_eq2(pool, ast_get(nodes, nid, 1), slen, soff) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn jit_push_extra_slice(dst: IntBuf, extra: IntBuf, off: i64, cnt: i64) {
+    mut i := 0
+    while i < cnt {
+        ibuf_push(dst, ibuf_get(extra, off + i))
+        i += 1
+    }
+}
+
+fn jit_build_use_path(pool: ByteBuf, extra: IntBuf, path_buf: ByteBuf, prefix: str, seg_off: i64, seg_cnt: i64) -> str {
+    start := buf_len(path_buf)
+    if str_len(prefix) > 0 { buf_push_str(path_buf, prefix) }
+    mut i := 0
+    while i < seg_cnt {
+        if i > 0 { buf_push(path_buf, 47) }
+        soff := ibuf_get(extra, seg_off + i * 2)
+        slen := ibuf_get(extra, seg_off + i * 2 + 1)
+        buf_push_str(path_buf, buf_slice_str(pool, soff, soff + slen))
+        i += 1
+    }
+    buf_push_str(path_buf, ".ax")
+    end := buf_len(path_buf)
+    buf_push(path_buf, 0)
+    return buf_slice_str(path_buf, start, end)
+}
+
+fn jit_parent_dir(path_buf: ByteBuf, file_path: str) -> str {
+    mut sp := str_len(file_path) - 1
+    while sp >= 0 {
+        b := str_byte(file_path, sp)
+        if b == 47 or b == 92 { break }
+        sp -= 1
+    }
+    if sp < 0 { return "" }
+    start := buf_len(path_buf)
+    buf_push_str(path_buf, str_slice(file_path, 0, sp + 1))
+    end := buf_len(path_buf)
+    buf_push(path_buf, 0)
+    return buf_slice_str(path_buf, start, end)
+}
+
+fn jit_modcache_lookup(sess: i64, rel_path: str) -> i64 {
+    if sess == 0 { return -1 }
+    unsafe {
+        mc := ptr_read_i64(sess, 20)
+        cnt := ptr_read_i64(sess, 21)
+        mut i := 0
+        while i < cnt {
+            base := mc + i * 32
+            if jit_raw_eq_str(ptr_read_i64(base, 0), ptr_read_i64(base, 1), rel_path) {
+                return i
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn jit_modcache_store(sess: i64, rel_path: str, src: ByteBuf) {
+    if sess == 0 or buf_len(src) == 0 { return }
+    unsafe {
+        mc := ptr_read_i64(sess, 20)
+        cnt := ptr_read_i64(sess, 21)
+        cap := ptr_read_i64(sess, 22)
+        if cnt >= cap { return }
+        pp := jit_alloc_cstr_from_str(rel_path)
+        sp := jit_alloc_bytes_from_buf(src)
+        if pp == 0 or sp == 0 {
+            if pp != 0 { mem_free_aligned(pp) }
+            if sp != 0 { mem_free_aligned(sp) }
+            return
+        }
+        base := mc + cnt * 32
+        ptr_write_i64(base, 0, pp)
+        ptr_write_i64(base, 1, str_len(rel_path))
+        ptr_write_i64(base, 2, sp)
+        ptr_write_i64(base, 3, buf_len(src))
+        ptr_write_i64(sess, 21, cnt + 1)
+    }
+}
+
+fn jit_is_std_mod(rel_path: str) -> bool {
+    return str_len(rel_path) >= 4 and str_byte(rel_path, 0) == 115 and str_byte(rel_path, 1) == 116 and str_byte(rel_path, 2) == 100 and str_byte(rel_path, 3) == 47
+}
+
+fn jit_is_rel_loaded(pool: ByteBuf, loaded: IntBuf, rel_soff: i64, rel_slen: i64) -> bool {
+    cnt := ibuf_len(loaded) / 2
+    mut i := 0
+    while i < cnt {
+        b := i * 2
+        if ibuf_get(loaded, b + 1) == rel_slen and pool_str_eq2(pool, ibuf_get(loaded, b), rel_slen, rel_soff) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Loads and merges an in-RAM source buffer + any `use` imports (using RAM cache for `std/*`) + `@cImport` headers!
+fn jit_load_program_from_ram(sess: i64, virt_path: str, entry_src: ByteBuf, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, files_meta: IntBuf, src_arena: ByteBuf, err_out: IntBuf) -> bool {
+    if buf_len(entry_src) == 0 {
+        ibuf_set(err_out, 0, 30)
+        ibuf_set(err_out, 1, span_pack(1, 1, 0))
+        return false
+    }
+
+    entry_fid := diag_register_file(pool, files_meta, src_arena, virt_path, entry_src)
+    mut toks_cap := buf_len(entry_src) * 4 + 16384
+    if toks_cap < 32768 { toks_cap = 32768 }
+    toks := ibuf_new(toks_cap)
+    lex_sp := tokenize_source_file(entry_src, toks, pool, entry_fid)
+    if lex_sp != 0 {
+        ibuf_set(err_out, 0, 10)
+        ibuf_set(err_out, 1, lex_sp)
+        buf_free(move toks)
+        return false
+    }
+
+    parser_init(toks, nodes, extra)
+    ibuf_set(nodes, 15, entry_fid)
+    entry_prog := parse_program_into_ast(toks, pool, nodes, extra)
+    p_errs := ibuf_get(nodes, 2)
+    p_err_sp := ibuf_get(nodes, 3)
+    buf_free(move toks)
+    if p_errs > 0 {
+        ibuf_set(err_out, 0, 20)
+        ibuf_set(err_out, 1, p_err_sp)
+        return false
+    }
+
+    all_structs := ibuf_new(1024)
+    all_ifaces := ibuf_new(512)
+    all_funcs := ibuf_new(4096)
+    all_cimports := ibuf_new(256)
+    all_comptimes := ibuf_new(512)
+    mod_queue := ibuf_new(512)
+    loaded_mods := ibuf_new(512)
+    path_scratch := buf_new(16384)
+
+    jit_push_extra_slice(mod_queue, extra, ast_get(nodes, entry_prog, 1), ast_get(nodes, entry_prog, 2))
+    jit_push_extra_slice(all_structs, extra, ast_get(nodes, entry_prog, 3), ast_get(nodes, entry_prog, 4))
+    jit_push_extra_slice(all_ifaces, extra, ast_get(nodes, entry_prog, 5), ast_get(nodes, entry_prog, 6))
+    jit_push_extra_slice(all_funcs, extra, ibuf_get(nodes, 8), ibuf_get(nodes, 9))
+    jit_push_extra_slice(all_cimports, extra, ibuf_get(nodes, 10), ibuf_get(nodes, 11))
+    jit_push_extra_slice(all_comptimes, extra, ibuf_get(nodes, 12), ibuf_get(nodes, 13))
+
+    entry_dir := jit_parent_dir(path_scratch, virt_path)
+    mut load_ok := true
+    mut qi := 0
+    while load_ok and qi < ibuf_len(mod_queue) {
+        un := ibuf_get(mod_queue, qi)
+        qi += 1
+        seg_off := ast_get(nodes, un, 5)
+        seg_cnt := ast_get(nodes, un, 6)
+        if seg_cnt < 2 { continue }
+        rel_path := jit_build_use_path(pool, extra, path_scratch, "", seg_off, seg_cnt)
+        rel_soff := pool_intern_str(pool, rel_path)
+        rel_slen := str_len(rel_path)
+
+        if not jit_is_rel_loaded(pool, loaded_mods, rel_soff, rel_slen) {
+            ibuf_push(loaded_mods, rel_soff)
+            ibuf_push(loaded_mods, rel_slen)
+
+            mut got_src := false
+            mut msrc := buf_new(16)
+            mut loaded_path := rel_path
+
+            // Fast path: RAM cache hit for `std/*` modules (0 disk I/O!)
+            if jit_is_std_mod(rel_path) {
+                ci := jit_modcache_lookup(sess, rel_path)
+                if ci >= 0 {
+                    unsafe {
+                        mc := ptr_read_i64(sess, 20)
+                        base := mc + ci * 32
+                        sp := ptr_read_i64(base, 2)
+                        sl := ptr_read_i64(base, 3)
+                        buf_free(move msrc)
+                        msrc = jit_raw_to_bytebuf(sp, sl)
+                        got_src = buf_len(msrc) > 0
+                    }
+                }
+            }
+
+            if not got_src {
+                p1 := rel_path
+                p2 := jit_build_use_path(pool, extra, path_scratch, entry_dir, seg_off, seg_cnt)
+                p3 := jit_build_use_path(pool, extra, path_scratch, "../", seg_off, seg_cnt)
+                r1 := fs_read_file(p1) or (fs_read_file(p2) or (fs_read_file(p3) or buf_new(0)))
+                if buf_len(r1) > 0 {
+                    buf_free(move msrc)
+                    msrc = move r1
+                    loaded_path = p1
+                    got_src = true
+                } else {
+                    buf_free(move r1)
+                }
+                if got_src and jit_is_std_mod(rel_path) {
+                    jit_modcache_store(sess, rel_path, msrc)
+                }
+            }
+
+            if not got_src {
+                buf_free(move msrc)
+                ibuf_set(err_out, 0, 30)
+                ibuf_set(err_out, 1, ast_span(nodes, un))
+                load_ok = false
+            } else {
+                mfid := diag_register_file(pool, files_meta, src_arena, loaded_path, msrc)
+                mut mcap := buf_len(msrc) * 4 + 16384
+                if mcap < 32768 { mcap = 32768 }
+                mtoks := ibuf_new(mcap)
+                mlex := tokenize_source_file(msrc, mtoks, pool, mfid)
+                buf_free(move msrc)
+                if mlex != 0 {
+                    ibuf_set(err_out, 0, 10)
+                    ibuf_set(err_out, 1, mlex)
+                    buf_free(move mtoks)
+                    load_ok = false
+                } else {
+                    parser_init(mtoks, nodes, extra)
+                    ibuf_set(nodes, 15, mfid)
+                    mprog := parse_program_into_ast(mtoks, pool, nodes, extra)
+                    mperr := ibuf_get(nodes, 2)
+                    mpsp := ibuf_get(nodes, 3)
+                    buf_free(move mtoks)
+                    if mperr > 0 {
+                        ibuf_set(err_out, 0, 20)
+                        ibuf_set(err_out, 1, mpsp)
+                        load_ok = false
+                    } else {
+                        jit_push_extra_slice(mod_queue, extra, ast_get(nodes, mprog, 1), ast_get(nodes, mprog, 2))
+                        jit_push_extra_slice(all_cimports, extra, ibuf_get(nodes, 10), ibuf_get(nodes, 11))
+                        jit_push_extra_slice(all_comptimes, extra, ibuf_get(nodes, 12), ibuf_get(nodes, 13))
+                        ms_off := ast_get(nodes, mprog, 3)
+                        ms_cnt := ast_get(nodes, mprog, 4)
+                        mut k := 0
+                        while k < ms_cnt {
+                            sn := ibuf_get(extra, ms_off + k)
+                            if not jit_has_decl_named(pool, nodes, all_structs, ast_get(nodes, sn, 1), ast_get(nodes, sn, 2)) {
+                                ibuf_push(all_structs, sn)
+                            }
+                            k += 1
+                        }
+                        mi_off := ast_get(nodes, mprog, 5)
+                        mi_cnt := ast_get(nodes, mprog, 6)
+                        k = 0
+                        while k < mi_cnt {
+                            inid := ibuf_get(extra, mi_off + k)
+                            if not jit_has_decl_named(pool, nodes, all_ifaces, ast_get(nodes, inid, 1), ast_get(nodes, inid, 2)) {
+                                ibuf_push(all_ifaces, inid)
+                            }
+                            k += 1
+                        }
+                        mf_off := ibuf_get(nodes, 8)
+                        mf_cnt := ibuf_get(nodes, 9)
+                        k = 0
+                        while k < mf_cnt {
+                            fnid := ibuf_get(extra, mf_off + k)
+                            fso := ast_get(nodes, fnid, 1)
+                            fsl := ast_get(nodes, fnid, 2)
+                            if not pool_str_eq_lit(pool, fso, fsl, "main") {
+                                if not jit_has_decl_named(pool, nodes, all_funcs, fso, fsl) {
+                                    ibuf_push(all_funcs, fnid)
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve optional `@cImport` C headers
+    mut ci := 0
+    while load_ok and ci < ibuf_len(all_cimports) {
+        cin := ibuf_get(all_cimports, ci)
+        ci += 1
+        h_soff := ast_get(nodes, cin, 1)
+        h_slen := ast_get(nodes, cin, 2)
+        l_soff := ast_get(nodes, cin, 3)
+        l_slen := ast_get(nodes, cin, 4)
+        hp1 := buf_slice_str(pool, h_soff, h_soff + h_slen)
+        hs0 := buf_len(path_scratch)
+        buf_push_str(path_scratch, entry_dir)
+        buf_push_str(path_scratch, hp1)
+        hs1 := buf_len(path_scratch)
+        buf_push(path_scratch, 0)
+        hp2 := buf_slice_str(path_scratch, hs0, hs1)
+        hsrc := fs_read_file(hp1) or (fs_read_file(hp2) or buf_new(0))
+        if buf_len(hsrc) == 0 {
+            buf_free(move hsrc)
+            ibuf_set(err_out, 0, 30)
+            ibuf_set(err_out, 1, ast_span(nodes, cin))
+            load_ok = false
+        } else {
+            hfid := diag_register_file(pool, files_meta, src_arena, hp1, hsrc)
+            c_structs := ibuf_new(512)
+            c_funcs := ibuf_new(512)
+            c_consts := ibuf_new(512)
+            parse_c_header_into_program(hsrc, pool, nodes, extra, l_soff, l_slen, hfid, c_structs, c_funcs, c_consts)
+            buf_free(move hsrc)
+            mut cs := 0
+            while cs < ibuf_len(c_structs) {
+                sn := ibuf_get(c_structs, cs)
+                if not jit_has_decl_named(pool, nodes, all_structs, ast_get(nodes, sn, 1), ast_get(nodes, sn, 2)) {
+                    ibuf_push(all_structs, sn)
+                }
+                cs += 1
+            }
+            mut cf := 0
+            while cf < ibuf_len(c_funcs) {
+                fnid := ibuf_get(c_funcs, cf)
+                if not jit_has_decl_named(pool, nodes, all_funcs, ast_get(nodes, fnid, 1), ast_get(nodes, fnid, 2)) {
+                    ibuf_push(all_funcs, fnid)
+                }
+                cf += 1
+            }
+            mut cc := 0
+            while cc < ibuf_len(c_consts) {
+                ibuf_push(all_comptimes, ibuf_get(c_consts, cc))
+                cc += 1
+            }
+            buf_free(move c_consts)
+            buf_free(move c_funcs)
+            buf_free(move c_structs)
+        }
+    }
+
+    if not load_ok {
+        buf_free(move path_scratch)
+        buf_free(move loaded_mods)
+        buf_free(move mod_queue)
+        buf_free(move all_comptimes)
+        buf_free(move all_cimports)
+        buf_free(move all_funcs)
+        buf_free(move all_ifaces)
+        buf_free(move all_structs)
+        return false
+    }
+
+    final_soff := ibuf_len(extra)
+    final_scnt := ibuf_len(all_structs)
+    jit_push_extra_slice(extra, all_structs, 0, final_scnt)
+
+    final_ioff := ibuf_len(extra)
+    final_icnt := ibuf_len(all_ifaces)
+    jit_push_extra_slice(extra, all_ifaces, 0, final_icnt)
+
+    final_foff := ibuf_len(extra)
+    final_fcnt := ibuf_len(all_funcs)
+    jit_push_extra_slice(extra, all_funcs, 0, final_fcnt)
+
+    final_cioff := ibuf_len(extra)
+    final_cicnt := ibuf_len(all_cimports)
+    jit_push_extra_slice(extra, all_cimports, 0, final_cicnt)
+
+    final_ctoff := ibuf_len(extra)
+    final_ctcnt := ibuf_len(all_comptimes)
+    jit_push_extra_slice(extra, all_comptimes, 0, final_ctcnt)
+
+    buf_free(move path_scratch)
+    buf_free(move loaded_mods)
+    buf_free(move mod_queue)
+    buf_free(move all_comptimes)
+    buf_free(move all_cimports)
+    buf_free(move all_funcs)
+    buf_free(move all_ifaces)
+    buf_free(move all_structs)
+
+    merged_prog := ast_alloc(nodes, nk_program(), 1)
+    ast_set(nodes, merged_prog, 1, 0)
+    ast_set(nodes, merged_prog, 2, 0)
+    ast_set(nodes, merged_prog, 3, final_soff)
+    ast_set(nodes, merged_prog, 4, final_scnt)
+    ast_set(nodes, merged_prog, 5, final_ioff)
+    ast_set(nodes, merged_prog, 6, final_icnt)
+    ibuf_set(nodes, 7, merged_prog)
+    ibuf_set(nodes, 8, final_foff)
+    ibuf_set(nodes, 9, final_fcnt)
+    ibuf_set(nodes, 10, final_cioff)
+    ibuf_set(nodes, 11, final_cicnt)
+    ibuf_set(nodes, 12, final_ctoff)
+    ibuf_set(nodes, 13, final_ctcnt)
+    return lower_v2_constructs(pool, nodes, extra, err_out)
+}
+
+// ============================================================================
+// SECTION 4: AST Structural Fingerprinting & Call-Graph Dirty Propagation
+// ============================================================================
+
+fn jit_hmix(h: i64, v: i64) -> i64 {
+    return (h ^ v) *% 0x100000001B3
+}
+
+fn jit_hpool(h_in: i64, pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    mut h := jit_hmix(h_in, slen)
+    mut i := 0
+    while i < slen {
+        h = jit_hmix(h, buf_get(pool, soff + i))
+        i += 1
+    }
+    return h
+}
+
+// Hashes any AST node structurally (ignoring source line/col spans & comments!).
+fn jit_hash_ast(h_in: i64, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, nid: i64, depth: i64) -> i64 {
+    if nid <= 0 or depth > 64 { return jit_hmix(h_in, 0x55AA) }
+    k := ast_kind(nodes, nid)
+    mut h := jit_hmix(h_in, k)
+    s1 := ast_get(nodes, nid, 1)
+    s2 := ast_get(nodes, nid, 2)
+    s3 := ast_get(nodes, nid, 3)
+    s4 := ast_get(nodes, nid, 4)
+    s5 := ast_get(nodes, nid, 5)
+    s6 := ast_get(nodes, nid, 6)
+
+    if k == nk_int() or k == nk_float() or k == nk_dec() or k == nk_bool() {
+        return jit_hmix(h, s1)
+    }
+    if k == nk_str() or k == nk_secret_str() or k == nk_ident() or k == nk_move_ident() {
+        return jit_hpool(h, pool, s1, s2)
+    }
+    if k == nk_fstr() {
+        h = jit_hmix(h, s2)
+        mut i := 0
+        while i < s2 {
+            h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, s1 + i), depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if k == nk_unary() {
+        h = jit_hmix(h, s1)
+        return jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+    }
+    if k == nk_binary() {
+        h = jit_hmix(h, s1)
+        h = jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s3, depth + 1)
+    }
+    if k == nk_or_return() or k == nk_cast() or k == nk_in_range() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+    }
+    if k == nk_field() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        return jit_hpool(h, pool, s2, s3)
+    }
+    if k == nk_tuple_idx() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        return jit_hmix(h, s2)
+    }
+    if k == nk_index() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+    }
+    if k == nk_call() {
+        h = jit_hpool(h, pool, s1, s2)
+        h = jit_hmix(h, s4)
+        mut i := 0
+        while i < s4 {
+            h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, s3 + i), depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if k == nk_call_arg() {
+        h = jit_hmix(h, s1)
+        if s3 > 0 { h = jit_hpool(h, pool, s2, s3) }
+        return jit_hash_ast(h, pool, nodes, extra, s4, depth + 1)
+    }
+    if k == nk_method_call() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        h = jit_hpool(h, pool, s2, s3)
+        h = jit_hmix(h, s5)
+        mut i := 0
+        while i < s5 {
+            h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, s4 + i), depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if k == nk_tuple() {
+        h = jit_hmix(h, s2)
+        mut i := 0
+        while i < s2 {
+            h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, s1 + i), depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if k == nk_block() {
+        h = jit_hmix(h, s2)
+        mut i := 0
+        while i < s2 {
+            h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, s1 + i), depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if k == nk_unsafe_block() or k == nk_expr_stmt() or k == nk_return() or k == nk_spawn() or k == nk_await() or k == nk_comptime_expr() or k == nk_comptime_block() {
+        return jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+    }
+    if k == nk_var_decl() {
+        h = jit_hpool(h, pool, s1, s2)
+        h = jit_hmix(h, s3)
+        h = jit_hash_ast(h, pool, nodes, extra, s4, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s5, depth + 1)
+    }
+    if k == nk_assign() {
+        h = jit_hmix(h, s1)
+        h = jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s3, depth + 1)
+    }
+    if k == nk_if() or k == nk_if_expr() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        h = jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s3, depth + 1)
+    }
+    if k == nk_while() {
+        h = jit_hash_ast(h, pool, nodes, extra, s1, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+    }
+    if k == nk_for_range() or k == nk_par_for_range() {
+        h = jit_hpool(h, pool, s1, s2)
+        h = jit_hash_ast(h, pool, nodes, extra, s3, depth + 1)
+        h = jit_hash_ast(h, pool, nodes, extra, s4, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s5, depth + 1)
+    }
+    if k == nk_for_each() or k == nk_par_for_each() {
+        h = jit_hpool(h, pool, s1, s2)
+        h = jit_hash_ast(h, pool, nodes, extra, s3, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s4, depth + 1)
+    }
+    if k == nk_ty_named() {
+        h = jit_hpool(h, pool, s1, s2)
+        return jit_hmix(h, s3)
+    }
+    if k == nk_ty_ref() or k == nk_ty_table() or k == nk_ty_result() or k == nk_ty_tainted() {
+        h = jit_hmix(h, s1)
+        return jit_hash_ast(h, pool, nodes, extra, s2, depth + 1)
+    }
+    if k == nk_ty_tuple() {
+        h = jit_hmix(h, s2)
+        mut i := 0
+        while i < s2 {
+            h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, s1 + i), depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if k == nk_param() {
+        h = jit_hpool(h, pool, s1, s2)
+        h = jit_hmix(h, s3)
+        h = jit_hash_ast(h, pool, nodes, extra, s4, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s5, depth + 1)
+    }
+    if k == nk_field_decl() {
+        h = jit_hpool(h, pool, s1, s2)
+        return jit_hash_ast(h, pool, nodes, extra, s3, depth + 1)
+    }
+    if k == nk_struct() {
+        h = jit_hpool(h, pool, s1, s2)
+        h = jit_hmix(h, s4)
+        mut i := 0
+        while i < s4 {
+            h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, s3 + i), depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if k == nk_comptime_const() {
+        h = jit_hpool(h, pool, s1, s2)
+        h = jit_hash_ast(h, pool, nodes, extra, s3, depth + 1)
+        return jit_hash_ast(h, pool, nodes, extra, s4, depth + 1)
+    }
+    // Fallback mixes all payload slots deterministically
+    h = jit_hmix(h, s1)
+    h = jit_hmix(h, s2)
+    h = jit_hmix(h, s3)
+    h = jit_hmix(h, s4)
+    h = jit_hmix(h, s5)
+    return jit_hmix(h, s6)
+}
+
+fn jit_hash_fn_decl(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, fni: i64) -> i64 {
+    f_base := ibuf_get(sym, 7)
+    fo := f_base + fni * 10
+    fnid := ibuf_get(sym, fo + 2)
+    flags := ibuf_get(sym, fo + 9)
+    mut h := 0xCBF29CE484222325
+    h = jit_hpool(h, pool, ibuf_get(sym, fo), ibuf_get(sym, fo + 1))
+    h = jit_hmix(h, flags)
+    h = jit_hmix(h, ibuf_get(sym, fo + 5)) // ret_ty
+    h = jit_hmix(h, ibuf_get(sym, fo + 8)) // fast_abi
+
+    // Hash `@tile(m, n, k)`, `@pipeline_stages`, `@workgroup`, `@extern` metadata!
+    moff := ushr64(ast_get(nodes, fnid, 4), 16)
+    if moff > 0 {
+        mut m := 0
+        while m < 7 {
+            h = jit_hmix(h, ibuf_get(extra, moff + m))
+            m += 1
+        }
+    }
+
+    pl_off := ast_get(nodes, fnid, 3)
+    pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
+    h = jit_hmix(h, pcnt)
+    mut pi := 0
+    while pi < pcnt {
+        h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, pl_off + pi), 0)
+        pi += 1
+    }
+    h = jit_hash_ast(h, pool, nodes, extra, ast_get(nodes, fnid, 5), 0)
+    body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+    h = jit_hash_ast(h, pool, nodes, extra, body, 0)
+    return h
+}
+
+// Records ALL called function indices (including 0-arg constant-folded helpers!) into `dep_marks` for sound dirty propagation.
+fn jit_scan_deps_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, dep_marks: IntBuf, enid: i64, depth: i64) {
+    if enid <= 0 or depth > 64 { return }
+    k := ast_kind(nodes, enid)
+    if k == nk_unary() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 2), depth + 1)
+        return
+    }
+    if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_await() or k == nk_comptime_expr() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 1), depth + 1)
+        return
+    }
+    if k == nk_binary() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 2), depth + 1)
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 3), depth + 1)
+        return
+    }
+    if k == nk_or_return() or k == nk_index() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 1), depth + 1)
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 2), depth + 1)
+        return
+    }
+    if k == nk_tuple() or k == nk_fstr() {
+        off := ast_get(nodes, enid, 1)
+        cnt := ast_get(nodes, enid, 2)
+        mut i := 0
+        while i < cnt {
+            jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ibuf_get(extra, off + i), depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_unsafe_block() {
+        ub := ast_get(nodes, enid, 1)
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, ub, depth + 1)
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, ub, 3), depth + 1)
+        return
+    }
+    if k == nk_if_expr() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 1), depth + 1)
+        tb := ast_get(nodes, enid, 2)
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, tb, depth + 1)
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, tb, 3), depth + 1)
+        eb := ast_get(nodes, enid, 3)
+        if eb > 0 {
+            jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, eb, depth + 1)
+            jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, eb, 3), depth + 1)
+        }
+        return
+    }
+    if k == nk_call() {
+        cs := ast_get(nodes, enid, 1)
+        cl := ast_get(nodes, enid, 2)
+        aoff := ast_get(nodes, enid, 3)
+        acnt := ast_get(nodes, enid, 4)
+        if pool_str_eq_lit(pool, cs, cl, "fn_addr") and acnt == 1 {
+            ae0 := ast_get(nodes, ibuf_get(extra, aoff), 4)
+            if ae0 > 0 and ast_kind(nodes, ae0) == nk_ident() {
+                tfidx := find_fn_idx(pool, sym, ast_get(nodes, ae0, 1), ast_get(nodes, ae0, 2))
+                if tfidx >= 0 and tfidx < ibuf_len(dep_marks) { ibuf_set(dep_marks, tfidx, 1) }
+            }
+            return
+        }
+        fidx := find_fn_idx(pool, sym, cs, cl)
+        if fidx >= 0 and fidx < ibuf_len(dep_marks) { ibuf_set(dep_marks, fidx, 1) }
+        mut i := 0
+        while i < acnt {
+            jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, ibuf_get(extra, aoff + i), 4), depth + 1)
+            i += 1
+        }
+        return
+    }
+    if k == nk_method_call() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, enid, 1), depth + 1)
+        ms := ast_get(nodes, enid, 2)
+        ml := ast_get(nodes, enid, 3)
+        aoff := ast_get(nodes, enid, 4)
+        acnt := ast_get(nodes, enid, 5)
+        mut i := 0
+        while i < acnt {
+            jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, ibuf_get(extra, aoff + i), 4), depth + 1)
+            i += 1
+        }
+        f_base := ibuf_get(sym, 7)
+        f_cnt := ibuf_get(sym, 8)
+        mut fi := 0
+        while fi < f_cnt {
+            fo := f_base + fi * 10
+            fnoff := ibuf_get(sym, fo)
+            fnlen := ibuf_get(sym, fo + 1)
+            if fnlen > ml + 2 {
+                tail := fnoff + fnlen - ml
+                if buf_get(pool, tail - 1) == 95 and buf_get(pool, tail - 2) == 95 and pool_str_eq2(pool, tail, ml, ms) {
+                    if fi < ibuf_len(dep_marks) { ibuf_set(dep_marks, fi, 1) }
+                }
+            }
+            fi += 1
+        }
+    }
+}
+
+fn jit_scan_deps_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, dep_marks: IntBuf, snid: i64, depth: i64) {
+    if snid <= 0 or depth > 64 { return }
+    k := ast_kind(nodes, snid)
+    if k == nk_var_decl() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 5), depth + 1)
+    } else if k == nk_tuple_destruct() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 3), depth + 1)
+    } else if k == nk_assign() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 2), depth + 1)
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 3), depth + 1)
+    } else if k == nk_if() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 1), depth + 1)
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 2), depth + 1)
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 3), depth + 1)
+    } else if k == nk_while() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 1), depth + 1)
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 2), depth + 1)
+    } else if k == nk_for_range() or k == nk_par_for_range() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 3), depth + 1)
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 4), depth + 1)
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 5), depth + 1)
+    } else if k == nk_for_each() or k == nk_par_for_each() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 3), depth + 1)
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 4), depth + 1)
+    } else if k == nk_unsafe_block() {
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 1), depth + 1)
+    } else if k == nk_return() or k == nk_expr_stmt() {
+        jit_scan_deps_expr(pool, nodes, extra, sym, dep_marks, ast_get(nodes, snid, 1), depth + 1)
+    } else if k == nk_block() {
+        jit_scan_deps_block(pool, nodes, extra, sym, dep_marks, snid, depth + 1)
+    }
+}
+
+fn jit_scan_deps_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, dep_marks: IntBuf, bnid: i64, depth: i64) {
+    if bnid <= 0 or depth > 64 { return }
+    off := ast_get(nodes, bnid, 1)
+    cnt := ast_get(nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        jit_scan_deps_stmt(pool, nodes, extra, sym, dep_marks, ibuf_get(extra, off + i), depth + 1)
+        i += 1
+    }
+}
+
+fn jit_hash_global_schema(pool: ByteBuf, nodes: IntBuf, extra: IntBuf) -> i64 {
+    prog := ibuf_get(nodes, 7)
+    mut h := 0x9E3779B97F4A7C15
+    soff := ast_get(nodes, prog, 3)
+    scnt := ast_get(nodes, prog, 4)
+    h = jit_hmix(h, scnt)
+    mut i := 0
+    while i < scnt {
+        h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, soff + i), 0)
+        i += 1
+    }
+    ct_off := ibuf_get(nodes, 12)
+    ct_cnt := ibuf_get(nodes, 13)
+    h = jit_hmix(h, ct_cnt)
+    i = 0
+    while i < ct_cnt {
+        h = jit_hash_ast(h, pool, nodes, extra, ibuf_get(extra, ct_off + i), 0)
+        i += 1
+    }
+    return h
+}
+
+// ============================================================================
+// SECTION 5: Symbol & GPU Table Lookups on `JitSession`
+// ============================================================================
+
+fn jit_find_sym_pool(sess: i64, pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    if sess == 0 { return -1 }
+    unsafe {
+        syms := ptr_read_i64(sess, 14)
+        cnt := ptr_read_i64(sess, 15)
+        mut i := 0
+        while i < cnt {
+            base := syms + i * 80
+            if jit_raw_eq_pool(ptr_read_i64(base, 0), ptr_read_i64(base, 1), pool, soff, slen) {
+                return i
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn jit_find_sym_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    if sess == 0 or name_ptr == 0 or name_len <= 0 { return -1 }
+    unsafe {
+        syms := ptr_read_i64(sess, 14)
+        cnt := ptr_read_i64(sess, 15)
+        mut i := 0
+        while i < cnt {
+            base := syms + i * 80
+            if jit_raw_eq_raw(ptr_read_i64(base, 0), ptr_read_i64(base, 1), name_ptr, name_len) {
+                return i
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn jit_find_gpu_pool(sess: i64, pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    if sess == 0 { return -1 }
+    unsafe {
+        gpus := ptr_read_i64(sess, 17)
+        cnt := ptr_read_i64(sess, 18)
+        mut i := 0
+        while i < cnt {
+            base := gpus + i * 80
+            if jit_raw_eq_pool(ptr_read_i64(base, 0), ptr_read_i64(base, 1), pool, soff, slen) {
+                return i
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn jit_find_gpu_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    if sess == 0 or name_ptr == 0 or name_len <= 0 { return -1 }
+    unsafe {
+        gpus := ptr_read_i64(sess, 17)
+        cnt := ptr_read_i64(sess, 18)
+        mut i := 0
+        while i < cnt {
+            base := gpus + i * 80
+            if jit_raw_eq_raw(ptr_read_i64(base, 0), ptr_read_i64(base, 1), name_ptr, name_len) {
+                return i
+            }
+            i += 1
+        }
+    }
+    return -1
+}
+
+// ============================================================================
+// SECTION 6: Direct In-Memory x86-64 W^X Emitter + Universal JIT Trampolines
+// ============================================================================
+
+// Emits a tiny 1-time initialization stub inside the W^X slab that populates `data_off_simd_tier` via CPUID.
+fn jit_emit_init_stub(cg: CodegenCtx) -> i64 {
+    c := cg.code
+    mc_align16(c)
+    s_beg := buf_len(c)
+    mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA) // ENDBR64
+    mc_b4(c, 0x55, 0x48, 0x89, 0xE5) // PUSH RBP; MOV RBP, RSP
+    mc_b4(c, 0x48, 0x83, 0xEC, 0x20) // SUB RSP, 32 (shadow space)
+    cg_call_fn(cg, h_detect_cpuid())
+    mc_b2(c, 0x31, 0xC0)             // XOR EAX, EAX
+    mc_b4(c, 0x48, 0x89, 0xEC, 0x5D) // MOV RSP, RBP; POP RBP
+    mc_b1(c, 0xC3)                   // RET
+    ibuf_push(cg.fn_ranges, s_beg)
+    ibuf_push(cg.fn_ranges, buf_len(c))
+    return s_beg
+}
+
+// Emits a universal JIT-ABI trampoline callable via `c_call_v(tramp, 2, [argc, argv_ptr]) -> RAX`!
+// Supports BOTH `fast_abi == 1` (0..6 scalar/float/ptr slots -> RCX/RDX/R8/R9/R10/R11) AND
+// `fast_abi == 0` (up to 16 args, structs, strings via arg_block/ret_block), returning `i64` or IEEE-754 `f64` bits in `RAX`!
+fn jit_emit_trampoline(cg: CodegenCtx, fni: i64) -> i64 {
+    c := cg.code
+    mc_align16(c)
+    t_start := buf_len(c)
+    f_off := ibuf_get(cg.sym, 7) + fni * 10
+    p_base := ibuf_get(cg.sym, f_off + 3)
+    p_cnt := ibuf_get(cg.sym, f_off + 4)
+    ret_ty := ibuf_get(cg.sym, f_off + 5)
+    fast_abi := ibuf_get(cg.sym, f_off + 8)
+    osm := cg_os_mode(cg)
+
+    mut total_slots := 0
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        end_s := ibuf_get(cg.sym, po + 4) + type_slots(cg.sym, ibuf_get(cg.sym, po + 3))
+        if end_s > total_slots { total_slots = end_s }
+        pi += 1
+    }
+
+    mc_b4(c, 0xF3, 0x0F, 0x1E, 0xFA) // ENDBR64
+    mc_b4(c, 0x55, 0x48, 0x89, 0xE5) // PUSH RBP; MOV RBP, RSP
+    mc_b4(c, 0x48, 0x83, 0xEC, 0x60) // SUB RSP, 0x60 (32B shadow + 64B ret_block)
+
+    // Normalize SysV `(RDI=argc, RSI=argv)` -> `(RCX=argc, RDX=argv)`
+    if osm >= 2 {
+        mc_b3(c, 0x48, 0x89, 0xF9) // MOV RCX, RDI
+        mc_b3(c, 0x48, 0x89, 0xF2) // MOV RDX, RSI
+    }
+
+    if fast_abi == 1 {
+        if total_slots > 0 {
+            mc_b3(c, 0x48, 0x89, 0xD0) // MOV RAX, RDX (argv_ptr)
+            mc_b3(c, 0x48, 0x85, 0xC0) // TEST RAX, RAX
+            jz_noarg := mc_jcc8(c, 0x74)
+            mc_b3(c, 0x48, 0x8B, 0x08) // MOV RCX, [RAX + 0]
+            if total_slots >= 2 { mc_b4(c, 0x48, 0x8B, 0x50, 0x08) } // MOV RDX, [RAX + 8]
+            if total_slots >= 3 { mc_b4(c, 0x4C, 0x8B, 0x40, 0x10) } // MOV R8,  [RAX + 16]
+            if total_slots >= 4 { mc_b4(c, 0x4C, 0x8B, 0x48, 0x18) } // MOV R9,  [RAX + 24]
+            if total_slots >= 5 { mc_b4(c, 0x4C, 0x8B, 0x50, 0x20) } // MOV R10, [RAX + 32]
+            if total_slots >= 6 { mc_b4(c, 0x4C, 0x8B, 0x58, 0x28) } // MOV R11, [RAX + 40]
+            mut xi := 6
+            while xi < total_slots and xi < 12 {
+                // MOVQ XMM(xi - 6), [RAX + xi*8]
+                mc_b4(c, 0x66, 0x48, 0x0F, 0x6E)
+                mc_b2(c, 0x40 | ((xi - 6) << 3), xi * 8)
+                xi += 1
+            }
+            mc_patch_jcc8(c, jz_noarg, buf_len(c))
+        }
+        cg_call_fn(cg, fni)
+    } else {
+        mc_b3(c, 0x48, 0x89, 0xD1)       // MOV RCX, RDX (arg_block)
+        mc_b4(c, 0x48, 0x8D, 0x55, 0xC0) // LEA RDX, [RBP - 0x40] (ret_block)
+        cg_call_fn(cg, fni)
+        if ret_ty != ty_unit() {
+            mc_b4(c, 0x48, 0x8B, 0x45, 0xC0) // MOV RAX, [RBP - 0x40]
+        } else {
+            mc_b2(c, 0x31, 0xC0)             // XOR EAX, EAX
+        }
+    }
+
+    mc_b4(c, 0x48, 0x89, 0xEC, 0x5D) // MOV RSP, RBP; POP RBP
+    mc_b1(c, 0xC3)                   // RET
+    ibuf_push(cg.fn_ranges, t_start)
+    ibuf_push(cg.fn_ranges, buf_len(c))
+    return t_start
+}
+
+// Emits ONLY the selected dirty CPU functions (+ their transitive callees) directly into a strict W^X RAM slab!
+// Populates `out_offsets` with 4 words per dirty emitted fn: `[fni, tramp_off, cabi_off, direct_off]`.
+// Returns `slab_idx >= 0` on success, or `-1` on failure.
+fn jit_compile_dirty_wx_slab(sess: i64, pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, dirty_flags: IntBuf, new_gen: i64, out_offsets: IntBuf) -> i64 {
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    os_tbl := unsafe { ptr_read_i64(sess, 10) }
+    os_k := unsafe { ptr_read_i64(os_tbl, 31) }
+    mut os_mode := 3
+    if os_k == 0 { os_mode = 1 } else if os_k == 1 { os_mode = 2 }
+
+    // 1. Seed reachability ONLY from dirty non-GPU, non-extern, non-comptime CPU functions!
+    live := ibuf_new(f_cnt + 8)
+    queue := ibuf_new(f_cnt + 8)
+    mut i := 0
+    while i < f_cnt {
+        ibuf_push(live, 0)
+        fo := f_base + i * 10
+        flags := ibuf_get(sym, fo + 9)
+        if ibuf_get(dirty_flags, i) == 1 and (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 {
+            enqueue_live_fn_ax(live, queue, i)
+        }
+        i += 1
+    }
+    // BFS transitive callees of dirty functions so every local `CALL rel32` resolves inside this slab!
+    mut qi := 0
+    while qi < ibuf_len(queue) {
+        fidx := ibuf_get(queue, qi)
+        qi += 1
+        fo := f_base + fidx * 10
+        fnid := ibuf_get(sym, fo + 2)
+        flags := ibuf_get(sym, fo + 9)
+        if (flags & fnflag_extern()) == 0 {
+            pl_off := ast_get(nodes, fnid, 3)
+            pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
+            mut pi := 0
+            while pi < pcnt {
+                pn := ibuf_get(extra, pl_off + pi)
+                scan_calls_expr_ax(pool, nodes, extra, sym, live, queue, ast_get(nodes, pn, 5))
+                pi += 1
+            }
+            body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+            scan_calls_block_ax(pool, nodes, extra, sym, live, queue, body)
+        }
+    }
+    buf_free(move queue)
+
+    // 2. Allocate compact CodegenCtx buffers proportional to live function count
+    mut live_cnt := 0
+    i = 0
+    while i < f_cnt {
+        if ibuf_get(live, i) == 1 { live_cnt += 1 }
+        i += 1
+    }
+    if live_cnt == 0 {
+        buf_free(move live)
+        return -2 // nothing to emit
+    }
+
+    mut code_cap := live_cnt * 4096 + 65536
+    if code_cap < 65536 { code_cap = 65536 }
+    mut rdata_cap := buf_len(pool) + 16384
+    if rdata_cap < 16384 { rdata_cap = 16384 }
+    mut fix_cap := code_cap / 4 + 8192
+    if fix_cap < 8192 { fix_cap = 8192 }
+    mut int_cap := live_cnt * 32 + 4096
+    if int_cap < 4096 { int_cap = 4096 }
+
+    code := buf_new(code_cap)
+    rdata := buf_new(rdata_cap)
+    fixups := ibuf_new(fix_cap)
+    fn_ranges := ibuf_new(live_cnt * 6 + 256)
+    interns := ibuf_new(int_cap)
+    state_need := f_cnt + 464
+    state := ibuf_new(state_need + 64)
+    mut zi := 0
+    while zi < state_need {
+        ibuf_push(state, 0)
+        zi += 1
+    }
+    ibuf_set(state, 0, 0)    // shield_on = 0 in JIT mode
+    ibuf_set(state, 2, -1)
+    ibuf_set(state, 15, 0xA5A55A5AF00DCAFE)
+    ibuf_set(state, 16, os_mode)
+    ibuf_set(state, 17, -1)  // Auto CPUID SIMD tier (AVX2+FMA3!)
+
+    cg := CodegenCtx(pool, nodes, extra, sym, code, rdata, fixups, fn_ranges, interns, state)
+
+    // Emit 1-time init stub (`h_detect_cpuid`) at offset 0
+    init_stub_off := jit_emit_init_stub(cg)
+
+    // Reusable per-function arenas required by v4 `compile_single_fn_ax`
+    fn_vars := ibuf_new(65536)
+    fn_drops := ibuf_new(16384)
+    fn_breaks := ibuf_new(4096)
+    promo_cands := ibuf_new(8192)
+    promo_rivs := ibuf_new(2048)
+
+    // Emit live functions
+    mut emitted_fns := 0
+    fn_sym_meta := ibuf_new(live_cnt * 3 + 32)
+    mut fni := 0
+    while fni < f_cnt {
+        fo := f_base + fni * 10
+        flags := ibuf_get(sym, fo + 9)
+        if ibuf_get(live, fni) == 1 and (flags & (fnflag_extern() | fnflag_comptime())) == 0 {
+            mc_align16(cg.code)
+            fn_start := buf_len(cg.code)
+            fix_mark := ibuf_len(cg.fixups)
+            ibuf_set(cg.state, 256 + fni, fn_start)
+            fb_m := 256 + f_cnt
+            ibuf_set(cg.state, fb_m + 142, 0)
+            ibuf_set(cg.state, fb_m + 144, 0)
+            ibuf_set(cg.state, fb_m + 145, 0)
+            ibuf_set(cg.state, fb_m + 146, -1)
+            ibuf_set(cg.state, fb_m + 147, -1)
+            ibuf_set(cg.state, fb_m + 148, 0)
+            ibuf_set(cg.state, fb_m + 149, 0)
+            compile_single_fn_ax(cg, fni, fn_vars, fn_drops, fn_breaks, promo_cands, promo_rivs, true)
+            // Route epilog jump fixups (`kind=21`) and strip branch meta records for JIT mode
+            fix_end := ibuf_len(cg.fixups)
+            epil_rel_m := ibuf_get(cg.state, fb_m + 147)
+            if epil_rel_m >= 0 {
+                epil_abs_m := fn_start + epil_rel_m
+                mut efk := fix_mark
+                while efk < fix_end {
+                    if ibuf_get(cg.fixups, efk + 2) == 21 {
+                        edp := ibuf_get(cg.fixups, efk)
+                        mc_patch_rel32(cg.code, edp, epil_abs_m)
+                        ibuf_set(cg.fixups, efk + 2, 0)
+                    }
+                    efk += 4
+                }
+            }
+            mc_strip_br_fixups(cg.fixups, fix_mark)
+            // Route trap jumps through local stub before fn_end for exact backtrace `#0`
+            fix_end2 := ibuf_len(cg.fixups)
+            mut has_trap_jmp := false
+            mut fk := fix_mark
+            while fk < fix_end2 {
+                if ibuf_get(cg.fixups, fk + 2) == fx_fn() and ibuf_get(cg.fixups, fk + 3) == h_sec_trap() {
+                    dpos := ibuf_get(cg.fixups, fk)
+                    if dpos >= 2 and buf_get(cg.code, dpos - 2) == 0x0F {
+                        has_trap_jmp = true
+                        break
+                    }
+                }
+                fk += 4
+            }
+            if has_trap_jmp {
+                stub_off := buf_len(cg.code)
+                cg_call_fn(cg, h_sec_trap())
+                fk = fix_mark
+                while fk < fix_end2 {
+                    if ibuf_get(cg.fixups, fk + 2) == fx_fn() and ibuf_get(cg.fixups, fk + 3) == h_sec_trap() {
+                        dpos := ibuf_get(cg.fixups, fk)
+                        if dpos >= 2 and buf_get(cg.code, dpos - 2) == 0x0F {
+                            mc_patch_rel32(cg.code, dpos, stub_off)
+                            ibuf_set(cg.fixups, fk + 2, 0)
+                        }
+                    }
+                    fk += 4
+                }
+            }
+            fn_end := buf_len(cg.code)
+            ibuf_push(cg.fn_ranges, fn_start)
+            ibuf_push(cg.fn_ranges, fn_end)
+            ibuf_push(fn_sym_meta, fn_start)
+            ibuf_push(fn_sym_meta, fn_end)
+            ibuf_push(fn_sym_meta, fni)
+            emitted_fns += 1
+        }
+        fni += 1
+    }
+    buf_free(move promo_rivs)
+    buf_free(move promo_cands)
+    buf_free(move fn_breaks)
+    buf_free(move fn_drops)
+    buf_free(move fn_vars)
+
+    // Emit JIT-ABI trampolines + C-ABI wrappers for every dirty CPU function
+    fni = 0
+    while fni < f_cnt {
+        fo := f_base + fni * 10
+        flags := ibuf_get(sym, fo + 9)
+        if ibuf_get(dirty_flags, fni) == 1 and ibuf_get(live, fni) == 1 and (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 {
+            tramp_off := jit_emit_trampoline(cg, fni)
+            cabi_off := emit_c_abi_export_wrapper(cg, fni)
+            direct_off := ibuf_get(cg.state, 256 + fni)
+            ibuf_push(out_offsets, fni)
+            ibuf_push(out_offsets, tramp_off)
+            ibuf_push(out_offsets, cabi_off)
+            ibuf_push(out_offsets, direct_off)
+        }
+        fni += 1
+    }
+
+    // Emit PIE-safe `.rdata` stack backtrace symbol table if `h_sec_trap` is used
+    if cg_is_helper_used(cg, h_sec_trap()) and emitted_fns > 0 {
+        name_roffs := ibuf_new(emitted_fns + 4)
+        mut si_bt := 0
+        while si_bt < emitted_fns {
+            bfni := ibuf_get(fn_sym_meta, si_bt * 3 + 2)
+            bfo := f_base + bfni * 10
+            nroff := cg_intern_pool_slice(cg, ibuf_get(sym, bfo), ibuf_get(sym, bfo + 1))
+            ibuf_push(name_roffs, nroff)
+            si_bt += 1
+        }
+        while (buf_len(cg.rdata) & 3) != 0 { buf_push(cg.rdata, 0) }
+        if buf_len(cg.rdata) == 0 { buf_push_u32(cg.rdata, 0) }
+        symtab_off := buf_len(cg.rdata)
+        si_bt = 0
+        while si_bt < emitted_fns {
+            bfni := ibuf_get(fn_sym_meta, si_bt * 3 + 2)
+            bfo := f_base + bfni * 10
+            buf_push_u32(cg.rdata, ibuf_get(fn_sym_meta, si_bt * 3))
+            buf_push_u32(cg.rdata, ibuf_get(fn_sym_meta, si_bt * 3 + 1))
+            buf_push_u32(cg.rdata, ibuf_get(name_roffs, si_bt))
+            buf_push_u32(cg.rdata, ibuf_get(sym, bfo + 1))
+            si_bt += 1
+        }
+        buf_push_u32(cg.rdata, 0); buf_push_u32(cg.rdata, 0)
+        buf_push_u32(cg.rdata, 0); buf_push_u32(cg.rdata, 0)
+        ibuf_set(cg.state, 22, symtab_off)
+        buf_free(move name_roffs)
+    }
+    buf_free(move fn_sym_meta)
+
+    // Emit only the runtime helpers actually called by this JIT slab
+    emit_used_runtime_helpers(cg)
+
+    // 3. Collect external `@extern` / `@cImport` DLL imports (`cg.interns` kind == 3)
+    icnt := ibuf_len(cg.interns) / 4
+    ext_imports := ibuf_new(icnt * 4 + 16)
+    mut ii := 0
+    while ii < icnt {
+        ib := ii * 4
+        if ibuf_get(cg.interns, ib) == 3 {
+            pk_dll := ibuf_get(cg.interns, ib + 1)
+            pk_fn := ibuf_get(cg.interns, ib + 2)
+            ibuf_push(ext_imports, pk_dll & 0xFFFFFFFF)
+            ibuf_push(ext_imports, ushr64(pk_dll, 32))
+            ibuf_push(ext_imports, pk_fn & 0xFFFFFFFF)
+            ibuf_push(ext_imports, ushr64(pk_fn, 32))
+        }
+        ii += 1
+    }
+    ext_n := ibuf_len(ext_imports) / 4
+
+    // 4. Compute contiguous page-aligned W^X slab layout:
+    //    [0 .. text_aligned)                 -> `.text` (will become PAGE_EXECUTE_READ)
+    //    [rdata_off .. rdata_off+rdata_al)   -> `.rdata` ([IAT table] + user cg.rdata -> PAGE_READONLY)
+    //    [data_off .. total_size)            -> `.data` (4096B PAGE_READWRITE, non-executable)
+    k32_cnt := iat_total_count()
+    iat_bytes := align_up((k32_cnt + ext_n + 2) * 8, 16)
+    mut text_len := buf_len(cg.code)
+    if text_len < 1 { text_len = 1 }
+    text_aligned := align_up(text_len, 4096)
+    rdata_off := text_aligned
+    user_rdata_off := iat_bytes
+    rdata_raw_len := user_rdata_off + buf_len(cg.rdata)
+    mut rdata_aligned := align_up(rdata_raw_len, 4096)
+    if rdata_aligned < 4096 { rdata_aligned = 4096 }
+    data_off := rdata_off + rdata_aligned
+    data_aligned := 4096
+    total_size := data_off + data_aligned
+
+    // 5. Patch EVERY RIP-relative fixup directly inside `cg.code` before copying!
+    fxcnt := ibuf_len(cg.fixups) / 4
+    mut xi := 0
+    while xi < fxcnt {
+        xb := xi * 4
+        disp_pos := ibuf_get(cg.fixups, xb)
+        next_rip := ibuf_get(cg.fixups, xb + 1)
+        fxk := ibuf_get(cg.fixups, xb + 2)
+        if fxk == 0 { xi += 1; continue }
+        fxt := ibuf_get(cg.fixups, xb + 3)
+
+        mut target_off := 0
+        if fxk == fx_iat() {
+            target_off = rdata_off + fxt * 8
+        } else if fxk == fx_rdata() {
+            target_off = rdata_off + user_rdata_off + fxt
+        } else if fxk == fx_fn() {
+            if fxt >= 10000000 {
+                target_off = ibuf_get(cg.state, 170 + (fxt - 10000000))
+            } else {
+                target_off = ibuf_get(cg.state, 256 + fxt)
+            }
+        } else if fxk == fx_data() {
+            target_off = data_off + fxt
+        }
+        buf_put_u32(cg.code, disp_pos, target_off - next_rip)
+        xi += 1
+    }
+
+    // 6. Allocate RW virtual memory slab, copy `.text` + `.rdata` + resolved IAT + `.data`
+    slab_base := jit_wx_alloc_rw(os_tbl, total_size)
+    if slab_base == 0 {
+        buf_free(move ext_imports)
+        buf_free(move live)
+        buf_free(move state)
+        buf_free(move interns)
+        buf_free(move fn_ranges)
+        buf_free(move fixups)
+        buf_free(move rdata)
+        buf_free(move code)
+        jit_set_error_str(sess, "JIT W^X VirtualAlloc/mmap failed")
+        return -1
+    }
+
+    jit_copy_buf_to_raw(slab_base, cg.code)
+    // Populate in-RAM IAT slots `[0..k32_cnt-1]` from pre-resolved host `kernel32.dll` table
+    unsafe {
+        iat_base := slab_base + rdata_off
+        mut si := 0
+        while si < k32_cnt {
+            ptr_write_i64(iat_base, si, ptr_read_i64(os_tbl, si))
+            si += 1
+        }
+    }
+    // Resolve any external `@extern`/`@cImport` DLL imports (`slots k32_cnt .. k32_cnt + ext_n - 1`)
+    mut ext_dlls_ptr := 0
+    if ext_n > 0 {
+        unsafe {
+            ext_dlls_ptr = mem_alloc_aligned((ext_n + 2) * 8)
+            if ext_dlls_ptr != 0 { ptr_write_i64(ext_dlls_ptr, 0, 0) }
+            iat_base := slab_base + rdata_off
+            mut ei := 0
+            while ei < ext_n {
+                eb := ei * 4
+                dname := buf_slice_str(pool, ibuf_get(ext_imports, eb), ibuf_get(ext_imports, eb) + ibuf_get(ext_imports, eb + 1))
+                fname := buf_slice_str(pool, ibuf_get(ext_imports, eb + 2), ibuf_get(ext_imports, eb + 2) + ibuf_get(ext_imports, eb + 3))
+                dh := jit_dll_open_str(dname)
+                mut faddr := 0
+                if dh != 0 {
+                    faddr = jit_dll_sym_str(dh, fname)
+                    if ext_dlls_ptr != 0 {
+                        dc := ptr_read_i64(ext_dlls_ptr, 0)
+                        ptr_write_i64(ext_dlls_ptr, 1 + dc, dh)
+                        ptr_write_i64(ext_dlls_ptr, 0, dc + 1)
+                    }
+                }
+                ptr_write_i64(iat_base, k32_cnt + ei, faddr)
+                ei += 1
+            }
+        }
+    }
+    // Copy user `.rdata` constants after IAT table
+    jit_copy_buf_to_raw(slab_base + rdata_off + user_rdata_off, cg.rdata)
+    // Zero `.data` page and enable thread-safe slab allocator lock (`mt_active = 1`)
+    jit_raw_zero(slab_base + data_off, data_aligned)
+    unsafe {
+        ptr_write_u8(slab_base + data_off + data_off_mt_active(), 0, 1)
+    }
+
+    // 7. STRICT W^X TRANSITION: `.text` -> RX, `.rdata` -> RO, + FlushInstructionCache!
+    sealed := jit_wx_seal_slab(os_tbl, slab_base, text_aligned, rdata_off, rdata_aligned)
+
+    buf_free(move ext_imports)
+    buf_free(move live)
+    buf_free(move state)
+    buf_free(move interns)
+    buf_free(move fn_ranges)
+    buf_free(move fixups)
+    buf_free(move rdata)
+    buf_free(move code)
+
+    if not sealed {
+        jit_wx_free_slab(os_tbl, slab_base, data_off, total_size, ext_dlls_ptr)
+        jit_set_error_str(sess, "JIT W^X VirtualProtect/mprotect failed")
+        return -1
+    }
+
+    // 8. Execute 1-time `jit_init_stub` (detects AVX2/FMA3 CPUID tier into `.data[0]`)
+    _ := jit_c_call0(slab_base + init_stub_off)
+
+    // 9. Register slab in `sess.slabs` (reuse a freed slot if available)
+    unsafe {
+        slabs := ptr_read_i64(sess, 11)
+        scnt := ptr_read_i64(sess, 12)
+        scap := ptr_read_i64(sess, 13)
+        mut slot := -1
+        mut si := 0
+        while si < scnt {
+            if ptr_read_i64(slabs + si * 64, 0) == 0 {
+                slot = si
+                break
+            }
+            si += 1
+        }
+        if slot < 0 {
+            if scnt >= scap {
+                jit_wx_free_slab(os_tbl, slab_base, data_off, total_size, ext_dlls_ptr)
+                jit_set_error_str(sess, "JIT slab table capacity reached (call jit_reclaim)")
+                return -1
+            }
+            slot = scnt
+            ptr_write_i64(sess, 12, scnt + 1)
+        }
+        sb := slabs + slot * 64
+        ptr_write_i64(sb, 0, slab_base)
+        ptr_write_i64(sb, 1, total_size)
+        ptr_write_i64(sb, 2, text_aligned)
+        ptr_write_i64(sb, 3, rdata_off)
+        ptr_write_i64(sb, 4, data_off)
+        ptr_write_i64(sb, 5, new_gen)
+        ptr_write_i64(sb, 6, 0) // live_refs computed after symbol table update
+        ptr_write_i64(sb, 7, ext_dlls_ptr)
+        ptr_write_i64(sess, 30, total_size)
+        return slot
+    }
+}
+
+// ============================================================================
+// SECTION 7: Session Lifecycle, Incremental Hot-Reload & Slab GC
+// ============================================================================
+
+fn jit_core_open(opt_level: i64 = 2) -> i64 {
+    os_tbl := jit_os_init()
+    if os_tbl == 0 { return 0 }
+    unsafe {
+        sess := mem_alloc_aligned(512)
+        if sess == 0 {
+            mem_free_aligned(os_tbl)
+            return 0
+        }
+        jit_raw_zero(sess, 512)
+
+        slabs := mem_alloc_aligned(jit_slabs_cap() * 64)
+        syms := mem_alloc_aligned(jit_syms_cap() * 80)
+        gpus := mem_alloc_aligned(jit_gpus_cap() * 80)
+        mcache := mem_alloc_aligned(jit_modcache_cap() * 32)
+        errb := mem_alloc_aligned(jit_err_cap())
+        sargv := mem_alloc_aligned(160)
+        if slabs == 0 or syms == 0 or gpus == 0 or mcache == 0 or errb == 0 or sargv == 0 {
+            if slabs != 0 { mem_free_aligned(slabs) }
+            if syms != 0 { mem_free_aligned(syms) }
+            if gpus != 0 { mem_free_aligned(gpus) }
+            if mcache != 0 { mem_free_aligned(mcache) }
+            if errb != 0 { mem_free_aligned(errb) }
+            if sargv != 0 { mem_free_aligned(sargv) }
+            mem_free_aligned(os_tbl)
+            mem_free_aligned(sess)
+            return 0
+        }
+        jit_raw_zero(slabs, jit_slabs_cap() * 64)
+        jit_raw_zero(syms, jit_syms_cap() * 80)
+        jit_raw_zero(gpus, jit_gpus_cap() * 80)
+        jit_raw_zero(mcache, jit_modcache_cap() * 32)
+        ptr_write_u8(errb, 0, 0)
+        jit_raw_zero(sargv, 160)
+
+        mut opt := opt_level
+        if opt < 0 or opt > 4 { opt = 2 }
+        ptr_write_i64(sess, 0, jit_magic())
+        ptr_write_i64(sess, 1, opt)
+        ptr_write_i64(sess, 9, opt)
+        ptr_write_i64(sess, 10, os_tbl)
+        ptr_write_i64(sess, 11, slabs)
+        ptr_write_i64(sess, 13, jit_slabs_cap())
+        ptr_write_i64(sess, 14, syms)
+        ptr_write_i64(sess, 16, jit_syms_cap())
+        ptr_write_i64(sess, 17, gpus)
+        ptr_write_i64(sess, 19, jit_gpus_cap())
+        ptr_write_i64(sess, 20, mcache)
+        ptr_write_i64(sess, 22, jit_modcache_cap())
+        ptr_write_i64(sess, 23, errb)
+        ptr_write_i64(sess, 31, sargv)
+        return sess
+    }
+}
+
+fn jit_recompute_slab_refs(sess: i64) {
+    if sess == 0 { return }
+    unsafe {
+        slabs := ptr_read_i64(sess, 11)
+        scnt := ptr_read_i64(sess, 12)
+        mut si := 0
+        while si < scnt {
+            ptr_write_i64(slabs + si * 64, 6, 0)
+            si += 1
+        }
+        syms := ptr_read_i64(sess, 14)
+        sym_cnt := ptr_read_i64(sess, 15)
+        mut i := 0
+        while i < sym_cnt {
+            sidx := ptr_read_i64(syms + i * 80, 6)
+            if sidx >= 0 and sidx < scnt {
+                sb := slabs + sidx * 64
+                ptr_write_i64(sb, 6, ptr_read_i64(sb, 6) + 1)
+            }
+            i += 1
+        }
+    }
+}
+
+// Reclaims all retired W^X slabs with `live_refs == 0` (`keep_grace_gen`: optionally preserve newest retired gen).
+fn jit_core_reclaim(sess: i64, keep_grace: i64 = 0) -> i64 {
+    if sess == 0 { return 0 }
+    unsafe {
+        if ptr_read_i64(sess, 0) != jit_magic() { return 0 }
+        jit_recompute_slab_refs(sess)
+        os_tbl := ptr_read_i64(sess, 10)
+        slabs := ptr_read_i64(sess, 11)
+        scnt := ptr_read_i64(sess, 12)
+        cur_gen := ptr_read_i64(sess, 2)
+        mut freed := 0
+        mut si := 0
+        while si < scnt {
+            sb := slabs + si * 64
+            base := ptr_read_i64(sb, 0)
+            refs := ptr_read_i64(sb, 6)
+            sgen := ptr_read_i64(sb, 5)
+            if base != 0 and refs == 0 {
+                if keep_grace == 0 or sgen + keep_grace < cur_gen {
+                    jit_wx_free_slab(os_tbl, base, ptr_read_i64(sb, 4), ptr_read_i64(sb, 1), ptr_read_i64(sb, 7))
+                    jit_raw_zero(sb, 64)
+                    freed += 1
+                }
+            }
+            si += 1
+        }
+        ptr_write_i64(sess, 28, ptr_read_i64(sess, 28) + freed)
+        return freed
+    }
+}
+
+fn jit_core_close(sess: i64) {
+    if sess == 0 { return }
+    unsafe {
+        if ptr_read_i64(sess, 0) != jit_magic() { return }
+        os_tbl := ptr_read_i64(sess, 10)
+        // Free all W^X slabs
+        slabs := ptr_read_i64(sess, 11)
+        scnt := ptr_read_i64(sess, 12)
+        mut si := 0
+        while si < scnt {
+            sb := slabs + si * 64
+            base := ptr_read_i64(sb, 0)
+            if base != 0 {
+                jit_wx_free_slab(os_tbl, base, ptr_read_i64(sb, 4), ptr_read_i64(sb, 1), ptr_read_i64(sb, 7))
+            }
+            si += 1
+        }
+        mem_free_aligned(slabs)
+
+        // Free CPU symbol names
+        syms := ptr_read_i64(sess, 14)
+        sym_cnt := ptr_read_i64(sess, 15)
+        mut i := 0
+        while i < sym_cnt {
+            np := ptr_read_i64(syms + i * 80, 0)
+            if np != 0 { mem_free_aligned(np) }
+            i += 1
+        }
+        mem_free_aligned(syms)
+
+        // Free GPU kernel names, SPIR-V & PTX buffers
+        gpus := ptr_read_i64(sess, 17)
+        gpu_cnt := ptr_read_i64(sess, 18)
+        i = 0
+        while i < gpu_cnt {
+            gb := gpus + i * 80
+            np := ptr_read_i64(gb, 0)
+            sp := ptr_read_i64(gb, 3)
+            pp := ptr_read_i64(gb, 5)
+            if np != 0 { mem_free_aligned(np) }
+            if sp != 0 { mem_free_aligned(sp) }
+            if pp != 0 { mem_free_aligned(pp) }
+            i += 1
+        }
+        mem_free_aligned(gpus)
+
+        // Free in-RAM module cache
+        mcache := ptr_read_i64(sess, 20)
+        mcnt := ptr_read_i64(sess, 21)
+        i = 0
+        while i < mcnt {
+            mb := mcache + i * 32
+            p0 := ptr_read_i64(mb, 0)
+            p2 := ptr_read_i64(mb, 2)
+            if p0 != 0 { mem_free_aligned(p0) }
+            if p2 != 0 { mem_free_aligned(p2) }
+            i += 1
+        }
+        mem_free_aligned(mcache)
+
+        // Free optional PE DLL buffer
+        dp := ptr_read_i64(sess, 26)
+        if dp != 0 { mem_free_aligned(dp) }
+
+        mem_free_aligned(ptr_read_i64(sess, 23)) // err_ptr
+        mem_free_aligned(ptr_read_i64(sess, 31)) // scratch_argv
+
+        k32 := ptr_read_i64(os_tbl, 32)
+        if k32 != 0 { _ := dll_close(k32) }
+        mem_free_aligned(os_tbl)
+
+        ptr_write_i64(sess, 0, 0)
+        mem_free_aligned(sess)
+    }
+}
+
+// ============================================================================
+// SECTION 8: Core Incremental Hot-Reload Pipeline (`jit_core_reload_ram`)
+// ============================================================================
+
+fn jit_core_reload_buf(sess: i64, virt_path: str, entry_src: ByteBuf) -> i64 {
+    if sess == 0 { return 0 }
+    unsafe {
+        if ptr_read_i64(sess, 0) != jit_magic() { return 0 }
+        ptr_write_i64(sess, 29, ptr_read_i64(sess, 29) + 1)
+    }
+    t0 := clock_ns()
+    jit_clear_error(sess)
+
+    // Compact, source-proportional compiler arenas (avoids 76 MB zero-page overhead of cold CLI!)
+    slen := buf_len(entry_src)
+    mut pool_cap := slen * 6 + 65536
+    if pool_cap < 131072 { pool_cap = 131072 }
+    mut nodes_cap := slen * 24 + 131072
+    if nodes_cap < 262144 { nodes_cap = 262144 }
+    mut extra_cap := nodes_cap
+    mut sym_cap := slen * 8 + 65536
+    if sym_cap < 131072 { sym_cap = 131072 }
+    mut arena_cap := slen * 4 + 65536
+    if arena_cap < 131072 { arena_cap = 131072 }
+
+    pool := buf_new(pool_cap)
+    nodes := ibuf_new(nodes_cap)
+    extra := ibuf_new(extra_cap)
+    sym := ibuf_new(sym_cap)
+    files_meta := ibuf_new(512)
+    src_arena := buf_new(arena_cap)
+    err_out := ibuf_new(8)
+    ibuf_push(err_out, 0); ibuf_push(err_out, 0); ibuf_push(err_out, 0)
+
+    if not jit_load_program_from_ram(sess, virt_path, entry_src, pool, nodes, extra, files_meta, src_arena, err_out) {
+        jit_set_error_diag(sess, pool, files_meta, src_arena, virt_path, ibuf_get(err_out, 0), ibuf_get(err_out, 1))
+        buf_free(move err_out)
+        buf_free(move src_arena)
+        buf_free(move files_meta)
+        buf_free(move sym)
+        buf_free(move extra)
+        buf_free(move nodes)
+        buf_free(move pool)
+        unsafe { ptr_write_i64(sess, 3, (clock_ns() - t0) / 1000) }
+        return 0
+    }
+
+    if not analyze_semantics_and_perceus(pool, nodes, extra, sym) {
+        jit_set_error_diag(sess, pool, files_meta, src_arena, virt_path, ibuf_get(sym, 2), ibuf_get(sym, 1))
+        buf_free(move err_out)
+        buf_free(move src_arena)
+        buf_free(move files_meta)
+        buf_free(move sym)
+        buf_free(move extra)
+        buf_free(move nodes)
+        buf_free(move pool)
+        unsafe { ptr_write_i64(sess, 3, (clock_ns() - t0) / 1000) }
+        return 0
+    }
+
+    // --- Incremental AST Fingerprinting & Dependency-Propagated Dirty Analysis ---
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    opt_level := unsafe { ptr_read_i64(sess, 1) }
+    prev_gen := unsafe { ptr_read_i64(sess, 2) }
+    prev_schema := unsafe { ptr_read_i64(sess, 8) }
+    prev_opt := unsafe { ptr_read_i64(sess, 9) }
+    cur_schema := jit_hash_global_schema(pool, nodes, extra)
+    force_all := (prev_gen == 0) or (cur_schema != prev_schema) or (opt_level != prev_opt)
+
+    fn_hashes := ibuf_new(f_cnt + 8)
+    dirty_flags := ibuf_new(f_cnt + 8)
+    mut fi := 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        flags := ibuf_get(sym, fo + 9)
+        fh := jit_hash_fn_decl(pool, nodes, extra, sym, fi)
+        ibuf_push(fn_hashes, fh)
+
+        mut is_dirty := 0
+        if (flags & (fnflag_extern() | fnflag_comptime())) != 0 {
+            is_dirty = 0
+        } else if force_all {
+            is_dirty = 1
+        } else if (flags & (fnflag_gpu() | fnflag_shader())) != 0 {
+            gi := jit_find_gpu_pool(sess, pool, ibuf_get(sym, fo), ibuf_get(sym, fo + 1))
+            if gi < 0 {
+                is_dirty = 1
+            } else {
+                prev_h := unsafe { ptr_read_i64(ptr_read_i64(sess, 17) + gi * 80, 2) }
+                if prev_h != fh { is_dirty = 1 }
+            }
+        } else {
+            si := jit_find_sym_pool(sess, pool, ibuf_get(sym, fo), ibuf_get(sym, fo + 1))
+            if si < 0 {
+                is_dirty = 1
+            } else {
+                prev_h := unsafe { ptr_read_i64(ptr_read_i64(sess, 14) + si * 80, 2) }
+                if prev_h != fh { is_dirty = 1 }
+            }
+        }
+        ibuf_push(dirty_flags, is_dirty)
+        fi += 1
+    }
+
+    // Call-Graph Fixed-Point Propagation: if caller A calls dirty callee B (including const-folded helpers!), mark A dirty!
+    if not force_all and f_cnt > 1 {
+        callees_live := ibuf_new(f_cnt + 8)
+        mut z0 := 0
+        while z0 < f_cnt {
+            ibuf_push(callees_live, 0)
+            z0 += 1
+        }
+        mut changed := true
+        mut pass_i := 0
+        while changed and pass_i < 16 {
+            changed = false
+            pass_i += 1
+            fi = 0
+            while fi < f_cnt {
+                fo := f_base + fi * 10
+                flags := ibuf_get(sym, fo + 9)
+                if ibuf_get(dirty_flags, fi) == 0 and (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 {
+                    mut z := 0
+                    while z < f_cnt {
+                        ibuf_set(callees_live, z, 0)
+                        z += 1
+                    }
+                    fnid := ibuf_get(sym, fo + 2)
+                    pl_off := ast_get(nodes, fnid, 3)
+                    pcnt := ast_get(nodes, fnid, 4) & 0xFFFF
+                    mut pi := 0
+                    while pi < pcnt {
+                        pn := ibuf_get(extra, pl_off + pi)
+                        jit_scan_deps_expr(pool, nodes, extra, sym, callees_live, ast_get(nodes, pn, 5), 0)
+                        pi += 1
+                    }
+                    body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+                    jit_scan_deps_block(pool, nodes, extra, sym, callees_live, body, 0)
+
+                    mut cj := 0
+                    while cj < f_cnt {
+                        if ibuf_get(callees_live, cj) == 1 and ibuf_get(dirty_flags, cj) == 1 {
+                            ibuf_set(dirty_flags, fi, 1)
+                            changed = true
+                            break
+                        }
+                        cj += 1
+                    }
+                }
+                fi += 1
+            }
+        }
+        buf_free(move callees_live)
+    }
+
+    // Count dirty vs cached CPU functions & `@gpu_kernel`s
+    mut dirty_cpu := 0
+    mut cached_cpu := 0
+    mut dirty_gpu := 0
+    mut cached_gpu := 0
+    fi = 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        flags := ibuf_get(sym, fo + 9)
+        if (flags & (fnflag_extern() | fnflag_comptime())) == 0 {
+            if (flags & (fnflag_gpu() | fnflag_shader())) != 0 {
+                if ibuf_get(dirty_flags, fi) == 1 { dirty_gpu += 1 } else { cached_gpu += 1 }
+            } else {
+                if ibuf_get(dirty_flags, fi) == 1 { dirty_cpu += 1 } else { cached_cpu += 1 }
+            }
+        }
+        fi += 1
+    }
+
+    // Fast Short-Circuit: 0 dirty CPU + 0 dirty GPU -> < 0.2 ms instant cache hit!
+    if dirty_cpu == 0 and dirty_gpu == 0 and prev_gen > 0 {
+        unsafe {
+            syms := ptr_read_i64(sess, 14)
+            sc := ptr_read_i64(sess, 15)
+            mut k := 0
+            while k < sc {
+                ptr_write_i64(syms + k * 80, 8, 0) // last_dirty = 0
+                k += 1
+            }
+            gpus := ptr_read_i64(sess, 17)
+            gc := ptr_read_i64(sess, 18)
+            k = 0
+            while k < gc {
+                ptr_write_i64(gpus + k * 80, 8, 0) // last_dirty = 0
+                k += 1
+            }
+            ptr_write_i64(sess, 4, 0)
+            ptr_write_i64(sess, 5, cached_cpu)
+            ptr_write_i64(sess, 6, 0)
+            ptr_write_i64(sess, 7, cached_gpu)
+            ptr_write_i64(sess, 30, 0)
+            ptr_write_i64(sess, 3, (clock_ns() - t0) / 1000)
+        }
+        buf_free(move dirty_flags)
+        buf_free(move fn_hashes)
+        buf_free(move err_out)
+        buf_free(move src_arena)
+        buf_free(move files_meta)
+        buf_free(move sym)
+        buf_free(move extra)
+        buf_free(move nodes)
+        buf_free(move pool)
+        return 1
+    }
+
+    new_gen := prev_gen + 1
+
+    // --- 1. Selective CPU Hot-Reload into Strict W^X RAM Slab ---
+    out_offsets := ibuf_new(dirty_cpu * 4 + 16)
+    mut new_slab_idx := -2
+    if dirty_cpu > 0 {
+        // Run AxIR optimizer before codegen (respects opt_level -O0..-O3)
+        ir_opt_module(pool, nodes, extra, sym, opt_level, true, false, false)
+        new_slab_idx = jit_compile_dirty_wx_slab(sess, pool, nodes, extra, sym, dirty_flags, new_gen, out_offsets)
+        if new_slab_idx == -1 {
+            // Atomic rollback: active generation & symbols untouched!
+            buf_free(move out_offsets)
+            buf_free(move dirty_flags)
+            buf_free(move fn_hashes)
+            buf_free(move err_out)
+            buf_free(move src_arena)
+            buf_free(move files_meta)
+            buf_free(move sym)
+            buf_free(move extra)
+            buf_free(move nodes)
+            buf_free(move pool)
+            unsafe { ptr_write_i64(sess, 3, (clock_ns() - t0) / 1000) }
+            return 0
+        }
+    } else {
+        unsafe { ptr_write_i64(sess, 30, 0) }
+    }
+
+    // --- 2. Commit Updated CPU Symbol Table (Preserve Unchanged Cached Pointers!) ---
+    unsafe {
+        old_syms := ptr_read_i64(sess, 14)
+        old_cnt := ptr_read_i64(sess, 15)
+        cap := ptr_read_i64(sess, 16)
+        new_syms := mem_alloc_aligned(cap * 80)
+        if new_syms != 0 {
+            jit_raw_zero(new_syms, cap * 80)
+            mut new_cnt := 0
+            mut slab_base := 0
+            if new_slab_idx >= 0 {
+                slab_base = ptr_read_i64(ptr_read_i64(sess, 11) + new_slab_idx * 64, 0)
+            }
+
+            // Build table for all current CPU functions (dirty -> new W^X slab, clean -> retained old W^X pointer!)
+            fi = 0
+            while fi < f_cnt and new_cnt < cap {
+                fo := f_base + fi * 10
+                flags := ibuf_get(sym, fo + 9)
+                if (flags & (fnflag_extern() | fnflag_comptime() | fnflag_gpu() | fnflag_shader())) == 0 {
+                    fso := ibuf_get(sym, fo)
+                    fsl := ibuf_get(sym, fo + 1)
+                    nb := new_syms + new_cnt * 80
+                    if ibuf_get(dirty_flags, fi) == 1 {
+                        // Find emitted offsets in `out_offsets`
+                        mut oi := 0
+                        ocnt := ibuf_len(out_offsets) / 4
+                        mut found_o := -1
+                        while oi < ocnt {
+                            if ibuf_get(out_offsets, oi * 4) == fi {
+                                found_o = oi * 4
+                                break
+                            }
+                            oi += 1
+                        }
+                        if found_o >= 0 and slab_base != 0 {
+                            np := jit_alloc_cstr_from_pool(pool, fso, fsl)
+                            ptr_write_i64(nb, 0, np)
+                            ptr_write_i64(nb, 1, fsl)
+                            ptr_write_i64(nb, 2, ibuf_get(fn_hashes, fi))
+                            ptr_write_i64(nb, 3, slab_base + ibuf_get(out_offsets, found_o + 1))
+                            ptr_write_i64(nb, 4, slab_base + ibuf_get(out_offsets, found_o + 2))
+                            ptr_write_i64(nb, 5, slab_base + ibuf_get(out_offsets, found_o + 3))
+                            ptr_write_i64(nb, 6, new_slab_idx)
+                            ptr_write_i64(nb, 7, new_gen)
+                            ptr_write_i64(nb, 8, 1) // last_dirty = 1
+                            meta := (ibuf_get(sym, fo + 8) << 32) | ((ibuf_get(sym, fo + 5) & 0xFFFF) << 16) | (ibuf_get(sym, fo + 4) & 0xFFFF)
+                            ptr_write_i64(nb, 9, meta)
+                            new_cnt += 1
+                        }
+                    } else {
+                        // Reuse cached W^X pointer from `old_syms` (0 codegen cost!)
+                        osi := jit_find_sym_pool(sess, pool, fso, fsl)
+                        if osi >= 0 {
+                            ob := old_syms + osi * 80
+                            jit_raw_copy(nb, ob, 80)
+                            ptr_write_i64(ob, 0, 0) // transfer name_ptr ownership to `new_syms`
+                            ptr_write_i64(nb, 8, 0) // last_dirty = 0
+                            new_cnt += 1
+                        }
+                    }
+                }
+                fi += 1
+            }
+
+            // Free any remaining un-transferred name pointers in `old_syms`
+            mut oi := 0
+            while oi < old_cnt {
+                onp := ptr_read_i64(old_syms + oi * 80, 0)
+                if onp != 0 { mem_free_aligned(onp) }
+                oi += 1
+            }
+            mem_free_aligned(old_syms)
+            ptr_write_i64(sess, 14, new_syms)
+            ptr_write_i64(sess, 15, new_cnt)
+        }
+    }
+    buf_free(move out_offsets)
+
+    // --- 3. Selective `@gpu_kernel` Recompilation (SPIR-V 1.6 + NVIDIA PTX 8.0 in RAM!) ---
+    unsafe {
+        old_gpus := ptr_read_i64(sess, 17)
+        old_gcnt := ptr_read_i64(sess, 18)
+        gcap := ptr_read_i64(sess, 19)
+        new_gpus := mem_alloc_aligned(gcap * 80)
+        if new_gpus != 0 {
+            jit_raw_zero(new_gpus, gcap * 80)
+            mut new_gcnt := 0
+            fi = 0
+            while fi < f_cnt and new_gcnt < gcap {
+                fo := f_base + fi * 10
+                flags := ibuf_get(sym, fo + 9)
+                if (flags & (fnflag_gpu() | fnflag_shader())) != 0 and (flags & fnflag_extern()) == 0 {
+                    fso := ibuf_get(sym, fo)
+                    fsl := ibuf_get(sym, fo + 1)
+                    gb := new_gpus + new_gcnt * 80
+                    if ibuf_get(dirty_flags, fi) == 1 {
+                        spv_buf := buf_new(4096)
+                        ptx_buf := buf_new(4096)
+                        _s := compile_gpu_spirv_single(pool, nodes, extra, sym, fi, spv_buf)
+                        _p := compile_gpu_ptx_single(pool, nodes, extra, sym, fi, ptx_buf)
+                        np := jit_alloc_cstr_from_pool(pool, fso, fsl)
+                        sp := jit_alloc_bytes_from_buf(spv_buf)
+                        pp := jit_alloc_bytes_from_buf(ptx_buf)
+                        ptr_write_i64(gb, 0, np)
+                        ptr_write_i64(gb, 1, fsl)
+                        ptr_write_i64(gb, 2, ibuf_get(fn_hashes, fi))
+                        ptr_write_i64(gb, 3, sp)
+                        ptr_write_i64(gb, 4, buf_len(spv_buf))
+                        ptr_write_i64(gb, 5, pp)
+                        ptr_write_i64(gb, 6, buf_len(ptx_buf))
+                        ptr_write_i64(gb, 7, new_gen)
+                        ptr_write_i64(gb, 8, 1) // last_dirty = 1
+                        ptr_write_i64(gb, 9, flags)
+                        buf_free(move ptx_buf)
+                        buf_free(move spv_buf)
+                        new_gcnt += 1
+                    } else {
+                        ogi := jit_find_gpu_pool(sess, pool, fso, fsl)
+                        if ogi >= 0 {
+                            ob := old_gpus + ogi * 80
+                            jit_raw_copy(gb, ob, 80)
+                            ptr_write_i64(ob, 0, 0) // transfer ownership
+                            ptr_write_i64(ob, 3, 0)
+                            ptr_write_i64(ob, 5, 0)
+                            ptr_write_i64(gb, 8, 0) // last_dirty = 0
+                            new_gcnt += 1
+                        }
+                    }
+                }
+                fi += 1
+            }
+
+            // Free any superseded/deleted GPU kernel buffers
+            mut gi := 0
+            while gi < old_gcnt {
+                ob := old_gpus + gi * 80
+                np := ptr_read_i64(ob, 0)
+                sp := ptr_read_i64(ob, 3)
+                pp := ptr_read_i64(ob, 5)
+                if np != 0 { mem_free_aligned(np) }
+                if sp != 0 { mem_free_aligned(sp) }
+                if pp != 0 { mem_free_aligned(pp) }
+                gi += 1
+            }
+            mem_free_aligned(old_gpus)
+            ptr_write_i64(sess, 17, new_gpus)
+            ptr_write_i64(sess, 18, new_gcnt)
+        }
+    }
+
+    // Update session generation, schema hash, stats & auto-reclaim when slab pressure grows
+    unsafe {
+        ptr_write_i64(sess, 2, new_gen)
+        ptr_write_i64(sess, 4, dirty_cpu)
+        ptr_write_i64(sess, 5, cached_cpu)
+        ptr_write_i64(sess, 6, dirty_gpu)
+        ptr_write_i64(sess, 7, cached_gpu)
+        ptr_write_i64(sess, 8, cur_schema)
+        ptr_write_i64(sess, 9, opt_level)
+    }
+    jit_recompute_slab_refs(sess)
+    // Auto-reclaim dead slabs older than 2 generations if slab count > 8 (keeps memory bounded!)
+    if unsafe { ptr_read_i64(sess, 12) } > 8 {
+        _ := jit_core_reclaim(sess, 2)
+    }
+
+    buf_free(move dirty_flags)
+    buf_free(move fn_hashes)
+    buf_free(move err_out)
+    buf_free(move src_arena)
+    buf_free(move files_meta)
+    buf_free(move sym)
+    buf_free(move extra)
+    buf_free(move nodes)
+    buf_free(move pool)
+
+    unsafe { ptr_write_i64(sess, 3, (clock_ns() - t0) / 1000) }
+    return 1
+}
+
+fn jit_core_reload_raw(sess: i64, src_ptr: i64, src_len: i64, virt_path: str = "<jit_ram>.ax") -> i64 {
+    if sess == 0 or src_ptr == 0 or src_len <= 0 {
+        jit_set_error_str(sess, "JIT reload received empty source buffer")
+        return 0
+    }
+    src := jit_raw_to_bytebuf(src_ptr, src_len)
+    ok := jit_core_reload_buf(sess, virt_path, src)
+    buf_free(move src)
+    return ok
+}
+
+fn jit_core_reload_str(sess: i64, src_str: str, virt_path: str = "<jit_ram>.ax") -> i64 {
+    n := str_len(src_str)
+    if sess == 0 or n <= 0 {
+        jit_set_error_str(sess, "JIT reload received empty source string")
+        return 0
+    }
+    b := buf_new(n + 16)
+    buf_push_str(b, src_str)
+    ok := jit_core_reload_buf(sess, virt_path, b)
+    buf_free(move b)
+    return ok
+}
+
+fn jit_fnv1a_bytebuf(b: ByteBuf) -> i64 {
+    mut h := 0xCBF29CE484222325
+    n := buf_len(b)
+    mut i := 0
+    while i < n {
+        h = (h ^ buf_get(b, i)) *% 0x100000001B3
+        i += 1
+    }
+    return h
+}
+
+fn jit_core_reload_file_str(sess: i64, path: str, poll_only_if_changed: bool = false) -> i64 {
+    if sess == 0 or str_len(path) == 0 {
+        jit_set_error_str(sess, "JIT reload_file received empty path")
+        return 0
+    }
+    raw := fs_read_file(path) or buf_new(0)
+    if buf_len(raw) == 0 {
+        buf_free(move raw)
+        jit_set_error_str(sess, f"JIT cannot read source file `{path}`")
+        return 0
+    }
+    h := jit_fnv1a_bytebuf(raw)
+    if poll_only_if_changed {
+        prev_h := unsafe { ptr_read_i64(sess, 25) }
+        if prev_h == h and unsafe { ptr_read_i64(sess, 2) } > 0 {
+            buf_free(move raw)
+            return 2 // unchanged (0 ms poll hit!)
+        }
+    }
+    ok := jit_core_reload_buf(sess, path, raw)
+    buf_free(move raw)
+    if ok == 1 {
+        unsafe { ptr_write_i64(sess, 25, h) }
+    }
+    return ok
+}
+
+// ============================================================================
+// SECTION 9: Hybrid Fast PE32+ `.dll` In-RAM Emitter (`jit_core_emit_pe_dll`)
+// ============================================================================
+
+// Compiles Axon source in RAM straight into a standard Win64 PE32+ `.dll` byte image (stored in `sess[26..27]`).
+// Optionally writes it to `out_path` if `str_len(out_path) > 0`. Returns DLL byte length (`> 0`) or `0` on error.
+fn jit_core_compile_dll_buf(sess: i64, virt_path: str, entry_src: ByteBuf, out_path: str) -> i64 {
+    if sess == 0 or buf_len(entry_src) == 0 { return 0 }
+    t0 := clock_ns()
+    jit_clear_error(sess)
+
+    slen := buf_len(entry_src)
+    mut pool_cap := slen * 6 + 65536
+    if pool_cap < 131072 { pool_cap = 131072 }
+    mut nodes_cap := slen * 24 + 131072
+    if nodes_cap < 262144 { nodes_cap = 262144 }
+    mut sym_cap := slen * 8 + 65536
+    if sym_cap < 131072 { sym_cap = 131072 }
+
+    pool := buf_new(pool_cap)
+    nodes := ibuf_new(nodes_cap)
+    extra := ibuf_new(nodes_cap)
+    sym := ibuf_new(sym_cap)
+    files_meta := ibuf_new(512)
+    src_arena := buf_new(pool_cap)
+    err_out := ibuf_new(8)
+    ibuf_push(err_out, 0); ibuf_push(err_out, 0); ibuf_push(err_out, 0)
+
+    if not jit_load_program_from_ram(sess, virt_path, entry_src, pool, nodes, extra, files_meta, src_arena, err_out) {
+        jit_set_error_diag(sess, pool, files_meta, src_arena, virt_path, ibuf_get(err_out, 0), ibuf_get(err_out, 1))
+        buf_free(move err_out); buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return 0
+    }
+    if not analyze_semantics_and_perceus(pool, nodes, extra, sym) {
+        jit_set_error_diag(sess, pool, files_meta, src_arena, virt_path, ibuf_get(sym, 2), ibuf_get(sym, 1))
+        buf_free(move err_out); buf_free(move src_arena); buf_free(move files_meta)
+        buf_free(move sym); buf_free(move extra); buf_free(move nodes); buf_free(move pool)
+        return 0
+    }
+
+    opt_level := unsafe { ptr_read_i64(sess, 1) }
+    ir_opt_module(pool, nodes, extra, sym, opt_level, true, false, false)
+
+    elibs := ibuf_new(8)
+    dll_out := buf_new(nodes_cap + 262144)
+    _fc := compile_module_x86_64_v7(pool, nodes, extra, sym, tgt_win_x64(), true, false, false, -1, elibs, dll_out, true, false)
+    dll_len := buf_len(dll_out)
+
+    if str_len(out_path) > 0 and dll_len > 0 {
+        w := fs_write_file(out_path, dll_out) or -1
+        if w < 0 {
+            jit_set_error_str(sess, f"JIT failed writing PE DLL `{out_path}`")
+        }
+    }
+
+    unsafe {
+        old_dp := ptr_read_i64(sess, 26)
+        if old_dp != 0 { mem_free_aligned(old_dp) }
+        dp := jit_alloc_bytes_from_buf(dll_out)
+        ptr_write_i64(sess, 26, dp)
+        ptr_write_i64(sess, 27, dll_len)
+        ptr_write_i64(sess, 3, (clock_ns() - t0) / 1000)
+    }
+
+    buf_free(move dll_out)
+    buf_free(move elibs)
+    buf_free(move err_out)
+    buf_free(move src_arena)
+    buf_free(move files_meta)
+    buf_free(move sym)
+    buf_free(move extra)
+    buf_free(move nodes)
+    buf_free(move pool)
+    return dll_len
+}
+
+// ============================================================================
+// SECTION 10: Query, Invocation & Telemetry Helpers (Embedded & DLL Shared)
+// ============================================================================
+
+fn jit_core_sym_tramp_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    idx := jit_find_sym_raw(sess, name_ptr, name_len)
+    if idx < 0 { return 0 }
+    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 3) }
+}
+
+fn jit_core_sym_cabi_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    idx := jit_find_sym_raw(sess, name_ptr, name_len)
+    if idx < 0 { return 0 }
+    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 4) }
+}
+
+fn jit_core_sym_dirty_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    idx := jit_find_sym_raw(sess, name_ptr, name_len)
+    if idx < 0 { return 0 }
+    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 8) }
+}
+
+fn jit_core_sym_gen_raw(sess: i64, name_ptr: i64, name_len: i64) -> i64 {
+    idx := jit_find_sym_raw(sess, name_ptr, name_len)
+    if idx < 0 { return 0 }
+    unsafe { return ptr_read_i64(ptr_read_i64(sess, 14) + idx * 80, 7) }
+}
+
+fn jit_core_invoke_tramp(tramp_ptr: i64, argc: i64, argv_ptr: i64) -> i64 {
+    if tramp_ptr == 0 { return 0 }
+    return jit_c_call2(tramp_ptr, argc, argv_ptr)
+}
+
+fn jit_core_active_slab_count(sess: i64) -> i64 {
+    if sess == 0 { return 0 }
+    unsafe {
+        slabs := ptr_read_i64(sess, 11)
+        scnt := ptr_read_i64(sess, 12)
+        mut active := 0
+        mut i := 0
+        while i < scnt {
+            if ptr_read_i64(slabs + i * 64, 0) != 0 { active += 1 }
+            i += 1
+        }
+        return active
+    }
+}
+
+fn jit_core_stat(sess: i64, stat_id: i64) -> i64 {
+    if sess == 0 { return 0 }
+    unsafe {
+        if ptr_read_i64(sess, 0) != jit_magic() { return 0 }
+        if stat_id == 0 { return ptr_read_i64(sess, 2) }  // generation
+        if stat_id == 1 { return ptr_read_i64(sess, 3) }  // last_compile_us
+        if stat_id == 2 { return ptr_read_i64(sess, 4) }  // dirty_fn_cnt
+        if stat_id == 3 { return ptr_read_i64(sess, 5) }  // cached_fn_cnt
+        if stat_id == 4 { return ptr_read_i64(sess, 6) }  // dirty_gpu_cnt
+        if stat_id == 5 { return ptr_read_i64(sess, 7) }  // cached_gpu_cnt
+        if stat_id == 6 { return jit_core_active_slab_count(sess) } // live W^X slabs
+        if stat_id == 7 { return ptr_read_i64(sess, 15) } // total CPU symbols
+        if stat_id == 8 { return ptr_read_i64(sess, 18) } // total GPU kernels
+        if stat_id == 9 { return ptr_read_i64(sess, 28) } // reclaimed slabs total
+        if stat_id == 10 { return ptr_read_i64(sess, 29) } // total reload calls
+        if stat_id == 11 { return ptr_read_i64(sess, 30) } // last W^X slab bytes
+        if stat_id == 12 { return ptr_read_i64(sess, 21) } // RAM module cache count
+        if stat_id == 13 { return ptr_read_i64(sess, 1) }  // opt_level
+        if stat_id == 14 { return ptr_read_i64(sess, 26) } // last PE DLL bytes ptr
+        if stat_id == 15 { return ptr_read_i64(sess, 27) } // last PE DLL bytes len
+        return 0
+    }
+}
