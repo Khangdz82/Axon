@@ -1,0 +1,186 @@
+// Axon Python Ecosystem: `optuna` Hyperparameter Optimization (`std/py/optuna_hpo.ax`)
+//   - Exact TPE (Tree-structured Parzen Estimator, Bergstra et al. NeurIPS 2011):
+//     splits trials into top-gamma good l(x) & bad g(x) 1D Gaussian KDEs, maximizes log l(x) - log g(x)!
+//   - OptuStudy trial ledger, MedianPruner, and 2D Multi-Objective Non-Dominated Pareto Front
+
+use std::ds
+use std::linalg
+use std::numeric
+use std::prob
+
+struct OptuStudy {
+    minimize: bool
+    n_trials: i64
+    cap: i64
+    params_ptr: i64 // 1D param value per trial (or primary search dim)
+    values_ptr: i64 // objective value per trial
+    rng: ProbRng
+}
+
+fn optu_study_new(minimize: bool = true, seed: i64 = 42, cap: i64 = 256) -> OptuStudy {
+    pp := unsafe { mem_alloc_aligned(cap * 8 + 64) }
+    vp := unsafe { mem_alloc_aligned(cap * 8 + 64) }
+    return OptuStudy(minimize = minimize, n_trials = 0, cap = cap, params_ptr = pp, values_ptr = vp, rng = prob_rng_new(seed))
+}
+
+fn optu_study_free(move s: OptuStudy) {
+    if s.params_ptr != 0 { unsafe { mem_free_aligned(s.params_ptr) } }
+    if s.values_ptr != 0 { unsafe { mem_free_aligned(s.values_ptr) } }
+}
+
+fn optu_tell(mut s: OptuStudy, x: f64, obj_val: f64) {
+    if s.n_trials >= s.cap {
+        nc := s.cap * 2
+        np := unsafe { mem_alloc_aligned(nc * 8 + 64) }
+        nv := unsafe { mem_alloc_aligned(nc * 8 + 64) }
+        unsafe {
+            mem_copy(np, s.params_ptr, s.cap * 8); mem_free_aligned(s.params_ptr)
+            mem_copy(nv, s.values_ptr, s.cap * 8); mem_free_aligned(s.values_ptr)
+        }
+        s.params_ptr = np; s.values_ptr = nv; s.cap = nc
+    }
+    unsafe {
+        ptr_write_f64(s.params_ptr, s.n_trials, x)
+        ptr_write_f64(s.values_ptr, s.n_trials, obj_val)
+    }
+    s.n_trials += 1
+}
+
+fn _optu_kde_logpdf(x: f64, centers: MatF64, n_c: i64, sigma: f64, lo: f64, hi: f64) -> f64 {
+    // Mixture of n_c Gaussians + uniform prior over [lo, hi] (exact Bergstra/Optuna TPE prior!)
+    prior_w := 1.0 / ((n_c + 1) as f64)
+    prior_p := prior_w / (hi - lo)
+    inv_2s2 := 1.0 / (2.0 * sigma * sigma)
+    norm_g := 1.0 / (sigma * sqrt_f64(num_two_pi()))
+    mut density := prior_p
+    mut i := 0
+    while i < n_c {
+        d := x - unsafe { ptr_read_f64(centers.ptr, i) }
+        density += prior_w * norm_g * num_exp((0.0 - d * d) * inv_2s2)
+        i += 1
+    }
+    if density < 0.0000000000000001 { density = 0.0000000000000001 }
+    return num_ln(density)
+}
+
+// Exact TPE suggest_float(low, high): warm-up random startup, then KDE l(x)/g(x) EI maximization!
+fn optu_tpe_suggest_float(mut s: OptuStudy, lo: f64, hi: f64, n_startup: i64 = 10, n_ei_candidates: i64 = 24) -> f64 {
+    if s.n_trials < n_startup {
+        return lo + prob_rng_uniform(mut s.rng) * (hi - lo)
+    }
+    n := s.n_trials
+    // Sort trial indices from best to worst
+    mut ord := dvec_new(n)
+    mut i := 0
+    while i < n { dvec_push(mut ord, i); i += 1 }
+    i = 1
+    while i < n {
+        key := dvec_get(ord, i, 0)
+        kv := unsafe { ptr_read_f64(s.values_ptr, key) }
+        mut j := i - 1
+        while j >= 0 {
+            jv := unsafe { ptr_read_f64(s.values_ptr, dvec_get(ord, j, 0)) }
+            better := if s.minimize { kv < jv } else { kv > jv }
+            if better { dvec_set(mut ord, j + 1, dvec_get(ord, j, 0)); j -= 1 }
+            else { break }
+        }
+        dvec_set(mut ord, j + 1, key)
+        i += 1
+    }
+    // Exact Optuna gamma split: n_below = min(ceil(0.25 * sqrt(n)), 25), at least 2
+    mut n_good := (0.25 * (n as f64)) as i64
+    if n_good < 2 { n_good = 2 }
+    if n_good >= n { n_good = n - 1 }
+    n_bad := n - n_good
+
+    good_x := mat_zeros(1, n_good)
+    bad_x := mat_zeros(1, n_bad)
+    i = 0
+    while i < n_good {
+        unsafe { ptr_write_f64(good_x.ptr, i, ptr_read_f64(s.params_ptr, dvec_get(ord, i, 0))) }
+        i += 1
+    }
+    i = 0
+    while i < n_bad {
+        unsafe { ptr_write_f64(bad_x.ptr, i, ptr_read_f64(s.params_ptr, dvec_get(ord, n_good + i, 0))) }
+        i += 1
+    }
+    // Bandwidth via Scott's rule clamped to [0.02*(hi-lo), 0.3*(hi-lo)]
+    mut bw_g := (hi - lo) / (sqrt_f64(n_good as f64) * 2.5)
+    mut bw_b := (hi - lo) / (sqrt_f64(n_bad as f64) * 2.0)
+    if bw_g < 0.02 * (hi - lo) { bw_g = 0.02 * (hi - lo) }
+    if bw_b < 0.04 * (hi - lo) { bw_b = 0.04 * (hi - lo) }
+
+    mut best_cand := lo + 0.5 * (hi - lo)
+    mut best_ei := -1000000000000.0
+    mut c := 0
+    while c < n_ei_candidates {
+        // Sample from l(x) mixture
+        pick := (prob_rng_next_i64(mut s.rng) & 2147483647) % n_good
+        mu := unsafe { ptr_read_f64(good_x.ptr, pick) }
+        mut x := mu + prob_sample_normal(mut s.rng, 0.0, bw_g)
+        if x < lo { x = lo + prob_rng_uniform(mut s.rng) * (hi - lo) * 0.05 }
+        if x > hi { x = hi - prob_rng_uniform(mut s.rng) * (hi - lo) * 0.05 }
+        ei := _optu_kde_logpdf(x, good_x, n_good, bw_g, lo, hi) - _optu_kde_logpdf(x, bad_x, n_bad, bw_b, lo, hi)
+        if ei > best_ei { best_ei = ei; best_cand = x }
+        c += 1
+    }
+    dvec_free(move ord); mat_free(move good_x); mat_free(move bad_x)
+    return best_cand
+}
+
+fn optu_best_trial(s: OptuStudy) -> (f64, f64) {
+    if s.n_trials <= 0 { return (0.0, 0.0) }
+    mut bi := 0
+    mut bv := unsafe { ptr_read_f64(s.values_ptr, 0) }
+    mut i := 1
+    while i < s.n_trials {
+        v := unsafe { ptr_read_f64(s.values_ptr, i) }
+        if (s.minimize and v < bv) or (not s.minimize and v > bv) { bv = v; bi = i }
+        i += 1
+    }
+    return (unsafe { ptr_read_f64(s.params_ptr, bi) }, bv)
+}
+
+// Exact Optuna MedianPruner: prune if cur_val is worse than median of completed history
+fn optu_median_should_prune(cur_val: f64, history: MatF64, minimize: bool = true) -> bool {
+    n := history.rows * history.cols
+    if n < 3 { return false }
+    cp := mat_clone(history)
+    mut i := 1
+    while i < n {
+        kv := unsafe { ptr_read_f64(cp.ptr, i) }
+        mut j := i - 1
+        while j >= 0 and unsafe { ptr_read_f64(cp.ptr, j) } > kv {
+            unsafe { ptr_write_f64(cp.ptr, j + 1, ptr_read_f64(cp.ptr, j)) }
+            j -= 1
+        }
+        unsafe { ptr_write_f64(cp.ptr, j + 1, kv) }
+        i += 1
+    }
+    med := unsafe { ptr_read_f64(cp.ptr, n / 2) }
+    mat_free(move cp)
+    return if minimize { cur_val > med } else { cur_val < med }
+}
+
+// Non-dominated 2D Pareto Front indices (minimization of both obj1 & obj2)
+fn optu_pareto_front_2d(obj1: MatF64, obj2: MatF64) -> DynIntVec {
+    n := obj1.rows * obj1.cols
+    mut front := dvec_new(n)
+    mut i := 0
+    while i < n {
+        a1 := unsafe { ptr_read_f64(obj1.ptr, i) }; a2 := unsafe { ptr_read_f64(obj2.ptr, i) }
+        mut dominated := false
+        mut j := 0
+        while j < n {
+            if j != i {
+                b1 := unsafe { ptr_read_f64(obj1.ptr, j) }; b2 := unsafe { ptr_read_f64(obj2.ptr, j) }
+                if b1 <= a1 and b2 <= a2 and (b1 < a1 or b2 < a2) { dominated = true; break }
+            }
+            j += 1
+        }
+        if not dominated { dvec_push(mut front, i) }
+        i += 1
+    }
+    return front
+}

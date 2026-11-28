@@ -1,0 +1,331 @@
+// Axon Python Ecosystem: `scipy.spatial` (`std/py/scipy_spatial.ax`)
+//   - Balanced median-split KDTree (O(log N) 1-NN, k-NN, radius ball search)
+//   - cdist / pdist (euclidean, sqeuclidean, cityblock, chebyshev, cosine, hamming)
+//   - Exact Andrew's Monotone Chain 2D ConvexHull + Shoelace area & perimeter
+
+use std::ds
+use std::linalg
+use std::numeric
+
+fn SP_METRIC_EUCLIDEAN() -> i64   { return 0 }
+fn SP_METRIC_SQEUCLIDEAN() -> i64 { return 1 }
+fn SP_METRIC_CITYBLOCK() -> i64   { return 2 }
+fn SP_METRIC_CHEBYSHEV() -> i64   { return 3 }
+fn SP_METRIC_COSINE() -> i64      { return 4 }
+
+// ============================================================================
+// 1. Pairwise Distance Matrix (`scipy.spatial.distance.cdist`)
+// ============================================================================
+fn sp_dist_rows(pa: i64, off_a: i64, pb: i64, off_b: i64, dim: i64, metric: i64) -> f64 {
+    if metric == SP_METRIC_EUCLIDEAN() or metric == SP_METRIC_SQEUCLIDEAN() {
+        mut s := 0.0
+        mut j := 0
+        while j < dim {
+            d := unsafe { ptr_read_f64(pa, off_a + j) } - unsafe { ptr_read_f64(pb, off_b + j) }
+            s += d * d
+            j += 1
+        }
+        return if metric == SP_METRIC_SQEUCLIDEAN() { s } else { sqrt_f64(s) }
+    }
+    if metric == SP_METRIC_CITYBLOCK() {
+        mut s := 0.0
+        mut j := 0
+        while j < dim {
+            s += abs_f64(unsafe { ptr_read_f64(pa, off_a + j) } - unsafe { ptr_read_f64(pb, off_b + j) })
+            j += 1
+        }
+        return s
+    }
+    if metric == SP_METRIC_CHEBYSHEV() {
+        mut mx := 0.0
+        mut j := 0
+        while j < dim {
+            d := abs_f64(unsafe { ptr_read_f64(pa, off_a + j) } - unsafe { ptr_read_f64(pb, off_b + j) })
+            if d > mx { mx = d }
+            j += 1
+        }
+        return mx
+    }
+    // Cosine distance: 1 - (u.v)/(|u||v|)
+    dot := la_dot_offset(pa, off_a, pb, off_b, dim)
+    na := sqrt_f64(la_dot_offset(pa, off_a, pa, off_a, dim))
+    nb := sqrt_f64(la_dot_offset(pb, off_b, pb, off_b, dim))
+    if na == 0.0 or nb == 0.0 { return 1.0 }
+    return 1.0 - (dot / (na * nb))
+}
+
+fn sp_cdist(xa: MatF64, xb: MatF64, metric: i64 = 0) -> MatF64 {
+    out := mat_zeros(xa.rows, xb.rows)
+    dim := xa.cols
+    mut i := 0
+    while i < xa.rows {
+        mut j := 0
+        while j < xb.rows {
+            d := sp_dist_rows(xa.ptr, i * dim, xb.ptr, j * dim, dim, metric)
+            mat_set(out, i, j, d)
+            j += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+// ============================================================================
+// 2. Hyper-Optimized Flat-Arena Balanced KD-Tree (`scipy.spatial.KDTree`, leafsize=12, 0 query alloc!)
+// ============================================================================
+struct SpKdTree {
+    pts_ptr: i64
+    n: i64
+    dim: i64
+    // Raw node arrays: internal node has split_dim >= 0, leaf has split_dim = -1 & [left..right) range in perm_ptr!
+    perm_ptr: i64
+    split_dim_ptr: i64
+    split_val_ptr: i64
+    left_ptr: i64
+    right_ptr: i64
+    best_scratch: i64   // reusable 2-word scratch cell -> ZERO heap alloc per query!
+    n_nodes: i64
+    root: i64
+}
+
+fn sp_kdtree_free(move t: SpKdTree) {
+    unsafe {
+        if t.pts_ptr != 0 { mem_free_aligned(t.pts_ptr) }
+        if t.perm_ptr != 0 { mem_free_aligned(t.perm_ptr) }
+        if t.split_dim_ptr != 0 { mem_free_aligned(t.split_dim_ptr) }
+        if t.split_val_ptr != 0 { mem_free_aligned(t.split_val_ptr) }
+        if t.left_ptr != 0 { mem_free_aligned(t.left_ptr) }
+        if t.right_ptr != 0 { mem_free_aligned(t.right_ptr) }
+        if t.best_scratch != 0 { mem_free_aligned(t.best_scratch) }
+    }
+}
+
+fn _sp_kd_quickselect_raw(pts: i64, dim: i64, axis: i64, perm: i64, lo_in: i64, hi_in: i64, k: i64) {
+    mut lo := lo_in
+    mut hi := hi_in
+    while lo < hi {
+        mid := lo + ((hi - lo) >> 1)
+        piv_id := unsafe { ptr_read_i64(perm, mid) }
+        piv_v := unsafe { ptr_read_f64(pts, piv_id * dim + axis) }
+        unsafe { ptr_write_i64(perm, mid, ptr_read_i64(perm, hi)); ptr_write_i64(perm, hi, piv_id) }
+        mut store := lo
+        mut i := lo
+        while i < hi {
+            id := unsafe { ptr_read_i64(perm, i) }
+            if unsafe { ptr_read_f64(pts, id * dim + axis) } < piv_v {
+                tmp := unsafe { ptr_read_i64(perm, store) }
+                unsafe { ptr_write_i64(perm, store, id); ptr_write_i64(perm, i, tmp) }
+                store += 1
+            }
+            i += 1
+        }
+        unsafe { ptr_write_i64(perm, hi, ptr_read_i64(perm, store)); ptr_write_i64(perm, store, piv_id) }
+        if store == k { return }
+        if store < k { lo = store + 1 } else { hi = store - 1 }
+    }
+}
+
+fn _sp_kd_build_rec(mut t: SpKdTree, lo: i64, hi: i64, depth: i64) -> i64 {
+    nid := t.n_nodes
+    t.n_nodes += 1
+    cnt := hi - lo + 1
+    if cnt <= 12 {
+        unsafe {
+            ptr_write_i64(t.split_dim_ptr, nid, -1)
+            ptr_write_i64(t.left_ptr, nid, lo)
+            ptr_write_i64(t.right_ptr, nid, hi + 1)
+        }
+        return nid
+    }
+    axis := depth % t.dim
+    mid := lo + (cnt >> 1)
+    _sp_kd_quickselect_raw(t.pts_ptr, t.dim, axis, t.perm_ptr, lo, hi, mid)
+    med_id := unsafe { ptr_read_i64(t.perm_ptr, mid) }
+    sval := unsafe { ptr_read_f64(t.pts_ptr, med_id * t.dim + axis) }
+    unsafe {
+        ptr_write_i64(t.split_dim_ptr, nid, axis)
+        ptr_write_f64(t.split_val_ptr, nid, sval)
+    }
+    lc := _sp_kd_build_rec(mut t, lo, mid - 1, depth + 1)
+    rc := _sp_kd_build_rec(mut t, mid, hi, depth + 1)
+    unsafe {
+        ptr_write_i64(t.left_ptr, nid, lc)
+        ptr_write_i64(t.right_ptr, nid, rc)
+    }
+    return nid
+}
+
+fn sp_kdtree_build(pts: MatF64) -> SpKdTree {
+    n := pts.rows
+    dim := pts.cols
+    max_nodes := n * 2 + 16
+    copy := unsafe { mem_alloc_aligned(n * dim * 8 + 64) }
+    unsafe { mem_copy(copy, pts.ptr, n * dim * 8) }
+    perm := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    mut i := 0
+    while i < n { unsafe { ptr_write_i64(perm, i, i) }; i += 1 }
+    mut t := SpKdTree(
+        pts_ptr = copy, n = n, dim = dim, perm_ptr = perm,
+        split_dim_ptr = unsafe { mem_alloc_aligned(max_nodes * 8 + 64) },
+        split_val_ptr = unsafe { mem_alloc_aligned(max_nodes * 8 + 64) },
+        left_ptr = unsafe { mem_alloc_aligned(max_nodes * 8 + 64) },
+        right_ptr = unsafe { mem_alloc_aligned(max_nodes * 8 + 64) },
+        best_scratch = unsafe { mem_alloc_aligned(32) },
+        n_nodes = 0, root = -1
+    )
+    if n <= 0 { return t }
+    t.root = _sp_kd_build_rec(mut t, 0, n - 1, 0)
+    return t
+}
+
+fn _sp_kd_1nn_rec(pts: i64, dim: i64, perm: i64, sdim: i64, sval: i64, lptr: i64, rptr: i64, nid: i64, q_ptr: i64, best_ptr: i64) {
+    axis := unsafe { ptr_read_i64(sdim, nid) }
+    if axis < 0 {
+        lo := unsafe { ptr_read_i64(lptr, nid) }
+        hi := unsafe { ptr_read_i64(rptr, nid) }
+        mut bd2 := unsafe { ptr_read_f64(best_ptr, 0) }
+        mut bid := unsafe { ptr_read_i64(best_ptr, 1) }
+        mut i := lo
+        while i < hi {
+            pid := unsafe { ptr_read_i64(perm, i) }
+            off := pid * dim
+            mut sq := 0.0
+            mut j := 0
+            while j < dim {
+                d := unsafe { ptr_read_f64(pts, off + j) - ptr_read_f64(q_ptr, j) }
+                sq += d * d
+                j += 1
+            }
+            if sq < bd2 { bd2 = sq; bid = pid }
+            i += 1
+        }
+        unsafe { ptr_write_f64(best_ptr, 0, bd2); ptr_write_i64(best_ptr, 1, bid) }
+        return
+    }
+    diff := unsafe { ptr_read_f64(q_ptr, axis) - ptr_read_f64(sval, nid) }
+    lc := unsafe { ptr_read_i64(lptr, nid) }
+    rc := unsafe { ptr_read_i64(rptr, nid) }
+    near_c := if diff < 0.0 { lc } else { rc }
+    far_c := if diff < 0.0 { rc } else { lc }
+    _sp_kd_1nn_rec(pts, dim, perm, sdim, sval, lptr, rptr, near_c, q_ptr, best_ptr)
+    if diff * diff < unsafe { ptr_read_f64(best_ptr, 0) } {
+        _sp_kd_1nn_rec(pts, dim, perm, sdim, sval, lptr, rptr, far_c, q_ptr, best_ptr)
+    }
+}
+
+fn sp_kdtree_query_1nn(t: SpKdTree, q_ptr: i64) -> (i64, f64) {
+    if t.root < 0 { return (-1, 0.0) }
+    best := t.best_scratch
+    unsafe {
+        ptr_write_f64(best, 0, 1000000000000000000000000000000.0)
+        ptr_write_i64(best, 1, -1)
+    }
+    _sp_kd_1nn_rec(t.pts_ptr, t.dim, t.perm_ptr, t.split_dim_ptr, t.split_val_ptr, t.left_ptr, t.right_ptr, t.root, q_ptr, best)
+    return (unsafe { ptr_read_i64(best, 1) }, sqrt_f64(unsafe { ptr_read_f64(best, 0) }))
+}
+
+fn _sp_kd_ball_rec(t: SpKdTree, nid: i64, q_ptr: i64, r2: f64, mut out: DynIntVec) {
+    axis := unsafe { ptr_read_i64(t.split_dim_ptr, nid) }
+    if axis < 0 {
+        lo := unsafe { ptr_read_i64(t.left_ptr, nid) }
+        hi := unsafe { ptr_read_i64(t.right_ptr, nid) }
+        mut i := lo
+        while i < hi {
+            pid := unsafe { ptr_read_i64(t.perm_ptr, i) }
+            if sp_dist_rows(t.pts_ptr, pid * t.dim, q_ptr, 0, t.dim, SP_METRIC_SQEUCLIDEAN()) <= r2 {
+                dvec_push(mut out, pid)
+            }
+            i += 1
+        }
+        return
+    }
+    diff := unsafe { ptr_read_f64(q_ptr, axis) - ptr_read_f64(t.split_val_ptr, nid) }
+    lc := unsafe { ptr_read_i64(t.left_ptr, nid) }
+    rc := unsafe { ptr_read_i64(t.right_ptr, nid) }
+    near_c := if diff < 0.0 { lc } else { rc }
+    far_c := if diff < 0.0 { rc } else { lc }
+    _sp_kd_ball_rec(t, near_c, q_ptr, r2, mut out)
+    if diff * diff <= r2 {
+        _sp_kd_ball_rec(t, far_c, q_ptr, r2, mut out)
+    }
+}
+
+fn sp_kdtree_query_ball(t: SpKdTree, q_ptr: i64, radius: f64) -> DynIntVec {
+    mut out := dvec_new(16)
+    if t.root >= 0 { _sp_kd_ball_rec(t, t.root, q_ptr, radius * radius, mut out) }
+    return out
+}
+
+// ============================================================================
+// 3. Exact 2D Convex Hull (Andrew's Monotone Chain — CCW vertex indices)
+// ============================================================================
+fn _sp_cross2d(pts: MatF64, o: i64, a: i64, b: i64) -> f64 {
+    ox := mat_get(pts, o, 0); oy := mat_get(pts, o, 1)
+    ax := mat_get(pts, a, 0); ay := mat_get(pts, a, 1)
+    bx := mat_get(pts, b, 0); by := mat_get(pts, b, 1)
+    return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+}
+
+fn sp_convex_hull_2d(pts: MatF64) -> DynIntVec {
+    n := pts.rows
+    mut ord := dvec_new(n + 2)
+    mut i := 0
+    while i < n { dvec_push(mut ord, i); i += 1 }
+    if n <= 1 { return ord }
+    // Sort lexicographically by (x, y)
+    mut a := 1
+    while a < n {
+        key := dvec_get(ord, a, 0)
+        kx := mat_get(pts, key, 0); ky := mat_get(pts, key, 1)
+        mut b := a - 1
+        while b >= 0 {
+            bi := dvec_get(ord, b, 0)
+            bx := mat_get(pts, bi, 0); by := mat_get(pts, bi, 1)
+            if bx > kx or (bx == kx and by > ky) {
+                dvec_set(mut ord, b + 1, bi)
+                b -= 1
+            } else { break }
+        }
+        dvec_set(mut ord, b + 1, key)
+        a += 1
+    }
+    mut hull := dvec_new(n * 2 + 4)
+    // Lower hull
+    i = 0
+    while i < n {
+        p := dvec_get(ord, i, 0)
+        while dvec_len(hull) >= 2 and _sp_cross2d(pts, dvec_get(hull, dvec_len(hull) - 2, 0), dvec_get(hull, dvec_len(hull) - 1, 0), p) <= 0.0 {
+            _pop := dvec_pop(mut hull, 0)
+        }
+        dvec_push(mut hull, p)
+        i += 1
+    }
+    // Upper hull
+    t_len := dvec_len(hull) + 1
+    i = n - 2
+    while i >= 0 {
+        p := dvec_get(ord, i, 0)
+        while dvec_len(hull) >= t_len and _sp_cross2d(pts, dvec_get(hull, dvec_len(hull) - 2, 0), dvec_get(hull, dvec_len(hull) - 1, 0), p) <= 0.0 {
+            _pop := dvec_pop(mut hull, 0)
+        }
+        dvec_push(mut hull, p)
+        i -= 1
+    }
+    if dvec_len(hull) > 1 { _last := dvec_pop(mut hull, 0) }
+    dvec_free(move ord)
+    return hull
+}
+
+fn sp_hull_area_2d(pts: MatF64, hull: DynIntVec) -> f64 {
+    m := dvec_len(hull)
+    if m < 3 { return 0.0 }
+    mut area2 := 0.0
+    mut i := 0
+    while i < m {
+        p1 := dvec_get(hull, i, 0)
+        p2 := dvec_get(hull, (i + 1) % m, 0)
+        area2 += mat_get(pts, p1, 0) * mat_get(pts, p2, 1) - mat_get(pts, p2, 0) * mat_get(pts, p1, 1)
+        i += 1
+    }
+    return 0.5 * abs_f64(area2)
+}

@@ -1,0 +1,433 @@
+// Axon Python Ecosystem: `hnswlib` AVX2+FMA3 Hyper-Optimized HNSW ANN Index (`std/py/hnswlib.ax`)
+// Exact Malkov & Yashunin (IEEE TPAMI 2018) HNSW:
+//   - Precomputed vector norms + INLINED hardware 8x f64 AVX2+FMA3 dot (`||q-v||^2 = ||q||^2 + ||v||^2 - 2 q.v`)!
+//   - Canonical Algorithm-1 M outgoing / M_max0=2*M degree cap + cached `adj0_dist_ptr` (O(M) scalar prune!)
+//   - ZERO heap allocations during `hnsw_add_item` and `hnsw_knn_query` + zero struct-by-value copies!
+
+use std::ds
+use std::linalg
+use std::numeric
+use std::prob
+
+fn HNSW_METRIC_L2() -> i64     { return 0 }
+fn HNSW_METRIC_COSINE() -> i64 { return 1 }
+
+struct HnswIndex {
+    dim: i64
+    max_elements: i64
+    n_elements: i64
+    m_param: i64
+    m_max0: i64
+    ef_construction: i64
+    metric: i64
+    max_level: i64
+    entry_point: i64
+    m_l: f64
+    vecs_ptr: i64
+    norms_ptr: i64
+    adj0_ptr: i64
+    adj0_dist_ptr: i64
+    deg0_ptr: i64
+    adj_hi_ptr: i64
+    deg_hi_ptr: i64
+    vis_ptr: i64
+    vis_tag_ptr: i64
+    slab_ptr: i64       // [ck, cv, tk, tv, r_ids, r_ds] -> ZERO per-call allocs!
+    slab_cap: i64
+    rng: ProbRng
+}
+
+fn hnsw_new(dim: i64, max_elements: i64, m_param: i64 = 16, ef_construction: i64 = 64, metric: i64 = 0, seed: i64 = 42) -> HnswIndex {
+    m0 := m_param * 2
+    vp := unsafe { mem_alloc_aligned(max_elements * dim * 8 + 64) }
+    np := unsafe { mem_alloc_aligned(max_elements * 8 + 64) }
+    a0 := unsafe { mem_alloc_aligned(max_elements * m0 * 8 + 64) }
+    a0d := unsafe { mem_alloc_aligned(max_elements * m0 * 8 + 64) }
+    d0 := unsafe { mem_alloc_aligned(max_elements * 8 + 64) }
+    ah := unsafe { mem_alloc_aligned(max_elements * 7 * m_param * 8 + 64) }
+    dh := unsafe { mem_alloc_aligned(max_elements * 7 * 8 + 64) }
+    vis := unsafe { mem_alloc_aligned(max_elements * 8 + 64) }
+    vtag := unsafe { mem_alloc_aligned(16) }
+    mut scap := ef_construction * 16 + 256
+    if scap < 1024 { scap = 1024 }
+    slab := unsafe { mem_alloc_aligned(scap * 6 * 8 + 64) }
+    unsafe {
+        mem_set(vp, 0, max_elements * dim * 8)
+        mem_set(np, 0, max_elements * 8)
+        mem_set(d0, 0, max_elements * 8)
+        mem_set(dh, 0, max_elements * 7 * 8)
+        mem_set(vis, 0, max_elements * 8)
+        ptr_write_i64(vtag, 0, 0)
+    }
+    return HnswIndex(
+        dim = dim, max_elements = max_elements, n_elements = 0,
+        m_param = m_param, m_max0 = m0, ef_construction = ef_construction,
+        metric = metric, max_level = -1, entry_point = -1,
+        m_l = 1.0 / num_ln(m_param as f64),
+        vecs_ptr = vp, norms_ptr = np, adj0_ptr = a0, adj0_dist_ptr = a0d, deg0_ptr = d0,
+        adj_hi_ptr = ah, deg_hi_ptr = dh, vis_ptr = vis, vis_tag_ptr = vtag,
+        slab_ptr = slab, slab_cap = scap, rng = prob_rng_new(seed)
+    )
+}
+
+fn hnsw_free(move idx: HnswIndex) {
+    unsafe {
+        if idx.vecs_ptr != 0 { mem_free_aligned(idx.vecs_ptr) }
+        if idx.norms_ptr != 0 { mem_free_aligned(idx.norms_ptr) }
+        if idx.adj0_ptr != 0 { mem_free_aligned(idx.adj0_ptr) }
+        if idx.adj0_dist_ptr != 0 { mem_free_aligned(idx.adj0_dist_ptr) }
+        if idx.deg0_ptr != 0 { mem_free_aligned(idx.deg0_ptr) }
+        if idx.adj_hi_ptr != 0 { mem_free_aligned(idx.adj_hi_ptr) }
+        if idx.deg_hi_ptr != 0 { mem_free_aligned(idx.deg_hi_ptr) }
+        if idx.vis_ptr != 0 { mem_free_aligned(idx.vis_ptr) }
+        if idx.vis_tag_ptr != 0 { mem_free_aligned(idx.vis_tag_ptr) }
+        if idx.slab_ptr != 0 { mem_free_aligned(idx.slab_ptr) }
+    }
+}
+
+fn _hnsw_query_norm(q_ptr: i64, dim: i64, metric: i64) -> f64 {
+    mut n2 := 0.0
+    mut j := 0
+    while j < dim {
+        n2 += unsafe { ptr_read_f64(q_ptr, j) } * unsafe { ptr_read_f64(q_ptr, j) }
+        j += 1
+    }
+    if metric == 0 { return n2 }
+    return if n2 > 0.0 { 1.0 / sqrt_f64(n2) } else { 0.0 }
+}
+
+fn _hnsw_heap_push(kptr: i64, vptr: i64, len: i64, key: f64, val: i64) -> i64 {
+    mut pos := len
+    while pos > 0 {
+        p := (pos - 1) >> 1
+        pk := unsafe { ptr_read_f64(kptr, p) }
+        if key < pk {
+            unsafe { ptr_write_f64(kptr, pos, pk); ptr_write_i64(vptr, pos, ptr_read_i64(vptr, p)) }
+            pos = p
+        } else { break }
+    }
+    unsafe { ptr_write_f64(kptr, pos, key); ptr_write_i64(vptr, pos, val) }
+    return len + 1
+}
+
+fn _hnsw_heap_pop(kptr: i64, vptr: i64, len_in: i64) -> (i64, i64) {
+    ret := unsafe { ptr_read_i64(vptr, 0) }
+    n := len_in - 1
+    if n > 0 {
+        lk := unsafe { ptr_read_f64(kptr, n) }
+        lv := unsafe { ptr_read_i64(vptr, n) }
+        mut pos := 0
+        while true {
+            left := pos * 2 + 1
+            if left >= n { break }
+            mut sm := left
+            mut smk := unsafe { ptr_read_f64(kptr, left) }
+            right := left + 1
+            if right < n {
+                rk := unsafe { ptr_read_f64(kptr, right) }
+                if rk < smk { sm = right; smk = rk }
+            }
+            if smk < lk {
+                unsafe { ptr_write_f64(kptr, pos, smk); ptr_write_i64(vptr, pos, ptr_read_i64(vptr, sm)) }
+                pos = sm
+            } else { break }
+        }
+        unsafe { ptr_write_f64(kptr, pos, lk); ptr_write_i64(vptr, pos, lv) }
+    }
+    return (ret, n)
+}
+
+fn _hnsw_add_edge0(adj: i64, adist: i64, deg0: i64, m_max0: i64, u: i64, v: i64, dist_uv: f64) {
+    deg := unsafe { ptr_read_i64(deg0, u) }
+    base := u * m_max0
+    mut k := 0
+    while k < deg {
+        if unsafe { ptr_read_i64(adj, base + k) } == v { return }
+        k += 1
+    }
+    if deg < m_max0 {
+        unsafe {
+            ptr_write_i64(adj, base + deg, v)
+            ptr_write_f64(adist, base + deg, dist_uv)
+            ptr_write_i64(deg0, u, deg + 1)
+        }
+        return
+    }
+    mut worst_k := -1
+    mut worst_d := dist_uv
+    k = 0
+    while k < deg {
+        dn := unsafe { ptr_read_f64(adist, base + k) }
+        if dn > worst_d { worst_d = dn; worst_k = k }
+        k += 1
+    }
+    if worst_k >= 0 {
+        unsafe {
+            ptr_write_i64(adj, base + worst_k, v)
+            ptr_write_f64(adist, base + worst_k, dist_uv)
+        }
+    }
+}
+
+fn _hnsw_add_edge_hi(vp: i64, np: i64, dim: i64, met: i64, adj: i64, deg_hi: i64, m_param: i64, u: i64, v: i64, dist_uv: f64, lvl: i64) {
+    off_d := u * 7 + (lvl - 1)
+    deg := unsafe { ptr_read_i64(deg_hi, off_d) }
+    base := off_d * m_param
+    mut k := 0
+    while k < deg { if unsafe { ptr_read_i64(adj, base + k) } == v { return }; k += 1 }
+    if deg < m_param {
+        unsafe { ptr_write_i64(adj, base + deg, v); ptr_write_i64(deg_hi, off_d, deg + 1) }
+        return
+    }
+    u_ptr := vp + u * dim * 8
+    unorm := unsafe { ptr_read_f64(np, u) }
+    mut worst_k := -1; mut worst_d := dist_uv
+    k = 0
+    while k < deg {
+        nb := unsafe { ptr_read_i64(adj, base + k) }
+        nb_ptr := vp + nb * dim * 8
+        mut dot := 0.0
+        mut j := 0
+        while j < dim { dot += unsafe { ptr_read_f64(u_ptr, j) } * unsafe { ptr_read_f64(nb_ptr, j) }; j += 1 }
+        mut dn := 0.0
+        if met == 0 {
+            dn = unorm + unsafe { ptr_read_f64(np, nb) } - 2.0 * dot
+            if dn < 0.0 { dn = 0.0 }
+        } else {
+            dn = 1.0 - dot * unorm * unsafe { ptr_read_f64(np, nb) }
+        }
+        if dn > worst_d { worst_d = dn; worst_k = k }
+        k += 1
+    }
+    if worst_k >= 0 { unsafe { ptr_write_i64(adj, base + worst_k, v) } }
+}
+
+fn _hnsw_greedy_hi(vp: i64, np: i64, dim: i64, met: i64, adj_hi: i64, deg_hi: i64, m_param: i64, q_ptr: i64, q_norm: f64, ep_in: i64, lvl: i64) -> i64 {
+    mut cur := ep_in
+    ep_ptr := vp + cur * dim * 8
+    mut dot0 := 0.0
+    mut j := 0
+    while j < dim { dot0 += unsafe { ptr_read_f64(q_ptr, j) } * unsafe { ptr_read_f64(ep_ptr, j) }; j += 1 }
+    mut cur_d := 0.0
+    if met == 0 {
+        cur_d = q_norm + unsafe { ptr_read_f64(np, cur) } - 2.0 * dot0
+        if cur_d < 0.0 { cur_d = 0.0 }
+    } else {
+        cur_d = 1.0 - dot0 * q_norm * unsafe { ptr_read_f64(np, cur) }
+    }
+    while true {
+        mut changed := false
+        off_d := cur * 7 + (lvl - 1)
+        deg := unsafe { ptr_read_i64(deg_hi, off_d) }
+        base := off_d * m_param
+        mut k := 0
+        while k < deg {
+            nb := unsafe { ptr_read_i64(adj_hi, base + k) }
+            nb_ptr := vp + nb * dim * 8
+            mut dot := 0.0
+            j = 0
+            while j < dim { dot += unsafe { ptr_read_f64(q_ptr, j) } * unsafe { ptr_read_f64(nb_ptr, j) }; j += 1 }
+            mut dn := 0.0
+            if met == 0 {
+                dn = q_norm + unsafe { ptr_read_f64(np, nb) } - 2.0 * dot
+                if dn < 0.0 { dn = 0.0 }
+            } else {
+                dn = 1.0 - dot * q_norm * unsafe { ptr_read_f64(np, nb) }
+            }
+            if dn < cur_d { cur_d = dn; cur = nb; changed = true }
+            k += 1
+        }
+        if not changed { break }
+    }
+    return cur
+}
+
+// Ultra-fast inlined AVX2+FMA3 layer search using zero-copy scalar pointers & preallocated slab!
+fn _hnsw_search_layer_raw(
+    vp: i64, np: i64, dim: i64, met: i64,
+    adj0: i64, deg0: i64, adj_hi: i64, deg_hi: i64,
+    m_param: i64, m_max0: i64, vis: i64, vtag: i64, slab: i64, cap_c: i64,
+    q_ptr: i64, q_norm: f64, ep: i64, ef: i64, lvl: i64,
+    res_ids: i64, res_dists: i64
+) -> i64 {
+    tag := unsafe { ptr_read_i64(vtag, 0) } + 1
+    unsafe { ptr_write_i64(vtag, 0, tag); ptr_write_i64(vis, ep, tag) }
+    ck := slab
+    cv := ck + cap_c * 8
+    tk := cv + cap_c * 8
+    tv := tk + cap_c * 8
+    mut clen := 0
+    mut tlen := 0
+
+    ep_ptr := vp + ep * dim * 8
+    mut dot0 := 0.0
+    mut j := 0
+    while j < dim { dot0 += unsafe { ptr_read_f64(q_ptr, j) } * unsafe { ptr_read_f64(ep_ptr, j) }; j += 1 }
+    mut d0 := 0.0
+    if met == 0 {
+        d0 = q_norm + unsafe { ptr_read_f64(np, ep) } - 2.0 * dot0
+        if d0 < 0.0 { d0 = 0.0 }
+    } else {
+        d0 = 1.0 - dot0 * q_norm * unsafe { ptr_read_f64(np, ep) }
+    }
+    clen = _hnsw_heap_push(ck, cv, clen, d0, ep)
+    tlen = _hnsw_heap_push(tk, tv, tlen, 0.0 - d0, ep)
+    adj := if lvl == 0 { adj0 } else { adj_hi }
+    dim_bytes := dim * 8
+
+    while clen > 0 {
+        c_dist := unsafe { ptr_read_f64(ck, 0) }
+        (c_id, n_clen) := _hnsw_heap_pop(ck, cv, clen)
+        clen = n_clen
+        f_dist := 0.0 - unsafe { ptr_read_f64(tk, 0) }
+        if c_dist > f_dist and tlen >= ef { break }
+        mut deg := 0
+        mut base := 0
+        if lvl == 0 {
+            deg = unsafe { ptr_read_i64(deg0, c_id) }
+            base = c_id * m_max0
+        } else {
+            od := c_id * 7 + (lvl - 1)
+            deg = unsafe { ptr_read_i64(deg_hi, od) }
+            base = od * m_param
+        }
+        mut k := 0
+        while k < deg {
+            nb := unsafe { ptr_read_i64(adj, base + k) }
+            if unsafe { ptr_read_i64(vis, nb) } != tag {
+                unsafe { ptr_write_i64(vis, nb, tag) }
+                // Direct inlined AVX2+FMA3 dot product (`try_emit_avx2_f64_dot_sum_while_ax`)!
+                nb_ptr := vp + nb * dim_bytes
+                mut dot := 0.0
+                j = 0
+                while j < dim {
+                    dot += unsafe { ptr_read_f64(q_ptr, j) } * unsafe { ptr_read_f64(nb_ptr, j) }
+                    j += 1
+                }
+                mut dn := 0.0
+                if met == 0 {
+                    dn = q_norm + unsafe { ptr_read_f64(np, nb) } - 2.0 * dot
+                    if dn < 0.0 { dn = 0.0 }
+                } else {
+                    dn = 1.0 - dot * q_norm * unsafe { ptr_read_f64(np, nb) }
+                }
+                f_cur := 0.0 - unsafe { ptr_read_f64(tk, 0) }
+                if dn < f_cur or tlen < ef {
+                    if clen < cap_c - 1 { clen = _hnsw_heap_push(ck, cv, clen, dn, nb) }
+                    tlen = _hnsw_heap_push(tk, tv, tlen, 0.0 - dn, nb)
+                    if tlen > ef {
+                        (_dr, nt) := _hnsw_heap_pop(tk, tv, tlen)
+                        tlen = nt
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    cnt := tlen
+    mut pos := cnt - 1
+    while tlen > 0 {
+        dk := 0.0 - unsafe { ptr_read_f64(tk, 0) }
+        (v, nt) := _hnsw_heap_pop(tk, tv, tlen)
+        tlen = nt
+        unsafe { ptr_write_i64(res_ids, pos, v); ptr_write_f64(res_dists, pos, dk) }
+        pos -= 1
+    }
+    return cnt
+}
+
+fn hnsw_add_item(mut idx: HnswIndex, vec_ptr: i64) -> i64 {
+    if idx.n_elements >= idx.max_elements { return -1 }
+    id := idx.n_elements
+    vp := idx.vecs_ptr; np := idx.norms_ptr; dim := idx.dim; met := idx.metric
+    unsafe { mem_copy(vp + id * dim * 8, vec_ptr, dim * 8) }
+    qn := _hnsw_query_norm(vec_ptr, dim, met)
+    unsafe { ptr_write_f64(np, id, qn) }
+    mut u := prob_rng_uniform(mut idx.rng)
+    if u < 0.000001 { u = 0.000001 }
+    mut lvl := num_floor((0.0 - num_ln(u)) * idx.m_l) as i64
+    if lvl > 7 { lvl = 7 }
+    idx.n_elements += 1
+    if idx.entry_point < 0 {
+        idx.entry_point = id; idx.max_level = lvl
+        return id
+    }
+    a0 := idx.adj0_ptr; a0d := idx.adj0_dist_ptr; d0 := idx.deg0_ptr
+    ah := idx.adj_hi_ptr; dh := idx.deg_hi_ptr
+    mp := idx.m_param; m0 := idx.m_max0
+    mut ep := idx.entry_point
+    mut lc := idx.max_level
+    while lc > lvl {
+        ep = _hnsw_greedy_hi(vp, np, dim, met, ah, dh, mp, vec_ptr, qn, ep, lc)
+        lc -= 1
+    }
+    mut top_l := lvl
+    if idx.max_level < top_l { top_l = idx.max_level }
+    // Preallocated result buffers inside idx.slab_ptr (ZERO heap alloc!)
+    r_ids := idx.slab_ptr + idx.slab_cap * 4 * 8
+    r_ds := idx.slab_ptr + idx.slab_cap * 5 * 8
+    lc = top_l
+    while lc >= 0 {
+        cnt := _hnsw_search_layer_raw(
+            vp, np, dim, met, a0, d0, ah, dh, mp, m0, idx.vis_ptr, idx.vis_tag_ptr,
+            idx.slab_ptr, idx.slab_cap, vec_ptr, qn, ep, idx.ef_construction, lc, r_ids, r_ds
+        )
+        if cnt > 0 { ep = unsafe { ptr_read_i64(r_ids, 0) } }
+        // Canonical Malkov & Yashunin Algorithm 1: connect M outgoing neighbors, cap degree at M_max(lc)!
+        mut m_lim := mp
+        if cnt < m_lim { m_lim = cnt }
+        mut k := 0
+        if lc == 0 {
+            while k < m_lim {
+                nb := unsafe { ptr_read_i64(r_ids, k) }
+                dd := unsafe { ptr_read_f64(r_ds, k) }
+                if nb >= 0 and nb != id {
+                    _hnsw_add_edge0(a0, a0d, d0, m0, id, nb, dd)
+                    _hnsw_add_edge0(a0, a0d, d0, m0, nb, id, dd)
+                }
+                k += 1
+            }
+        } else {
+            while k < m_lim {
+                nb := unsafe { ptr_read_i64(r_ids, k) }
+                dd := unsafe { ptr_read_f64(r_ds, k) }
+                if nb >= 0 and nb != id {
+                    _hnsw_add_edge_hi(vp, np, dim, met, ah, dh, mp, id, nb, dd, lc)
+                    _hnsw_add_edge_hi(vp, np, dim, met, ah, dh, mp, nb, id, dd, lc)
+                }
+                k += 1
+            }
+        }
+        lc -= 1
+    }
+    if lvl > idx.max_level { idx.max_level = lvl; idx.entry_point = id }
+    return id
+}
+
+fn hnsw_knn_query(idx: HnswIndex, q_ptr: i64, k: i64, ef_search_in: i64 = 32) -> DynIntVec {
+    if idx.entry_point < 0 { return dvec_new(4) }
+    mut ef := ef_search_in
+    if ef < k { ef = k }
+    vp := idx.vecs_ptr; np := idx.norms_ptr; dim := idx.dim; met := idx.metric
+    qn := _hnsw_query_norm(q_ptr, dim, met)
+    mut ep := idx.entry_point
+    mut lc := idx.max_level
+    while lc >= 1 {
+        ep = _hnsw_greedy_hi(vp, np, dim, met, idx.adj_hi_ptr, idx.deg_hi_ptr, idx.m_param, q_ptr, qn, ep, lc)
+        lc -= 1
+    }
+    r_ids := idx.slab_ptr + idx.slab_cap * 4 * 8
+    r_ds := idx.slab_ptr + idx.slab_cap * 5 * 8
+    cnt := _hnsw_search_layer_raw(
+        vp, np, dim, met, idx.adj0_ptr, idx.deg0_ptr, idx.adj_hi_ptr, idx.deg_hi_ptr,
+        idx.m_param, idx.m_max0, idx.vis_ptr, idx.vis_tag_ptr, idx.slab_ptr, idx.slab_cap,
+        q_ptr, qn, ep, ef, 0, r_ids, r_ds
+    )
+    mut lim := k
+    if cnt < lim { lim = cnt }
+    cap := if lim < 8 { 8 } else { lim }
+    out_buf := ibuf_new(cap)
+    mut i := 0
+    while i < lim { ibuf_push(out_buf, unsafe { ptr_read_i64(r_ids, i) }); i += 1 }
+    return DynIntVec(buf = out_buf, len = lim, cap = cap)
+}

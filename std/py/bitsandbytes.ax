@@ -1,0 +1,236 @@
+// Axon Python Ecosystem: `bitsandbytes` (`std/py/bitsandbytes.ax`)
+// Exact Dettmers et al. LLM quantization kernels in pure Axon:
+//   - NF4 (4-bit NormalFloat, exact 16 quantile levels, 2 weights packed per byte, blockwise absmax)
+//   - Double Quantization (8-bit quantized absmax scales + 2nd-level offset & scale — QLoRA NeurIPS 2023!)
+//   - Fused NF4 dequantize-GEMV (zero full-matrix materialization)
+//   - Exact `LLM.int8()` mixed-precision outlier decomposition (threshold alpha = 6.0)
+
+use std::linalg
+use std::numeric
+
+fn bnb_nf4_lut(code: i64) -> f64 {
+    if code == 0  { return -1.0 }
+    if code == 1  { return -0.6961928009986877 }
+    if code == 2  { return -0.5250730514526367 }
+    if code == 3  { return -0.39491748809814453 }
+    if code == 4  { return -0.28444138169288635 }
+    if code == 5  { return -0.18477343022823334 }
+    if code == 6  { return -0.09105003625154495 }
+    if code == 7  { return 0.0 }
+    if code == 8  { return 0.07958029955625534 }
+    if code == 9  { return 0.16093020141124725 }
+    if code == 10 { return 0.24611230194568634 }
+    if code == 11 { return 0.33791524171829224 }
+    if code == 12 { return 0.44070982933044434 }
+    if code == 13 { return 0.5626170039176941 }
+    if code == 14 { return 0.7229568362236023 }
+    return 1.0
+}
+
+fn _bnb_nf4_nearest(v: f64) -> i64 {
+    mut best := 0
+    mut bd := abs_f64(v - bnb_nf4_lut(0))
+    mut k := 1
+    while k < 16 {
+        d := abs_f64(v - bnb_nf4_lut(k))
+        if d < bd { bd = d; best = k }
+        k += 1
+    }
+    return best
+}
+
+struct BnbNf4Tensor {
+    rows: i64
+    cols: i64
+    blocksize: i64
+    n_blocks: i64
+    packed: ByteBuf     // ceil(rows*cols / 2) bytes (2x 4-bit nibbles per byte)
+    // Double-quantized absmax scales (exact QLoRA):
+    q_scales: ByteBuf   // 1 uint8 per block
+    dq_offset: f64
+    dq_scale: f64
+}
+
+fn bnb_nf4_free(move t: BnbNf4Tensor) {
+    buf_free(move t.packed)
+    buf_free(move t.q_scales)
+}
+
+fn bnb_nf4_quantize(w: MatF64, blocksize: i64 = 64) -> BnbNf4Tensor {
+    n := w.rows * w.cols
+    n_blocks := (n + blocksize - 1) / blocksize
+    packed_len := (n + 1) / 2
+    packed := buf_new(packed_len + 4)
+    mut i := 0
+    while i < packed_len { buf_push(packed, 0); i += 1 }
+    raw_scales := mat_zeros(1, n_blocks)
+
+    mut b := 0
+    while b < n_blocks {
+        s := b * blocksize
+        mut e := s + blocksize
+        if e > n { e = n }
+        mut amax := 0.0
+        i = s
+        while i < e {
+            v := abs_f64(unsafe { ptr_read_f64(w.ptr, i) })
+            if v > amax { amax = v }
+            i += 1
+        }
+        unsafe { ptr_write_f64(raw_scales.ptr, b, amax) }
+        inv := if amax > 0.0 { 1.0 / amax } else { 0.0 }
+        i = s
+        while i < e {
+            q := _bnb_nf4_nearest(unsafe { ptr_read_f64(w.ptr, i) } * inv)
+            byte_i := i >> 1
+            cur := buf_get(packed, byte_i)
+            if (i & 1) == 0 { buf_set(packed, byte_i, (cur & 240) | (q & 15)) }
+            else { buf_set(packed, byte_i, (cur & 15) | ((q & 15) << 4)) }
+            i += 1
+        }
+        b += 1
+    }
+
+    // Double Quantization of absmax scales -> uint8 [0..255]
+    mut s_min := unsafe { ptr_read_f64(raw_scales.ptr, 0) }
+    mut s_max := s_min
+    b = 1
+    while b < n_blocks {
+        v := unsafe { ptr_read_f64(raw_scales.ptr, b) }
+        if v < s_min { s_min = v }
+        if v > s_max { s_max = v }
+        b += 1
+    }
+    dq_scale := if s_max > s_min { (s_max - s_min) / 255.0 } else { 1.0 }
+    q_scales := buf_new(n_blocks + 4)
+    b = 0
+    while b < n_blocks {
+        v := unsafe { ptr_read_f64(raw_scales.ptr, b) }
+        mut q8 := num_round((v - s_min) / dq_scale) as i64
+        if q8 < 0 { q8 = 0 }
+        if q8 > 255 { q8 = 255 }
+        buf_push(q_scales, q8)
+        b += 1
+    }
+    mat_free(move raw_scales)
+    return BnbNf4Tensor(
+        rows = w.rows, cols = w.cols, blocksize = blocksize, n_blocks = n_blocks,
+        packed = packed, q_scales = q_scales, dq_offset = s_min, dq_scale = dq_scale
+    )
+}
+
+fn bnb_nf4_dequantize(t: BnbNf4Tensor) -> MatF64 {
+    out := mat_zeros(t.rows, t.cols)
+    n := t.rows * t.cols
+    mut i := 0
+    while i < n {
+        blk := i / t.blocksize
+        sc := t.dq_offset + (buf_get(t.q_scales, blk) as f64) * t.dq_scale
+        byte_v := buf_get(t.packed, i >> 1)
+        code := if (i & 1) == 0 { byte_v & 15 } else { (byte_v >> 4) & 15 }
+        unsafe { ptr_write_f64(out.ptr, i, bnb_nf4_lut(code) * sc) }
+        i += 1
+    }
+    return out
+}
+
+// Fused NF4 GEMV y = W_nf4 @ x (zero weight decompression buffer!)
+fn bnb_nf4_gemv(t: BnbNf4Tensor, x: MatF64) -> MatF64 {
+    y := mat_zeros(t.rows, 1)
+    mut r := 0
+    while r < t.rows {
+        mut acc := 0.0
+        base := r * t.cols
+        mut c := 0
+        while c < t.cols {
+            idx := base + c
+            blk := idx / t.blocksize
+            sc := t.dq_offset + (buf_get(t.q_scales, blk) as f64) * t.dq_scale
+            byte_v := buf_get(t.packed, idx >> 1)
+            code := if (idx & 1) == 0 { byte_v & 15 } else { (byte_v >> 4) & 15 }
+            acc += (bnb_nf4_lut(code) * sc) * unsafe { ptr_read_f64(x.ptr, c) }
+            c += 1
+        }
+        unsafe { ptr_write_f64(y.ptr, r, acc) }
+        r += 1
+    }
+    return y
+}
+
+// Exact LLM.int8() Mixed-Precision Outlier Decomposition (Dettmers et al., NeurIPS 2022)
+// Computes Y = X @ W^T: feature cols with max(|X[:,j]|) > threshold go to exact FP64, bulk uses Int8 quantization!
+fn bnb_llm_int8_linear(x: MatF64, w: MatF64, threshold: f64 = 6.0) -> MatF64 {
+    b := x.rows; k := x.cols; out_d := w.rows
+    is_out := ibuf_new(k + 2)
+    mut j := 0
+    while j < k {
+        mut mx := 0.0
+        mut i := 0
+        while i < b {
+            v := abs_f64(mat_get(x, i, j))
+            if v > mx { mx = v }
+            i += 1
+        }
+        ibuf_push(is_out, if mx > threshold { 1 } else { 0 })
+        j += 1
+    }
+    // Per-row absmax for non-outlier X & W
+    sx := mat_zeros(1, b); sw := mat_zeros(1, out_d)
+    mut i := 0
+    while i < b {
+        mut mx := 0.0
+        j = 0
+        while j < k {
+            if ibuf_get(is_out, j) == 0 {
+                v := abs_f64(mat_get(x, i, j))
+                if v > mx { mx = v }
+            }
+            j += 1
+        }
+        unsafe { ptr_write_f64(sx.ptr, i, mx / 127.0) }
+        i += 1
+    }
+    mut o := 0
+    while o < out_d {
+        mut mx := 0.0
+        j = 0
+        while j < k {
+            if ibuf_get(is_out, j) == 0 {
+                v := abs_f64(mat_get(w, o, j))
+                if v > mx { mx = v }
+            }
+            j += 1
+        }
+        unsafe { ptr_write_f64(sw.ptr, o, mx / 127.0) }
+        o += 1
+    }
+    y := mat_zeros(b, out_d)
+    i = 0
+    while i < b {
+        sxi := unsafe { ptr_read_f64(sx.ptr, i) }
+        o = 0
+        while o < out_d {
+            swo := unsafe { ptr_read_f64(sw.ptr, o) }
+            mut q_acc := 0
+            mut fp_acc := 0.0
+            j = 0
+            while j < k {
+                xv := mat_get(x, i, j)
+                wv := mat_get(w, o, j)
+                if ibuf_get(is_out, j) != 0 {
+                    fp_acc += xv * wv
+                } else if sxi > 0.0 and swo > 0.0 {
+                    qx := num_round(xv / sxi) as i64
+                    qw := num_round(wv / swo) as i64
+                    q_acc += qx * qw
+                }
+                j += 1
+            }
+            mat_set(y, i, o, fp_acc + (q_acc as f64) * sxi * swo)
+            o += 1
+        }
+        i += 1
+    }
+    buf_free(move is_out); mat_free(move sx); mat_free(move sw)
+    return y
+}

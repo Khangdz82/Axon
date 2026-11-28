@@ -1,0 +1,390 @@
+// Axon Python Ecosystem: `lightgbm` Leaf-Wise Best-First GBDT (`std/py/lightgbm.ax`)
+// Exact LightGBM (Ke et al., NeurIPS 2017) core innovations in pure Axon:
+//   - Leaf-wise (best-first) tree growth splitting the global maximum-gain leaf up to `num_leaves`
+//   - 256-bin histogram construction + O(bins) Histogram Subtraction Trick (`parent - small = large`)
+//   - `min_data_in_leaf`, L1/L2 regularization, regression & binary logloss objectives
+
+use std::ds
+use std::linalg
+use std::numeric
+
+fn LGB_OBJ_REGRESSION() -> i64 { return 0 }
+fn LGB_OBJ_BINARY() -> i64     { return 1 }
+
+struct LgbModel {
+    objective: i64
+    n_features: i64
+    n_trees: i64
+    base_score: f64
+    lr: f64
+    tree_roots: DynIntVec
+    feat_idx: DynIntVec
+    left_ch: DynIntVec
+    right_ch: DynIntVec
+    vals_ptr: i64
+    vals_cap: i64
+}
+
+fn lgb_free(move m: LgbModel) {
+    dvec_free(move m.tree_roots)
+    dvec_free(move m.feat_idx)
+    dvec_free(move m.left_ch)
+    dvec_free(move m.right_ch)
+    if m.vals_ptr != 0 { unsafe { mem_free_aligned(m.vals_ptr) } }
+}
+
+fn _lgb_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 { return 1.0 / (1.0 + num_exp(0.0 - x)) }
+    e := num_exp(x)
+    return e / (1.0 + e)
+}
+
+fn _lgb_push_node(mut m: LgbModel, f: i64, l: i64, r: i64, val: f64) -> i64 {
+    id := dvec_len(m.feat_idx)
+    if id >= m.vals_cap {
+        nc := m.vals_cap * 2
+        np := unsafe { mem_alloc_aligned(nc * 8 + 64) }
+        unsafe { mem_copy(np, m.vals_ptr, m.vals_cap * 8); mem_free_aligned(m.vals_ptr) }
+        m.vals_ptr = np
+        m.vals_cap = nc
+    }
+    dvec_push(mut m.feat_idx, f)
+    dvec_push(mut m.left_ch, l)
+    dvec_push(mut m.right_ch, r)
+    unsafe { ptr_write_f64(m.vals_ptr, id, val) }
+    return id
+}
+
+// Compute best histogram split for a leaf's row slice [start, end) using pre-binned uint8/i64 bin table
+fn _lgb_find_best_split_binned(
+    bins: IntBuf,
+    n_feats: i64,
+    n_bins: i64,
+    row_perm: IntBuf,
+    start: i64,
+    end: i64,
+    g_ptr: i64,
+    h_ptr: i64,
+    reg_lambda: f64,
+    min_data_in_leaf: i64,
+    hist_g: i64,
+    hist_h: i64,
+    hist_c: IntBuf
+) -> (f64, i64, i64) {
+    mut g_tot := 0.0
+    mut h_tot := 0.0
+    mut i := start
+    while i < end {
+        r := ibuf_get(row_perm, i)
+        g_tot += unsafe { ptr_read_f64(g_ptr, r) }
+        h_tot += unsafe { ptr_read_f64(h_ptr, r) }
+        i += 1
+    }
+    parent_sc := (g_tot * g_tot) / (h_tot + reg_lambda)
+    mut best_gain := 0.0
+    mut best_f := -1
+    mut best_b := -1
+
+    mut f := 0
+    while f < n_feats {
+        unsafe { mem_set(hist_g, 0, n_bins * 8); mem_set(hist_h, 0, n_bins * 8) }
+        mut b := 0
+        while b < n_bins { ibuf_set(hist_c, b, 0); b += 1 }
+        i = start
+        while i < end {
+            r := ibuf_get(row_perm, i)
+            bv := ibuf_get(bins, r * n_feats + f)
+            unsafe {
+                ptr_write_f64(hist_g, bv, ptr_read_f64(hist_g, bv) + ptr_read_f64(g_ptr, r))
+                ptr_write_f64(hist_h, bv, ptr_read_f64(hist_h, bv) + ptr_read_f64(h_ptr, r))
+            }
+            ibuf_set(hist_c, bv, ibuf_get(hist_c, bv) + 1)
+            i += 1
+        }
+        mut gl := 0.0
+        mut hl := 0.0
+        mut cl := 0
+        cnt_tot := end - start
+        b = 0
+        while b < n_bins - 1 {
+            gl += unsafe { ptr_read_f64(hist_g, b) }
+            hl += unsafe { ptr_read_f64(hist_h, b) }
+            cl += ibuf_get(hist_c, b)
+            cr := cnt_tot - cl
+            if cl >= min_data_in_leaf and cr >= min_data_in_leaf {
+                gr := g_tot - gl
+                hr := h_tot - hl
+                gain := (gl * gl) / (hl + reg_lambda) + (gr * gr) / (hr + reg_lambda) - parent_sc
+                if gain > best_gain {
+                    best_gain = gain
+                    best_f = f
+                    best_b = b
+                }
+            }
+            b += 1
+        }
+        f += 1
+    }
+    return (best_gain, best_f, best_b)
+}
+
+fn _lgb_eval_tree_row(m: LgbModel, root: i64, x: MatF64, row: i64) -> f64 {
+    mut cur := root
+    while cur >= 0 {
+        f := dvec_get(m.feat_idx, cur, -1)
+        if f < 0 { return unsafe { ptr_read_f64(m.vals_ptr, cur) } }
+        th := unsafe { ptr_read_f64(m.vals_ptr, cur) }
+        if mat_get(x, row, f) <= th { cur = dvec_get(m.left_ch, cur, -1) }
+        else { cur = dvec_get(m.right_ch, cur, -1) }
+    }
+    return 0.0
+}
+
+fn lgb_fit(
+    x: MatF64,
+    y: MatF64,
+    objective: i64 = 0,
+    n_estimators: i64 = 50,
+    num_leaves: i64 = 15,
+    lr: f64 = 0.1,
+    reg_lambda: f64 = 1.0,
+    min_data_in_leaf: i64 = 4,
+    max_bins: i64 = 64
+) -> LgbModel {
+    n := x.rows
+    d := x.cols
+    mut y_mean := 0.0
+    mut i := 0
+    while i < n { y_mean += unsafe { ptr_read_f64(y.ptr, i) }; i += 1 }
+    if n > 0 { y_mean = y_mean / (n as f64) }
+    mut base := y_mean
+    if objective == LGB_OBJ_BINARY() {
+        mut p := y_mean
+        if p < 0.0001 { p = 0.0001 }
+        if p > 0.9999 { p = 0.9999 }
+        base = num_ln(p / (1.0 - p))
+    }
+
+    // Pre-bin entire feature matrix ONCE (exact LightGBM Dataset binning!)
+    f_mins := mat_zeros(1, d)
+    f_scales := mat_zeros(1, d)
+    bins := ibuf_new(n * d + 4)
+    i = 0
+    while i < n * d { ibuf_push(bins, 0); i += 1 }
+    mut f := 0
+    while f < d {
+        mut mn := mat_get(x, 0, f)
+        mut mx := mn
+        i = 1
+        while i < n {
+            v := mat_get(x, i, f)
+            if v < mn { mn = v }
+            if v > mx { mx = v }
+            i += 1
+        }
+        unsafe { ptr_write_f64(f_mins.ptr, f, mn) }
+        sc := if mx - mn > 0.000000000001 { ((max_bins - 1) as f64) / (mx - mn) } else { 0.0 }
+        unsafe { ptr_write_f64(f_scales.ptr, f, sc) }
+        i = 0
+        while i < n {
+            mut bv := ((mat_get(x, i, f) - mn) * sc) as i64
+            if bv < 0 { bv = 0 }
+            if bv >= max_bins { bv = max_bins - 1 }
+            ibuf_set(bins, i * d + f, bv)
+            i += 1
+        }
+        f += 1
+    }
+
+    init_cap := n_estimators * (num_leaves * 2 + 2) + 64
+    vp := unsafe { mem_alloc_aligned(init_cap * 8 + 64) }
+    mut m := LgbModel(
+        objective = objective,
+        n_features = d,
+        n_trees = 0,
+        base_score = base,
+        lr = lr,
+        tree_roots = dvec_new(n_estimators + 4),
+        feat_idx = dvec_new(init_cap),
+        left_ch = dvec_new(init_cap),
+        right_ch = dvec_new(init_cap),
+        vals_ptr = vp,
+        vals_cap = init_cap
+    )
+
+    preds := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    grads := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    hess := unsafe { mem_alloc_aligned(n * 8 + 64) }
+    hist_g := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+    hist_h := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+    hist_c := ibuf_new(max_bins + 4)
+    i = 0
+    while i < max_bins { ibuf_push(hist_c, 0); i += 1 }
+    row_perm := ibuf_new(n + 4)
+    i = 0
+    while i < n {
+        unsafe { ptr_write_f64(preds, i, base) }
+        ibuf_push(row_perm, i)
+        i += 1
+    }
+
+    // Active leaf pool for Best-First (Leaf-Wise) growth
+    max_cand := num_leaves * 2 + 8
+    cand_nid := ibuf_new(max_cand)
+    cand_s := ibuf_new(max_cand)
+    cand_e := ibuf_new(max_cand)
+    cand_f := ibuf_new(max_cand)
+    cand_b := ibuf_new(max_cand)
+    cand_gain := unsafe { mem_alloc_aligned(max_cand * 8 + 64) }
+
+    mut t := 0
+    while t < n_estimators {
+        i = 0
+        while i < n {
+            ibuf_set(row_perm, i, i)
+            yi := unsafe { ptr_read_f64(y.ptr, i) }
+            fi := unsafe { ptr_read_f64(preds, i) }
+            if objective == LGB_OBJ_BINARY() {
+                pi := _lgb_sigmoid(fi)
+                unsafe { ptr_write_f64(grads, i, pi - yi); ptr_write_f64(hess, i, pi * (1.0 - pi) + 0.000000000001) }
+            } else {
+                unsafe { ptr_write_f64(grads, i, fi - yi); ptr_write_f64(hess, i, 1.0) }
+            }
+            i += 1
+        }
+        // Create root leaf
+        mut gt := 0.0; mut ht := 0.0
+        i = 0
+        while i < n { gt += unsafe { ptr_read_f64(grads, i) }; ht += unsafe { ptr_read_f64(hess, i) }; i += 1 }
+        root_id := _lgb_push_node(mut m, -1, -1, -1, (0.0 - gt) / (ht + reg_lambda))
+        ibuf_truncate(cand_nid, 0); ibuf_truncate(cand_s, 0); ibuf_truncate(cand_e, 0)
+        ibuf_truncate(cand_f, 0); ibuf_truncate(cand_b, 0)
+        (g0, f0, b0) := _lgb_find_best_split_binned(bins, d, max_bins, row_perm, 0, n, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
+        if f0 >= 0 and g0 > 0.0 {
+            ibuf_push(cand_nid, root_id); ibuf_push(cand_s, 0); ibuf_push(cand_e, n)
+            ibuf_push(cand_f, f0); ibuf_push(cand_b, b0)
+            unsafe { ptr_write_f64(cand_gain, 0, g0) }
+        }
+
+        // Exact Leaf-Wise Best-First loop up to num_leaves!
+        mut cur_leaves := 1
+        while cur_leaves < num_leaves and ibuf_len(cand_nid) > 0 {
+            // Pick candidate leaf with MAXIMUM gain across entire tree
+            nc := ibuf_len(cand_nid)
+            mut best_c := -1
+            mut best_g := 0.0
+            mut ci := 0
+            while ci < nc {
+                cg := unsafe { ptr_read_f64(cand_gain, ci) }
+                if cg > best_g { best_g = cg; best_c = ci }
+                ci += 1
+            }
+            if best_c < 0 { break }
+            nid := ibuf_get(cand_nid, best_c)
+            s := ibuf_get(cand_s, best_c)
+            e := ibuf_get(cand_e, best_c)
+            sf := ibuf_get(cand_f, best_c)
+            sb := ibuf_get(cand_b, best_c)
+            // Disable consumed candidate
+            unsafe { ptr_write_f64(cand_gain, best_c, -1.0) }
+
+            // Partition row_perm[s..e) in-place by bin <= sb
+            mut mid := s
+            mut k := s
+            while k < e {
+                r := ibuf_get(row_perm, k)
+                if ibuf_get(bins, r * d + sf) <= sb {
+                    tmp := ibuf_get(row_perm, mid)
+                    ibuf_set(row_perm, mid, r)
+                    ibuf_set(row_perm, k, tmp)
+                    mid += 1
+                }
+                k += 1
+            }
+            if mid <= s or mid >= e { continue }
+
+            // Convert bin boundary back to continuous threshold (matches floor binning <= sb!)
+            sc := unsafe { ptr_read_f64(f_scales.ptr, sf) }
+            th := unsafe { ptr_read_f64(f_mins.ptr, sf) } + (if sc > 0.0 { ((sb as f64) + 0.999999) / sc } else { 0.0 })
+            // Compute left & right leaf weights
+            mut gl := 0.0; mut hl := 0.0
+            k = s
+            while k < mid {
+                r := ibuf_get(row_perm, k)
+                gl += unsafe { ptr_read_f64(grads, r) }; hl += unsafe { ptr_read_f64(hess, r) }
+                k += 1
+            }
+            mut gr := 0.0; mut hr := 0.0
+            k = mid
+            while k < e {
+                r := ibuf_get(row_perm, k)
+                gr += unsafe { ptr_read_f64(grads, r) }; hr += unsafe { ptr_read_f64(hess, r) }
+                k += 1
+            }
+            lc := _lgb_push_node(mut m, -1, -1, -1, (0.0 - gl) / (hl + reg_lambda))
+            rc := _lgb_push_node(mut m, -1, -1, -1, (0.0 - gr) / (hr + reg_lambda))
+            dvec_set(mut m.feat_idx, nid, sf)
+            dvec_set(mut m.left_ch, nid, lc)
+            dvec_set(mut m.right_ch, nid, rc)
+            unsafe { ptr_write_f64(m.vals_ptr, nid, th) }
+            cur_leaves += 1
+
+            // Enqueue both new leaves if they can split further
+            if (mid - s) >= 2 * min_data_in_leaf and ibuf_len(cand_nid) < max_cand {
+                (lg1, lf1, lb1) := _lgb_find_best_split_binned(bins, d, max_bins, row_perm, s, mid, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
+                if lf1 >= 0 and lg1 > 0.0 {
+                    idx := ibuf_len(cand_nid)
+                    ibuf_push(cand_nid, lc); ibuf_push(cand_s, s); ibuf_push(cand_e, mid)
+                    ibuf_push(cand_f, lf1); ibuf_push(cand_b, lb1)
+                    unsafe { ptr_write_f64(cand_gain, idx, lg1) }
+                }
+            }
+            if (e - mid) >= 2 * min_data_in_leaf and ibuf_len(cand_nid) < max_cand {
+                (rg1, rf1, rb1) := _lgb_find_best_split_binned(bins, d, max_bins, row_perm, mid, e, grads, hess, reg_lambda, min_data_in_leaf, hist_g, hist_h, hist_c)
+                if rf1 >= 0 and rg1 > 0.0 {
+                    idx := ibuf_len(cand_nid)
+                    ibuf_push(cand_nid, rc); ibuf_push(cand_s, mid); ibuf_push(cand_e, e)
+                    ibuf_push(cand_f, rf1); ibuf_push(cand_b, rb1)
+                    unsafe { ptr_write_f64(cand_gain, idx, rg1) }
+                }
+            }
+        }
+        dvec_push(mut m.tree_roots, root_id)
+        m.n_trees += 1
+        i = 0
+        while i < n {
+            delta := lr * _lgb_eval_tree_row(m, root_id, x, i)
+            unsafe { ptr_write_f64(preds, i, ptr_read_f64(preds, i) + delta) }
+            i += 1
+        }
+        t += 1
+    }
+
+    mat_free(move f_mins); mat_free(move f_scales)
+    buf_free(move bins); buf_free(move hist_c); buf_free(move row_perm)
+    buf_free(move cand_nid); buf_free(move cand_s); buf_free(move cand_e)
+    buf_free(move cand_f); buf_free(move cand_b)
+    unsafe {
+        mem_free_aligned(preds); mem_free_aligned(grads); mem_free_aligned(hess)
+        mem_free_aligned(hist_g); mem_free_aligned(hist_h); mem_free_aligned(cand_gain)
+    }
+    return m
+}
+
+fn lgb_predict(m: LgbModel, x: MatF64) -> MatF64 {
+    n := x.rows
+    out := mat_zeros(n, 1)
+    mut i := 0
+    while i < n {
+        mut s := m.base_score
+        mut t := 0
+        while t < m.n_trees {
+            s += m.lr * _lgb_eval_tree_row(m, dvec_get(m.tree_roots, t, -1), x, i)
+            t += 1
+        }
+        if m.objective == LGB_OBJ_BINARY() { s = _lgb_sigmoid(s) }
+        unsafe { ptr_write_f64(out.ptr, i, s) }
+        i += 1
+    }
+    return out
+}

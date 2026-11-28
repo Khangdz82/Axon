@@ -1,0 +1,269 @@
+// Axon Python Ecosystem: `rank-bm25` + Hybrid RAG Fusion (`std/py/rank_bm25.ax`)
+//   - Exact BM25Okapi (k1=1.5, b=0.75, Robertson-Sparck Jones IDF with epsilon floor)
+//   - Exact BM25L (delta=0.5) & BM25Plus (delta=1.0)
+//   - Inverted postings index for sub-millisecond sparse retrieval
+//   - Reciprocal Rank Fusion (RRF, Cormack et al. SIGIR 2009)
+//   - Maximal Marginal Relevance (MMR) diversity reranking
+
+use std::ds
+use std::str
+use std::linalg
+use std::numeric
+
+fn BM25_OKAPI() -> i64 { return 0 }
+fn BM25_L() -> i64     { return 1 }
+fn BM25_PLUS() -> i64  { return 2 }
+
+struct Bm25Index {
+    n_docs: i64
+    avgdl: f64
+    k1: f64
+    b: f64
+    delta: f64
+    variant: i64
+    doc_lens: DynIntVec
+    term_to_id: StrMap
+    idf_ptr: i64
+    // CSR-like postings: term_id -> range [post_start[t], post_end[t]) in post_doc & post_tf
+    post_head: DynIntVec
+    post_doc: DynIntVec
+    post_tf: DynIntVec
+    post_next: DynIntVec
+}
+
+fn bm25_free(move idx: Bm25Index) {
+    dvec_free(move idx.doc_lens)
+    smap_free(move idx.term_to_id)
+    if idx.idf_ptr != 0 { unsafe { mem_free_aligned(idx.idf_ptr) } }
+    dvec_free(move idx.post_head)
+    dvec_free(move idx.post_doc)
+    dvec_free(move idx.post_tf)
+    dvec_free(move idx.post_next)
+}
+
+fn _bm25_is_tok_char(c: i64) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+}
+
+fn _bm25_tokenize(doc: str) -> StrVec {
+    low := str_to_lower(doc)
+    n := str_len(low)
+    mut out := svec_new(16, n + 16)
+    mut i := 0
+    while i < n {
+        while i < n and not _bm25_is_tok_char(str_byte(low, i)) { i += 1 }
+        if i >= n { break }
+        s := i
+        while i < n and _bm25_is_tok_char(str_byte(low, i)) { i += 1 }
+        svec_push(mut out, str_slice(low, s, i))
+    }
+    return out
+}
+
+fn bm25_build(docs: StrVec, variant: i64 = 0, k1: f64 = 1.5, b: f64 = 0.75, delta: f64 = 0.5) -> Bm25Index {
+    n_docs := svec_len(docs)
+    mut doc_lens := dvec_new(n_docs + 4)
+    mut term_to_id := smap_new(256)
+    mut term_df := dvec_new(128)
+    mut post_head := dvec_new(128)
+    mut post_doc := dvec_new(n_docs * 8 + 32)
+    mut post_tf := dvec_new(n_docs * 8 + 32)
+    mut post_next := dvec_new(n_docs * 8 + 32)
+
+    mut total_len := 0
+    mut di := 0
+    while di < n_docs {
+        toks := _bm25_tokenize(svec_get(docs, di))
+        nt := svec_len(toks)
+        dvec_push(mut doc_lens, nt)
+        total_len += nt
+        // Count local term frequencies in doc di
+        mut local_tf := smap_new(nt * 2 + 8)
+        mut local_keys := svec_new(nt + 4, nt * 12 + 32)
+        mut ti := 0
+        while ti < nt {
+            w := "" + svec_get(toks, ti)
+            if smap_has(local_tf, w) {
+                smap_set_i64(mut local_tf, w, smap_get_i64(local_tf, w, 0) + 1)
+            } else {
+                smap_set_i64(mut local_tf, w, 1)
+                svec_push(mut local_keys, w)
+            }
+            ti += 1
+        }
+        // Insert postings
+        lk := svec_len(local_keys)
+        ti = 0
+        while ti < lk {
+            w := "" + svec_get(local_keys, ti)
+            tf := smap_get_i64(local_tf, w, 1)
+            mut tid := -1
+            if smap_has(term_to_id, w) {
+                tid = smap_get_i64(term_to_id, w, -1)
+            } else {
+                tid = dvec_len(term_df)
+                smap_set_i64(mut term_to_id, w, tid)
+                dvec_push(mut term_df, 0)
+                dvec_push(mut post_head, -1)
+            }
+            dvec_set(mut term_df, tid, dvec_get(term_df, tid, 0) + 1)
+            pidx := dvec_len(post_doc)
+            dvec_push(mut post_doc, di)
+            dvec_push(mut post_tf, tf)
+            dvec_push(mut post_next, dvec_get(post_head, tid, -1))
+            dvec_set(mut post_head, tid, pidx)
+            ti += 1
+        }
+        smap_free(move local_tf); svec_free(move local_keys); svec_free(move toks)
+        di += 1
+    }
+
+    avgdl := if n_docs > 0 { (total_len as f64) / (n_docs as f64) } else { 1.0 }
+    n_terms := dvec_len(term_df)
+    idf_ptr := unsafe { mem_alloc_aligned((n_terms + 2) * 8 + 64) }
+    mut sum_idf := 0.0
+    mut i := 0
+    while i < n_terms {
+        df := dvec_get(term_df, i, 0) as f64
+        nf := n_docs as f64
+        mut idf := 0.0
+        if variant == BM25_OKAPI() {
+            idf = num_ln((nf - df + 0.5) / (df + 0.5))
+        } else if variant == BM25_L() {
+            idf = num_ln((nf + 1.0) / (df + 0.5))
+        } else {
+            idf = num_ln((nf + 1.0) / df)
+        }
+        unsafe { ptr_write_f64(idf_ptr, i, idf) }
+        sum_idf += idf
+        i += 1
+    }
+    // Exact rank_bm25 Okapi negative IDF floor: eps * average_idf (eps = 0.25)
+    if variant == BM25_OKAPI() and n_terms > 0 {
+        avg_idf := sum_idf / (n_terms as f64)
+        floor_v := 0.25 * avg_idf
+        i = 0
+        while i < n_terms {
+            if unsafe { ptr_read_f64(idf_ptr, i) } < 0.0 {
+                unsafe { ptr_write_f64(idf_ptr, i, if floor_v > 0.0 { floor_v } else { 0.001 }) }
+            }
+            i += 1
+        }
+    }
+    dvec_free(move term_df)
+    return Bm25Index(
+        n_docs = n_docs, avgdl = avgdl, k1 = k1, b = b, delta = delta, variant = variant,
+        doc_lens = doc_lens, term_to_id = term_to_id, idf_ptr = idf_ptr,
+        post_head = post_head, post_doc = post_doc, post_tf = post_tf, post_next = post_next
+    )
+}
+
+fn bm25_get_scores(idx: Bm25Index, query: str) -> MatF64 {
+    scores := mat_zeros(1, if idx.n_docs > 0 { idx.n_docs } else { 1 })
+    toks := _bm25_tokenize(query)
+    nt := svec_len(toks)
+    mut ti := 0
+    while ti < nt {
+        w := svec_get(toks, ti)
+        if smap_has(idx.term_to_id, w) {
+            tid := smap_get_i64(idx.term_to_id, w, -1)
+            idf := unsafe { ptr_read_f64(idx.idf_ptr, tid) }
+            mut p := dvec_get(idx.post_head, tid, -1)
+            while p >= 0 {
+                di := dvec_get(idx.post_doc, p, 0)
+                tf := dvec_get(idx.post_tf, p, 0) as f64
+                dl := dvec_get(idx.doc_lens, di, 1) as f64
+                dl_norm := 1.0 - idx.b + idx.b * (dl / idx.avgdl)
+                mut contrib := 0.0
+                if idx.variant == BM25_OKAPI() {
+                    contrib = idf * (tf * (idx.k1 + 1.0)) / (tf + idx.k1 * dl_norm)
+                } else if idx.variant == BM25_L() {
+                    ctd := tf / dl_norm
+                    contrib = idf * ((idx.k1 + 1.0) * (ctd + idx.delta)) / (idx.k1 + ctd + idx.delta)
+                } else {
+                    contrib = idf * (idx.delta + (tf * (idx.k1 + 1.0)) / (tf + idx.k1 * dl_norm))
+                }
+                unsafe { ptr_write_f64(scores.ptr, di, ptr_read_f64(scores.ptr, di) + contrib) }
+                p = dvec_get(idx.post_next, p, -1)
+            }
+        }
+        ti += 1
+    }
+    svec_free(move toks)
+    return scores
+}
+
+// Reciprocal Rank Fusion (RRF) combining two ranked doc-ID lists: score(d) = sum 1/(k + rank + 1)
+fn bm25_rrf_fuse(rank_a: DynIntVec, rank_b: DynIntVec, n_docs: i64, k_rrf: i64 = 60) -> MatF64 {
+    out := mat_zeros(1, n_docs)
+    na := dvec_len(rank_a)
+    mut i := 0
+    while i < na {
+        d := dvec_get(rank_a, i, -1)
+        if d >= 0 and d < n_docs {
+            unsafe { ptr_write_f64(out.ptr, d, ptr_read_f64(out.ptr, d) + 1.0 / ((k_rrf + i + 1) as f64)) }
+        }
+        i += 1
+    }
+    nb := dvec_len(rank_b)
+    i = 0
+    while i < nb {
+        d := dvec_get(rank_b, i, -1)
+        if d >= 0 and d < n_docs {
+            unsafe { ptr_write_f64(out.ptr, d, ptr_read_f64(out.ptr, d) + 1.0 / ((k_rrf + i + 1) as f64)) }
+        }
+        i += 1
+    }
+    return out
+}
+
+// Maximal Marginal Relevance (MMR) reranking of candidate doc embeddings (cand_embs: N x D, query: 1 x D)
+fn bm25_mmr_rerank(cand_embs: MatF64, query: MatF64, k_select: i64, lam: f64 = 0.5) -> DynIntVec {
+    n := cand_embs.rows; d := cand_embs.cols
+    mut k := k_select
+    if k > n { k = n }
+    // Precompute cosine similarities to query
+    q_norm := sqrt_f64(la_dot_offset(query.ptr, 0, query.ptr, 0, d)) + 0.000000000001
+    norms := mat_zeros(1, n)
+    qsim := mat_zeros(1, n)
+    mut i := 0
+    while i < n {
+        ni := sqrt_f64(la_dot_offset(cand_embs.ptr, i * d, cand_embs.ptr, i * d, d)) + 0.000000000001
+        unsafe {
+            ptr_write_f64(norms.ptr, i, ni)
+            ptr_write_f64(qsim.ptr, i, la_dot_offset(cand_embs.ptr, i * d, query.ptr, 0, d) / (ni * q_norm))
+        }
+        i += 1
+    }
+    picked := ibuf_new(n + 2)
+    i = 0; while i < n { ibuf_push(picked, 0); i += 1 }
+    mut selected := dvec_new(k)
+    mut step := 0
+    while step < k {
+        mut best_d := -1
+        mut best_sc := -1000000000000.0
+        i = 0
+        while i < n {
+            if ibuf_get(picked, i) == 0 {
+                rel := unsafe { ptr_read_f64(qsim.ptr, i) }
+                mut max_red := 0.0
+                mut s := 0
+                while s < dvec_len(selected) {
+                    sid := dvec_get(selected, s, 0)
+                    cs := la_dot_offset(cand_embs.ptr, i * d, cand_embs.ptr, sid * d, d) / (unsafe { ptr_read_f64(norms.ptr, i) } * unsafe { ptr_read_f64(norms.ptr, sid) })
+                    if cs > max_red { max_red = cs }
+                    s += 1
+                }
+                sc := if step == 0 { rel } else { lam * rel - (1.0 - lam) * max_red }
+                if sc > best_sc { best_sc = sc; best_d = i }
+            }
+            i += 1
+        }
+        if best_d < 0 { break }
+        ibuf_set(picked, best_d, 1)
+        dvec_push(mut selected, best_d)
+        step += 1
+    }
+    mat_free(move norms); mat_free(move qsim); buf_free(move picked)
+    return selected
+}

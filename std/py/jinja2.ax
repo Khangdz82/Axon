@@ -1,0 +1,389 @@
+// Axon Python Ecosystem: `Jinja2` Template Engine (`std/py/jinja2.ax`)
+// Native high-speed Jinja2 renderer:
+//   - {{ expr | filter1 | filter2(arg) }}
+//   - {% if cond %} ... {% elif cond %} ... {% else %} ... {% endif %}
+//   - {% for x in list %} ... {% endfor %} (with loop.index, loop.index0, loop.first, loop.last, loop.length)
+//   - {# comments #}, HTML autoescape, built-in filters (upper, lower, trim, length, escape, default, replace, join, reverse, title)
+
+use std::ds
+use std::str
+use std::encoding
+
+struct J2Context {
+    vars: StrMap
+    lists: StrMap // list_name -> "\x1f"-delimited item string
+    autoescape: bool
+}
+
+fn j2_ctx_new(autoescape: bool = false) -> J2Context {
+    return J2Context(vars = smap_new(32), lists = smap_new(16), autoescape = autoescape)
+}
+
+fn j2_ctx_free(move ctx: J2Context) {
+    smap_free(move ctx.vars)
+    smap_free(move ctx.lists)
+}
+
+fn j2_set(mut ctx: J2Context, key: str, val: str) {
+    smap_set_str(mut ctx.vars, key, val)
+}
+
+fn j2_set_i64(mut ctx: J2Context, key: str, val: i64) {
+    smap_set_str(mut ctx.vars, key, str_from_i64(val))
+}
+
+fn j2_set_list(mut ctx: J2Context, name: str, items: StrVec) {
+    sb := buf_new(2)
+    buf_push(sb, 31)
+    sep := buf_to_owned_str(move sb)
+    joined := svec_join(items, sep)
+    smap_set_str(mut ctx.lists, name, joined)
+}
+
+fn _j2_unquote(s_in: str) -> str {
+    s := str_trim(s_in)
+    n := str_len(s)
+    if n >= 2 and ((str_byte(s, 0) == 34 and str_byte(s, n - 1) == 34) or (str_byte(s, 0) == 39 and str_byte(s, n - 1) == 39)) {
+        return str_slice(s, 1, n - 1)
+    }
+    return s
+}
+
+fn _j2_is_quoted(s: str) -> bool {
+    n := str_len(s)
+    if n < 2 { return false }
+    c0 := str_byte(s, 0)
+    cl := str_byte(s, n - 1)
+    return (c0 == 34 and cl == 34) or (c0 == 39 and cl == 39)
+}
+
+fn _j2_resolve_atom(ctx: J2Context, expr_in: str) -> str {
+    e := str_trim(expr_in)
+    if str_len(e) == 0 { return "" }
+    if _j2_is_quoted(e) { return _j2_unquote(e) }
+    if smap_has(ctx.vars, e) { return "" + smap_get_str(ctx.vars, e, "") }
+    // Literal number?
+    c0 := str_byte(e, 0)
+    if (c0 >= 48 and c0 <= 57) or (c0 == 45 and str_len(e) > 1) { return e }
+    if str_eq(e, "true") or str_eq(e, "True") { return "true" }
+    if str_eq(e, "false") or str_eq(e, "False") { return "" }
+    return ""
+}
+
+fn _j2_apply_filter(val: str, flt_in: str) -> str {
+    f := str_trim(flt_in)
+    lp := str_find(f, "(", 0)
+    mut fname := f
+    mut arg_raw := ""
+    if lp > 0 {
+        fname = str_trim(str_slice(f, 0, lp))
+        rp := str_rfind(f, ")")
+        if rp > lp { arg_raw = str_trim(str_slice(f, lp + 1, rp)) }
+    }
+    if str_eq(fname, "upper") { return str_to_upper(val) }
+    if str_eq(fname, "lower") { return str_to_lower(val) }
+    if str_eq(fname, "trim") { return str_trim(val) }
+    if str_eq(fname, "length") { return str_from_i64(str_len(val)) }
+    if str_eq(fname, "escape") or str_eq(fname, "e") { return html_escape(val) }
+    if str_eq(fname, "safe") { return val }
+    if str_eq(fname, "default") or str_eq(fname, "d") {
+        if str_len(val) == 0 { return _j2_unquote(arg_raw) }
+        return val
+    }
+    if str_eq(fname, "reverse") {
+        n := str_len(val)
+        out := buf_new(n + 4)
+        mut i := n - 1
+        while i >= 0 { buf_push(out, str_byte(val, i)); i -= 1 }
+        return buf_to_owned_str(move out)
+    }
+    if str_eq(fname, "replace") {
+        comma := str_find(arg_raw, ",", 0)
+        if comma > 0 {
+            old_s := _j2_unquote(str_slice(arg_raw, 0, comma))
+            new_s := _j2_unquote(str_slice(arg_raw, comma + 1, str_len(arg_raw)))
+            return str_replace(val, old_s, new_s)
+        }
+        return val
+    }
+    if str_eq(fname, "title") {
+        n := str_len(val)
+        out := buf_new(n + 4)
+        mut new_w := true
+        mut i := 0
+        while i < n {
+            c := str_byte(val, i)
+            if is_ascii_ws(c) { buf_push(out, c); new_w = true }
+            else if new_w {
+                if c >= 97 and c <= 122 { buf_push(out, c - 32) } else { buf_push(out, c) }
+                new_w = false
+            } else {
+                if c >= 65 and c <= 90 { buf_push(out, c + 32) } else { buf_push(out, c) }
+            }
+            i += 1
+        }
+        return buf_to_owned_str(move out)
+    }
+    return val
+}
+
+fn _j2_eval_expr(ctx: J2Context, expr_in: str) -> str {
+    // Split on '|' outside quotes
+    ranges := str_split_ranges(expr_in, 124)
+    cnt := str_split_count(ranges)
+    mut val := ""
+    mut is_safe := false
+    if cnt > 0 {
+        val = _j2_resolve_atom(ctx, str_split_at(expr_in, ranges, 0))
+        mut i := 1
+        while i < cnt {
+            fl := str_trim(str_split_at(expr_in, ranges, i))
+            if str_eq(fl, "safe") or str_eq(fl, "escape") or str_eq(fl, "e") { is_safe = true }
+            val = _j2_apply_filter(val, fl)
+            i += 1
+        }
+    }
+    buf_free(move ranges)
+    if ctx.autoescape and not is_safe {
+        return html_escape(val)
+    }
+    return val
+}
+
+fn _j2_try_i64(s: str) -> (bool, i64) {
+    t := str_trim(s)
+    n := str_len(t)
+    if n == 0 { return (false, 0) }
+    mut i := 0
+    mut neg := false
+    if str_byte(t, 0) == 45 { neg = true; i = 1 }
+    if i >= n { return (false, 0) }
+    mut a := 0
+    while i < n {
+        c := str_byte(t, i)
+        if c < 48 or c > 57 { return (false, 0) }
+        a = a * 10 + (c - 48)
+        i += 1
+    }
+    if neg { a = 0 - a }
+    return (true, a)
+}
+
+fn _j2_eval_cond(ctx: J2Context, cond_in: str) -> bool {
+    c := str_trim(cond_in)
+    if str_len(c) == 0 { return false }
+    // Handle `not <expr>`
+    if str_len(c) > 4 and str_eq(str_slice(c, 0, 4), "not ") {
+        return not _j2_eval_cond(ctx, str_slice(c, 4, str_len(c)))
+    }
+    // Check ` or `
+    or_pos := str_find(c, " or ", 0)
+    if or_pos > 0 {
+        return _j2_eval_cond(ctx, str_slice(c, 0, or_pos)) or _j2_eval_cond(ctx, str_slice(c, or_pos + 4, str_len(c)))
+    }
+    // Check ` and `
+    and_pos := str_find(c, " and ", 0)
+    if and_pos > 0 {
+        return _j2_eval_cond(ctx, str_slice(c, 0, and_pos)) and _j2_eval_cond(ctx, str_slice(c, and_pos + 5, str_len(c)))
+    }
+    // Comparisons: ==, !=, >=, <=, >, <
+    mut op := ""
+    mut opos := -1
+    mut olen := 0
+    if str_find(c, "==", 0) > 0 { opos = str_find(c, "==", 0); op = "=="; olen = 2 }
+    else if str_find(c, "!=", 0) > 0 { opos = str_find(c, "!=", 0); op = "!="; olen = 2 }
+    else if str_find(c, ">=", 0) > 0 { opos = str_find(c, ">=", 0); op = ">="; olen = 2 }
+    else if str_find(c, "<=", 0) > 0 { opos = str_find(c, "<=", 0); op = "<="; olen = 2 }
+    else if str_find(c, ">", 0) > 0 { opos = str_find(c, ">", 0); op = ">"; olen = 1 }
+    else if str_find(c, "<", 0) > 0 { opos = str_find(c, "<", 0); op = "<"; olen = 1 }
+    if opos > 0 {
+        lhs := _j2_resolve_atom(ctx, str_slice(c, 0, opos))
+        rhs := _j2_resolve_atom(ctx, str_slice(c, opos + olen, str_len(c)))
+        (li, lv) := _j2_try_i64(lhs)
+        (ri, rv) := _j2_try_i64(rhs)
+        if li and ri {
+            if str_eq(op, "==") { return lv == rv }
+            if str_eq(op, "!=") { return lv != rv }
+            if str_eq(op, ">=") { return lv >= rv }
+            if str_eq(op, "<=") { return lv <= rv }
+            if str_eq(op, ">") { return lv > rv }
+            if str_eq(op, "<") { return lv < rv }
+        }
+        if str_eq(op, "==") { return str_eq(lhs, rhs) }
+        if str_eq(op, "!=") { return not str_eq(lhs, rhs) }
+        cmp := str_cmp(lhs, rhs)
+        if str_eq(op, ">=") { return cmp >= 0 }
+        if str_eq(op, "<=") { return cmp <= 0 }
+        if str_eq(op, ">") { return cmp > 0 }
+        if str_eq(op, "<") { return cmp < 0 }
+    }
+    // Truthiness
+    v := _j2_resolve_atom(ctx, c)
+    if str_len(v) == 0 or str_eq(v, "0") or str_eq(v, "false") or str_eq(v, "False") { return false }
+    return true
+}
+
+// Find matching block end tag respecting nesting (`{% if` / `{% endif %}` or `{% for` / `{% endfor %}`)
+fn _j2_find_block_end(tmpl: str, start: i64, open_kw: str, close_kw: str) -> (i64, i64) {
+    n := str_len(tmpl)
+    mut depth := 1
+    mut i := start
+    while i < n {
+        op := str_find(tmpl, "{%", i)
+        if op < 0 { return (-1, -1) }
+        cl := str_find(tmpl, "%}", op + 2)
+        if cl < 0 { return (-1, -1) }
+        tag := str_trim(str_slice(tmpl, op + 2, cl))
+        if str_len(tag) >= str_len(open_kw) and str_eq(str_slice(tag, 0, str_len(open_kw)), open_kw) {
+            depth += 1
+        } else if str_eq(tag, close_kw) {
+            depth -= 1
+            if depth == 0 { return (op, cl + 2) }
+        }
+        i = cl + 2
+    }
+    return (-1, -1)
+}
+
+fn _j2_render_slice(tmpl: str, mut ctx: J2Context, out: ByteBuf, depth: i64) {
+    if depth > 32 { return }
+    n := str_len(tmpl)
+    mut i := 0
+    while i < n {
+        // Find earliest tag opener: {{, {%, {#
+        p_var := str_find(tmpl, "{{", i)
+        p_blk := str_find(tmpl, "{%", i)
+        p_cmt := str_find(tmpl, "{#", i)
+        mut best := n
+        mut kind := 0
+        if p_var >= 0 and p_var < best { best = p_var; kind = 1 }
+        if p_blk >= 0 and p_blk < best { best = p_blk; kind = 2 }
+        if p_cmt >= 0 and p_cmt < best { best = p_cmt; kind = 3 }
+        if best > i { buf_push_str(out, str_slice(tmpl, i, best)) }
+        if kind == 0 { break }
+        if kind == 3 {
+            ce := str_find(tmpl, "#}", best + 2)
+            if ce < 0 { break }
+            i = ce + 2
+        } else if kind == 1 {
+            ve := str_find(tmpl, "}}", best + 2)
+            if ve < 0 { buf_push_str(out, str_slice(tmpl, best, n)); break }
+            expr := str_trim(str_slice(tmpl, best + 2, ve))
+            buf_push_str(out, _j2_eval_expr(ctx, expr))
+            i = ve + 2
+        } else {
+            be := str_find(tmpl, "%}", best + 2)
+            if be < 0 { buf_push_str(out, str_slice(tmpl, best, n)); break }
+            tag := str_trim(str_slice(tmpl, best + 2, be))
+            if str_len(tag) >= 3 and str_eq(str_slice(tag, 0, 3), "if ") {
+                (end_op, end_after) := _j2_find_block_end(tmpl, be + 2, "if ", "endif")
+                if end_op < 0 { i = be + 2; continue }
+                // Walk top-level branches (if / elif / else)
+                mut taken := false
+                if _j2_eval_cond(ctx, str_slice(tag, 3, str_len(tag))) {
+                    // Find first top-level elif/else inside [be+2, end_op)
+                    mut b_end := end_op
+                    mut scan := be + 2
+                    mut nd := 0
+                    while scan < end_op {
+                        tp := str_find(tmpl, "{%", scan)
+                        if tp < 0 or tp >= end_op { break }
+                        tc := str_find(tmpl, "%}", tp + 2)
+                        if tc < 0 or tc > end_op { break }
+                        tt := str_trim(str_slice(tmpl, tp + 2, tc))
+                        if str_len(tt) >= 3 and str_eq(str_slice(tt, 0, 3), "if ") { nd += 1 }
+                        else if str_eq(tt, "endif") { nd -= 1 }
+                        else if nd == 0 and (str_eq(tt, "else") or (str_len(tt) >= 5 and str_eq(str_slice(tt, 0, 5), "elif "))) {
+                            b_end = tp
+                            break
+                        }
+                        scan = tc + 2
+                    }
+                    _j2_render_slice(str_slice(tmpl, be + 2, b_end), mut ctx, out, depth + 1)
+                    taken = true
+                }
+                if not taken {
+                    // Scan top-level elif / else clauses
+                    mut scan := be + 2
+                    mut nd := 0
+                    while scan < end_op and not taken {
+                        tp := str_find(tmpl, "{%", scan)
+                        if tp < 0 or tp >= end_op { break }
+                        tc := str_find(tmpl, "%}", tp + 2)
+                        if tc < 0 or tc > end_op { break }
+                        tt := str_trim(str_slice(tmpl, tp + 2, tc))
+                        if str_len(tt) >= 3 and str_eq(str_slice(tt, 0, 3), "if ") { nd += 1 }
+                        else if str_eq(tt, "endif") { nd -= 1 }
+                        else if nd == 0 {
+                            mut match_branch := false
+                            if str_eq(tt, "else") { match_branch = true }
+                            else if str_len(tt) >= 5 and str_eq(str_slice(tt, 0, 5), "elif ") {
+                                match_branch = _j2_eval_cond(ctx, str_slice(tt, 5, str_len(tt)))
+                            }
+                            if match_branch {
+                                mut b_end := end_op
+                                mut s2 := tc + 2
+                                mut nd2 := 0
+                                while s2 < end_op {
+                                    tp2 := str_find(tmpl, "{%", s2)
+                                    if tp2 < 0 or tp2 >= end_op { break }
+                                    tc2 := str_find(tmpl, "%}", tp2 + 2)
+                                    if tc2 < 0 or tc2 > end_op { break }
+                                    tt2 := str_trim(str_slice(tmpl, tp2 + 2, tc2))
+                                    if str_len(tt2) >= 3 and str_eq(str_slice(tt2, 0, 3), "if ") { nd2 += 1 }
+                                    else if str_eq(tt2, "endif") { nd2 -= 1 }
+                                    else if nd2 == 0 and (str_eq(tt2, "else") or (str_len(tt2) >= 5 and str_eq(str_slice(tt2, 0, 5), "elif "))) {
+                                        b_end = tp2; break
+                                    }
+                                    s2 = tc2 + 2
+                                }
+                                _j2_render_slice(str_slice(tmpl, tc + 2, b_end), mut ctx, out, depth + 1)
+                                taken = true
+                            }
+                        }
+                        scan = tc + 2
+                    }
+                }
+                i = end_after
+            } else if str_len(tag) >= 4 and str_eq(str_slice(tag, 0, 4), "for ") {
+                (end_op, end_after) := _j2_find_block_end(tmpl, be + 2, "for ", "endfor")
+                if end_op < 0 { i = be + 2; continue }
+                in_pos := str_find(tag, " in ", 4)
+                if in_pos > 4 {
+                    vname := str_trim(str_slice(tag, 4, in_pos))
+                    lname := str_trim(str_slice(tag, in_pos + 4, str_len(tag)))
+                    body := str_slice(tmpl, be + 2, end_op)
+                    if smap_has(ctx.lists, lname) {
+                        packed := "" + smap_get_str(ctx.lists, lname, "")
+                        if str_len(packed) > 0 {
+                            ranges := str_split_ranges(packed, 31) // \x1f
+                            cnt := str_split_count(ranges)
+                            mut li := 0
+                            while li < cnt {
+                                item := str_split_at(packed, ranges, li)
+                                j2_set(mut ctx, vname, item)
+                                j2_set_i64(mut ctx, "loop.index", li + 1)
+                                j2_set_i64(mut ctx, "loop.index0", li)
+                                j2_set_i64(mut ctx, "loop.length", cnt)
+                                j2_set(mut ctx, "loop.first", if li == 0 { "true" } else { "" })
+                                j2_set(mut ctx, "loop.last", if li == cnt - 1 { "true" } else { "" })
+                                _j2_render_slice(body, mut ctx, out, depth + 1)
+                                li += 1
+                            }
+                            buf_free(move ranges)
+                        }
+                    }
+                }
+                i = end_after
+            } else {
+                i = be + 2
+            }
+        }
+    }
+}
+
+fn j2_render(tmpl: str, mut ctx: J2Context) -> str {
+    out := buf_new(str_len(tmpl) * 2 + 64)
+    _j2_render_slice(tmpl, mut ctx, out, 0)
+    return buf_to_owned_str(move out)
+}
