@@ -6,7 +6,7 @@
 [![CI Protect](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml)
 [![Playground](https://img.shields.io/badge/Playground-WASM32_Live-orange.svg)](https://khangdz82.github.io/Axon/)
 [![Compiler: Self-Hosted Pure Axon](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Axon-blueviolet.svg)](compiler_ax/)
-[![Stdlib: 147+ Modules](https://img.shields.io/badge/stdlib-147%2B%20modules-brightgreen.svg)](docs/STDLIB_ARCHITECTURE.md)
+[![Stdlib: 158 Modules](https://img.shields.io/badge/stdlib-158%20modules-brightgreen.svg)](docs/STDLIB_ARCHITECTURE.md)
 [![Targets: 11 Native Backends](https://img.shields.io/badge/targets-11%20native%20%2B%20WASM%20%2B%20GPU-orange.svg)](#11-zero-dependency-cross-compilation-targets)
 
 **Axon** is a self-hosted, multi-OS native systems, web, desktop-GUI (`Lumina` / `Photon-Core`), and AI/data-science programming language combining **Axon Flow Syntax** with **algebraic `enum`/`match` (`E0410`), LIFO `defer`, `pub`, `AxIR` Mid-Level Optimization (`-O0 | -O2 | -O3 | -Os`), AVX2/FMA3/NEON/WASM-SIMD performance, zero-GC Perceus linear ownership, and fail-closed security (`E0501`–`E0504`, `--shield`, `std::sec_test`)**.

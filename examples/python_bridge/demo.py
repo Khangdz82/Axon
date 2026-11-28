@@ -1,4 +1,4 @@
-"""Live verification of Axon v2.0 `--py-ext` native Python extension bridge."""
+"""Live verification of Axon v1.2.1 `--py-ext` native Python extension bridge."""
 import os
 import sys
 import time

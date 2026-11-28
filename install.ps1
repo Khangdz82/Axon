@@ -5,7 +5,7 @@
 #   Uninstall      : .\install.ps1 -Uninstall
 param(
     [switch]$Uninstall,
-    [string]$Version = "2.0.0",
+    [string]$Version = "1.2.1",
     [string]$Repo = "Khangdz82/Axon"
 )
 $ErrorActionPreference = "Stop"

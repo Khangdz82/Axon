@@ -1,7 +1,7 @@
 # Packaging script for Axon Ultra-Lightweight Toolchain Distribution
 param(
     [ValidateSet("win-x64", "linux-x64", "macos-arm64")][string]$Target = "win-x64",
-    [string]$Version = "2.0.0"
+    [string]$Version = "1.2.1"
 )
 $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$') {

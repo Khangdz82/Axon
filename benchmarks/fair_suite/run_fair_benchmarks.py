@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Axon v2.0 Reproducible Fair Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
+Axon v1.2.1 Reproducible Fair Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
 - 100% SAFE idiomatic code across Axon, Rust (-C opt-level=3 -C target-cpu=native), Go, Node.js, Python 3.
 - Verifies BIT-IDENTICAL checksums across EVERY language before reporting any number.
 - Measures median cold build time (ms), stripped/standalone binary size (KB), and median runtime (n=3 trials).

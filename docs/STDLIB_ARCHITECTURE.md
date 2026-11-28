@@ -1,4 +1,4 @@
-# Axon v2.0.0 Standard Library Architecture (Two-Tier Design)
+# Axon v1.2.1 Standard Library Architecture (Two-Tier Design)
 
 To ensure clean ergonomics and SemVer API stability while retaining Axon's zero-dependency batteries-included power, the standard library is organized into **two clean tiers**:
 

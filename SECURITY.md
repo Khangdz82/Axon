@@ -4,9 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `v2.0.x` (`master`) | Yes |
-| `v1.2.x` | Security fixes only |
-| `< v1.2.0` | No |
+| `v1.2.1` (`master`) | Yes |
+| `< v1.2.1` | No |
 
 ## Reporting a Vulnerability
 

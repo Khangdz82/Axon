@@ -1,4 +1,4 @@
-# MEMORY.md — Persistent Architecture, Compiler, `AxIR`, Perceus, Perf & Security Reference (`axc` v1.2.0)
+# MEMORY.md — Persistent Architecture, Compiler, `AxIR`, Perceus, Perf & Security Reference (`axc` v1.2.1)
 
 > Canonical engineering memory bank for **Humans** and **AI Coding Agents** working on the Axon compiler (`compiler_ax/`), standard library (`std/`), `axon-anything` porting suite, and native applications.
 
@@ -6,20 +6,20 @@
 
 ## 1. Golden Project Invariants
 
-1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`19` files, `43,202` LOC**) and standard library module ([`std/`](std/) — **`148` files, `95,727` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
-2. **Deterministic 3-Stage Bootstrap Gate:** Any edit to `compiler_ax/*.ax` MUST pass:
+1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`31` files, `70,230` LOC**) and standard library module ([`std/`](std/) — **`158` files, `101,860` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
+2. **Deterministic 3-Stage Bootstrap Gate (`axc v1.2.1`):** Any edit to `compiler_ax/*.ax` MUST pass:
    ```powershell
-   .\bin\axc.exe build compiler_ax/main.ax -o axc_s1.exe
-   .\axc_s1.exe build compiler_ax/main.ax -o axc_s2.exe
-   .\axc_s2.exe build compiler_ax/main.ax -o axc_s3.exe
+   .\bin\axc.exe build compiler_ax/main.ax -O2 -o _s1.exe
+   .\_s1.exe build compiler_ax/main.ax -O2 --verify-ir -o _s2.exe
+   .\_s2.exe build compiler_ax/main.ax -O2 -o _s3.exe
    ```
-   - Verified `SHA256(axc_s2.exe) == SHA256(axc_s3.exe) == D80317DD8B4C1B4F20C7A422263D9FABB3B2FC4F885145E7AACC870CDE208E3A` (`2,657,280` bytes `win-x64`).
-   - Cross-compiled outputs: `bin/axc-linux-x64` (`2,610,728` bytes), `bin/axc-macos-arm64` (`1,491,008` bytes).
-3. **Full Regression Gate:** **`95/95`** [`tests/pass/*.ax`](tests/pass/) (including **`34/34`** UI/Web/Lumina suites `test_*`, `43`–`65`) + **`42/42`** [`tests/fail_compile/*.ax`](tests/fail_compile/) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
+   - Verified `SHA256(_s2.exe) == SHA256(_s3.exe) == 31E62539DF053C40B7954D4065C1965F59ED9E07EE8E616E7FD322D8E1D8EF89` (`2,393,600` bytes `win-x64`).
+   - Cross-compiled & JIT artifacts: `bin/axc_jit.dll` (`1,732,608` bytes), `bin/axc-linux-x64` (`2,383,832` bytes), `bin/axc-macos-arm64` (`3,162,176` bytes).
+3. **Full Regression Gate:** [`tests/pass/*.ax`](tests/pass/) (`126` suites) + [`tests/fail_compile/*.ax`](tests/fail_compile/) (`77` suites) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
 
 ---
 
-## 2. Compiler Architecture (`compiler_ax/` — 19 Modules)
+## 2. Compiler Architecture (`compiler_ax/` — 31 Modules)
 
 | Module | Responsibility |
 | :--- | :--- |
@@ -83,7 +83,7 @@
 
 Because `load_and_merge_program_v7` merges imported modules into a single flat namespace, **new modules MUST use module-prefixed helper names** (`la_*`, `num_*`, `prob_*`, `bi_*`, `rat_*`, `df_*`, `stats_*`, `ml_*`, `os_auth_*`, `auth_*`, `redis_*`, `kv_*`, `dbp_*`, `lumina_*`, `s3d_*`, `svg_*`, `js_vm_*`, `tw_*`, `ui_aot_*`) to guarantee `0` symbol collisions when modules are imported together.
 
-Key `v1.2.0` additions:
+Key `v1.2.1` additions:
 - **Math:** `linalg.ax`, `numeric.ax` (Reverse-Communication `BrentSolver`/`Rk4State`/`LbfgsState` + `Simplex`), `prob.ax`, `bigint.ax` (base-$10^9$ limbs).
 - **Data Science:** `dataframe.ax` (CSV/JSONL/`AXDF` IPC), `stats.ax` (Welford/Quickselect/`OLS`/`Holt-Winters`), `ml.ax` (Flat-Arena `CartTree`/`RandomForest`/`GBDT`/`PCA`/`Lasso`/`KMeans++`/`DBSCAN`).
 - **OS Auth & Security:** `os_auth.ax` (`std::ffi` Win32 `bcrypt`/`advapi32`/`crypt32` + Unix `libc` with graceful static fallback), `auth.ax` (RFC 9106 `Argon2id` `v=19`, `BLAKE2b`, `PBKDF2`, `HKDF`, `TOTP`, `PKCE`, `RBAC`).

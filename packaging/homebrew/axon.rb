@@ -1,19 +1,19 @@
 class Axon < Formula
   desc "Self-hosted Pythonic native systems language with Perceus 0-GC, capability security, LSP & MCP"
   homepage "https://github.com/Khangdz82/Axon"
-  version "2.0.0"
+  version "1.2.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/Khangdz82/Axon/releases/download/v2.0.0/axon-v2.0.0-macos-arm64.tar.gz"
+      url "https://github.com/Khangdz82/Axon/releases/download/v1.2.1/axon-v1.2.1-macos-arm64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_ARM64"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/Khangdz82/Axon/releases/download/v2.0.0/axon-v2.0.0-linux-x64.tar.gz"
+      url "https://github.com/Khangdz82/Axon/releases/download/v1.2.1/axon-v1.2.1-linux-x64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_LINUX_X64"
     end
   end
@@ -26,6 +26,6 @@ class Axon < Formula
   end
 
   test do
-    assert_match "axc 2.0.0", shell_output("#{bin}/axc version")
+    assert_match "axc 1.2.1", shell_output("#{bin}/axc version")
   end
 end
