@@ -1,0 +1,176 @@
+// Test 41: Compute-Driven & Bindless SPIR-V 1.6 (`--emit-gpu spirv` & `--target spirv`)
+// Exercises Push Constants, Buffer Device Address (`DevicePtr[T]`), Extended Storage Images
+// (`rgba16f`, `r8`, `rg8`, `r16`, `rg16`, `rgba8`), Workgroup `@shared` arrays, Barriers,
+// Workgroup + Device Atomics (`atomic_add`, `atomic_max`, `atomic_cas`), ImageQuery, and Structured CFG.
+
+use std::spirv
+
+@repr(std430)
+@align(16)
+struct Particle {
+    pos: vec3
+    mass: f32
+    vel: vec3
+    age: f32
+    flags: u32
+    @align(16)
+    color: vec4
+}
+
+@repr(std430)
+struct MotionPushConstants {
+    time: f32
+    dt: f32
+    width: u32
+    height: u32
+    particles: DevicePtr[Particle]
+    tile_bins: DevicePtr[u32]
+}
+
+@gpu_kernel
+@tile(16, 16, 1)
+fn motion_composite(
+    @push_constant pc: MotionPushConstants,
+    @set(0) @binding(0) hdr_out: StorageImage2D[rgba16f],
+    @set(0) @binding(1) nv12_y: StorageImage2D[r8],
+    @set(0) @binding(2) nv12_uv: StorageImage2D[rg8],
+    @set(0) @binding(3) p010_y: StorageImage2D[r16],
+    @set(0) @binding(4) p010_uv: StorageImage2D[rg16],
+    @set(0) @binding(5) sdr_aux: StorageImage2D[rgba8]
+) {
+    @shared tile_hist: [u32; 256]
+    lid := gpu_local_index()
+    tile_hist[lid] = 0
+    workgroup_barrier()
+
+    gx := gpu_global_id_x()
+    gy := gpu_global_id_y()
+    iw := image_width(hdr_out)
+    ih := image_height(hdr_out)
+
+    if gx < pc.width and gy < pc.height and gx < iw and gy < ih {
+        // BDA load + field access + structured loop + BDA store
+        p := bda_load(pc.particles, gx)
+        mut acc := p.mass
+        mut iter := 0
+        while iter < 4 {
+            acc = acc + pc.dt
+            iter += 1
+        }
+        for k in 0..2 {
+            acc = acc + sin(pc.time + (k as f32))
+        }
+        pc.particles[gx].age = acc
+
+        // Workgroup + Device atomics (`atomic_add`, `atomic_max`, `atomic_cas`)
+        _h := atomic_add(tile_hist[lid], 1)
+        _m := atomic_max(tile_hist[0], gx)
+        _b := atomic_add(pc.tile_bins[0], 1)
+        _c := atomic_cas(pc.tile_bins[1], 0, 1)
+        workgroup_barrier()
+        memory_barrier_buffer()
+
+        // Storage image loads/stores across extended formats (`r8`, `rg8`, `r16`, `rg16`, `rgba8`, `rgba16f`)
+        y8 := image_load(nv12_y, gx, gy).x
+        uv8 := image_load(nv12_uv, gx / 2, gy / 2)
+        y16 := image_load(p010_y, gx, gy).x
+        uv16 := image_load(p010_uv, gx / 2, gy / 2)
+        aux := image_load(sdr_aux, gx, gy)
+        luma := clamp(y8 * 0.5 + y16 * 0.5, 0.0, 1.0)
+        image_store(hdr_out, gx, gy, vec4_new(luma, uv8.x + uv16.x, uv8.y + aux.z, 1.0))
+    }
+}
+
+fn verify_spv_bytes(spv_bytes: ByteBuf) -> i32 {
+    rep := spv_validate(spv_bytes)
+    if not rep.ok {
+        println(f"FAIL spv_validate err_code={rep.err_code} err_word={rep.err_word}")
+        return 10 + rep.err_code as i32
+    }
+    if rep.version != 0x00010600 { return 30 }
+    if rep.entry_count != 1 { return 31 }
+    if not rep.has_bda { return 32 }
+    if not rep.has_int64 { return 33 }
+    if not rep.has_ext_img { return 34 }
+    if not rep.has_image_query { return 35 }
+    if not rep.has_push_const { return 36 }
+    if not rep.has_workgroup_var { return 37 }
+    if not rep.has_barrier { return 38 }
+    if rep.atomic_count < 4 { return 39 }
+    if rep.psb_aligned_ops < 2 { return 40 }
+    if rep.psb_unaligned_ops != 0 { return 41 }
+    if rep.mem_model_addr != 5348 or rep.mem_model_mem != 1 { return 42 }
+    if rep.push_const_members != 6 { return 43 }
+
+    // Cross-check CPU `offsetof(...)` matches emitted SPIR-V `OpMemberDecorate Offset` byte-for-byte!
+    if spv_find_push_const_member_offset(spv_bytes, 0) != offsetof(MotionPushConstants, time) { return 44 }
+    if spv_find_push_const_member_offset(spv_bytes, 1) != offsetof(MotionPushConstants, dt) { return 45 }
+    if spv_find_push_const_member_offset(spv_bytes, 2) != offsetof(MotionPushConstants, width) { return 46 }
+    if spv_find_push_const_member_offset(spv_bytes, 3) != offsetof(MotionPushConstants, height) { return 47 }
+    if spv_find_push_const_member_offset(spv_bytes, 4) != offsetof(MotionPushConstants, particles) { return 48 }
+    if spv_find_push_const_member_offset(spv_bytes, 5) != offsetof(MotionPushConstants, tile_bins) { return 49 }
+    return 0
+}
+
+fn main() -> i32 {
+    // 1. Verify CPU push constant struct parity
+    if sizeof_type[MotionPushConstants]() != 32 { return 1 }
+    if offsetof(MotionPushConstants, particles) != 16 { return 2 }
+    if offsetof(MotionPushConstants, tile_bins) != 24 { return 3 }
+
+    // 2. Verify validator rejects malformed SPIR-V (anti-rubber-stamp check!)
+    bad := buf_new(32)
+    buf_push_u32(bad, 0x07230203)
+    buf_push_u32(bad, 0x00010300) // wrong version (1.3 instead of 1.6)
+    buf_push_u32(bad, 0x41584F4E)
+    buf_push_u32(bad, 4)
+    buf_push_u32(bad, 0)
+    bad_rep := spv_validate(bad)
+    buf_free(move bad)
+    if bad_rep.ok or bad_rep.err_code != 3 { return 4 }
+
+    // 2b. Verify validator rejects OOM bomb (`bound = 0x05000000` in 20-byte buffer) instantaneously!
+    oom := buf_new(32)
+    buf_push_u32(oom, 0x07230203)
+    buf_push_u32(oom, 0x00010600)
+    buf_push_u32(oom, 0x41584F4E)
+    buf_push_u32(oom, 0x05000000) // OOM bomb bound
+    buf_push_u32(oom, 0)
+    oom_rep := spv_validate(oom)
+    buf_free(move oom)
+    if oom_rep.ok or oom_rep.err_code != 4 { return 6 }
+
+    // 2c. Verify validator handles 140+ global OpVariables without OOB trap!
+    many := buf_new(4096)
+    buf_push_u32(many, 0x07230203)
+    buf_push_u32(many, 0x00010600)
+    buf_push_u32(many, 0x41584F4E)
+    buf_push_u32(many, 200)
+    buf_push_u32(many, 0)
+    buf_push_u32(many, (2 << 16) | 17); buf_push_u32(many, 1) // OpCapability Shader
+    buf_push_u32(many, (3 << 16) | 14); buf_push_u32(many, 0); buf_push_u32(many, 1) // OpMemoryModel
+    buf_push_u32(many, (2 << 16) | 19); buf_push_u32(many, 1) // OpTypeVoid
+    buf_push_u32(many, (4 << 16) | 32); buf_push_u32(many, 2); buf_push_u32(many, 4); buf_push_u32(many, 1) // OpTypePointer Workgroup
+    mut gi := 0
+    while gi < 145 {
+        buf_push_u32(many, (4 << 16) | 59); buf_push_u32(many, 2); buf_push_u32(many, 10 + gi); buf_push_u32(many, 4)
+        gi += 1
+    }
+    many_rep := spv_validate(many)
+    buf_free(move many)
+    // Expects err_code == 11 (global var missing from OpEntryPoint), NOT an OOB crash!
+    if many_rep.ok or many_rep.err_code != 11 { return 7 }
+
+    // 3. If invoked with path to emitted `.spv` sidecar, validate the real SPIR-V 1.6 binary!
+    if args_count() >= 2 {
+        spv_path := args_get(1)
+        spv_bytes := fs_read_file(spv_path) or return 5
+        rc := verify_spv_bytes(spv_bytes)
+        buf_free(move spv_bytes)
+        if rc != 0 { return rc }
+        println(f"PASS 41: validated SPIR-V 1.6 bindless compute binary `{spv_path}`")
+    } else {
+        println("PASS 41: SPIR-V 1.6 bindless compute kernel & validator self-check OK")
+    }
+    return 0
+}

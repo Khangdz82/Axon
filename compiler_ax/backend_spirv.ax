@@ -1,0 +1,2373 @@
+// Axon v1.2.0 Self-Hosted Compiler - Khronos SPIR-V 1.6 Compute-Driven & Bindless GPU Backend
+// (`compiler_ax/backend_spirv.ax`) - 100% Pure Axon, Zero External Tools/SDKs/shaderc/glslang.
+// Emits spec-compliant SPIR-V 1.6 (`0x00010600`) binary modules with:
+//   - Strict Khronos §2.4 section ordering (Capabilities -> ExtInst -> MemoryModel -> EntryPoints ->
+//     ExecutionModes -> Debug -> Annotations -> Types/Constants/Globals -> Functions)
+//   - Push Constants (`@push_constant`, std430 Block <= 256B)
+//   - Buffer Device Address (`DevicePtr[T]`, `PhysicalStorageBuffer64`, mandatory `Aligned <N>` on EVERY load/store)
+//   - Storage Images (`StorageImage2D[rgba32f|rgba16f|r32f|rgba8|rg32f|r16f|rg16f|rg16|r16|rg8|r8]`, `StorageImageExtendedFormats`, `ImageQuery`)
+//   - Workgroup `@shared` memory (`Workgroup` storage class + complete `OpEntryPoint` interface list)
+//   - Control/Memory barriers (`OpControlBarrier`, `OpMemoryBarrier`) & all 11 GPU atomics (`OpAtomic*`)
+//   - Full structured CFG (`OpSelectionMerge`, `OpLoopMerge`) & GLSL.std.450 math
+
+use compiler_ax::tokens_ast
+use compiler_ax::sema_perceus
+use compiler_ax::comptime
+
+struct Spv2_SpvCtx {
+    pool: ByteBuf
+    nodes: IntBuf
+    extra: IntBuf
+    sym: IntBuf
+    sec_entry: ByteBuf
+    sec_execmode: ByteBuf
+    sec_debug: ByteBuf
+    sec_annot: ByteBuf
+    sec_types: ByteBuf
+    sec_funcs: ByteBuf
+    // Type & constant deduplication caches:
+    // `ty_cache`: stride 4 `[kind, k1, k2, res_id]`
+    // `const_cache`: stride 3 `[ty_id, bits64, res_id]`
+    // `id_info`: stride 4 indexed by `id` `[spv_ty_id, raw_kind, raw_pay, storage_class]`
+    // `bi_vars`: stride 2 `[builtin_id, var_id]`
+    // `st`: `[0]=next_id, [1]=cap_mask, [2]=glsl_ext_id, [3]=uses_bda, [4]=cur_terminated, [5]=loop_merge, [6]=loop_cont`
+    ty_cache: IntBuf
+    const_cache: IntBuf
+    id_info: IntBuf
+    bi_vars: IntBuf
+    st: IntBuf
+    // Per-kernel mutable state:
+    // `entry_vars`: list of deduplicated global `OpVariable` IDs for current kernel's `OpEntryPoint`
+    // `fn_vars_buf`: `OpVariable Function` instructions prepended to entry block
+    // `fn_body_buf`: function body instructions
+    // `kvars`: stride 6 `[name_soff, name_slen, var_id, raw_kind, raw_pay, storage_class]`
+    entry_vars: IntBuf
+    fn_vars_buf: ByteBuf
+    fn_body_buf: ByteBuf
+    kvars: IntBuf
+}
+
+fn spv2_w(out: ByteBuf, w: i64) {
+    buf_push_u32(out, w & 0xFFFFFFFF)
+}
+
+fn spv2_op(out: ByteBuf, wc: i64, op: i64) {
+    buf_push_u32(out, ((wc & 0xFFFF) << 16) | (op & 0xFFFF))
+}
+
+fn spv2_str_words(slen: i64) -> i64 {
+    return (slen + 4) / 4
+}
+
+fn spv2_emit_pool_str(out: ByteBuf, pool: ByteBuf, soff: i64, slen: i64) {
+    mut i := 0
+    while i < slen {
+        buf_push(out, buf_get(pool, soff + i))
+        i += 1
+    }
+    buf_push(out, 0)
+    mut pad := (slen + 1) & 3
+    if pad != 0 {
+        while pad < 4 {
+            buf_push(out, 0)
+            pad += 1
+        }
+    }
+}
+
+fn spv2_emit_lit_str(out: ByteBuf, s: str) {
+    slen := str_len(s)
+    mut i := 0
+    while i < slen {
+        buf_push(out, str_byte(s, i))
+        i += 1
+    }
+    buf_push(out, 0)
+    mut pad := (slen + 1) & 3
+    if pad != 0 {
+        while pad < 4 {
+            buf_push(out, 0)
+            pad += 1
+        }
+    }
+}
+
+fn spv2_cap_set(sc: Spv2_SpvCtx, bit: i64) {
+    ibuf_set(sc.st, 1, ibuf_get(sc.st, 1) | (1 << bit))
+}
+
+fn spv2_enable_bda(sc: Spv2_SpvCtx) {
+    ibuf_set(sc.st, 3, 1)
+    spv2_cap_set(sc, 2) // Int64 (11)
+    spv2_cap_set(sc, 9) // PhysicalStorageBufferAddresses (5347)
+}
+
+fn spv2_alloc_id(sc: Spv2_SpvCtx, spv_ty: i64, rk: i64, rpay: i64, scls: i64) -> i64 {
+    id := ibuf_get(sc.st, 0)
+    ibuf_set(sc.st, 0, id + 1)
+    while ibuf_len(sc.id_info) < (id + 1) * 4 {
+        ibuf_push(sc.id_info, 0)
+    }
+    base := id * 4
+    ibuf_set(sc.id_info, base, spv_ty)
+    ibuf_set(sc.id_info, base + 1, rk)
+    ibuf_set(sc.id_info, base + 2, rpay)
+    ibuf_set(sc.id_info, base + 3, scls)
+    return id
+}
+
+fn spv2_id_ty(sc: Spv2_SpvCtx, id: i64) -> i64 {
+    if id <= 0 or id * 4 >= ibuf_len(sc.id_info) { return 0 }
+    return ibuf_get(sc.id_info, id * 4)
+}
+
+fn spv2_id_rk(sc: Spv2_SpvCtx, id: i64) -> i64 {
+    if id <= 0 or id * 4 >= ibuf_len(sc.id_info) { return 0 }
+    return ibuf_get(sc.id_info, id * 4 + 1)
+}
+
+fn spv2_id_rpay(sc: Spv2_SpvCtx, id: i64) -> i64 {
+    if id <= 0 or id * 4 >= ibuf_len(sc.id_info) { return 0 }
+    return ibuf_get(sc.id_info, id * 4 + 2)
+}
+
+fn spv2_id_scls(sc: Spv2_SpvCtx, id: i64) -> i64 {
+    if id <= 0 or id * 4 >= ibuf_len(sc.id_info) { return -1 }
+    return ibuf_get(sc.id_info, id * 4 + 3)
+}
+
+fn spv2_record_entry_var(sc: Spv2_SpvCtx, var_id: i64) {
+    n := ibuf_len(sc.entry_vars)
+    mut i := 0
+    while i < n {
+        if ibuf_get(sc.entry_vars, i) == var_id {
+            return
+        }
+        i += 1
+    }
+    ibuf_push(sc.entry_vars, var_id)
+}
+
+fn spv2_ensure_glsl_ext(sc: Spv2_SpvCtx) -> i64 {
+    cur := ibuf_get(sc.st, 2)
+    if cur > 0 { return cur }
+    id := spv2_alloc_id(sc, 0, 0, 0, -1)
+    ibuf_set(sc.st, 2, id)
+    return id
+}
+
+// Pure-Axon IEEE-754 binary64 bits -> binary32 bits conversion (round-to-nearest-even)
+fn spv2_f64_bits_to_f32_bits(bits: i64) -> i64 {
+    sign := ushr64(bits, 63) & 1
+    exp64 := ushr64(bits, 52) & 0x7FF
+    frac64 := bits & 0xFFFFFFFFFFFFF
+    if exp64 == 0 {
+        return sign << 31
+    }
+    if exp64 == 0x7FF {
+        mut f32_nan := 0
+        if frac64 != 0 { f32_nan = 0x400000 }
+        return (sign << 31) | (0xFF << 23) | f32_nan
+    }
+    exp32 := exp64 - 1023 + 127
+    if exp32 >= 255 {
+        return (sign << 31) | (0xFF << 23)
+    }
+    if exp32 <= 0 {
+        if exp32 < -23 { return sign << 31 }
+        full := (1 << 52) | frac64
+        shift := 29 + (1 - exp32)
+        mant := ushr64(full, shift)
+        return (sign << 31) | (mant & 0x7FFFFF)
+    }
+    mut frac32 := ushr64(frac64, 29) & 0x7FFFFF
+    rem := frac64 & 0x1FFFFFFF
+    half := 0x10000000
+    if rem > half or (rem == half and (frac32 & 1) == 1) {
+        frac32 += 1
+        if frac32 >= 0x800000 {
+            frac32 = 0
+            e_inc := exp32 + 1
+            if e_inc >= 255 { return (sign << 31) | (0xFF << 23) }
+            return (sign << 31) | (e_inc << 23)
+        }
+    }
+    return (sign << 31) | (exp32 << 23) | frac32
+}
+
+// --- Type Interning & Emission (`sec_types` & `sec_annot`) ---
+fn spv2_ty_find(sc: Spv2_SpvCtx, kind: i64, k1: i64, k2: i64) -> i64 {
+    cnt := ibuf_len(sc.ty_cache) / 4
+    mut i := 0
+    while i < cnt {
+        b := i * 4
+        if ibuf_get(sc.ty_cache, b) == kind and ibuf_get(sc.ty_cache, b + 1) == k1 and ibuf_get(sc.ty_cache, b + 2) == k2 {
+            return ibuf_get(sc.ty_cache, b + 3)
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn spv2_ty_put(sc: Spv2_SpvCtx, kind: i64, k1: i64, k2: i64, id: i64) -> i64 {
+    ibuf_push(sc.ty_cache, kind)
+    ibuf_push(sc.ty_cache, k1)
+    ibuf_push(sc.ty_cache, k2)
+    ibuf_push(sc.ty_cache, id)
+    return id
+}
+
+fn spv2_ty_void(sc: Spv2_SpvCtx) -> i64 {
+    c := spv2_ty_find(sc, 1, 0, 0)
+    if c > 0 { return c }
+    id := spv2_alloc_id(sc, 0, raw_unit(), 0, -1)
+    spv2_op(sc.sec_types, 2, 19); spv2_w(sc.sec_types, id)
+    return spv2_ty_put(sc, 1, 0, 0, id)
+}
+
+fn spv2_ty_bool(sc: Spv2_SpvCtx) -> i64 {
+    c := spv2_ty_find(sc, 2, 0, 0)
+    if c > 0 { return c }
+    id := spv2_alloc_id(sc, 0, raw_bool(), 0, -1)
+    spv2_op(sc.sec_types, 2, 20); spv2_w(sc.sec_types, id)
+    return spv2_ty_put(sc, 2, 0, 0, id)
+}
+
+fn spv2_ty_int(sc: Spv2_SpvCtx, width: i64, signed: i64) -> i64 {
+    c := spv2_ty_find(sc, 3, width, signed)
+    if c > 0 { return c }
+    if width == 64 { spv2_cap_set(sc, 2) }
+    if width == 16 { spv2_cap_set(sc, 3); spv2_cap_set(sc, 7) }
+    if width == 8 { spv2_cap_set(sc, 4); spv2_cap_set(sc, 8) }
+    mut rk := raw_u32()
+    if width == 32 and signed == 1 { rk = raw_i32() }
+    else if width == 64 and signed == 1 { rk = raw_i64() }
+    else if width == 64 and signed == 0 { rk = raw_u64() }
+    else if width == 16 and signed == 1 { rk = raw_i16() }
+    else if width == 16 and signed == 0 { rk = raw_u16() }
+    else if width == 8 and signed == 1 { rk = raw_i8() }
+    else if width == 8 and signed == 0 { rk = raw_u8() }
+    id := spv2_alloc_id(sc, 0, rk, 0, -1)
+    spv2_op(sc.sec_types, 4, 21); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, width); spv2_w(sc.sec_types, signed)
+    return spv2_ty_put(sc, 3, width, signed, id)
+}
+
+fn spv2_ty_float(sc: Spv2_SpvCtx, width: i64) -> i64 {
+    c := spv2_ty_find(sc, 4, width, 0)
+    if c > 0 { return c }
+    if width == 64 { spv2_cap_set(sc, 1) }
+    mut rk := raw_f32()
+    if width == 64 { rk = raw_f64() }
+    id := spv2_alloc_id(sc, 0, rk, 0, -1)
+    spv2_op(sc.sec_types, 3, 22); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, width)
+    return spv2_ty_put(sc, 4, width, 0, id)
+}
+
+fn spv2_ty_vec(sc: Spv2_SpvCtx, elem_ty: i64, cnt: i64) -> i64 {
+    c := spv2_ty_find(sc, 5, elem_ty, cnt)
+    if c > 0 { return c }
+    mut rk := raw_vec4()
+    if cnt == 2 { rk = raw_vec2() }
+    else if cnt == 3 { rk = raw_vec3() }
+    id := spv2_alloc_id(sc, 0, rk, elem_ty, -1)
+    spv2_op(sc.sec_types, 4, 23); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, elem_ty); spv2_w(sc.sec_types, cnt)
+    return spv2_ty_put(sc, 5, elem_ty, cnt, id)
+}
+
+fn spv2_ty_mat4(sc: Spv2_SpvCtx) -> i64 {
+    c := spv2_ty_find(sc, 6, 4, 4)
+    if c > 0 { return c }
+    v4 := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 4)
+    id := spv2_alloc_id(sc, 0, raw_mat4(), 0, -1)
+    spv2_op(sc.sec_types, 4, 24); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, v4); spv2_w(sc.sec_types, 4)
+    return spv2_ty_put(sc, 6, 4, 4, id)
+}
+
+fn spv2_ty_image2d(sc: Spv2_SpvCtx, fmt_id: i64) -> i64 {
+    c := spv2_ty_find(sc, 7, fmt_id, 0)
+    if c > 0 { return c }
+    // Extended storage image formats (`Rg32f=6..R8=15`, incl. `Rg16f=7, R16f=9, Rgba16=10, Rg16=12, Rg8=13, R16=14, R8=15`) require `StorageImageExtendedFormats (58)`!
+    if fmt_id >= 6 and fmt_id <= 15 {
+        spv2_cap_set(sc, 6)
+    }
+    f32_ty := spv2_ty_float(sc, 32)
+    id := spv2_alloc_id(sc, 0, raw_image(), fmt_id, -1)
+    // OpTypeImage: %id %f32 Dim=1(2D) Depth=0 Arrayed=0 MS=0 Sampled=2(storage) ImageFormat=fmt_id
+    spv2_op(sc.sec_types, 9, 25)
+    spv2_w(sc.sec_types, id)
+    spv2_w(sc.sec_types, f32_ty)
+    spv2_w(sc.sec_types, 1)
+    spv2_w(sc.sec_types, 0)
+    spv2_w(sc.sec_types, 0)
+    spv2_w(sc.sec_types, 0)
+    spv2_w(sc.sec_types, 2)
+    spv2_w(sc.sec_types, fmt_id)
+    return spv2_ty_put(sc, 7, fmt_id, 0, id)
+}
+
+fn spv2_ty_ptr(sc: Spv2_SpvCtx, scls: i64, pointee_ty: i64) -> i64 {
+    c := spv2_ty_find(sc, 8, scls, pointee_ty)
+    if c > 0 { return c }
+    if scls == 5349 { spv2_enable_bda(sc) }
+    id := spv2_alloc_id(sc, 0, 0, pointee_ty, scls)
+    spv2_op(sc.sec_types, 4, 32); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, scls); spv2_w(sc.sec_types, pointee_ty)
+    return spv2_ty_put(sc, 8, scls, pointee_ty, id)
+}
+
+fn spv2_ty_fn_void(sc: Spv2_SpvCtx) -> i64 {
+    c := spv2_ty_find(sc, 9, 0, 0)
+    if c > 0 { return c }
+    v_ty := spv2_ty_void(sc)
+    id := spv2_alloc_id(sc, 0, 0, 0, -1)
+    spv2_op(sc.sec_types, 3, 33); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, v_ty)
+    return spv2_ty_put(sc, 9, 0, 0, id)
+}
+
+// --- Constant Interning (`sec_types`) ---
+fn spv2_const_u32(sc: Spv2_SpvCtx, val: i64) -> i64 {
+    ty_id := spv2_ty_int(sc, 32, 0)
+    v32 := val & 0xFFFFFFFF
+    cnt := ibuf_len(sc.const_cache) / 3
+    mut i := 0
+    while i < cnt {
+        b := i * 3
+        if ibuf_get(sc.const_cache, b) == ty_id and ibuf_get(sc.const_cache, b + 1) == v32 {
+            return ibuf_get(sc.const_cache, b + 2)
+        }
+        i += 1
+    }
+    id := spv2_alloc_id(sc, ty_id, raw_u32(), 0, -1)
+    spv2_op(sc.sec_types, 4, 43); spv2_w(sc.sec_types, ty_id); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, v32)
+    ibuf_push(sc.const_cache, ty_id); ibuf_push(sc.const_cache, v32); ibuf_push(sc.const_cache, id)
+    return id
+}
+
+fn spv2_const_i32(sc: Spv2_SpvCtx, val: i64) -> i64 {
+    ty_id := spv2_ty_int(sc, 32, 1)
+    v32 := val & 0xFFFFFFFF
+    cnt := ibuf_len(sc.const_cache) / 3
+    mut i := 0
+    while i < cnt {
+        b := i * 3
+        if ibuf_get(sc.const_cache, b) == ty_id and ibuf_get(sc.const_cache, b + 1) == v32 {
+            return ibuf_get(sc.const_cache, b + 2)
+        }
+        i += 1
+    }
+    id := spv2_alloc_id(sc, ty_id, raw_i32(), 0, -1)
+    spv2_op(sc.sec_types, 4, 43); spv2_w(sc.sec_types, ty_id); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, v32)
+    ibuf_push(sc.const_cache, ty_id); ibuf_push(sc.const_cache, v32); ibuf_push(sc.const_cache, id)
+    return id
+}
+
+fn spv2_const_u64(sc: Spv2_SpvCtx, val: i64) -> i64 {
+    ty_id := spv2_ty_int(sc, 64, 0)
+    cnt := ibuf_len(sc.const_cache) / 3
+    mut i := 0
+    while i < cnt {
+        b := i * 3
+        if ibuf_get(sc.const_cache, b) == ty_id and ibuf_get(sc.const_cache, b + 1) == val {
+            return ibuf_get(sc.const_cache, b + 2)
+        }
+        i += 1
+    }
+    id := spv2_alloc_id(sc, ty_id, raw_u64(), 0, -1)
+    spv2_op(sc.sec_types, 5, 43)
+    spv2_w(sc.sec_types, ty_id); spv2_w(sc.sec_types, id)
+    spv2_w(sc.sec_types, val & 0xFFFFFFFF); spv2_w(sc.sec_types, ushr64(val, 32) & 0xFFFFFFFF)
+    ibuf_push(sc.const_cache, ty_id); ibuf_push(sc.const_cache, val); ibuf_push(sc.const_cache, id)
+    return id
+}
+
+fn spv2_const_i64(sc: Spv2_SpvCtx, val: i64) -> i64 {
+    ty_id := spv2_ty_int(sc, 64, 1)
+    cnt := ibuf_len(sc.const_cache) / 3
+    mut i := 0
+    while i < cnt {
+        b := i * 3
+        if ibuf_get(sc.const_cache, b) == ty_id and ibuf_get(sc.const_cache, b + 1) == val {
+            return ibuf_get(sc.const_cache, b + 2)
+        }
+        i += 1
+    }
+    id := spv2_alloc_id(sc, ty_id, raw_i64(), 0, -1)
+    spv2_op(sc.sec_types, 5, 43)
+    spv2_w(sc.sec_types, ty_id); spv2_w(sc.sec_types, id)
+    spv2_w(sc.sec_types, val & 0xFFFFFFFF); spv2_w(sc.sec_types, ushr64(val, 32) & 0xFFFFFFFF)
+    ibuf_push(sc.const_cache, ty_id); ibuf_push(sc.const_cache, val); ibuf_push(sc.const_cache, id)
+    return id
+}
+
+fn spv2_const_f32_bits(sc: Spv2_SpvCtx, bits32: i64) -> i64 {
+    ty_id := spv2_ty_float(sc, 32)
+    b32 := bits32 & 0xFFFFFFFF
+    cnt := ibuf_len(sc.const_cache) / 3
+    mut i := 0
+    while i < cnt {
+        b := i * 3
+        if ibuf_get(sc.const_cache, b) == ty_id and ibuf_get(sc.const_cache, b + 1) == b32 {
+            return ibuf_get(sc.const_cache, b + 2)
+        }
+        i += 1
+    }
+    id := spv2_alloc_id(sc, ty_id, raw_f32(), 0, -1)
+    spv2_op(sc.sec_types, 4, 43); spv2_w(sc.sec_types, ty_id); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, b32)
+    ibuf_push(sc.const_cache, ty_id); ibuf_push(sc.const_cache, b32); ibuf_push(sc.const_cache, id)
+    return id
+}
+
+fn spv2_const_f64_bits(sc: Spv2_SpvCtx, bits64: i64) -> i64 {
+    ty_id := spv2_ty_float(sc, 64)
+    cnt := ibuf_len(sc.const_cache) / 3
+    mut i := 0
+    while i < cnt {
+        b := i * 3
+        if ibuf_get(sc.const_cache, b) == ty_id and ibuf_get(sc.const_cache, b + 1) == bits64 {
+            return ibuf_get(sc.const_cache, b + 2)
+        }
+        i += 1
+    }
+    id := spv2_alloc_id(sc, ty_id, raw_f64(), 0, -1)
+    spv2_op(sc.sec_types, 5, 43)
+    spv2_w(sc.sec_types, ty_id); spv2_w(sc.sec_types, id)
+    spv2_w(sc.sec_types, bits64 & 0xFFFFFFFF); spv2_w(sc.sec_types, ushr64(bits64, 32) & 0xFFFFFFFF)
+    ibuf_push(sc.const_cache, ty_id); ibuf_push(sc.const_cache, bits64); ibuf_push(sc.const_cache, id)
+    return id
+}
+
+fn spv2_const_bool(sc: Spv2_SpvCtx, val: bool) -> i64 {
+    ty_id := spv2_ty_bool(sc)
+    mut key := 0
+    if val { key = 1 }
+    cnt := ibuf_len(sc.const_cache) / 3
+    mut i := 0
+    while i < cnt {
+        b := i * 3
+        if ibuf_get(sc.const_cache, b) == ty_id and ibuf_get(sc.const_cache, b + 1) == key {
+            return ibuf_get(sc.const_cache, b + 2)
+        }
+        i += 1
+    }
+    id := spv2_alloc_id(sc, ty_id, raw_bool(), 0, -1)
+    if val { spv2_op(sc.sec_types, 3, 41) } else { spv2_op(sc.sec_types, 3, 42) }
+    spv2_w(sc.sec_types, ty_id); spv2_w(sc.sec_types, id)
+    ibuf_push(sc.const_cache, ty_id); ibuf_push(sc.const_cache, key); ibuf_push(sc.const_cache, id)
+    return id
+}
+
+fn spv2_ty_array(sc: Spv2_SpvCtx, elem_ty: i64, arr_len: i64, stride: i64, decorate_stride: bool) -> i64 {
+    mut kind := 10
+    if decorate_stride { kind = 11 }
+    c := spv2_ty_find(sc, kind, elem_ty, (arr_len << 20) | (stride & 0xFFFFF))
+    if c > 0 { return c }
+    len_c := spv2_const_u32(sc, arr_len)
+    id := spv2_alloc_id(sc, 0, raw_array(), elem_ty, -1)
+    spv2_op(sc.sec_types, 4, 28); spv2_w(sc.sec_types, id); spv2_w(sc.sec_types, elem_ty); spv2_w(sc.sec_types, len_c)
+    if decorate_stride {
+        spv2_op(sc.sec_annot, 4, 71); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, 6); spv2_w(sc.sec_annot, stride)
+    }
+    return spv2_ty_put(sc, kind, elem_ty, (arr_len << 20) | (stride & 0xFFFFF), id)
+}
+
+fn spv2_ty_from_raw(sc: Spv2_SpvCtx, rk: i64, rpay: i64, for_layout: bool) -> i64 {
+    if rk == raw_f32() { return spv2_ty_float(sc, 32) }
+    if rk == raw_f64() { return spv2_ty_float(sc, 64) }
+    if rk == raw_i32() { return spv2_ty_int(sc, 32, 1) }
+    if rk == raw_u32() { return spv2_ty_int(sc, 32, 0) }
+    if rk == raw_i64() { return spv2_ty_int(sc, 64, 1) }
+    if rk == raw_u64() { return spv2_ty_int(sc, 64, 0) }
+    if rk == raw_i16() { return spv2_ty_int(sc, 16, 1) }
+    if rk == raw_u16() { return spv2_ty_int(sc, 16, 0) }
+    if rk == raw_i8() { return spv2_ty_int(sc, 8, 1) }
+    if rk == raw_u8() { return spv2_ty_int(sc, 8, 0) }
+    if rk == raw_bool() { return spv2_ty_bool(sc) }
+    if rk == raw_vec2() { return spv2_ty_vec(sc, spv2_ty_float(sc, 32), 2) }
+    if rk == raw_vec3() { return spv2_ty_vec(sc, spv2_ty_float(sc, 32), 3) }
+    if rk == raw_vec4() or rk == raw_quat() { return spv2_ty_vec(sc, spv2_ty_float(sc, 32), 4) }
+    if rk == raw_mat4() { return spv2_ty_mat4(sc) }
+    if rk == raw_bda() {
+        spv2_enable_bda(sc)
+        return spv2_ty_int(sc, 64, 0)
+    }
+    if rk == raw_image() { return spv2_ty_image2d(sc, rpay) }
+    if rk == raw_struct() {
+        if for_layout { return spv2_ty_std430_struct(sc, rpay, 1) }
+        return spv2_ty_std430_struct(sc, rpay, 0)
+    }
+    if rk == raw_array() {
+        erk := ibuf_get(sc.sym, rpay)
+        epay := ibuf_get(sc.sym, rpay + 1)
+        acnt := ibuf_get(sc.sym, rpay + 2)
+        estride := ibuf_get(sc.sym, rpay + 3)
+        ety := spv2_ty_from_raw(sc, erk, epay, for_layout)
+        return spv2_ty_array(sc, ety, acnt, estride, for_layout)
+    }
+    return spv2_ty_int(sc, 32, 0)
+}
+
+// `layout_mode`: 0 = plain Function struct (no Block, no Offset),
+//                1 = nested std430 struct (Offset, no Block),
+//                2 = top-level interface/BDA Block struct (Block + Offset).
+fn spv2_ty_std430_struct(sc: Spv2_SpvCtx, sidx: i64, layout_mode: i64) -> i64 {
+    c := spv2_ty_find(sc, 12, sidx, layout_mode)
+    if c > 0 { return c }
+    has_layout := layout_mode >= 1
+    s_off := ibuf_get(sc.sym, 3) + sidx * 6
+    f_cnt := ibuf_get(sc.sym, s_off + 4)
+    fl_base := std430_field_base(sc.sym, sidx)
+    m_tys := ibuf_new(f_cnt + 2)
+    mut fi := 0
+    while fi < f_cnt {
+        flo := fl_base + fi * 5
+        rk := ibuf_get(sc.sym, flo + 3)
+        rpay := ibuf_get(sc.sym, flo + 4)
+        ibuf_push(m_tys, spv2_ty_from_raw(sc, rk, rpay, has_layout))
+        fi += 1
+    }
+    id := spv2_alloc_id(sc, 0, raw_struct(), sidx, -1)
+    spv2_op(sc.sec_types, 2 + f_cnt, 30)
+    spv2_w(sc.sec_types, id)
+    fi = 0
+    while fi < f_cnt {
+        spv2_w(sc.sec_types, ibuf_get(m_tys, fi))
+        fi += 1
+    }
+    buf_free(move m_tys)
+    if layout_mode == 2 {
+        spv2_op(sc.sec_annot, 3, 71); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, 2) // Block
+    }
+    if has_layout {
+        fi = 0
+        while fi < f_cnt {
+            flo := fl_base + fi * 5
+            boff := ibuf_get(sc.sym, flo)
+            rk := ibuf_get(sc.sym, flo + 3)
+            spv2_op(sc.sec_annot, 5, 72)
+            spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, fi); spv2_w(sc.sec_annot, 35); spv2_w(sc.sec_annot, boff)
+            if rk == raw_mat4() {
+                spv2_op(sc.sec_annot, 4, 72); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, fi); spv2_w(sc.sec_annot, 5) // ColMajor
+                spv2_op(sc.sec_annot, 5, 72); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, fi); spv2_w(sc.sec_annot, 7); spv2_w(sc.sec_annot, 16) // MatrixStride 16
+            }
+            fi += 1
+        }
+    }
+    return spv2_ty_put(sc, 12, sidx, layout_mode, id)
+}
+
+// 1-field `Block`-decorated wrapper struct `{ @offset(0) val: T }` so non-struct `DevicePtr[T]`
+// obeys Vulkan 1.3 `PhysicalStorageBuffer64` rule (every `OpConvertUToPtr` targets a `Block` struct).
+fn spv2_ty_bda_scalar_block(sc: Spv2_SpvCtx, elem_ty: i64, erk: i64) -> i64 {
+    c := spv2_ty_find(sc, 13, elem_ty, erk)
+    if c > 0 { return c }
+    id := spv2_alloc_id(sc, 0, 0, 0, -1)
+    spv2_op(sc.sec_types, 3, 30)
+    spv2_w(sc.sec_types, id)
+    spv2_w(sc.sec_types, elem_ty)
+    spv2_op(sc.sec_annot, 3, 71); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, 2) // Block
+    spv2_op(sc.sec_annot, 5, 72); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, 0); spv2_w(sc.sec_annot, 35); spv2_w(sc.sec_annot, 0) // Offset 0
+    if erk == raw_mat4() {
+        spv2_op(sc.sec_annot, 4, 72); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, 0); spv2_w(sc.sec_annot, 5) // ColMajor
+        spv2_op(sc.sec_annot, 5, 72); spv2_w(sc.sec_annot, id); spv2_w(sc.sec_annot, 0); spv2_w(sc.sec_annot, 7); spv2_w(sc.sec_annot, 16) // MatrixStride 16
+    }
+    return spv2_ty_put(sc, 13, elem_ty, erk, id)
+}
+
+fn spv2_copy_logical_if_needed(sc: Spv2_SpvCtx, val_id: i64, target_ty: i64, rk: i64, rpay: i64) -> i64 {
+    if spv2_id_ty(sc, val_id) == target_ty { return val_id }
+    res := spv2_alloc_id(sc, target_ty, rk, rpay, -1)
+    spv2_op(sc.fn_body_buf, 4, 400) // OpCopyLogical (SPIR-V 1.4+ core)
+    spv2_w(sc.fn_body_buf, target_ty)
+    spv2_w(sc.fn_body_buf, res)
+    spv2_w(sc.fn_body_buf, val_id)
+    return res
+}
+
+// --- BuiltIn Input Variable Interning ---
+fn spv2_get_builtin_var(sc: Spv2_SpvCtx, bi_id: i64, is_scalar_u32: bool) -> i64 {
+    cnt := ibuf_len(sc.bi_vars) / 2
+    mut i := 0
+    while i < cnt {
+        if ibuf_get(sc.bi_vars, i * 2) == bi_id {
+            vid := ibuf_get(sc.bi_vars, i * 2 + 1)
+            spv2_record_entry_var(sc, vid)
+            return vid
+        }
+        i += 1
+    }
+    u32_ty := spv2_ty_int(sc, 32, 0)
+    mut val_ty := u32_ty
+    if not is_scalar_u32 {
+        val_ty = spv2_ty_vec(sc, u32_ty, 3)
+    }
+    ptr_ty := spv2_ty_ptr(sc, 1, val_ty) // Input (1)
+    vid := spv2_alloc_id(sc, ptr_ty, raw_u32(), val_ty, 1)
+    spv2_op(sc.sec_types, 4, 59); spv2_w(sc.sec_types, ptr_ty); spv2_w(sc.sec_types, vid); spv2_w(sc.sec_types, 1)
+    spv2_op(sc.sec_annot, 4, 71); spv2_w(sc.sec_annot, vid); spv2_w(sc.sec_annot, 11); spv2_w(sc.sec_annot, bi_id)
+    ibuf_push(sc.bi_vars, bi_id); ibuf_push(sc.bi_vars, vid)
+    spv2_record_entry_var(sc, vid)
+    return vid
+}
+
+fn spv2_load_builtin_comp(sc: Spv2_SpvCtx, bi_id: i64, comp: i64) -> i64 {
+    u32_ty := spv2_ty_int(sc, 32, 0)
+    if comp < 0 {
+        vid := spv2_get_builtin_var(sc, bi_id, true)
+        res := spv2_alloc_id(sc, u32_ty, raw_u32(), 0, -1)
+        spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, u32_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, vid)
+        return res
+    }
+    vid := spv2_get_builtin_var(sc, bi_id, false)
+    ptr_u32 := spv2_ty_ptr(sc, 1, u32_ty)
+    c_idx := spv2_const_u32(sc, comp)
+    ac := spv2_alloc_id(sc, ptr_u32, raw_u32(), 0, 1)
+    spv2_op(sc.fn_body_buf, 5, 65); spv2_w(sc.fn_body_buf, ptr_u32); spv2_w(sc.fn_body_buf, ac); spv2_w(sc.fn_body_buf, vid); spv2_w(sc.fn_body_buf, c_idx)
+    res := spv2_alloc_id(sc, u32_ty, raw_u32(), 0, -1)
+    spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, u32_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, ac)
+    return res
+}
+
+// --- Kernel Local/Param Variable Table (`kvars`, stride 6) ---
+fn spv2_kvar_find(sc: Spv2_SpvCtx, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(sc.kvars) / 6
+    mut i := cnt - 1
+    while i >= 0 {
+        b := i * 6
+        if ibuf_get(sc.kvars, b + 1) == slen and pool_str_eq2(sc.pool, ibuf_get(sc.kvars, b), slen, soff) {
+            return b
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn spv2_kvar_push(sc: Spv2_SpvCtx, soff: i64, slen: i64, var_id: i64, rk: i64, rpay: i64, scls: i64) {
+    ibuf_push(sc.kvars, soff)
+    ibuf_push(sc.kvars, slen)
+    ibuf_push(sc.kvars, var_id)
+    ibuf_push(sc.kvars, rk)
+    ibuf_push(sc.kvars, rpay)
+    ibuf_push(sc.kvars, scls)
+}
+
+fn spv2_is_int_rk(rk: i64) -> bool {
+    return rk >= raw_i32() and rk <= raw_u8()
+}
+
+fn spv2_is_signed_rk(rk: i64) -> bool {
+    return rk == raw_i32() or rk == raw_i64() or rk == raw_i16() or rk == raw_i8()
+}
+
+fn spv2_is_float_rk(rk: i64) -> bool {
+    return rk == raw_f32() or rk == raw_f64()
+}
+
+fn spv2_rk_width(rk: i64) -> i64 {
+    if rk == raw_i64() or rk == raw_u64() or rk == raw_f64() or rk == raw_bda() { return 64 }
+    if rk == raw_i16() or rk == raw_u16() { return 16 }
+    if rk == raw_i8() or rk == raw_u8() { return 8 }
+    return 32
+}
+
+// Type-safe SSA coercion helper (`i32 <-> u32 <-> u64 <-> i64 <-> f32 <-> f64`)
+fn spv2_coerce(sc: Spv2_SpvCtx, val_id: i64, target_rk: i64, target_rpay: i64) -> i64 {
+    src_rk := spv2_id_rk(sc, val_id)
+    src_ty := spv2_id_ty(sc, val_id)
+    dst_ty := spv2_ty_from_raw(sc, target_rk, target_rpay, false)
+    if src_ty == dst_ty and (src_rk == target_rk or (src_rk == raw_bda() and target_rk == raw_u64()) or (src_rk == raw_u64() and target_rk == raw_bda())) {
+        return val_id
+    }
+    // Integer <-> Integer (width or signedness change)
+    if (spv2_is_int_rk(src_rk) or src_rk == raw_bda()) and (spv2_is_int_rk(target_rk) or target_rk == raw_bda()) {
+        sw := spv2_rk_width(src_rk)
+        dw := spv2_rk_width(target_rk)
+        if sw == dw {
+            res := spv2_alloc_id(sc, dst_ty, target_rk, target_rpay, -1)
+            spv2_op(sc.fn_body_buf, 4, 124) // OpBitcast
+            spv2_w(sc.fn_body_buf, dst_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, val_id)
+            return res
+        }
+        // Width change: OpSConvert (114) if signed, else OpUConvert (113)
+        mut op := 113
+        if spv2_is_signed_rk(src_rk) and spv2_is_signed_rk(target_rk) { op = 114 }
+        // Match signedness at target width first if needed
+        mut inter_id := val_id
+        if spv2_is_signed_rk(src_rk) != spv2_is_signed_rk(target_rk) and op == 113 {
+            // UConvert requires unsigned source & unsigned dest; bitcast if needed
+            if spv2_is_signed_rk(src_rk) {
+                usrc_ty := spv2_ty_int(sc, sw, 0)
+                bc := spv2_alloc_id(sc, usrc_ty, raw_u32(), 0, -1)
+                spv2_op(sc.fn_body_buf, 4, 124); spv2_w(sc.fn_body_buf, usrc_ty); spv2_w(sc.fn_body_buf, bc); spv2_w(sc.fn_body_buf, val_id)
+                inter_id = bc
+            }
+            if spv2_is_signed_rk(target_rk) {
+                udst_ty := spv2_ty_int(sc, dw, 0)
+                uc := spv2_alloc_id(sc, udst_ty, raw_u64(), 0, -1)
+                spv2_op(sc.fn_body_buf, 4, 113); spv2_w(sc.fn_body_buf, udst_ty); spv2_w(sc.fn_body_buf, uc); spv2_w(sc.fn_body_buf, inter_id)
+                res := spv2_alloc_id(sc, dst_ty, target_rk, target_rpay, -1)
+                spv2_op(sc.fn_body_buf, 4, 124); spv2_w(sc.fn_body_buf, dst_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, uc)
+                return res
+            }
+        }
+        res := spv2_alloc_id(sc, dst_ty, target_rk, target_rpay, -1)
+        spv2_op(sc.fn_body_buf, 4, op); spv2_w(sc.fn_body_buf, dst_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, inter_id)
+        return res
+    }
+    // Float <-> Float
+    if spv2_is_float_rk(src_rk) and spv2_is_float_rk(target_rk) {
+        res := spv2_alloc_id(sc, dst_ty, target_rk, target_rpay, -1)
+        spv2_op(sc.fn_body_buf, 4, 115) // OpFConvert
+        spv2_w(sc.fn_body_buf, dst_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, val_id)
+        return res
+    }
+    // Int -> Float
+    if spv2_is_int_rk(src_rk) and spv2_is_float_rk(target_rk) {
+        mut op := 112 // OpConvertUToF
+        if spv2_is_signed_rk(src_rk) { op = 111 } // OpConvertSToF
+        res := spv2_alloc_id(sc, dst_ty, target_rk, target_rpay, -1)
+        spv2_op(sc.fn_body_buf, 4, op); spv2_w(sc.fn_body_buf, dst_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, val_id)
+        return res
+    }
+    // Float -> Int
+    if spv2_is_float_rk(src_rk) and spv2_is_int_rk(target_rk) {
+        mut op := 109 // OpConvertFToU
+        if spv2_is_signed_rk(target_rk) { op = 110 } // OpConvertFToS
+        res := spv2_alloc_id(sc, dst_ty, target_rk, target_rpay, -1)
+        spv2_op(sc.fn_body_buf, 4, op); spv2_w(sc.fn_body_buf, dst_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, val_id)
+        return res
+    }
+    return val_id
+}
+
+// --- PhysicalStorageBuffer Mandatory `Aligned <N>` Load / Store Helpers ---
+fn spv2_emit_psb_load(sc: Spv2_SpvCtx, ptr_id: i64, val_ty: i64, rk: i64, rpay: i64, align_bytes: i64) -> i64 {
+    mut al := align_bytes
+    if al < 1 { al = 4 }
+    res := spv2_alloc_id(sc, val_ty, rk, rpay, -1)
+    // OpLoad (61) with Memory Operands = Aligned (0x2), align_bytes
+    spv2_op(sc.fn_body_buf, 6, 61)
+    spv2_w(sc.fn_body_buf, val_ty)
+    spv2_w(sc.fn_body_buf, res)
+    spv2_w(sc.fn_body_buf, ptr_id)
+    spv2_w(sc.fn_body_buf, 2)
+    spv2_w(sc.fn_body_buf, al)
+    if rk == raw_struct() {
+        plain_ty := spv2_ty_std430_struct(sc, rpay, 0)
+        return spv2_copy_logical_if_needed(sc, res, plain_ty, rk, rpay)
+    }
+    if rk == raw_array() {
+        plain_ty := spv2_ty_from_raw(sc, rk, rpay, false)
+        return spv2_copy_logical_if_needed(sc, res, plain_ty, rk, rpay)
+    }
+    return res
+}
+
+fn spv2_emit_psb_store(sc: Spv2_SpvCtx, ptr_id: i64, val_id: i64, align_bytes: i64) {
+    mut al := align_bytes
+    if al < 1 { al = 4 }
+    // OpStore (62) with Memory Operands = Aligned (0x2), align_bytes
+    spv2_op(sc.fn_body_buf, 5, 62)
+    spv2_w(sc.fn_body_buf, ptr_id)
+    spv2_w(sc.fn_body_buf, val_id)
+    spv2_w(sc.fn_body_buf, 2)
+    spv2_w(sc.fn_body_buf, al)
+}
+
+// Computes PhysicalStorageBuffer pointer `OpConvertUToPtr(base_u64 + u64(idx) * stride)`
+// Always targets a `Block`-decorated struct per Vulkan 1.3 `PhysicalStorageBuffer64` rules.
+// Writes `out_meta[0]=elem_spv_ty, out_meta[1]=erk, out_meta[2]=epay, out_meta[3]=ealign`.
+fn spv2_emit_bda_elem_ptr(sc: Spv2_SpvCtx, ptr_val_id: i64, idx_nid: i64, out_meta: IntBuf) -> i64 {
+    spv2_enable_bda(sc)
+    bda_desc := spv2_id_rpay(sc, ptr_val_id)
+    erk := ibuf_get(sc.sym, bda_desc)
+    epay := ibuf_get(sc.sym, bda_desc + 1)
+    esize := ibuf_get(sc.sym, bda_desc + 2)
+    ealign := ibuf_get(sc.sym, bda_desc + 3)
+    estride := align_up_val(esize, ealign)
+    u64_ty := spv2_ty_int(sc, 64, 0)
+
+    mut addr_id := spv2_coerce(sc, ptr_val_id, raw_u64(), 0)
+    if idx_nid > 0 {
+        idx_raw := spv2_emit_expr(sc, idx_nid)
+        idx_u64 := spv2_coerce(sc, idx_raw, raw_u64(), 0)
+        c_str := spv2_const_u64(sc, estride)
+        off_u64 := spv2_alloc_id(sc, u64_ty, raw_u64(), 0, -1)
+        spv2_op(sc.fn_body_buf, 5, 132) // OpIMul
+        spv2_w(sc.fn_body_buf, u64_ty); spv2_w(sc.fn_body_buf, off_u64); spv2_w(sc.fn_body_buf, idx_u64); spv2_w(sc.fn_body_buf, c_str)
+        sum_u64 := spv2_alloc_id(sc, u64_ty, raw_u64(), 0, -1)
+        spv2_op(sc.fn_body_buf, 5, 128) // OpIAdd
+        spv2_w(sc.fn_body_buf, u64_ty); spv2_w(sc.fn_body_buf, sum_u64); spv2_w(sc.fn_body_buf, addr_id); spv2_w(sc.fn_body_buf, off_u64)
+        addr_id = sum_u64
+    }
+
+    mut elem_ty := 0
+    mut ptr_id := 0
+    if erk == raw_struct() {
+        elem_ty = spv2_ty_std430_struct(sc, epay, 2) // Block + Offset
+        psb_ptr_ty := spv2_ty_ptr(sc, 5349, elem_ty)
+        ptr_id = spv2_alloc_id(sc, psb_ptr_ty, erk, epay, 5349)
+        spv2_op(sc.fn_body_buf, 4, 120) // OpConvertUToPtr
+        spv2_w(sc.fn_body_buf, psb_ptr_ty); spv2_w(sc.fn_body_buf, ptr_id); spv2_w(sc.fn_body_buf, addr_id)
+    } else {
+        elem_ty = spv2_ty_from_raw(sc, erk, epay, true)
+        wrap_ty := spv2_ty_bda_scalar_block(sc, elem_ty, erk)
+        wrap_ptr_ty := spv2_ty_ptr(sc, 5349, wrap_ty)
+        wrap_ptr := spv2_alloc_id(sc, wrap_ptr_ty, 0, 0, 5349)
+        spv2_op(sc.fn_body_buf, 4, 120) // OpConvertUToPtr -> Block wrapper
+        spv2_w(sc.fn_body_buf, wrap_ptr_ty); spv2_w(sc.fn_body_buf, wrap_ptr); spv2_w(sc.fn_body_buf, addr_id)
+        psb_ptr_ty := spv2_ty_ptr(sc, 5349, elem_ty)
+        c0 := spv2_const_u32(sc, 0)
+        ptr_id = spv2_alloc_id(sc, psb_ptr_ty, erk, epay, 5349)
+        spv2_op(sc.fn_body_buf, 5, 65) // OpAccessChain member 0
+        spv2_w(sc.fn_body_buf, psb_ptr_ty); spv2_w(sc.fn_body_buf, ptr_id); spv2_w(sc.fn_body_buf, wrap_ptr); spv2_w(sc.fn_body_buf, c0)
+    }
+
+    ibuf_set(out_meta, 0, elem_ty)
+    ibuf_set(out_meta, 1, erk)
+    ibuf_set(out_meta, 2, epay)
+    ibuf_set(out_meta, 3, ealign)
+    return ptr_id
+}
+
+// Resolves ANY lvalue AST (`ident`, `a.f`, `arr[i]`, `bda[i]`, `bda[i].f`) into a SPIR-V pointer ID!
+// Writes `out5[0]=ptr_id, out5[1]=elem_spv_ty, out5[2]=rk, out5[3]=rpay, out5[4]=align_or_scls_packed`
+// where `out5[4] = (scls << 16) | (align & 0xFFFF)`. Returns `true` on success.
+fn spv2_resolve_lval_ptr(sc: Spv2_SpvCtx, enid: i64, out5: IntBuf) -> bool {
+    if enid <= 0 { return false }
+    k := ast_kind(sc.nodes, enid)
+    if k == nk_ident() {
+        kb := spv2_kvar_find(sc, ast_get(sc.nodes, enid, 1), ast_get(sc.nodes, enid, 2))
+        if kb < 0 { return false }
+        vid := ibuf_get(sc.kvars, kb + 2)
+        rk := ibuf_get(sc.kvars, kb + 3)
+        rpay := ibuf_get(sc.kvars, kb + 4)
+        scls := ibuf_get(sc.kvars, kb + 5)
+        if scls == 9 and rk == raw_struct() {
+            ety_b := spv2_ty_std430_struct(sc, rpay, 2)
+            ibuf_set(out5, 0, vid); ibuf_set(out5, 1, ety_b); ibuf_set(out5, 2, rk); ibuf_set(out5, 3, rpay); ibuf_set(out5, 4, (scls << 16) | 16)
+            return true
+        }
+        is_lay := (scls == 9 or scls == 5349)
+        ety := spv2_ty_from_raw(sc, rk, rpay, is_lay)
+        ibuf_set(out5, 0, vid); ibuf_set(out5, 1, ety); ibuf_set(out5, 2, rk); ibuf_set(out5, 3, rpay); ibuf_set(out5, 4, (scls << 16) | 4)
+        return true
+    }
+    if k == nk_index() {
+        base_nid := ast_get(sc.nodes, enid, 1)
+        idx_nid := ast_get(sc.nodes, enid, 2)
+        sub5 := ibuf_new(5)
+        ibuf_push(sub5, 0); ibuf_push(sub5, 0); ibuf_push(sub5, 0); ibuf_push(sub5, 0); ibuf_push(sub5, 0)
+        has_lv := spv2_resolve_lval_ptr(sc, base_nid, sub5)
+        if has_lv and ibuf_get(sub5, 2) == raw_array() {
+            // Indexing a `@shared` / local / PushConstant `[T; N]` array via `OpAccessChain`!
+            b_ptr := ibuf_get(sub5, 0)
+            arr_desc := ibuf_get(sub5, 3)
+            b_scls := ushr64(ibuf_get(sub5, 4), 16)
+            buf_free(move sub5)
+            erk := ibuf_get(sc.sym, arr_desc)
+            epay := ibuf_get(sc.sym, arr_desc + 1)
+            ealign := ibuf_get(sc.sym, arr_desc + 4)
+            ety := spv2_ty_from_raw(sc, erk, epay, b_scls == 9 or b_scls == 5349)
+            eptr_ty := spv2_ty_ptr(sc, b_scls, ety)
+            idx_v := spv2_coerce(sc, spv2_emit_expr(sc, idx_nid), raw_u32(), 0)
+            ac := spv2_alloc_id(sc, eptr_ty, erk, epay, b_scls)
+            spv2_op(sc.fn_body_buf, 5, 65) // OpAccessChain
+            spv2_w(sc.fn_body_buf, eptr_ty); spv2_w(sc.fn_body_buf, ac); spv2_w(sc.fn_body_buf, b_ptr); spv2_w(sc.fn_body_buf, idx_v)
+            ibuf_set(out5, 0, ac); ibuf_set(out5, 1, ety); ibuf_set(out5, 2, erk); ibuf_set(out5, 3, epay); ibuf_set(out5, 4, (b_scls << 16) | (ealign & 0xFFFF))
+            return true
+        }
+        if has_lv and ibuf_get(sub5, 2) == raw_bda() {
+            b_ptr := ibuf_get(sub5, 0)
+            bda_desc := ibuf_get(sub5, 3)
+            b_scls_al := ibuf_get(sub5, 4)
+            b_scls := ushr64(b_scls_al, 16)
+            b_al := b_scls_al & 0xFFFF
+            buf_free(move sub5)
+            u64_ty := spv2_ty_int(sc, 64, 0)
+            mut bda_u64 := 0
+            if b_scls == 5349 {
+                bda_u64 = spv2_emit_psb_load(sc, b_ptr, u64_ty, raw_bda(), bda_desc, b_al)
+            } else {
+                bda_u64 = spv2_alloc_id(sc, u64_ty, raw_bda(), bda_desc, -1)
+                spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, u64_ty); spv2_w(sc.fn_body_buf, bda_u64); spv2_w(sc.fn_body_buf, b_ptr)
+            }
+            meta4 := ibuf_new(4)
+            ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0)
+            p_id := spv2_emit_bda_elem_ptr(sc, bda_u64, idx_nid, meta4)
+            ibuf_set(out5, 0, p_id)
+            ibuf_set(out5, 1, ibuf_get(meta4, 0))
+            ibuf_set(out5, 2, ibuf_get(meta4, 1))
+            ibuf_set(out5, 3, ibuf_get(meta4, 2))
+            ibuf_set(out5, 4, (5349 << 16) | (ibuf_get(meta4, 3) & 0xFFFF))
+            buf_free(move meta4)
+            return true
+        }
+        buf_free(move sub5)
+        // Indexing a `DevicePtr[T]` -> `PhysicalStorageBuffer` pointer!
+        base_val := spv2_emit_expr(sc, base_nid)
+        if spv2_id_rk(sc, base_val) == raw_bda() {
+            meta4 := ibuf_new(4)
+            ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0)
+            p_id := spv2_emit_bda_elem_ptr(sc, base_val, idx_nid, meta4)
+            ibuf_set(out5, 0, p_id)
+            ibuf_set(out5, 1, ibuf_get(meta4, 0))
+            ibuf_set(out5, 2, ibuf_get(meta4, 1))
+            ibuf_set(out5, 3, ibuf_get(meta4, 2))
+            ibuf_set(out5, 4, (5349 << 16) | (ibuf_get(meta4, 3) & 0xFFFF))
+            buf_free(move meta4)
+            return true
+        }
+        return false
+    }
+    if k == nk_field() {
+        base_nid := ast_get(sc.nodes, enid, 1)
+        fsoff := ast_get(sc.nodes, enid, 2)
+        fslen := ast_get(sc.nodes, enid, 3)
+        sub5 := ibuf_new(5)
+        ibuf_push(sub5, 0); ibuf_push(sub5, 0); ibuf_push(sub5, 0); ibuf_push(sub5, 0); ibuf_push(sub5, 0)
+        if spv2_resolve_lval_ptr(sc, base_nid, sub5) {
+            b_ptr := ibuf_get(sub5, 0)
+            b_rk := ibuf_get(sub5, 2)
+            b_rpay := ibuf_get(sub5, 3)
+            b_scls := ushr64(ibuf_get(sub5, 4), 16)
+            buf_free(move sub5)
+            if b_rk == raw_struct() {
+                fidx := find_struct_col_idx(sc.pool, sc.sym, b_rpay, fsoff | (fslen << 32))
+                if fidx < 0 { return false }
+                flo := std430_field_base(sc.sym, b_rpay) + fidx * 5
+                f_al := ibuf_get(sc.sym, flo + 2)
+                f_rk := ibuf_get(sc.sym, flo + 3)
+                f_rpay := ibuf_get(sc.sym, flo + 4)
+                f_ty := spv2_ty_from_raw(sc, f_rk, f_rpay, b_scls == 9 or b_scls == 5349)
+                f_ptr_ty := spv2_ty_ptr(sc, b_scls, f_ty)
+                c_fi := spv2_const_u32(sc, fidx)
+                ac := spv2_alloc_id(sc, f_ptr_ty, f_rk, f_rpay, b_scls)
+                spv2_op(sc.fn_body_buf, 5, 65) // OpAccessChain
+                spv2_w(sc.fn_body_buf, f_ptr_ty); spv2_w(sc.fn_body_buf, ac); spv2_w(sc.fn_body_buf, b_ptr); spv2_w(sc.fn_body_buf, c_fi)
+                ibuf_set(out5, 0, ac); ibuf_set(out5, 1, f_ty); ibuf_set(out5, 2, f_rk); ibuf_set(out5, 3, f_rpay); ibuf_set(out5, 4, (b_scls << 16) | (f_al & 0xFFFF))
+                return true
+            }
+            if b_rk == raw_bda() {
+                // `ptr.field` shorthand on `DevicePtr[Struct]`
+                ptr_val := spv2_emit_expr(sc, base_nid)
+                meta4 := ibuf_new(4)
+                ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0)
+                s_ptr := spv2_emit_bda_elem_ptr(sc, ptr_val, 0, meta4)
+                s_rk := ibuf_get(meta4, 1)
+                s_idx := ibuf_get(meta4, 2)
+                buf_free(move meta4)
+                if s_rk != raw_struct() { return false }
+                fidx := find_struct_col_idx(sc.pool, sc.sym, s_idx, fsoff | (fslen << 32))
+                if fidx < 0 { return false }
+                flo := std430_field_base(sc.sym, s_idx) + fidx * 5
+                f_al := ibuf_get(sc.sym, flo + 2)
+                f_rk := ibuf_get(sc.sym, flo + 3)
+                f_rpay := ibuf_get(sc.sym, flo + 4)
+                f_ty := spv2_ty_from_raw(sc, f_rk, f_rpay, true)
+                f_ptr_ty := spv2_ty_ptr(sc, 5349, f_ty)
+                c_fi := spv2_const_u32(sc, fidx)
+                ac := spv2_alloc_id(sc, f_ptr_ty, f_rk, f_rpay, 5349)
+                spv2_op(sc.fn_body_buf, 5, 65)
+                spv2_w(sc.fn_body_buf, f_ptr_ty); spv2_w(sc.fn_body_buf, ac); spv2_w(sc.fn_body_buf, s_ptr); spv2_w(sc.fn_body_buf, c_fi)
+                ibuf_set(out5, 0, ac); ibuf_set(out5, 1, f_ty); ibuf_set(out5, 2, f_rk); ibuf_set(out5, 3, f_rpay); ibuf_set(out5, 4, (5349 << 16) | (f_al & 0xFFFF))
+                return true
+            }
+            return false
+        }
+        buf_free(move sub5)
+    }
+    return false
+}
+
+// --- GLSL.std.450 Extended Instruction Helper ---
+fn spv2_emit_glsl1(sc: Spv2_SpvCtx, ext_op: i64, arg_id: i64, res_ty: i64, res_rk: i64) -> i64 {
+    ext_id := spv2_ensure_glsl_ext(sc)
+    res := spv2_alloc_id(sc, res_ty, res_rk, 0, -1)
+    spv2_op(sc.fn_body_buf, 6, 12)
+    spv2_w(sc.fn_body_buf, res_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, ext_id); spv2_w(sc.fn_body_buf, ext_op); spv2_w(sc.fn_body_buf, arg_id)
+    return res
+}
+
+fn spv2_emit_glsl2(sc: Spv2_SpvCtx, ext_op: i64, a_id: i64, b_id: i64, res_ty: i64, res_rk: i64) -> i64 {
+    ext_id := spv2_ensure_glsl_ext(sc)
+    res := spv2_alloc_id(sc, res_ty, res_rk, 0, -1)
+    spv2_op(sc.fn_body_buf, 7, 12)
+    spv2_w(sc.fn_body_buf, res_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, ext_id); spv2_w(sc.fn_body_buf, ext_op); spv2_w(sc.fn_body_buf, a_id); spv2_w(sc.fn_body_buf, b_id)
+    return res
+}
+
+fn spv2_emit_glsl3(sc: Spv2_SpvCtx, ext_op: i64, a_id: i64, b_id: i64, c_id: i64, res_ty: i64, res_rk: i64) -> i64 {
+    ext_id := spv2_ensure_glsl_ext(sc)
+    res := spv2_alloc_id(sc, res_ty, res_rk, 0, -1)
+    spv2_op(sc.fn_body_buf, 8, 12)
+    spv2_w(sc.fn_body_buf, res_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, ext_id); spv2_w(sc.fn_body_buf, ext_op); spv2_w(sc.fn_body_buf, a_id); spv2_w(sc.fn_body_buf, b_id); spv2_w(sc.fn_body_buf, c_id)
+    return res
+}
+
+// --- Expression Lowering to SPIR-V 1.6 SSA ---
+fn spv2_emit_expr(sc: Spv2_SpvCtx, enid: i64) -> i64 {
+    if enid <= 0 { return spv2_const_u32(sc, 0) }
+    k := ast_kind(sc.nodes, enid)
+
+    if k == nk_int() {
+        v := ast_get(sc.nodes, enid, 1)
+        if v < 0 { return spv2_const_i32(sc, v) }
+        if v > 4294967295 { return spv2_const_u64(sc, v) }
+        return spv2_const_u32(sc, v)
+    }
+    if k == nk_float() {
+        f32b := spv2_f64_bits_to_f32_bits(ast_get(sc.nodes, enid, 1))
+        return spv2_const_f32_bits(sc, f32b)
+    }
+    if k == nk_bool() {
+        return spv2_const_bool(sc, ast_get(sc.nodes, enid, 1) != 0)
+    }
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(sc.nodes, enid, 1)
+        slen := ast_get(sc.nodes, enid, 2)
+        kb := spv2_kvar_find(sc, soff, slen)
+        if kb >= 0 {
+            vid := ibuf_get(sc.kvars, kb + 2)
+            rk := ibuf_get(sc.kvars, kb + 3)
+            rpay := ibuf_get(sc.kvars, kb + 4)
+            scls := ibuf_get(sc.kvars, kb + 5)
+            // StorageImage2D: return the pointer var ID directly (OpImageRead/Write loads it on demand!)
+            if rk == raw_image() {
+                return vid
+            }
+            if scls == 9 and rk == raw_struct() {
+                ety_b := spv2_ty_std430_struct(sc, rpay, 2)
+                res := spv2_alloc_id(sc, ety_b, rk, rpay, -1)
+                spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, ety_b); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, vid)
+                plain_ty := spv2_ty_std430_struct(sc, rpay, 0)
+                return spv2_copy_logical_if_needed(sc, res, plain_ty, rk, rpay)
+            }
+            ety := spv2_ty_from_raw(sc, rk, rpay, scls == 9)
+            res := spv2_alloc_id(sc, ety, rk, rpay, -1)
+            spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, ety); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, vid)
+            return res
+        }
+        goff := ct_find_global_const(sc.pool, sc.sym, soff, slen)
+        if goff >= 0 {
+            cty := ibuf_get(sc.sym, goff + 2)
+            v := ibuf_get(sc.sym, goff + 3)
+            if cty == ty_float() { return spv2_const_f32_bits(sc, spv2_f64_bits_to_f32_bits(v)) }
+            if cty == ty_bool() { return spv2_const_bool(sc, v != 0) }
+            if v < 0 { return spv2_const_i32(sc, v) }
+            return spv2_const_u32(sc, v)
+        }
+        return spv2_const_u32(sc, 0)
+    }
+
+    if k == nk_unary() {
+        uop := ast_get(sc.nodes, enid, 1)
+        iv := spv2_emit_expr(sc, ast_get(sc.nodes, enid, 2))
+        irk := spv2_id_rk(sc, iv)
+        ity := spv2_id_ty(sc, iv)
+        if uop == uop_not() {
+            bty := spv2_ty_bool(sc)
+            res := spv2_alloc_id(sc, bty, raw_bool(), 0, -1)
+            spv2_op(sc.fn_body_buf, 4, 168); spv2_w(sc.fn_body_buf, bty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, iv)
+            return res
+        }
+        if spv2_is_float_rk(irk) or irk == raw_vec2() or irk == raw_vec3() or irk == raw_vec4() {
+            res := spv2_alloc_id(sc, ity, irk, 0, -1)
+            spv2_op(sc.fn_body_buf, 4, 127); spv2_w(sc.fn_body_buf, ity); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, iv)
+            return res
+        }
+        sv := spv2_coerce(sc, iv, raw_i32(), 0)
+        sty := spv2_id_ty(sc, sv)
+        res := spv2_alloc_id(sc, sty, raw_i32(), 0, -1)
+        spv2_op(sc.fn_body_buf, 4, 126); spv2_w(sc.fn_body_buf, sty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, sv)
+        return res
+    }
+
+    if k == nk_cast() {
+        sv := spv2_emit_expr(sc, ast_get(sc.nodes, enid, 1))
+        tnid := ast_get(sc.nodes, enid, 2)
+        out4 := ibuf_new(4)
+        ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0)
+        ok := raw_type_info(sc.pool, sc.nodes, sc.extra, sc.sym, tnid, out4)
+        drk := ibuf_get(out4, 0)
+        drpay := ibuf_get(out4, 1)
+        buf_free(move out4)
+        if ok { return spv2_coerce(sc, sv, drk, drpay) }
+        return sv
+    }
+
+    if k == nk_binary() {
+        op := ast_get(sc.nodes, enid, 1)
+        lv := spv2_emit_expr(sc, ast_get(sc.nodes, enid, 2))
+        rv := spv2_emit_expr(sc, ast_get(sc.nodes, enid, 3))
+        lrk := spv2_id_rk(sc, lv)
+        rrk := spv2_id_rk(sc, rv)
+
+        if op == op_and() or op == op_or() {
+            bty := spv2_ty_bool(sc)
+            res := spv2_alloc_id(sc, bty, raw_bool(), 0, -1)
+            mut sop := 167 // OpLogicalAnd
+            if op == op_or() { sop = 166 } // OpLogicalOr
+            spv2_op(sc.fn_body_buf, 5, sop); spv2_w(sc.fn_body_buf, bty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, lv); spv2_w(sc.fn_body_buf, rv)
+            return res
+        }
+
+        // Vector / Matrix ops
+        if lrk == raw_mat4() and rrk == raw_vec4() and op == op_mul() {
+            v4t := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 4)
+            res := spv2_alloc_id(sc, v4t, raw_vec4(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 145); spv2_w(sc.fn_body_buf, v4t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, lv); spv2_w(sc.fn_body_buf, rv)
+            return res
+        }
+        if lrk == raw_mat4() and rrk == raw_mat4() and op == op_mul() {
+            m4t := spv2_ty_mat4(sc)
+            res := spv2_alloc_id(sc, m4t, raw_mat4(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 146); spv2_w(sc.fn_body_buf, m4t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, lv); spv2_w(sc.fn_body_buf, rv)
+            return res
+        }
+        if (lrk == raw_vec2() or lrk == raw_vec3() or lrk == raw_vec4()) and spv2_is_float_rk(rrk) and op == op_mul() {
+            rs := spv2_coerce(sc, rv, raw_f32(), 0)
+            vt := spv2_id_ty(sc, lv)
+            res := spv2_alloc_id(sc, vt, lrk, 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 142); spv2_w(sc.fn_body_buf, vt); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, lv); spv2_w(sc.fn_body_buf, rs)
+            return res
+        }
+        if lrk == raw_vec2() or lrk == raw_vec3() or lrk == raw_vec4() {
+            vt := spv2_id_ty(sc, lv)
+            mut sop := 129 // OpFAdd
+            if op == op_sub() { sop = 131 }
+            else if op == op_mul() { sop = 133 }
+            else if op == op_div() { sop = 136 }
+            res := spv2_alloc_id(sc, vt, lrk, 0, -1)
+            spv2_op(sc.fn_body_buf, 5, sop); spv2_w(sc.fn_body_buf, vt); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, lv); spv2_w(sc.fn_body_buf, rv)
+            return res
+        }
+
+        // Unify operand raw types (promote float > 64-bit > 32-bit; signed if either signed)
+        mut crk := lrk
+        if spv2_is_float_rk(lrk) or spv2_is_float_rk(rrk) {
+            if lrk == raw_f64() or rrk == raw_f64() { crk = raw_f64() } else { crk = raw_f32() }
+        } else {
+            lw := spv2_rk_width(lrk)
+            rw := spv2_rk_width(rrk)
+            mut mw := lw
+            if rw > mw { mw = rw }
+            is_s := spv2_is_signed_rk(lrk) or spv2_is_signed_rk(rrk)
+            if mw == 64 {
+                if is_s { crk = raw_i64() } else { crk = raw_u64() }
+            } else {
+                if is_s { crk = raw_i32() } else { crk = raw_u32() }
+            }
+        }
+        la := spv2_coerce(sc, lv, crk, 0)
+        ra := spv2_coerce(sc, rv, crk, 0)
+        cty := spv2_id_ty(sc, la)
+        is_f := spv2_is_float_rk(crk)
+        is_s := spv2_is_signed_rk(crk)
+
+        // Comparisons -> bool
+        if op >= op_eq() and op <= op_gte() {
+            bty := spv2_ty_bool(sc)
+            mut cop := 170
+            if is_f {
+                if op == op_eq() { cop = 180 }
+                else if op == op_neq() { cop = 183 } // OpFUnordNotEqual (IEEE-754 NaN != NaN -> true)
+                else if op == op_lt() { cop = 184 }
+                else if op == op_lte() { cop = 188 }
+                else if op == op_gt() { cop = 186 }
+                else { cop = 190 }
+            } else if is_s {
+                if op == op_eq() { cop = 170 }
+                else if op == op_neq() { cop = 171 }
+                else if op == op_lt() { cop = 177 }
+                else if op == op_lte() { cop = 179 }
+                else if op == op_gt() { cop = 173 }
+                else { cop = 175 }
+            } else {
+                if op == op_eq() { cop = 170 }
+                else if op == op_neq() { cop = 171 }
+                else if op == op_lt() { cop = 176 }
+                else if op == op_lte() { cop = 178 }
+                else if op == op_gt() { cop = 172 }
+                else { cop = 174 }
+            }
+            res := spv2_alloc_id(sc, bty, raw_bool(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, cop); spv2_w(sc.fn_body_buf, bty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, la); spv2_w(sc.fn_body_buf, ra)
+            return res
+        }
+
+        // Arithmetic & Bitwise
+        mut aop := 128
+        if is_f {
+            if op == op_add() { aop = 129 }
+            else if op == op_sub() { aop = 131 }
+            else if op == op_mul() { aop = 133 }
+            else if op == op_div() { aop = 136 }
+            else if op == op_mod() { aop = 140 }
+        } else {
+            if op == op_add() or op == op_wrap_add() { aop = 128 }
+            else if op == op_sub() or op == op_wrap_sub() { aop = 130 }
+            else if op == op_mul() or op == op_wrap_mul() { aop = 132 }
+            else if op == op_div() {
+                if is_s { aop = 135 } else { aop = 134 }
+            } else if op == op_mod() {
+                if is_s { aop = 138 } else { aop = 137 }
+            } else if op == op_bit_and() { aop = 199 }
+            else if op == op_bit_or() { aop = 197 }
+            else if op == op_bit_xor() { aop = 198 }
+            else if op == op_shl() { aop = 196 }
+            else if op == op_shr() {
+                if is_s { aop = 195 } else { aop = 194 }
+            }
+        }
+        res := spv2_alloc_id(sc, cty, crk, 0, -1)
+        spv2_op(sc.fn_body_buf, 5, aop); spv2_w(sc.fn_body_buf, cty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, la); spv2_w(sc.fn_body_buf, ra)
+        return res
+    }
+
+    if k == nk_field() {
+        fsoff := ast_get(sc.nodes, enid, 2)
+        fslen := ast_get(sc.nodes, enid, 3)
+        // 1. Try direct pointer lvalue access chain (handles PushConstant, Workgroup, PhysicalStorageBuffer structs!)
+        lv5 := ibuf_new(5)
+        ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0)
+        if spv2_resolve_lval_ptr(sc, enid, lv5) {
+            p_id := ibuf_get(lv5, 0)
+            ety := ibuf_get(lv5, 1)
+            erk := ibuf_get(lv5, 2)
+            epay := ibuf_get(lv5, 3)
+            scls_al := ibuf_get(lv5, 4)
+            scls := ushr64(scls_al, 16)
+            al := scls_al & 0xFFFF
+            buf_free(move lv5)
+            if scls == 5349 {
+                return spv2_emit_psb_load(sc, p_id, ety, erk, epay, al)
+            }
+            res := spv2_alloc_id(sc, ety, erk, epay, -1)
+            spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, ety); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, p_id)
+            return res
+        }
+        buf_free(move lv5)
+
+        // 2. Value-level field / vector component extraction (`OpCompositeExtract`)
+        bv := spv2_emit_expr(sc, ast_get(sc.nodes, enid, 1))
+        brk := spv2_id_rk(sc, bv)
+        brpay := spv2_id_rpay(sc, bv)
+        if brk == raw_vec2() or brk == raw_vec3() or brk == raw_vec4() or brk == raw_quat() {
+            mut cidx := 0
+            if pool_str_eq_lit(sc.pool, fsoff, fslen, "y") { cidx = 1 }
+            else if pool_str_eq_lit(sc.pool, fsoff, fslen, "z") { cidx = 2 }
+            else if pool_str_eq_lit(sc.pool, fsoff, fslen, "w") { cidx = 3 }
+            f32t := spv2_ty_float(sc, 32)
+            res := spv2_alloc_id(sc, f32t, raw_f32(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 81); spv2_w(sc.fn_body_buf, f32t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, bv); spv2_w(sc.fn_body_buf, cidx)
+            return res
+        }
+        if brk == raw_struct() {
+            fidx := find_struct_col_idx(sc.pool, sc.sym, brpay, fsoff | (fslen << 32))
+            if fidx >= 0 {
+                flo := std430_field_base(sc.sym, brpay) + fidx * 5
+                frk := ibuf_get(sc.sym, flo + 3)
+                frpay := ibuf_get(sc.sym, flo + 4)
+                fty := spv2_ty_from_raw(sc, frk, frpay, true)
+                res := spv2_alloc_id(sc, fty, frk, frpay, -1)
+                spv2_op(sc.fn_body_buf, 5, 81); spv2_w(sc.fn_body_buf, fty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, bv); spv2_w(sc.fn_body_buf, fidx)
+                return res
+            }
+        }
+        return spv2_const_u32(sc, 0)
+    }
+
+    if k == nk_index() {
+        lv5 := ibuf_new(5)
+        ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0)
+        if spv2_resolve_lval_ptr(sc, enid, lv5) {
+            p_id := ibuf_get(lv5, 0)
+            ety := ibuf_get(lv5, 1)
+            erk := ibuf_get(lv5, 2)
+            epay := ibuf_get(lv5, 3)
+            scls_al := ibuf_get(lv5, 4)
+            scls := ushr64(scls_al, 16)
+            al := scls_al & 0xFFFF
+            buf_free(move lv5)
+            if scls == 5349 {
+                return spv2_emit_psb_load(sc, p_id, ety, erk, epay, al)
+            }
+            res := spv2_alloc_id(sc, ety, erk, epay, -1)
+            spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, ety); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, p_id)
+            return res
+        }
+        buf_free(move lv5)
+        return spv2_const_u32(sc, 0)
+    }
+
+    if k == nk_call() {
+        csoff := ast_get(sc.nodes, enid, 1)
+        cslen := ast_get(sc.nodes, enid, 2)
+        aoff := ast_get(sc.nodes, enid, 3)
+        acnt := ast_get(sc.nodes, enid, 4)
+        p := sc.pool
+
+        // 1. GPU Invocation BuiltIns
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_global_id") or pool_str_eq_lit(p, csoff, cslen, "gpu_global_id_x") { return spv2_load_builtin_comp(sc, 28, 0) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_global_id_y") { return spv2_load_builtin_comp(sc, 28, 1) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_global_id_z") { return spv2_load_builtin_comp(sc, 28, 2) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_local_id_x") or pool_str_eq_lit(p, csoff, cslen, "gpu_thread_x") { return spv2_load_builtin_comp(sc, 27, 0) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_local_id_y") { return spv2_load_builtin_comp(sc, 27, 1) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_local_id_z") { return spv2_load_builtin_comp(sc, 27, 2) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_workgroup_id_x") or pool_str_eq_lit(p, csoff, cslen, "gpu_block_x") { return spv2_load_builtin_comp(sc, 26, 0) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_workgroup_id_y") { return spv2_load_builtin_comp(sc, 26, 1) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_workgroup_id_z") { return spv2_load_builtin_comp(sc, 26, 2) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_local_index") { return spv2_load_builtin_comp(sc, 29, -1) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_num_workgroups_x") { return spv2_load_builtin_comp(sc, 24, 0) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_num_workgroups_y") { return spv2_load_builtin_comp(sc, 24, 1) }
+        if pool_str_eq_lit(p, csoff, cslen, "gpu_num_workgroups_z") { return spv2_load_builtin_comp(sc, 24, 2) }
+
+        // 2. Barriers (`OpControlBarrier` / `OpMemoryBarrier`)
+        if pool_str_eq_lit(p, csoff, cslen, "workgroup_barrier") {
+            c_wg := spv2_const_u32(sc, 2)
+            c_sem := spv2_const_u32(sc, 0x108) // AcquireRelease | WorkgroupMemory
+            spv2_op(sc.fn_body_buf, 4, 224)    // OpControlBarrier
+            spv2_w(sc.fn_body_buf, c_wg); spv2_w(sc.fn_body_buf, c_wg); spv2_w(sc.fn_body_buf, c_sem)
+            return 0
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "memory_barrier_workgroup") {
+            c_wg := spv2_const_u32(sc, 2)
+            c_sem := spv2_const_u32(sc, 0x108)
+            spv2_op(sc.fn_body_buf, 3, 225) // OpMemoryBarrier
+            spv2_w(sc.fn_body_buf, c_wg); spv2_w(sc.fn_body_buf, c_sem)
+            return 0
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "memory_barrier_buffer") {
+            c_dev := spv2_const_u32(sc, 1)
+            c_sem := spv2_const_u32(sc, 0x48) // AcquireRelease | UniformMemory
+            spv2_op(sc.fn_body_buf, 3, 225)
+            spv2_w(sc.fn_body_buf, c_dev); spv2_w(sc.fn_body_buf, c_sem)
+            return 0
+        }
+
+        // 3. BDA `DevicePtr[T]` Builtins (`bda_load`, `bda_store`, `bda_ptr`, `bda_addr`, `DevicePtr[T](u64)`)
+        if pool_str_eq_lit(p, csoff, cslen, "bda_load") and acnt == 2 {
+            pv := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            idx_e := ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)
+            meta4 := ibuf_new(4)
+            ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0)
+            ptr_id := spv2_emit_bda_elem_ptr(sc, pv, idx_e, meta4)
+            res := spv2_emit_psb_load(sc, ptr_id, ibuf_get(meta4, 0), ibuf_get(meta4, 1), ibuf_get(meta4, 2), ibuf_get(meta4, 3))
+            buf_free(move meta4)
+            return res
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "bda_store") and acnt == 3 {
+            pv := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            idx_e := ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)
+            vv := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4))
+            meta4 := ibuf_new(4)
+            ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0); ibuf_push(meta4, 0)
+            ptr_id := spv2_emit_bda_elem_ptr(sc, pv, idx_e, meta4)
+            ety := ibuf_get(meta4, 0)
+            erk := ibuf_get(meta4, 1)
+            epay := ibuf_get(meta4, 2)
+            mut vc := spv2_coerce(sc, vv, erk, epay)
+            if erk == raw_struct() or erk == raw_array() {
+                vc = spv2_copy_logical_if_needed(sc, vc, ety, erk, epay)
+            }
+            spv2_emit_psb_store(sc, ptr_id, vc, ibuf_get(meta4, 3))
+            buf_free(move meta4)
+            return 0
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "bda_ptr") and acnt == 2 {
+            pv := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            bda_desc := spv2_id_rpay(sc, pv)
+            esize := ibuf_get(sc.sym, bda_desc + 2)
+            ealign := ibuf_get(sc.sym, bda_desc + 3)
+            estride := align_up_val(esize, ealign)
+            idx_u64 := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_u64(), 0)
+            u64_ty := spv2_ty_int(sc, 64, 0)
+            c_str := spv2_const_u64(sc, estride)
+            off := spv2_alloc_id(sc, u64_ty, raw_u64(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 132); spv2_w(sc.fn_body_buf, u64_ty); spv2_w(sc.fn_body_buf, off); spv2_w(sc.fn_body_buf, idx_u64); spv2_w(sc.fn_body_buf, c_str)
+            res := spv2_alloc_id(sc, u64_ty, raw_bda(), bda_desc, -1)
+            spv2_op(sc.fn_body_buf, 5, 128); spv2_w(sc.fn_body_buf, u64_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, pv); spv2_w(sc.fn_body_buf, off)
+            return res
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "bda_addr") and acnt == 1 {
+            pv := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            return spv2_coerce(sc, pv, raw_u64(), 0)
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "DevicePtr") and acnt == 1 {
+            av := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            spv2_enable_bda(sc)
+            return spv2_coerce(sc, av, raw_u64(), 0)
+        }
+
+        // Legacy `ptr_read_f32(base_u64, idx)` / `ptr_write_f32(base_u64, idx, val)` -> PhysicalStorageBuffer Block Aligned 4!
+        if pool_str_eq_lit(p, csoff, cslen, "ptr_read_f32") and acnt == 2 {
+            spv2_enable_bda(sc)
+            bu64 := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)), raw_u64(), 0)
+            iu64 := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_u64(), 0)
+            u64t := spv2_ty_int(sc, 64, 0)
+            f32t := spv2_ty_float(sc, 32)
+            off := spv2_alloc_id(sc, u64t, raw_u64(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 132); spv2_w(sc.fn_body_buf, u64t); spv2_w(sc.fn_body_buf, off); spv2_w(sc.fn_body_buf, iu64); spv2_w(sc.fn_body_buf, spv2_const_u64(sc, 4))
+            addr := spv2_alloc_id(sc, u64t, raw_u64(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 128); spv2_w(sc.fn_body_buf, u64t); spv2_w(sc.fn_body_buf, addr); spv2_w(sc.fn_body_buf, bu64); spv2_w(sc.fn_body_buf, off)
+            wty := spv2_ty_bda_scalar_block(sc, f32t, raw_f32())
+            wpt := spv2_ty_ptr(sc, 5349, wty)
+            wpid := spv2_alloc_id(sc, wpt, 0, 0, 5349)
+            spv2_op(sc.fn_body_buf, 4, 120); spv2_w(sc.fn_body_buf, wpt); spv2_w(sc.fn_body_buf, wpid); spv2_w(sc.fn_body_buf, addr)
+            pt := spv2_ty_ptr(sc, 5349, f32t)
+            pid := spv2_alloc_id(sc, pt, raw_f32(), 0, 5349)
+            spv2_op(sc.fn_body_buf, 5, 65); spv2_w(sc.fn_body_buf, pt); spv2_w(sc.fn_body_buf, pid); spv2_w(sc.fn_body_buf, wpid); spv2_w(sc.fn_body_buf, spv2_const_u32(sc, 0))
+            return spv2_emit_psb_load(sc, pid, f32t, raw_f32(), 0, 4)
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "ptr_write_f32") and acnt == 3 {
+            spv2_enable_bda(sc)
+            bu64 := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)), raw_u64(), 0)
+            iu64 := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_u64(), 0)
+            fv := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4)), raw_f32(), 0)
+            u64t := spv2_ty_int(sc, 64, 0)
+            f32t := spv2_ty_float(sc, 32)
+            off := spv2_alloc_id(sc, u64t, raw_u64(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 132); spv2_w(sc.fn_body_buf, u64t); spv2_w(sc.fn_body_buf, off); spv2_w(sc.fn_body_buf, iu64); spv2_w(sc.fn_body_buf, spv2_const_u64(sc, 4))
+            addr := spv2_alloc_id(sc, u64t, raw_u64(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 128); spv2_w(sc.fn_body_buf, u64t); spv2_w(sc.fn_body_buf, addr); spv2_w(sc.fn_body_buf, bu64); spv2_w(sc.fn_body_buf, off)
+            wty := spv2_ty_bda_scalar_block(sc, f32t, raw_f32())
+            wpt := spv2_ty_ptr(sc, 5349, wty)
+            wpid := spv2_alloc_id(sc, wpt, 0, 0, 5349)
+            spv2_op(sc.fn_body_buf, 4, 120); spv2_w(sc.fn_body_buf, wpt); spv2_w(sc.fn_body_buf, wpid); spv2_w(sc.fn_body_buf, addr)
+            pt := spv2_ty_ptr(sc, 5349, f32t)
+            pid := spv2_alloc_id(sc, pt, raw_f32(), 0, 5349)
+            spv2_op(sc.fn_body_buf, 5, 65); spv2_w(sc.fn_body_buf, pt); spv2_w(sc.fn_body_buf, pid); spv2_w(sc.fn_body_buf, wpid); spv2_w(sc.fn_body_buf, spv2_const_u32(sc, 0))
+            spv2_emit_psb_store(sc, pid, fv, 4)
+            return 0
+        }
+
+        // 4. Storage Images (`image_load`, `image_store`, `image_width`, `image_height`, `image_size`)
+        if pool_str_eq_lit(p, csoff, cslen, "image_load") and acnt == 3 {
+            img_var := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            fmt_id := spv2_id_rpay(sc, img_var)
+            img_ty := spv2_ty_image2d(sc, fmt_id)
+            img_val := spv2_alloc_id(sc, img_ty, raw_image(), fmt_id, -1)
+            spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, img_ty); spv2_w(sc.fn_body_buf, img_val); spv2_w(sc.fn_body_buf, img_var)
+            xi := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_i32(), 0)
+            yi := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4)), raw_i32(), 0)
+            iv2_ty := spv2_ty_vec(sc, spv2_ty_int(sc, 32, 1), 2)
+            coord := spv2_alloc_id(sc, iv2_ty, 0, 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 80); spv2_w(sc.fn_body_buf, iv2_ty); spv2_w(sc.fn_body_buf, coord); spv2_w(sc.fn_body_buf, xi); spv2_w(sc.fn_body_buf, yi)
+            v4_ty := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 4)
+            res := spv2_alloc_id(sc, v4_ty, raw_vec4(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 98) // OpImageRead
+            spv2_w(sc.fn_body_buf, v4_ty); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, img_val); spv2_w(sc.fn_body_buf, coord)
+            return res
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "image_store") and acnt == 4 {
+            img_var := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            fmt_id := spv2_id_rpay(sc, img_var)
+            img_ty := spv2_ty_image2d(sc, fmt_id)
+            img_val := spv2_alloc_id(sc, img_ty, raw_image(), fmt_id, -1)
+            spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, img_ty); spv2_w(sc.fn_body_buf, img_val); spv2_w(sc.fn_body_buf, img_var)
+            xi := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_i32(), 0)
+            yi := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4)), raw_i32(), 0)
+            iv2_ty := spv2_ty_vec(sc, spv2_ty_int(sc, 32, 1), 2)
+            coord := spv2_alloc_id(sc, iv2_ty, 0, 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 80); spv2_w(sc.fn_body_buf, iv2_ty); spv2_w(sc.fn_body_buf, coord); spv2_w(sc.fn_body_buf, xi); spv2_w(sc.fn_body_buf, yi)
+            mut texel := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 3), 4))
+            trk := spv2_id_rk(sc, texel)
+            v4_ty := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 4)
+            if spv2_is_float_rk(trk) {
+                t0 := spv2_coerce(sc, texel, raw_f32(), 0)
+                c0 := spv2_const_f32_bits(sc, 0)
+                c1 := spv2_const_f32_bits(sc, 0x3F800000)
+                v4 := spv2_alloc_id(sc, v4_ty, raw_vec4(), 0, -1)
+                spv2_op(sc.fn_body_buf, 7, 80); spv2_w(sc.fn_body_buf, v4_ty); spv2_w(sc.fn_body_buf, v4); spv2_w(sc.fn_body_buf, t0); spv2_w(sc.fn_body_buf, c0); spv2_w(sc.fn_body_buf, c0); spv2_w(sc.fn_body_buf, c1)
+                texel = v4
+            } else if trk == raw_vec2() {
+                f32t := spv2_ty_float(sc, 32)
+                cx := spv2_alloc_id(sc, f32t, raw_f32(), 0, -1)
+                spv2_op(sc.fn_body_buf, 5, 81); spv2_w(sc.fn_body_buf, f32t); spv2_w(sc.fn_body_buf, cx); spv2_w(sc.fn_body_buf, texel); spv2_w(sc.fn_body_buf, 0)
+                cy := spv2_alloc_id(sc, f32t, raw_f32(), 0, -1)
+                spv2_op(sc.fn_body_buf, 5, 81); spv2_w(sc.fn_body_buf, f32t); spv2_w(sc.fn_body_buf, cy); spv2_w(sc.fn_body_buf, texel); spv2_w(sc.fn_body_buf, 1)
+                c0 := spv2_const_f32_bits(sc, 0)
+                c1 := spv2_const_f32_bits(sc, 0x3F800000)
+                v4 := spv2_alloc_id(sc, v4_ty, raw_vec4(), 0, -1)
+                spv2_op(sc.fn_body_buf, 7, 80); spv2_w(sc.fn_body_buf, v4_ty); spv2_w(sc.fn_body_buf, v4); spv2_w(sc.fn_body_buf, cx); spv2_w(sc.fn_body_buf, cy); spv2_w(sc.fn_body_buf, c0); spv2_w(sc.fn_body_buf, c1)
+                texel = v4
+            }
+            spv2_op(sc.fn_body_buf, 4, 99) // OpImageWrite
+            spv2_w(sc.fn_body_buf, img_val); spv2_w(sc.fn_body_buf, coord); spv2_w(sc.fn_body_buf, texel)
+            return 0
+        }
+        if (pool_str_eq_lit(p, csoff, cslen, "image_width") or pool_str_eq_lit(p, csoff, cslen, "image_height") or pool_str_eq_lit(p, csoff, cslen, "image_size")) and acnt == 1 {
+            spv2_cap_set(sc, 5) // ImageQuery (50)
+            img_var := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            fmt_id := spv2_id_rpay(sc, img_var)
+            img_ty := spv2_ty_image2d(sc, fmt_id)
+            img_val := spv2_alloc_id(sc, img_ty, raw_image(), fmt_id, -1)
+            spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, img_ty); spv2_w(sc.fn_body_buf, img_val); spv2_w(sc.fn_body_buf, img_var)
+            u32t := spv2_ty_int(sc, 32, 0)
+            uv2t := spv2_ty_vec(sc, u32t, 2)
+            sz_v := spv2_alloc_id(sc, uv2t, 0, 0, -1)
+            spv2_op(sc.fn_body_buf, 4, 104) // OpImageQuerySize
+            spv2_w(sc.fn_body_buf, uv2t); spv2_w(sc.fn_body_buf, sz_v); spv2_w(sc.fn_body_buf, img_val)
+            if pool_str_eq_lit(p, csoff, cslen, "image_size") {
+                v2ft := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 2)
+                res := spv2_alloc_id(sc, v2ft, raw_vec2(), 0, -1)
+                spv2_op(sc.fn_body_buf, 4, 112); spv2_w(sc.fn_body_buf, v2ft); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, sz_v)
+                return res
+            }
+            mut comp := 0
+            if pool_str_eq_lit(p, csoff, cslen, "image_height") { comp = 1 }
+            res := spv2_alloc_id(sc, u32t, raw_u32(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 81); spv2_w(sc.fn_body_buf, u32t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, sz_v); spv2_w(sc.fn_body_buf, comp)
+            return res
+        }
+
+        // 5. All 11 GPU Atomics (`OpAtomic*` 229..242)
+        mut atom_op := 0
+        if pool_str_eq_lit(p, csoff, cslen, "atomic_add") { atom_op = 234 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_sub") { atom_op = 235 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_min") { atom_op = 236 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_umin") { atom_op = 237 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_max") { atom_op = 238 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_umax") { atom_op = 239 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_and") { atom_op = 240 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_or") { atom_op = 241 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_xor") { atom_op = 242 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_exchange") { atom_op = 229 }
+        else if pool_str_eq_lit(p, csoff, cslen, "atomic_cas") { atom_op = 230 }
+        if atom_op > 0 and acnt >= 2 {
+            tgt_e := ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)
+            lv5 := ibuf_new(5)
+            ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0)
+            ok_lv := spv2_resolve_lval_ptr(sc, tgt_e, lv5)
+            ptr_id := ibuf_get(lv5, 0)
+            ety := ibuf_get(lv5, 1)
+            erk := ibuf_get(lv5, 2)
+            scls := ushr64(ibuf_get(lv5, 4), 16)
+            buf_free(move lv5)
+            if ok_lv {
+                if atom_op == 238 and not spv2_is_signed_rk(erk) { atom_op = 239 } // OpAtomicUMax
+                if atom_op == 236 and not spv2_is_signed_rk(erk) { atom_op = 237 } // OpAtomicUMin
+                mut scope_v := 1 // Device (1) for PhysicalStorageBuffer
+                if scls == 4 { scope_v = 2 } // Workgroup (2) for @shared
+                c_scope := spv2_const_u32(sc, scope_v)
+                c_sem := spv2_const_u32(sc, 0) // Relaxed
+                if atom_op == 230 and acnt == 3 {
+                    // OpAtomicCompareExchange: Pointer, Memory, Equal, Unequal, VALUE, COMPARATOR!
+                    cmp_v := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), erk, 0)
+                    val_v := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4)), erk, 0)
+                    res := spv2_alloc_id(sc, ety, erk, 0, -1)
+                    spv2_op(sc.fn_body_buf, 9, 230)
+                    spv2_w(sc.fn_body_buf, ety); spv2_w(sc.fn_body_buf, res)
+                    spv2_w(sc.fn_body_buf, ptr_id); spv2_w(sc.fn_body_buf, c_scope); spv2_w(sc.fn_body_buf, c_sem); spv2_w(sc.fn_body_buf, c_sem)
+                    spv2_w(sc.fn_body_buf, val_v); spv2_w(sc.fn_body_buf, cmp_v)
+                    return res
+                }
+                val_v := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), erk, 0)
+                res := spv2_alloc_id(sc, ety, erk, 0, -1)
+                spv2_op(sc.fn_body_buf, 7, atom_op)
+                spv2_w(sc.fn_body_buf, ety); spv2_w(sc.fn_body_buf, res)
+                spv2_w(sc.fn_body_buf, ptr_id); spv2_w(sc.fn_body_buf, c_scope); spv2_w(sc.fn_body_buf, c_sem); spv2_w(sc.fn_body_buf, val_v)
+                return res
+            }
+            return spv2_const_u32(sc, 0)
+        }
+
+        // 6. Vector Constructors (`vec2_new`, `vec3_new`, `vec4_new`, `vec3_dot`, `vec4_dot`, `vec3_cross`)
+        if pool_str_eq_lit(p, csoff, cslen, "vec2_new") and acnt == 2 {
+            x := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)), raw_f32(), 0)
+            y := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_f32(), 0)
+            v2t := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 2)
+            res := spv2_alloc_id(sc, v2t, raw_vec2(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 80); spv2_w(sc.fn_body_buf, v2t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, x); spv2_w(sc.fn_body_buf, y)
+            return res
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "vec3_new") and acnt == 3 {
+            x := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)), raw_f32(), 0)
+            y := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_f32(), 0)
+            z := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4)), raw_f32(), 0)
+            v3t := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 3)
+            res := spv2_alloc_id(sc, v3t, raw_vec3(), 0, -1)
+            spv2_op(sc.fn_body_buf, 6, 80); spv2_w(sc.fn_body_buf, v3t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, x); spv2_w(sc.fn_body_buf, y); spv2_w(sc.fn_body_buf, z)
+            return res
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "vec4_new") and acnt == 4 {
+            x := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4)), raw_f32(), 0)
+            y := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4)), raw_f32(), 0)
+            z := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4)), raw_f32(), 0)
+            w := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 3), 4)), raw_f32(), 0)
+            v4t := spv2_ty_vec(sc, spv2_ty_float(sc, 32), 4)
+            res := spv2_alloc_id(sc, v4t, raw_vec4(), 0, -1)
+            spv2_op(sc.fn_body_buf, 7, 80); spv2_w(sc.fn_body_buf, v4t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, x); spv2_w(sc.fn_body_buf, y); spv2_w(sc.fn_body_buf, z); spv2_w(sc.fn_body_buf, w)
+            return res
+        }
+        if (pool_str_eq_lit(p, csoff, cslen, "vec3_dot") or pool_str_eq_lit(p, csoff, cslen, "vec4_dot") or pool_str_eq_lit(p, csoff, cslen, "dot")) and acnt == 2 {
+            a := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+            b := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+            f32t := spv2_ty_float(sc, 32)
+            res := spv2_alloc_id(sc, f32t, raw_f32(), 0, -1)
+            spv2_op(sc.fn_body_buf, 5, 148); spv2_w(sc.fn_body_buf, f32t); spv2_w(sc.fn_body_buf, res); spv2_w(sc.fn_body_buf, a); spv2_w(sc.fn_body_buf, b)
+            return res
+        }
+
+        // 7. GLSL.std.450 Math Builtins
+        if acnt == 1 {
+            mut gop := 0
+            if pool_str_eq_lit(p, csoff, cslen, "abs") or pool_str_eq_lit(p, csoff, cslen, "abs_f64") { gop = 4 }
+            else if pool_str_eq_lit(p, csoff, cslen, "floor") { gop = 8 }
+            else if pool_str_eq_lit(p, csoff, cslen, "ceil") { gop = 9 }
+            else if pool_str_eq_lit(p, csoff, cslen, "fract") { gop = 10 }
+            else if pool_str_eq_lit(p, csoff, cslen, "sin") { gop = 13 }
+            else if pool_str_eq_lit(p, csoff, cslen, "cos") { gop = 14 }
+            else if pool_str_eq_lit(p, csoff, cslen, "exp") { gop = 27 }
+            else if pool_str_eq_lit(p, csoff, cslen, "log") { gop = 28 }
+            else if pool_str_eq_lit(p, csoff, cslen, "sqrt") or pool_str_eq_lit(p, csoff, cslen, "sqrt_f64") { gop = 31 }
+            else if pool_str_eq_lit(p, csoff, cslen, "length") { gop = 66 }
+            else if pool_str_eq_lit(p, csoff, cslen, "normalize") { gop = 69 }
+            if gop > 0 {
+                av := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+                mut rty := spv2_id_ty(sc, av)
+                mut rrk := spv2_id_rk(sc, av)
+                if gop == 66 { rty = spv2_ty_float(sc, 32); rrk = raw_f32() }
+                return spv2_emit_glsl1(sc, gop, av, rty, rrk)
+            }
+        }
+        if acnt == 2 {
+            mut gop2 := 0
+            if pool_str_eq_lit(p, csoff, cslen, "pow") { gop2 = 26 }
+            else if pool_str_eq_lit(p, csoff, cslen, "min") { gop2 = 37 }
+            else if pool_str_eq_lit(p, csoff, cslen, "max") { gop2 = 40 }
+            else if pool_str_eq_lit(p, csoff, cslen, "cross") or pool_str_eq_lit(p, csoff, cslen, "vec3_cross") { gop2 = 68 }
+            if gop2 > 0 {
+                a := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+                b := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+                ark := spv2_id_rk(sc, a)
+                mut op_use := gop2
+                if gop2 == 37 and spv2_is_int_rk(ark) {
+                    if spv2_is_signed_rk(ark) { op_use = 39 } else { op_use = 38 }
+                } else if gop2 == 40 and spv2_is_int_rk(ark) {
+                    if spv2_is_signed_rk(ark) { op_use = 42 } else { op_use = 41 }
+                }
+                bc := spv2_coerce(sc, b, ark, 0)
+                return spv2_emit_glsl2(sc, op_use, a, bc, spv2_id_ty(sc, a), ark)
+            }
+        }
+        if acnt == 3 {
+            mut gop3 := 0
+            if pool_str_eq_lit(p, csoff, cslen, "clamp") { gop3 = 43 }
+            else if pool_str_eq_lit(p, csoff, cslen, "mix") { gop3 = 46 }
+            else if pool_str_eq_lit(p, csoff, cslen, "smoothstep") { gop3 = 49 }
+            else if pool_str_eq_lit(p, csoff, cslen, "fma") { gop3 = 50 }
+            if gop3 > 0 {
+                a := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff), 4))
+                b := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 1), 4))
+                cv := spv2_emit_expr(sc, ast_get(sc.nodes, ibuf_get(sc.extra, aoff + 2), 4))
+                ark := spv2_id_rk(sc, a)
+                mut op_use := gop3
+                if gop3 == 43 and spv2_is_int_rk(ark) {
+                    if spv2_is_signed_rk(ark) { op_use = 45 } else { op_use = 44 }
+                }
+                return spv2_emit_glsl3(sc, op_use, a, spv2_coerce(sc, b, ark, 0), spv2_coerce(sc, cv, ark, 0), spv2_id_ty(sc, a), ark)
+            }
+        }
+
+        // 8. `@repr(std430)` Struct Constructor (`OpCompositeConstruct`)
+        sidx := find_struct_idx(p, sc.sym, csoff, cslen)
+        if sidx >= 0 and is_std430_struct(sc.sym, sidx) {
+            s_off := ibuf_get(sc.sym, 3) + sidx * 6
+            f_base := ibuf_get(sc.sym, s_off + 3)
+            f_cnt := ibuf_get(sc.sym, s_off + 4)
+            fl_base := std430_field_base(sc.sym, sidx)
+            s_ty := spv2_ty_std430_struct(sc, sidx, 0)
+            f_vals := ibuf_new(f_cnt + 2)
+            mut fi := 0
+            while fi < f_cnt {
+                fo := f_base + fi * 4
+                fn_soff := ibuf_get(sc.sym, fo)
+                fn_slen := ibuf_get(sc.sym, fo + 1)
+                flo := fl_base + fi * 5
+                frk := ibuf_get(sc.sym, flo + 3)
+                frpay := ibuf_get(sc.sym, flo + 4)
+                mut mca := 0
+                mut ai := 0
+                while ai < acnt {
+                    ca := ibuf_get(sc.extra, aoff + ai)
+                    asoff := ast_get(sc.nodes, ca, 2)
+                    aslen := ast_get(sc.nodes, ca, 3)
+                    if asoff >= 0 and aslen == fn_slen and pool_str_eq2(p, asoff, fn_slen, fn_soff) {
+                        mca = ca; break
+                    }
+                    ai += 1
+                }
+                if mca == 0 and fi < acnt {
+                    cand := ibuf_get(sc.extra, aoff + fi)
+                    if ast_get(sc.nodes, cand, 2) < 0 { mca = cand }
+                }
+                mut fv := spv2_const_u32(sc, 0)
+                if mca > 0 {
+                    fv = spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, mca, 4)), frk, frpay)
+                } else if spv2_is_float_rk(frk) {
+                    fv = spv2_const_f32_bits(sc, 0)
+                }
+                ibuf_push(f_vals, fv)
+                fi += 1
+            }
+            res := spv2_alloc_id(sc, s_ty, raw_struct(), sidx, -1)
+            spv2_op(sc.fn_body_buf, 3 + f_cnt, 80) // OpCompositeConstruct
+            spv2_w(sc.fn_body_buf, s_ty); spv2_w(sc.fn_body_buf, res)
+            fi = 0
+            while fi < f_cnt { spv2_w(sc.fn_body_buf, ibuf_get(f_vals, fi)); fi += 1 }
+            buf_free(move f_vals)
+            return res
+        }
+    }
+
+    return spv2_const_u32(sc, 0)
+}
+
+// --- Statement & Structured Control-Flow Lowering ---
+fn spv2_emit_stmt(sc: Spv2_SpvCtx, snid: i64) {
+    if snid <= 0 or ibuf_get(sc.st, 4) != 0 { return }
+    k := ast_kind(sc.nodes, snid)
+
+    if k == nk_shared_decl() {
+        // Allocate module-scope `OpVariable Workgroup(4)` and add to `OpEntryPoint` interface list!
+        vsoff := ast_get(sc.nodes, snid, 1)
+        vslen := ast_get(sc.nodes, snid, 2)
+        ty_nid := ast_get(sc.nodes, snid, 3)
+        ibuf_set(sc.sym, 13, ty_nid)
+        sem_ty := resolve_typespec(sc.pool, sc.nodes, sc.extra, sc.sym)
+        out4 := ibuf_new(4)
+        ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0)
+        _ok := raw_type_info(sc.pool, sc.nodes, sc.extra, sc.sym, ty_nid, out4)
+        rk := ibuf_get(out4, 0)
+        mut rpay := ibuf_get(out4, 1)
+        buf_free(move out4)
+        if rk == raw_array() or rk == raw_bda() {
+            rpay = ty_pay(sem_ty)
+        }
+        v_ty := spv2_ty_from_raw(sc, rk, rpay, false)
+        ptr_ty := spv2_ty_ptr(sc, 4, v_ty) // Workgroup (4)
+        vid := spv2_alloc_id(sc, ptr_ty, rk, rpay, 4)
+        spv2_op(sc.sec_types, 4, 59); spv2_w(sc.sec_types, ptr_ty); spv2_w(sc.sec_types, vid); spv2_w(sc.sec_types, 4)
+        // Debug OpName
+        spv2_op(sc.sec_debug, 2 + spv2_str_words(vslen), 5); spv2_w(sc.sec_debug, vid); spv2_emit_pool_str(sc.sec_debug, sc.pool, vsoff, vslen)
+        spv2_record_entry_var(sc, vid)
+        spv2_kvar_push(sc, vsoff, vslen, vid, rk, rpay, 4)
+        return
+    }
+
+    if k == nk_var_decl() {
+        vsoff := ast_get(sc.nodes, snid, 1)
+        vslen := ast_get(sc.nodes, snid, 2)
+        ty_nid := ast_get(sc.nodes, snid, 4)
+        init_e := ast_get(sc.nodes, snid, 5)
+        iv := spv2_emit_expr(sc, init_e)
+        mut rk := spv2_id_rk(sc, iv)
+        mut rpay := spv2_id_rpay(sc, iv)
+        mut val_id := iv
+        if ty_nid > 0 {
+            out4 := ibuf_new(4)
+            ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0)
+            ok_t := raw_type_info(sc.pool, sc.nodes, sc.extra, sc.sym, ty_nid, out4)
+            if ok_t {
+                rk = ibuf_get(out4, 0)
+                rpay = ibuf_get(out4, 1)
+                if rk == raw_array() or rk == raw_bda() {
+                    ibuf_set(sc.sym, 13, ty_nid)
+                    rpay = ty_pay(resolve_typespec(sc.pool, sc.nodes, sc.extra, sc.sym))
+                }
+                val_id = spv2_coerce(sc, iv, rk, rpay)
+            }
+            buf_free(move out4)
+        }
+        v_ty := spv2_id_ty(sc, val_id)
+        if v_ty <= 0 { return }
+        // Emit `OpVariable Function(7)` into `fn_vars_buf` (prepended to entry block per SPIR-V §2.16.1!)
+        ptr_ty := spv2_ty_ptr(sc, 7, v_ty)
+        vid := spv2_alloc_id(sc, ptr_ty, rk, rpay, 7)
+        spv2_op(sc.fn_vars_buf, 4, 59); spv2_w(sc.fn_vars_buf, ptr_ty); spv2_w(sc.fn_vars_buf, vid); spv2_w(sc.fn_vars_buf, 7)
+        spv2_op(sc.fn_body_buf, 3, 62); spv2_w(sc.fn_body_buf, vid); spv2_w(sc.fn_body_buf, val_id)
+        spv2_kvar_push(sc, vsoff, vslen, vid, rk, rpay, 7)
+        return
+    }
+
+    if k == nk_assign() {
+        aop := ast_get(sc.nodes, snid, 1)
+        tgt := ast_get(sc.nodes, snid, 2)
+        rhs := ast_get(sc.nodes, snid, 3)
+        lv5 := ibuf_new(5)
+        ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0); ibuf_push(lv5, 0)
+        ok_lv := spv2_resolve_lval_ptr(sc, tgt, lv5)
+        ptr_id := ibuf_get(lv5, 0)
+        ety := ibuf_get(lv5, 1)
+        erk := ibuf_get(lv5, 2)
+        epay := ibuf_get(lv5, 3)
+        scls_al := ibuf_get(lv5, 4)
+        scls := ushr64(scls_al, 16)
+        al := scls_al & 0xFFFF
+        buf_free(move lv5)
+        if not ok_lv { return }
+        rv_raw := spv2_emit_expr(sc, rhs)
+        mut store_v := spv2_coerce(sc, rv_raw, erk, epay)
+        if aop != aop_eq() {
+            mut old_v := 0
+            if scls == 5349 {
+                old_v = spv2_emit_psb_load(sc, ptr_id, ety, erk, epay, al)
+            } else {
+                old_v = spv2_alloc_id(sc, ety, erk, epay, -1)
+                spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, ety); spv2_w(sc.fn_body_buf, old_v); spv2_w(sc.fn_body_buf, ptr_id)
+            }
+            is_f := spv2_is_float_rk(erk) or erk == raw_vec2() or erk == raw_vec3() or erk == raw_vec4()
+            mut bop := 128
+            if is_f {
+                if aop == aop_add() { bop = 129 }
+                else if aop == aop_sub() { bop = 131 }
+                else if aop == aop_mul() { bop = 133 }
+                else { bop = 136 }
+            } else {
+                if aop == aop_add() { bop = 128 }
+                else if aop == aop_sub() { bop = 130 }
+                else if aop == aop_mul() { bop = 132 }
+                else if aop == aop_div() {
+                    if spv2_is_signed_rk(erk) { bop = 135 } else { bop = 134 }
+                } else {
+                    if spv2_is_signed_rk(erk) { bop = 138 } else { bop = 137 }
+                }
+            }
+            nv := spv2_alloc_id(sc, ety, erk, epay, -1)
+            spv2_op(sc.fn_body_buf, 5, bop); spv2_w(sc.fn_body_buf, ety); spv2_w(sc.fn_body_buf, nv); spv2_w(sc.fn_body_buf, old_v); spv2_w(sc.fn_body_buf, store_v)
+            store_v = nv
+        }
+        if scls == 5349 {
+            if erk == raw_struct() or erk == raw_array() {
+                store_v = spv2_copy_logical_if_needed(sc, store_v, ety, erk, epay)
+            }
+            spv2_emit_psb_store(sc, ptr_id, store_v, al)
+        } else {
+            spv2_op(sc.fn_body_buf, 3, 62); spv2_w(sc.fn_body_buf, ptr_id); spv2_w(sc.fn_body_buf, store_v)
+        }
+        return
+    }
+
+    if k == nk_if() {
+        cond_v := spv2_emit_expr(sc, ast_get(sc.nodes, snid, 1))
+        tb := ast_get(sc.nodes, snid, 2)
+        eb := ast_get(sc.nodes, snid, 3)
+        l_then := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_merge := spv2_alloc_id(sc, 0, 0, 0, -1)
+        mut l_else := l_merge
+        if eb > 0 { l_else = spv2_alloc_id(sc, 0, 0, 0, -1) }
+        spv2_op(sc.fn_body_buf, 3, 247); spv2_w(sc.fn_body_buf, l_merge); spv2_w(sc.fn_body_buf, 0) // OpSelectionMerge
+        spv2_op(sc.fn_body_buf, 4, 250); spv2_w(sc.fn_body_buf, cond_v); spv2_w(sc.fn_body_buf, l_then); spv2_w(sc.fn_body_buf, l_else)
+
+        // Then block
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_then)
+        ibuf_set(sc.st, 4, 0)
+        spv2_emit_block(sc, tb)
+        if ibuf_get(sc.st, 4) == 0 {
+            spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_merge)
+        }
+        if eb > 0 {
+            spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_else)
+            ibuf_set(sc.st, 4, 0)
+            if ast_kind(sc.nodes, eb) == nk_if() {
+                spv2_emit_stmt(sc, eb)
+            } else {
+                spv2_emit_block(sc, eb)
+            }
+            if ibuf_get(sc.st, 4) == 0 {
+                spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_merge)
+            }
+        }
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_merge)
+        ibuf_set(sc.st, 4, 0)
+        return
+    }
+
+    if k == nk_while() {
+        l_hdr := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_cond := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_body := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_cont := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_merge := spv2_alloc_id(sc, 0, 0, 0, -1)
+        prev_m := ibuf_get(sc.st, 5)
+        prev_c := ibuf_get(sc.st, 6)
+        ibuf_set(sc.st, 5, l_merge)
+        ibuf_set(sc.st, 6, l_cont)
+
+        spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_hdr)
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_hdr)
+        spv2_op(sc.fn_body_buf, 4, 246); spv2_w(sc.fn_body_buf, l_merge); spv2_w(sc.fn_body_buf, l_cont); spv2_w(sc.fn_body_buf, 0) // OpLoopMerge
+        spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_cond)
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_cond)
+        cv := spv2_emit_expr(sc, ast_get(sc.nodes, snid, 1))
+        spv2_op(sc.fn_body_buf, 4, 250); spv2_w(sc.fn_body_buf, cv); spv2_w(sc.fn_body_buf, l_body); spv2_w(sc.fn_body_buf, l_merge)
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_body)
+        ibuf_set(sc.st, 4, 0)
+        spv2_emit_block(sc, ast_get(sc.nodes, snid, 2))
+        if ibuf_get(sc.st, 4) == 0 {
+            spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_cont)
+        }
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_cont)
+        spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_hdr)
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_merge)
+        ibuf_set(sc.st, 4, 0)
+        ibuf_set(sc.st, 5, prev_m)
+        ibuf_set(sc.st, 6, prev_c)
+        return
+    }
+
+    if k == nk_for_range() {
+        vsoff := ast_get(sc.nodes, snid, 1)
+        vslen := ast_get(sc.nodes, snid, 2)
+        st_v := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, snid, 3)), raw_u32(), 0)
+        en_v := spv2_coerce(sc, spv2_emit_expr(sc, ast_get(sc.nodes, snid, 4)), raw_u32(), 0)
+        u32t := spv2_ty_int(sc, 32, 0)
+        ptr_u32 := spv2_ty_ptr(sc, 7, u32t)
+        iv_id := spv2_alloc_id(sc, ptr_u32, raw_u32(), 0, 7)
+        spv2_op(sc.fn_vars_buf, 4, 59); spv2_w(sc.fn_vars_buf, ptr_u32); spv2_w(sc.fn_vars_buf, iv_id); spv2_w(sc.fn_vars_buf, 7)
+        spv2_op(sc.fn_body_buf, 3, 62); spv2_w(sc.fn_body_buf, iv_id); spv2_w(sc.fn_body_buf, st_v)
+        saved_kv := ibuf_len(sc.kvars)
+        spv2_kvar_push(sc, vsoff, vslen, iv_id, raw_u32(), 0, 7)
+
+        l_hdr := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_cond := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_body := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_cont := spv2_alloc_id(sc, 0, 0, 0, -1)
+        l_merge := spv2_alloc_id(sc, 0, 0, 0, -1)
+        prev_m := ibuf_get(sc.st, 5)
+        prev_c := ibuf_get(sc.st, 6)
+        ibuf_set(sc.st, 5, l_merge)
+        ibuf_set(sc.st, 6, l_cont)
+
+        spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_hdr)
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_hdr)
+        spv2_op(sc.fn_body_buf, 4, 246); spv2_w(sc.fn_body_buf, l_merge); spv2_w(sc.fn_body_buf, l_cont); spv2_w(sc.fn_body_buf, 0)
+        spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_cond)
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_cond)
+        cur_v := spv2_alloc_id(sc, u32t, raw_u32(), 0, -1)
+        spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, u32t); spv2_w(sc.fn_body_buf, cur_v); spv2_w(sc.fn_body_buf, iv_id)
+        bty := spv2_ty_bool(sc)
+        cmp := spv2_alloc_id(sc, bty, raw_bool(), 0, -1)
+        spv2_op(sc.fn_body_buf, 5, 176); spv2_w(sc.fn_body_buf, bty); spv2_w(sc.fn_body_buf, cmp); spv2_w(sc.fn_body_buf, cur_v); spv2_w(sc.fn_body_buf, en_v)
+        spv2_op(sc.fn_body_buf, 4, 250); spv2_w(sc.fn_body_buf, cmp); spv2_w(sc.fn_body_buf, l_body); spv2_w(sc.fn_body_buf, l_merge)
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_body)
+        ibuf_set(sc.st, 4, 0)
+        spv2_emit_block(sc, ast_get(sc.nodes, snid, 5))
+        if ibuf_get(sc.st, 4) == 0 {
+            spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_cont)
+        }
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_cont)
+        cur2 := spv2_alloc_id(sc, u32t, raw_u32(), 0, -1)
+        spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, u32t); spv2_w(sc.fn_body_buf, cur2); spv2_w(sc.fn_body_buf, iv_id)
+        nxt := spv2_alloc_id(sc, u32t, raw_u32(), 0, -1)
+        spv2_op(sc.fn_body_buf, 5, 128); spv2_w(sc.fn_body_buf, u32t); spv2_w(sc.fn_body_buf, nxt); spv2_w(sc.fn_body_buf, cur2); spv2_w(sc.fn_body_buf, spv2_const_u32(sc, 1))
+        spv2_op(sc.fn_body_buf, 3, 62); spv2_w(sc.fn_body_buf, iv_id); spv2_w(sc.fn_body_buf, nxt)
+        spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, l_hdr)
+
+        spv2_op(sc.fn_body_buf, 2, 248); spv2_w(sc.fn_body_buf, l_merge)
+        ibuf_set(sc.st, 4, 0)
+        ibuf_set(sc.st, 5, prev_m)
+        ibuf_set(sc.st, 6, prev_c)
+        ibuf_truncate(sc.kvars, saved_kv)
+        return
+    }
+
+    if k == nk_break() {
+        lm := ibuf_get(sc.st, 5)
+        if lm > 0 {
+            spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, lm)
+            ibuf_set(sc.st, 4, 1)
+        }
+        return
+    }
+    if k == nk_continue() {
+        lc := ibuf_get(sc.st, 6)
+        if lc > 0 {
+            spv2_op(sc.fn_body_buf, 2, 249); spv2_w(sc.fn_body_buf, lc)
+            ibuf_set(sc.st, 4, 1)
+        }
+        return
+    }
+    if k == nk_return() {
+        spv2_op(sc.fn_body_buf, 1, 253) // OpReturn
+        ibuf_set(sc.st, 4, 1)
+        return
+    }
+    if k == nk_unsafe_block() {
+        spv2_emit_block(sc, ast_get(sc.nodes, snid, 1))
+        return
+    }
+    if k == nk_block() {
+        spv2_emit_block(sc, snid)
+        return
+    }
+    if k == nk_expr_stmt() {
+        _ := spv2_emit_expr(sc, ast_get(sc.nodes, snid, 1))
+    }
+}
+
+fn spv2_emit_block(sc: Spv2_SpvCtx, bnid: i64) {
+    if bnid <= 0 { return }
+    saved_kv := ibuf_len(sc.kvars)
+    off := ast_get(sc.nodes, bnid, 1)
+    cnt := ast_get(sc.nodes, bnid, 2)
+    mut i := 0
+    while i < cnt {
+        if ibuf_get(sc.st, 4) != 0 { break }
+        spv2_emit_stmt(sc, ibuf_get(sc.extra, off + i))
+        i += 1
+    }
+    ibuf_truncate(sc.kvars, saved_kv)
+}
+
+// --- Compile One `@gpu_kernel` / `@shader` Function ---
+fn spv2_scan_pc_caps(sc: Spv2_SpvCtx, rk: i64, rpay: i64) {
+    if rk == raw_i16() or rk == raw_u16() {
+        spv2_cap_set(sc, 10) // StoragePushConstant16 (4435)
+        return
+    }
+    if rk == raw_i8() or rk == raw_u8() {
+        spv2_cap_set(sc, 11) // StoragePushConstant8 (4450)
+        return
+    }
+    if rk == raw_array() {
+        erk := ibuf_get(sc.sym, rpay)
+        epay := ibuf_get(sc.sym, rpay + 1)
+        spv2_scan_pc_caps(sc, erk, epay)
+        return
+    }
+    if rk == raw_struct() {
+        s_off := ibuf_get(sc.sym, 3) + rpay * 6
+        f_cnt := ibuf_get(sc.sym, s_off + 4)
+        fl_base := std430_field_base(sc.sym, rpay)
+        mut fi := 0
+        while fi < f_cnt {
+            flo := fl_base + fi * 5
+            spv2_scan_pc_caps(sc, ibuf_get(sc.sym, flo + 3), ibuf_get(sc.sym, flo + 4))
+            fi += 1
+        }
+    }
+}
+
+fn spv2_emit_kernel_fn(sc: Spv2_SpvCtx, fidx: i64) {
+    fo := ibuf_get(sc.sym, 7) + fidx * 10
+    k_soff := ibuf_get(sc.sym, fo)
+    k_slen := ibuf_get(sc.sym, fo + 1)
+    fnid := ibuf_get(sc.sym, fo + 2)
+    p_base := ibuf_get(sc.sym, fo + 3)
+    p_cnt := ibuf_get(sc.sym, fo + 4)
+    pl_off := ast_get(sc.nodes, fnid, 3)
+    moff := ushr64(ast_get(sc.nodes, fnid, 4), 16)
+    body_nid := ast_get(sc.nodes, fnid, 6) & 0xFFFFFFFF
+
+    // Resolve workgroup LocalSize `(X, Y, Z)` from `@tile`/`@workgroup`/`@gpu_kernel(X, Y, Z)` (default 256, 1, 1)
+    mut lx := 256
+    mut ly := 1
+    mut lz := 1
+    if moff > 0 {
+        tm := ibuf_get(sc.extra, moff + 2)
+        tn := ibuf_get(sc.extra, moff + 3)
+        tk := ibuf_get(sc.extra, moff + 4)
+        wg := ibuf_get(sc.extra, moff + 6)
+        if tm > 0 {
+            lx = tm
+            if tn > 0 { ly = tn }
+            if tk > 0 { lz = tk }
+        } else if wg > 0 {
+            lx = wg
+        }
+    }
+
+    ibuf_truncate(sc.entry_vars, 0)
+    ibuf_truncate(sc.kvars, 0)
+    buf_truncate(sc.fn_vars_buf, 0)
+    buf_truncate(sc.fn_body_buf, 0)
+    ibuf_set(sc.st, 4, 0)
+    ibuf_set(sc.st, 5, 0)
+    ibuf_set(sc.st, 6, 0)
+
+    // Check if kernel has explicit `@push_constant` or `StorageImage2D` parameters
+    mut has_explicit_gpu_params := false
+    mut pi := 0
+    while pi < p_cnt {
+        pn := ibuf_get(sc.extra, pl_off + pi)
+        pattr := ast_get(sc.nodes, pn, 6) & 0xFF
+        pty := ibuf_get(sc.sym, p_base + pi * 6 + 3)
+        if (pattr & pattr_push_const()) != 0 or ty_tag(pty) == 25 {
+            has_explicit_gpu_params = true
+        }
+        pi += 1
+    }
+
+    mut next_bind := 0
+    if has_explicit_gpu_params {
+        pi = 0
+        while pi < p_cnt {
+            po := p_base + pi * 6
+            pn := ibuf_get(sc.extra, pl_off + pi)
+            psoff := ibuf_get(sc.sym, po)
+            pslen := ibuf_get(sc.sym, po + 1)
+            pty := ibuf_get(sc.sym, po + 3)
+            pattr_pk := ast_get(sc.nodes, pn, 6)
+            pattr := pattr_pk & 0xFF
+            if (pattr & pattr_push_const()) != 0 and ty_tag(pty) == 10 {
+                sidx := ty_pay(pty)
+                spv2_scan_pc_caps(sc, raw_struct(), sidx)
+                pc_st := spv2_ty_std430_struct(sc, sidx, 2)
+                pc_ptr_ty := spv2_ty_ptr(sc, 9, pc_st) // PushConstant (9)
+                pc_var := spv2_alloc_id(sc, pc_ptr_ty, raw_struct(), sidx, 9)
+                spv2_op(sc.sec_types, 4, 59); spv2_w(sc.sec_types, pc_ptr_ty); spv2_w(sc.sec_types, pc_var); spv2_w(sc.sec_types, 9)
+                spv2_op(sc.sec_debug, 2 + spv2_str_words(pslen), 5); spv2_w(sc.sec_debug, pc_var); spv2_emit_pool_str(sc.sec_debug, sc.pool, psoff, pslen)
+                spv2_record_entry_var(sc, pc_var)
+                spv2_kvar_push(sc, psoff, pslen, pc_var, raw_struct(), sidx, 9)
+            } else if ty_tag(pty) == 25 {
+                fmt_id := ty_pay(pty)
+                mut set_idx := 0
+                if (pattr & pattr_set()) != 0 { set_idx = (pattr_pk >> 8) & 0xFF }
+                mut bind_idx := next_bind
+                if (pattr & pattr_binding()) != 0 { bind_idx = (pattr_pk >> 16) & 0xFFFF }
+                next_bind = bind_idx + 1
+                img_ty := spv2_ty_image2d(sc, fmt_id)
+                uc_ptr_ty := spv2_ty_ptr(sc, 0, img_ty) // UniformConstant (0)
+                img_var := spv2_alloc_id(sc, uc_ptr_ty, raw_image(), fmt_id, 0)
+                spv2_op(sc.sec_types, 4, 59); spv2_w(sc.sec_types, uc_ptr_ty); spv2_w(sc.sec_types, img_var); spv2_w(sc.sec_types, 0)
+                spv2_op(sc.sec_annot, 4, 71); spv2_w(sc.sec_annot, img_var); spv2_w(sc.sec_annot, 34); spv2_w(sc.sec_annot, set_idx)  // DescriptorSet
+                spv2_op(sc.sec_annot, 4, 71); spv2_w(sc.sec_annot, img_var); spv2_w(sc.sec_annot, 33); spv2_w(sc.sec_annot, bind_idx) // Binding
+                spv2_op(sc.sec_debug, 2 + spv2_str_words(pslen), 5); spv2_w(sc.sec_debug, img_var); spv2_emit_pool_str(sc.sec_debug, sc.pool, psoff, pslen)
+                spv2_record_entry_var(sc, img_var)
+                spv2_kvar_push(sc, psoff, pslen, img_var, raw_image(), fmt_id, 0)
+            }
+            pi += 1
+        }
+    } else if p_cnt > 0 {
+        // Backwards compatibility: pack legacy scalar params `(dst_ptr: i64, src_ptr: i64, scale: f32, n: i32)` into a synthetic std430 PushConstant Block!
+        m_tys := ibuf_new(p_cnt + 2)
+        m_rks := ibuf_new(p_cnt + 2)
+        m_offs := ibuf_new(p_cnt + 2)
+        out4 := ibuf_new(4)
+        ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0); ibuf_push(out4, 0)
+        mut cur_off := 0
+        pi = 0
+        while pi < p_cnt {
+            pn := ibuf_get(sc.extra, pl_off + pi)
+            ok_r := raw_type_info(sc.pool, sc.nodes, sc.extra, sc.sym, ast_get(sc.nodes, pn, 4), out4)
+            mut rk := raw_u64()
+            mut fsz := 8
+            mut fal := 8
+            if ok_r {
+                rk = ibuf_get(out4, 0)
+                fsz = ibuf_get(out4, 2)
+                fal = ibuf_get(out4, 3)
+            }
+            boff := align_up_val(cur_off, fal)
+            cur_off = boff + fsz
+            ibuf_push(m_rks, rk)
+            ibuf_push(m_offs, boff)
+            ibuf_push(m_tys, spv2_ty_from_raw(sc, rk, 0, true))
+            pi += 1
+        }
+        buf_free(move out4)
+        syn_st := spv2_alloc_id(sc, 0, 0, 0, -1)
+        spv2_op(sc.sec_types, 2 + p_cnt, 30); spv2_w(sc.sec_types, syn_st)
+        pi = 0
+        while pi < p_cnt { spv2_w(sc.sec_types, ibuf_get(m_tys, pi)); pi += 1 }
+        spv2_op(sc.sec_annot, 3, 71); spv2_w(sc.sec_annot, syn_st); spv2_w(sc.sec_annot, 2)
+        pi = 0
+        while pi < p_cnt {
+            spv2_op(sc.sec_annot, 5, 72); spv2_w(sc.sec_annot, syn_st); spv2_w(sc.sec_annot, pi); spv2_w(sc.sec_annot, 35); spv2_w(sc.sec_annot, ibuf_get(m_offs, pi))
+            pi += 1
+        }
+        pc_ptr_ty := spv2_ty_ptr(sc, 9, syn_st)
+        pc_var := spv2_alloc_id(sc, pc_ptr_ty, 0, 0, 9)
+        spv2_op(sc.sec_types, 4, 59); spv2_w(sc.sec_types, pc_ptr_ty); spv2_w(sc.sec_types, pc_var); spv2_w(sc.sec_types, 9)
+        spv2_record_entry_var(sc, pc_var)
+        // Load each legacy param into a local Function variable at function entry
+        pi = 0
+        while pi < p_cnt {
+            po := p_base + pi * 6
+            rk := ibuf_get(m_rks, pi)
+            mty := ibuf_get(m_tys, pi)
+            mptr_ty := spv2_ty_ptr(sc, 9, mty)
+            ac := spv2_alloc_id(sc, mptr_ty, rk, 0, 9)
+            spv2_op(sc.fn_body_buf, 5, 65); spv2_w(sc.fn_body_buf, mptr_ty); spv2_w(sc.fn_body_buf, ac); spv2_w(sc.fn_body_buf, pc_var); spv2_w(sc.fn_body_buf, spv2_const_u32(sc, pi))
+            lv := spv2_alloc_id(sc, mty, rk, 0, -1)
+            spv2_op(sc.fn_body_buf, 4, 61); spv2_w(sc.fn_body_buf, mty); spv2_w(sc.fn_body_buf, lv); spv2_w(sc.fn_body_buf, ac)
+            lptr_ty := spv2_ty_ptr(sc, 7, mty)
+            lvid := spv2_alloc_id(sc, lptr_ty, rk, 0, 7)
+            spv2_op(sc.fn_vars_buf, 4, 59); spv2_w(sc.fn_vars_buf, lptr_ty); spv2_w(sc.fn_vars_buf, lvid); spv2_w(sc.fn_vars_buf, 7)
+            spv2_op(sc.fn_body_buf, 3, 62); spv2_w(sc.fn_body_buf, lvid); spv2_w(sc.fn_body_buf, lv)
+            spv2_kvar_push(sc, ibuf_get(sc.sym, po), ibuf_get(sc.sym, po + 1), lvid, rk, 0, 7)
+            pi += 1
+        }
+        buf_free(move m_tys)
+        buf_free(move m_rks)
+        buf_free(move m_offs)
+    }
+
+    v_ty := spv2_ty_void(sc)
+    fn_ty := spv2_ty_fn_void(sc)
+    fn_id := spv2_alloc_id(sc, v_ty, raw_unit(), 0, -1)
+    entry_lbl := spv2_alloc_id(sc, 0, 0, 0, -1)
+
+    // Lower kernel body
+    if body_nid > 0 {
+        spv2_emit_block(sc, body_nid)
+    }
+    if ibuf_get(sc.st, 4) == 0 {
+        spv2_op(sc.fn_body_buf, 1, 253) // OpReturn
+    }
+
+    // Emit OpFunction -> Entry OpLabel -> ALL OpVariable(Function) -> Body -> OpFunctionEnd
+    spv2_op(sc.sec_funcs, 5, 54); spv2_w(sc.sec_funcs, v_ty); spv2_w(sc.sec_funcs, fn_id); spv2_w(sc.sec_funcs, 0); spv2_w(sc.sec_funcs, fn_ty)
+    spv2_op(sc.sec_funcs, 2, 248); spv2_w(sc.sec_funcs, entry_lbl)
+    mut bi := 0
+    vlen := buf_len(sc.fn_vars_buf)
+    while bi < vlen { buf_push(sc.sec_funcs, buf_get(sc.fn_vars_buf, bi)); bi += 1 }
+    bi = 0
+    blen := buf_len(sc.fn_body_buf)
+    while bi < blen { buf_push(sc.sec_funcs, buf_get(sc.fn_body_buf, bi)); bi += 1 }
+    spv2_op(sc.sec_funcs, 1, 56) // OpFunctionEnd
+
+    // Emit OpEntryPoint GLCompute(5) %fn_id "kernel_name" %interface_vars...
+    ev_cnt := ibuf_len(sc.entry_vars)
+    ep_wc := 3 + spv2_str_words(k_slen) + ev_cnt
+    spv2_op(sc.sec_entry, ep_wc, 15)
+    spv2_w(sc.sec_entry, 5) // GLCompute
+    spv2_w(sc.sec_entry, fn_id)
+    spv2_emit_pool_str(sc.sec_entry, sc.pool, k_soff, k_slen)
+    mut ei := 0
+    while ei < ev_cnt {
+        spv2_w(sc.sec_entry, ibuf_get(sc.entry_vars, ei))
+        ei += 1
+    }
+
+    // Emit OpExecutionMode %fn_id LocalSize(17) lx ly lz
+    spv2_op(sc.sec_execmode, 6, 16)
+    spv2_w(sc.sec_execmode, fn_id)
+    spv2_w(sc.sec_execmode, 17)
+    spv2_w(sc.sec_execmode, lx)
+    spv2_w(sc.sec_execmode, ly)
+    spv2_w(sc.sec_execmode, lz)
+
+    // Debug OpName for kernel
+    spv2_op(sc.sec_debug, 2 + spv2_str_words(k_slen), 5); spv2_w(sc.sec_debug, fn_id); spv2_emit_pool_str(sc.sec_debug, sc.pool, k_soff, k_slen)
+}
+
+fn spv2_append_buf(dst: ByteBuf, src: ByteBuf) {
+    n := buf_len(src)
+    mut i := 0
+    while i < n {
+        buf_push(dst, buf_get(src, i))
+        i += 1
+    }
+}
+
+// Entry Point: Compiles all `@gpu_kernel`/`@shader` functions into a single spec-compliant SPIR-V 1.6 module!
+fn compile_gpu_spirv_v2(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, spv_out: ByteBuf) -> i64 {
+    sec_entry := buf_new(8192)
+    sec_execmode := buf_new(2048)
+    sec_debug := buf_new(8192)
+    sec_annot := buf_new(32768)
+    sec_types := buf_new(65536)
+    sec_funcs := buf_new(262144)
+    ty_cache := ibuf_new(4096)
+    const_cache := ibuf_new(4096)
+    id_info := ibuf_new(16384)
+    bi_vars := ibuf_new(64)
+    st := ibuf_new(16)
+    ibuf_push(st, 1) // [0] next_id = 1
+    ibuf_push(st, 1) // [1] cap_mask = bit 0 (Shader)
+    ibuf_push(st, 0) // [2] glsl_ext_id
+    ibuf_push(st, 0) // [3] uses_bda
+    ibuf_push(st, 0) // [4] cur_terminated
+    ibuf_push(st, 0) // [5] loop_merge
+    ibuf_push(st, 0) // [6] loop_cont
+    entry_vars := ibuf_new(128)
+    fn_vars_buf := buf_new(8192)
+    fn_body_buf := buf_new(131072)
+    kvars := ibuf_new(2048)
+
+    sc := Spv2_SpvCtx(pool, nodes, extra, sym, sec_entry, sec_execmode, sec_debug, sec_annot, sec_types, sec_funcs, ty_cache, const_cache, id_info, bi_vars, st, entry_vars, fn_vars_buf, fn_body_buf, kvars)
+
+    fn_base := ibuf_get(sym, 7)
+    fn_cnt := ibuf_get(sym, 8)
+    mut fi := 0
+    while fi < fn_cnt {
+        flags := ibuf_get(sym, fn_base + fi * 10 + 9)
+        if (flags & (fnflag_gpu() | fnflag_shader())) != 0 {
+            spv2_emit_kernel_fn(sc, fi)
+        }
+        fi += 1
+    }
+
+    // Assemble final SPIR-V 1.6 module in STRICT Khronos §2.4 section order!
+    bound := ibuf_get(st, 0)
+    cap_mask := ibuf_get(st, 1)
+    glsl_id := ibuf_get(st, 2)
+    uses_bda := ibuf_get(st, 3)
+
+    // 1. Header (5 words = 20 bytes)
+    spv2_w(spv_out, 0x07230203) // Magic
+    spv2_w(spv_out, 0x00010600) // Version 1.6
+    spv2_w(spv_out, 0x41584F4E) // Generator "AXON"
+    spv2_w(spv_out, bound)      // Bound
+    spv2_w(spv_out, 0)          // Schema
+
+    // 2. OpCapability (17)
+    if (cap_mask & (1 << 0)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 1) }    // Shader
+    if (cap_mask & (1 << 1)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 10) }   // Float64
+    if (cap_mask & (1 << 2)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 11) }   // Int64
+    if (cap_mask & (1 << 3)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 22) }   // Int16
+    if (cap_mask & (1 << 4)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 39) }   // Int8
+    if (cap_mask & (1 << 5)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 50) }   // ImageQuery
+    if (cap_mask & (1 << 6)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 58) }   // StorageImageExtendedFormats
+    if (cap_mask & (1 << 7)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 4433) } // StorageBuffer16BitAccess
+    if (cap_mask & (1 << 8)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 4448) } // StorageBuffer8BitAccess
+    if (cap_mask & (1 << 9)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 5347) } // PhysicalStorageBufferAddresses
+    if (cap_mask & (1 << 10)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 4435) } // StoragePushConstant16
+    if (cap_mask & (1 << 11)) != 0 { spv2_op(spv_out, 2, 17); spv2_w(spv_out, 4450) } // StoragePushConstant8
+
+    // 3. OpExtInstImport (11)
+    if glsl_id > 0 {
+        spv2_op(spv_out, 2 + spv2_str_words(12), 11)
+        spv2_w(spv_out, glsl_id)
+        spv2_emit_lit_str(spv_out, "GLSL.std.450")
+    }
+
+    // 4. OpMemoryModel (14)
+    spv2_op(spv_out, 3, 14)
+    if uses_bda != 0 { spv2_w(spv_out, 5348) } else { spv2_w(spv_out, 0) } // PhysicalStorageBuffer64 or Logical
+    spv2_w(spv_out, 1) // GLSL450
+
+    // 5..10. Remaining §2.4 sections
+    spv2_append_buf(spv_out, sec_entry)
+    spv2_append_buf(spv_out, sec_execmode)
+    spv2_append_buf(spv_out, sec_debug)
+    spv2_append_buf(spv_out, sec_annot)
+    spv2_append_buf(spv_out, sec_types)
+    spv2_append_buf(spv_out, sec_funcs)
+
+    buf_free(move kvars)
+    buf_free(move fn_body_buf)
+    buf_free(move fn_vars_buf)
+    buf_free(move entry_vars)
+    buf_free(move st)
+    buf_free(move bi_vars)
+    buf_free(move id_info)
+    buf_free(move const_cache)
+    buf_free(move ty_cache)
+    buf_free(move sec_funcs)
+    buf_free(move sec_types)
+    buf_free(move sec_annot)
+    buf_free(move sec_debug)
+    buf_free(move sec_execmode)
+    buf_free(move sec_entry)
+    return buf_len(spv_out)
+}
