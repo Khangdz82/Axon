@@ -6,20 +6,20 @@
 
 ## 1. Golden Project Invariants
 
-1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`19` files, `43,219` LOC**) and standard library module ([`std/`](std/) — **`143` files, `81,151` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
+1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`20` files, `45,054` LOC**) and standard library module ([`std/`](std/) — **`144` files, `75,527` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
 2. **Deterministic 3-Stage Bootstrap Gate:** Any edit to `compiler_ax/*.ax` MUST pass:
    ```powershell
    .\bin\axc.exe build compiler_ax/main.ax -o axc_s1.exe
    .\axc_s1.exe build compiler_ax/main.ax -o axc_s2.exe
    .\axc_s2.exe build compiler_ax/main.ax -o axc_s3.exe
    ```
-   - Verified `SHA256(axc_s2.exe) == SHA256(axc_s3.exe) == D80317DD8B4C1B4F20C7A422263D9FABB3B2FC4F885145E7AACC870CDE208E3A` (`2,657,280` bytes `win-x64`).
-   - Cross-compiled outputs: `bin/axc-linux-x64` (`2,610,728` bytes), `bin/axc-macos-arm64` (`1,491,008` bytes).
-3. **Full Regression Gate:** **`85/85`** [`tests/pass/*.ax`](tests/pass/) + **`42/42`** [`tests/fail_compile/*.ax`](tests/fail_compile/) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
+   - Verified `SHA256(axc_s2.exe) == SHA256(axc_s3.exe) == 83800877E9E3E59D076CDD53FBA689237897CA8987C67FC23980CFC1F38DD18E` (`3,038,720` bytes `win-x64`).
+   - Cross-compiled outputs: `bin/axc-linux-x64`, `bin/axc-macos-arm64`.
+3. **Full Regression Gate:** **`85/85`** [`tests/pass/*.ax`](tests/pass/) + **`42/42`** [`tests/fail_compile/*.ax`](tests/fail_compile/) + **`80/80`** parallel WebAssembly 2.0 gate (`node --no-warnings tests/wasm/run_all_wasm_tests.mjs`: `75/75` portable `tests/pass/*.ax` + `5/5` dedicated WASM/SIMD128/Threads suites in ~`3.3 s`) + `--shield` / `--simd=scalar` / `-O3` / `-Os` must pass before promoting changes.
 
 ---
 
-## 2. Compiler Architecture (`compiler_ax/` — 19 Modules)
+## 2. Compiler Architecture (`compiler_ax/` — 20 Modules)
 
 | Module | Responsibility |
 | :--- | :--- |
@@ -37,7 +37,8 @@
 | `codegen_calls.ax` | Intrinsics (`ptr_read_*`, `ptr_write_*`, `buf_*`, `ibuf_*`, `str_eq`), 16-arg Win64/SysV `c_call_v` FFI, SIMD `math3d`, AI tensor/pool intrinsics |
 | `codegen_x86_64.ax` | Function prolog/epilog, GPR/XMM promotion, `MagicDiv` signed 64-bit `IMUL` lowering, `RCE` loop bounds elimination, SoA `Table[T]` & `8×i64` / `8×f64` AVX2+FMA3 (`VFMADD231PD`) / `64B VPSADBW` vectorizers, `-Os` unroll gate |
 | `codegen_arm64_rv64.ax` | Native AArch64 (`linux-arm64`, `macos-arm64` + 128-bit `NEON` `ADD V0.2D` + helper/fn DCE) and `RV64GC` (`freestanding-riscv64` + DCE) backends |
-| `backend_gpu_wasm.ax` | Direct WebAssembly (`wasm32` WASI + `0xFD SIMD128` `i64x2.add` vectorizer), Khronos `SPIR-V 1.6`, and NVIDIA `PTX 8.0` GPU emitters |
+| `backend_wasm_rt.ax` | WebAssembly 2.0 runtime helpers (`wh_*` 0..63), `O(1)` `i32.clz` 13-bucket slab allocator (with `0xFE` atomic spinlock under `--wasm-threads`), `2×8` register-blocked `f32x4` SIMD128 GEMM microkernel, on-demand WASI Preview1 OS helpers, and `wc.state` accessors (`wst_*`) |
+| `backend_gpu_wasm.ax` | Direct WebAssembly 2.0 (`wasm32` WASI, `wasm32-web` zero-import Browser/Edge + `--emit-js` ESM/TS bindings, `--wasm-threads` `SharedArrayBuffer`/`0xFE` atomics, `0xFD` SIMD128 auto-vectorizers, compact Type section, bytecode peephole, leaf inliner), Khronos `SPIR-V 1.6`, and NVIDIA `PTX 8.0` GPU emitters |
 | `linker_pe.ax` | In-memory Win64 `PE32+` `.exe`/`.dll` + COFF `.obj`/`.lib` linker (unlimited `.idata` IAT, `.edata`, `.pdata` SEH, strict `W^X`) |
 | `linker_unix_bare.ax` | Linux/FreeBSD `ELF64`, Apple `Mach-O 64` (16 KB page-aligned), and `Multiboot2` Unikernel linkers |
 | `pkg_mcp.ax` | Package manager (`axon.toml`/`axon.lock`), `axc fmt`/`advise`/`lsp`, and MCP JSON-RPC server (`axon_check`, `axon_docs`, `axon_port_guide`, `axon_fix`, `axon_spec`, etc.) |
@@ -79,7 +80,19 @@
 - **Promoted Local GPRs (`pr = 1..10`):** `RBX`, `R12`, `R13`, `R14`, `R15`, `RSI`, `RDI`, `R10`, `R11`, `R8`.
   - **`RAX`, `RCX`, `RDX`, `R9` are NEVER assigned to promoted locals.**
 - **Promoted Local `f64` XMMs (`fr = 1..8`):** Assigned to callee-saved `XMM6..XMM13` (Win64). `XMM0..XMM5` (`YMM0..YMM5`) are caller-saved volatile on both Win64 and SysV. Any kernel touching `YMM6..YMM15` MUST save/restore them around the loop and emit `VZEROUPPER` (`C5 F8 77`).
-- **Active Vectorizers & Fastpaths:** `try_emit_fast_rec_fn_ax` (`n <= 7`), `try_emit_avx2_u8_sum_while_ax` (`64 B/iter` `VPSADBW`), `try_emit_avx2_for_range_ax` (`8×i64`), `try_emit_avx2_f64_dot_sum_while_ax` (`8×f64` `VFMADD231PD` / `VADDPD`), `try_emit_avx2_mandel_while_ax` (`4×f64`), `h_ai_gemm_f32` (`4×16` AVX2+FMA3), `h_str_eq` (`VPCMPEQB`), plus ARM64 NEON (`2×i64`) and WASM SIMD128 (`i64x2.add`).
+- **Active Vectorizers & Fastpaths:** `try_emit_fast_rec_fn_ax` (`n <= 7`), `try_emit_avx2_u8_sum_while_ax` (`64 B/iter` `VPSADBW`), `try_emit_avx2_for_range_ax` (`8×i64`), `try_emit_avx2_f64_dot_sum_while_ax` (`8×f64` `VFMADD231PD` / `VADDPD`), `try_emit_avx2_mandel_while_ax` (`4×f64`), `h_ai_gemm_f32` (`4×16` AVX2+FMA3), `h_str_eq` (`VPCMPEQB`), plus ARM64 NEON (`2×i64`) and WASM SIMD128 (`f32x4`/`f64x2`/`i64x2`/`u8`).
+
+---
+
+## 5b. WebAssembly 2.0, W3C Threads & WASI Preview1 Backend (`backend_wasm_rt.ax` + `backend_gpu_wasm.ax`)
+
+- **Targets & Flags:** `--target wasm32` (WASI Preview1 CLI/server), `--target wasm32-web` (0-import Browser/Edge with typed `f64`/`i32` `@export` wrappers), `--wasm-threads` / `--threads` (shared `env.memory` `flags=0x03`, `max=4096` + `0xFE` atomics + `SharedArrayBuffer`), `--emit-js` (universal ESM `.mjs` + TypeScript `.d.ts`), `-Os` (compact helpers), `--simd=scalar` (`0` `0xFD` ops).
+- **Perceus Ownership & `mut` Scalar Safety in WASM:**
+  - `wc.state[224..255]` (`wst_owned_bits()`) stores a 2048-bit owned-local bitset cleared per function. Only locals truly owning a fresh buffer (`buf_new`/`ibuf_new`/`fs_read_file`/`os_csprng_bytes`/`move`/Perceus `need_drop=1`) are auto-dropped; borrowed aliases (`bbuf := bloom.buf`) are NEVER dropped, and `lhs = rhs` always calls `wasm_consume_owned_ident` on `rhs`.
+  - Pass-by-ref scalar `pmode_mut()` params use zero-cost shadow stack `global 2` (`__sp = 0x4000`, or atomic slab cell under `--wasm-threads`) with zero-copy recursive forwarding; `wasm_fn_wants_tail_loop` rejects functions with `pmode_mut()` scalar params.
+- **SIMD128 (`0xFD`) & Size Optimizations:** `2×8` register-blocked `f32x4` GEMM microkernel (`wh_ai_gemm_f32`), `f32x4` dot, 2×-unrolled `32 B/iter` `u8` sum, `ibuf_get`/`buf_get` auto-vec with single hoisted bounds check, 8-wide elementwise `ptr_write_f32(dst, i, a +|-|* b)`, `f64x2` dot; tree-shaken Compact Type Section (`type_remap`), 2-pass instruction-boundary-safe peephole (`wasm_peephole_opt`), and hygienic 1-return leaf inliner (`wasm_can_inline_leaf`).
+- **WASI Preview1 OS Parity & Tree-Shaking:** On-demand intercepts for `os_csprng_bytes`, `_secrets_fill_raw`, `os_user_sid_or_uid`, `sys_env_get`, `sys_pid`, `sys_fs_*`, `fs_is_dir`, `fs_move_file`, `fs_temp_dir`, `fs_list_dir` tree-shake `std::ffi`/`std::subprocess` out of `.wasm`. `axc run`/`axc test` WASM runner writes an auto-cleaned `.axon_run_<tag>.mjs` (avoiding Win32 1024 B command truncation) with `process.exitCode` and Windows `uvwasi` `fd_readdir` `ENOSYS(52)` polyfill.
+- **GitHub Pages Showcase ([`docs/wasm-demo/`](docs/wasm-demo/)):** Live 5-tab studio (`axon_studio.wasm` `11.1 KB` 0-import 3D SDF Raymarcher + 65K Particle Galaxy + SIMD128 Race; `axon_threads.wasm` `2.55 KB` `0xFE` atomic work-stealing Mandelbrot via `coi-sw.js` COOP/COEP Service Worker; live W3C Binary X-Ray), deployed via [`.github/workflows/deploy-wasm-demo.yml`](.github/workflows/deploy-wasm-demo.yml).
 
 ---
 
@@ -123,7 +136,8 @@ Key `v1.2.0` additions:
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- analyze std/ml.ax
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- gate tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 
-# 4. Full regression sweep (77 pass + 37 fail_compile)
+# 4. Full regression sweep (85 native pass + 42 fail_compile + 80/80 parallel WASM gate)
 Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe run $_.FullName }
 Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.FullName }
+node --no-warnings tests/wasm/run_all_wasm_tests.mjs
 ```

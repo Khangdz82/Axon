@@ -1,0 +1,154 @@
+// Axon v1.2.0 — Ultra-Fast Parallel WebAssembly Full Verification Runner
+// Runs all dedicated `tests/wasm/*` suites (WASI, `@test`, Web `--emit-js`, SIMD128 benchmarks,
+// W3C Threads / SharedArrayBuffer 4-worker concurrency) + all 75 portable `tests/pass/*.ax` in parallel!
+import { readdirSync, readFileSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { resolve, basename } from "node:path";
+import { cpus } from "node:os";
+
+const root = process.cwd();
+const axc = resolve(root, "bin/axc.exe");
+const tmpDir = resolve(root, "tests/wasm/_tmp_runner");
+const maxWorkers = Math.max(4, Math.min(cpus().length, 12));
+
+// Known native-host-only tests requiring OS DLLs (sqlite3/msvcrt/Direct2D/SharedMem), TCP sockets, or child `axc.exe` subprocesses
+const NATIVE_ONLY = new Set([
+  "14_v7_multicore_par_iocp.ax",
+  "18_v7_cimport_ffi_dll.ax",
+  "21_v8_tooling_lsp_repl.ax",
+  "37_security_audit_fixes.ax",
+  "43_web_ui_fidelity_and_sec.ax",
+  "52_hostile_zero_trust_suite.ax",
+  "54_python_stdlib_and_ai_harness_hostile.ax",
+  "54_sec_test_library_suite.ax",
+  "54_v1_2_ds_math_auth_db_ir.ax",
+  "55_threading_socket_requests_hostile.ax",
+]);
+
+function execAsync(cmd, args, timeoutMs = 30000) {
+  return new Promise((res) => {
+    const t0 = performance.now();
+    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "", killed = false;
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    const timer = setTimeout(() => { killed = true; p.kill("SIGKILL"); }, timeoutMs);
+    p.on("close", (code) => {
+      clearTimeout(timer);
+      res({ code: killed ? -1 : (code ?? 1), out, err, ms: performance.now() - t0, timeout: killed });
+    });
+  });
+}
+
+async function runPool(items, concurrency, workerFn) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (next < items.length) {
+        const idx = next++;
+        results[idx] = await workerFn(items[idx], idx);
+      }
+    })
+  );
+  return results;
+}
+
+const tWall0 = performance.now();
+mkdirSync(tmpDir, { recursive: true });
+
+try {
+  // Phase 1: Dedicated WASM feature suites (run in parallel!)
+  const webSimdWasm = resolve(tmpDir, "web_simd.wasm");
+  const webSimdMjs = resolve(tmpDir, "web_simd.mjs");
+  const webSimdDts = resolve(tmpDir, "web_simd.d.ts");
+  const webScalarWasm = resolve(tmpDir, "web_scalar.wasm");
+  const webOsWasm = resolve(tmpDir, "web_os.wasm");
+
+  const dedicatedTasks = [
+    { name: "01_wasm32_dynamic_growth (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/01_wasm32_dynamic_growth.ax"], 30000) },
+    { name: "02_wasm32_v2_full_suite (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.ax"], 30000) },
+    { name: "02_wasm32_v2_full_suite (axc test)", run: () => execAsync(axc, ["test", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.ax"], 30000) },
+    {
+      name: "03_wasm32_web_lib + SIMD128 bench",
+      run: async () => {
+        const t0 = performance.now();
+        const [b1, b2, b3] = await Promise.all([
+          execAsync(axc, ["build", "--target", "wasm32-web", "--emit-js", "tests/wasm/03_wasm32_web_lib.ax", "-o", webSimdWasm], 30000),
+          execAsync(axc, ["build", "--target", "wasm32-web", "--simd=scalar", "tests/wasm/03_wasm32_web_lib.ax", "-o", webScalarWasm], 30000),
+          execAsync(axc, ["build", "--target", "wasm32-web", "-Os", "tests/wasm/03_wasm32_web_lib.ax", "-o", webOsWasm], 30000),
+        ]);
+        if (b1.code !== 0 || b2.code !== 0 || b3.code !== 0) {
+          return { code: 1, out: b1.out + b2.out + b3.out, err: b1.err + b2.err + b3.err, ms: performance.now() - t0 };
+        }
+        const osSz = statSync(webOsWasm).size;
+        const simdSz = statSync(webSimdWasm).size;
+        const r = await execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_web_bindings.mjs", webSimdWasm, webSimdMjs, webSimdDts, webScalarWasm], 45000);
+        return { code: r.code, out: `${r.out.trim()}\n[SIZE] web_lib -O2=${simdSz}B -Os=${osSz}B`, err: r.err, ms: performance.now() - t0 };
+      },
+    },
+    { name: "04_wasm32_threads + SharedArrayBuffer", run: () => execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_wasm_threads.mjs"], 45000) },
+  ];
+
+  // Phase 2: All portable tests/pass/*.ax (build + WebAssembly.validate + WASI execute!)
+  const passFiles = readdirSync(resolve(root, "tests/pass"))
+    .filter((f) => f.endsWith(".ax") && !f.startsWith("_") && !NATIVE_ONLY.has(f))
+    .sort();
+
+  const [dedRes, passRes] = await Promise.all([
+    runPool(dedicatedTasks, dedicatedTasks.length, async (t) => {
+      const r = await t.run();
+      return { name: t.name, ok: r.code === 0, ms: r.ms, out: r.out.trim(), err: r.err.trim() };
+    }),
+    runPool(passFiles, maxWorkers, async (fn) => {
+      const src = resolve(root, "tests/pass", fn);
+      const outWasm = resolve(tmpDir, `${fn}.wasm`);
+      const b = await execAsync(axc, ["build", "--target", "wasm32", src, "-o", outWasm], 30000);
+      if (b.code !== 0) return { name: fn, ok: false, phase: "BUILD", ms: b.ms, size: 0, msg: b.out.slice(0, 140) };
+      const bytes = readFileSync(outWasm);
+      if (!WebAssembly.validate(bytes)) return { name: fn, ok: false, phase: "VALIDATE", ms: b.ms, size: bytes.length, msg: "WebAssembly.validate=false" };
+      const r = await execAsync(process.execPath, ["--no-warnings", resolve(root, "tests/wasm/wasi_run.mjs"), outWasm], 25000);
+      return {
+        name: fn,
+        ok: r.code === 0,
+        phase: r.timeout ? "TIMEOUT" : "RUN",
+        ms: b.ms + r.ms,
+        size: bytes.length,
+        msg: r.code === 0 ? "" : (r.out + "\n" + r.err).trim().slice(-180),
+      };
+    }),
+  ]);
+
+  const wallMs = performance.now() - tWall0;
+  let failed = 0;
+
+  console.log("=== Dedicated WebAssembly Feature Suites ===");
+  for (const r of dedRes) {
+    const tag = r.ok ? "PASS" : "FAIL";
+    if (!r.ok) failed++;
+    const lastLine = r.out.split(/\r?\n/).filter(Boolean).pop() || "";
+    console.log(`  [${tag}] ${r.name.padEnd(38)} ${r.ms.toFixed(0).padStart(5)}ms | ${lastLine.slice(0, 90)}`);
+    if (!r.ok) console.log(`         ERR: ${r.err.slice(0, 240)}`);
+  }
+
+  const passOk = passRes.filter((r) => r.ok).length;
+  const totalBytes = passRes.reduce((s, r) => s + r.size, 0);
+  const avgKb = passRes.length ? (totalBytes / passRes.length / 1024).toFixed(1) : "0";
+  console.log(`\n=== Portable Standard Suites (tests/pass/*.ax -> wasm32) ===`);
+  console.log(`  Passed: ${passOk}/${passRes.length} (skipped ${NATIVE_ONLY.size} native-DLL/socket/subprocess tests) | avg size: ${avgKb} KB | workers: ${maxWorkers}`);
+  for (const r of passRes) {
+    if (!r.ok) {
+      failed++;
+      console.log(`  [FAIL/${r.phase}] ${r.name} (${r.size}B, ${r.ms.toFixed(0)}ms): ${r.msg}`);
+    }
+  }
+
+  const totalTests = dedRes.length + passRes.length;
+  const totalPassed = totalTests - failed;
+  console.log(`\n[WASM GATE ${failed === 0 ? "PASS" : "FAIL"}] ${totalPassed}/${totalTests} suites passed in ${(wallMs / 1000).toFixed(2)}s!`);
+  if (failed > 0) process.exitCode = 1;
+} finally {
+  if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+  const wasmTmp = resolve(root, ".axon_wasm_tmp");
+  if (existsSync(wasmTmp)) rmSync(wasmTmp, { recursive: true, force: true });
+}
