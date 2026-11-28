@@ -1,0 +1,334 @@
+// Test 79: COM Vtable ABI & Perceus AddRef/Release Ordering Gate (`-O0` vs `-O3`)
+// Verifies that SRoA (`ir_pass_sroa_block`), Auto-Inliner (`ir_pass_auto_inline`), Dead-Local-Elim,
+// Stack-Buf Promotion, Loop Self-FBIP, and Machine CFG/Peephole DSE NEVER reorder, elide, or corrupt
+// COM vtable `AddRef` / `Invoke` / `Release` sequences or Perceus scope-exit drops!
+
+use std::ffi
+
+// Mock COM object layout (`8`-byte qwords):
+//   [0] = vtable_ptr (`[0]=QueryInterface, [1]=AddRef, [2]=Release, [3]=InvokeOp`)
+//   [1] = refcount (starts at 1)
+//   [2] = trace_ptr (`[0]=len, [1..]=encoded event log: obj_id*100 + op`)
+//   [3] = obj_id
+//   [4] = destroyed (0=alive, 1=destroyed -> any call after destroy logs UAF=99!)
+//   [5] = invoke_accum (checksum of operations performed while alive)
+
+fn trace_push(trace_ptr: i64, code: i64) {
+    unsafe {
+        n := ptr_read_i64(trace_ptr, 0)
+        if n < 250 {
+            ptr_write_i64(trace_ptr, 1 + n, code)
+            ptr_write_i64(trace_ptr, 0, n + 1)
+        }
+    }
+}
+
+fn mock_com_qi(this_ptr: i64) -> i64 {
+    unsafe {
+        if ptr_read_i64(this_ptr, 4) != 0 {
+            trace_push(ptr_read_i64(this_ptr, 2), ptr_read_i64(this_ptr, 3) * 100 + 99)
+            return -1
+        }
+        return this_ptr
+    }
+}
+
+fn mock_com_addref(this_ptr: i64) -> i64 {
+    unsafe {
+        tr := ptr_read_i64(this_ptr, 2)
+        oid := ptr_read_i64(this_ptr, 3)
+        if ptr_read_i64(this_ptr, 4) != 0 {
+            trace_push(tr, oid * 100 + 99) // UAF!
+            return -1
+        }
+        rc := ptr_read_i64(this_ptr, 1) + 1
+        ptr_write_i64(this_ptr, 1, rc)
+        trace_push(tr, oid * 100 + 1) // Event 1 = AddRef
+        return rc
+    }
+}
+
+fn mock_com_release(this_ptr: i64) -> i64 {
+    unsafe {
+        tr := ptr_read_i64(this_ptr, 2)
+        oid := ptr_read_i64(this_ptr, 3)
+        if ptr_read_i64(this_ptr, 4) != 0 {
+            trace_push(tr, oid * 100 + 99) // Double-Release / UAF!
+            return -1
+        }
+        rc := ptr_read_i64(this_ptr, 1) - 1
+        ptr_write_i64(this_ptr, 1, rc)
+        trace_push(tr, oid * 100 + 3) // Event 3 = Release
+        if rc <= 0 {
+            ptr_write_i64(this_ptr, 4, 1)
+            trace_push(tr, oid * 100 + 4) // Event 4 = Destroy
+        }
+        return rc
+    }
+}
+
+fn mock_com_invoke(this_ptr: i64) -> i64 {
+    unsafe {
+        tr := ptr_read_i64(this_ptr, 2)
+        oid := ptr_read_i64(this_ptr, 3)
+        rc := ptr_read_i64(this_ptr, 1)
+        if ptr_read_i64(this_ptr, 4) != 0 or rc <= 0 {
+            trace_push(tr, oid * 100 + 99) // Use-After-Release!
+            return -1
+        }
+        acc := ptr_read_i64(this_ptr, 5) + oid * 10 + rc
+        ptr_write_i64(this_ptr, 5, acc)
+        trace_push(tr, oid * 100 + 2) // Event 2 = Invoke
+        return acc
+    }
+}
+
+// Small COM vtable dispatch helpers — prime candidates for `ir_pass_auto_inline` at `-O3`!
+fn com_vt_slot(obj: i64, slot: i64) -> i64 {
+    return unsafe { ptr_read_i64(ptr_read_i64(obj, 0), slot) }
+}
+
+fn com_vt_addref(obj: i64) -> i64 {
+    return unsafe { fn_call1(com_vt_slot(obj, 1), obj) }
+}
+
+fn com_vt_release(obj: i64) -> i64 {
+    return unsafe { fn_call1(com_vt_slot(obj, 2), obj) }
+}
+
+fn com_vt_invoke(obj: i64) -> i64 {
+    return unsafe { fn_call1(com_vt_slot(obj, 3), obj) }
+}
+
+fn com_addref_and_return_ptr(obj: i64) -> i64 {
+    _ := com_vt_addref(obj)
+    return obj
+}
+
+// 2-field pure scalar struct: DIRECTLY eligible for `ir_pass_sroa_block` at `-O2`/`-O3`!
+struct ComHandle {
+    raw: i64
+    cookie: i64
+}
+
+fn make_mock_com(vtable: i64, trace_ptr: i64, oid: i64) -> i64 {
+    obj := ffi_alloc(64)
+    unsafe {
+        ptr_write_i64(obj, 0, vtable)
+        ptr_write_i64(obj, 1, 1) // initial refcount = 1
+        ptr_write_i64(obj, 2, trace_ptr)
+        ptr_write_i64(obj, 3, oid)
+        ptr_write_i64(obj, 4, 0)
+        ptr_write_i64(obj, 5, 0)
+    }
+    return obj
+}
+
+// Small auto-inlineable helper that interleaves COM AddRef -> Perceus owned buffer -> Invoke -> Release
+fn com_scoped_work_small(obj: i64, step: i64) -> i64 {
+    _ := com_vt_addref(obj)
+    b := buf_new(64)
+    buf_push(b, step & 255)
+    v := com_vt_invoke(obj) + buf_get(b, 0)
+    _ := com_vt_release(obj)
+    return v
+}
+
+// Small auto-inlineable helper with CONDITIONAL large Perceus buffer (not stack-promoted: >512B!)
+// Specifically guards against the `-O3` uninitialized-slot drop regression when caller has no local drops!
+fn com_conditional_buf_op(obj: i64, alloc_big: bool) -> i64 {
+    _ := com_vt_addref(obj)
+    mut extra := 0
+    if alloc_big {
+        big := buf_new(2048)
+        buf_push(big, 77)
+        extra = buf_get(big, 0)
+    }
+    v := com_vt_invoke(obj) + extra
+    _ := com_vt_release(obj)
+    return v
+}
+
+// Classic COM self-assignment hazard: MUST `AddRef(new_obj)` BEFORE `Release(old_obj)`!
+// At `-O3`, auto-inlining with `mut` param aliasing MUST preserve exact AddRef-before-Release order!
+fn com_swap_slot(mut cur_obj: i64, new_obj: i64) -> i64 {
+    if new_obj != 0 {
+        _ := com_vt_addref(new_obj)
+    }
+    old_obj := cur_obj
+    cur_obj = new_obj
+    if old_obj != 0 {
+        _ := com_vt_release(old_obj)
+    }
+    return com_vt_invoke(cur_obj)
+}
+
+// Caller with ZERO local Perceus drops invoking conditional-drop helper (auto-inline regression test!)
+fn caller_no_local_drops(obj: i64) -> i64 {
+    r0 := com_conditional_buf_op(obj, false)
+    r1 := com_conditional_buf_op(obj, true)
+    return r0 + r1
+}
+
+@test
+fn test_com_sroa_order_and_dead_cookie_side_effect() {
+    vt := ffi_alloc(32)
+    tr := ffi_alloc(2048)
+    unsafe {
+        ptr_write_i64(vt, 0, fn_addr(mock_com_qi))
+        ptr_write_i64(vt, 1, fn_addr(mock_com_addref))
+        ptr_write_i64(vt, 2, fn_addr(mock_com_release))
+        ptr_write_i64(vt, 3, fn_addr(mock_com_invoke))
+    }
+    obj := make_mock_com(vt, tr, 1)
+
+    // SRoA scalarizes `h` into `__ax_sr_*_0` and `__ax_sr_*_1`; `h.cookie` is unread,
+    // yet its initializer `com_vt_invoke(obj)` MUST still run AFTER `com_addref_and_return_ptr(obj)`!
+    h := ComHandle(com_addref_and_return_ptr(obj), com_vt_invoke(obj))
+    res := com_vt_invoke(h.raw)
+    _ := com_vt_release(h.raw)
+    _ := com_vt_release(obj)
+
+    // Exact expected sequence: AddRef(101) -> Invoke(102) -> Invoke(102) -> Release(103) -> Release(103) -> Destroy(104)
+    unsafe {
+        assert(ptr_read_i64(tr, 0) == 6)
+        assert(ptr_read_i64(tr, 1) == 101)
+        assert(ptr_read_i64(tr, 2) == 102)
+        assert(ptr_read_i64(tr, 3) == 102)
+        assert(ptr_read_i64(tr, 4) == 103)
+        assert(ptr_read_i64(tr, 5) == 103)
+        assert(ptr_read_i64(tr, 6) == 104)
+        assert(ptr_read_i64(obj, 1) == 0)
+        assert(ptr_read_i64(obj, 4) == 1)
+        // Invoke 1 (rc=2): +12, Invoke 2 (rc=2): +12 -> acc == 24
+        assert(res == 24)
+    }
+
+    ffi_free(obj)
+    ffi_free(tr)
+    ffi_free(vt)
+}
+
+@test
+fn test_com_autoinline_perceus_and_self_swap() {
+    vt := ffi_alloc(32)
+    tr := ffi_alloc(2048)
+    unsafe {
+        ptr_write_i64(vt, 0, fn_addr(mock_com_qi))
+        ptr_write_i64(vt, 1, fn_addr(mock_com_addref))
+        ptr_write_i64(vt, 2, fn_addr(mock_com_release))
+        ptr_write_i64(vt, 3, fn_addr(mock_com_invoke))
+    }
+    obj1 := make_mock_com(vt, tr, 1)
+    obj2 := make_mock_com(vt, tr, 2)
+
+    // 1. Auto-inlined conditional Perceus drop inside caller with ZERO local drops!
+    s_cond := caller_no_local_drops(obj1)
+    assert(s_cond > 77)
+
+    // 2. Self-swap `com_swap_slot(mut cur, cur)` when refcount == 1:
+    //    If optimizer reordered Release before AddRef, obj1 would destroy & log UAF (199)!
+    mut cur := obj1
+    v_self := com_swap_slot(mut cur, cur)
+    assert(v_self > 0)
+    assert(cur == obj1)
+
+    // 3. Cross-swap `obj1 -> obj2` (AddRef(obj2) BEFORE Release(obj1) -> obj1 destroys cleanly!)
+    v_cross := com_swap_slot(mut cur, obj2)
+    assert(v_cross > 0)
+    assert(cur == obj2)
+
+    // 4. Loop with Perceus Self-FBIP + auto-inlined `com_scoped_work_small`
+    mut i := 0
+    mut acc := 0
+    while i < 8 {
+        tmp := ibuf_new(16)
+        ibuf_push(tmp, i)
+        acc += com_scoped_work_small(cur, ibuf_get(tmp, 0))
+        i += 1
+    }
+    assert(acc > 0)
+
+    // Final releases: obj2 has rc == 2 (initial + swap AddRef) -> 2 releases destroy obj2
+    assert(com_vt_release(cur) == 1)
+    assert(com_vt_release(cur) == 0)
+
+    // Verify ZERO UAF/Double-Release events (`% 100 == 99`) and exact destroy ordering!
+    unsafe {
+        cnt := ptr_read_i64(tr, 0)
+        // Expected event count:
+        //   caller_no_local_drops: 2 * 3 = 6 (101,102,103, 101,102,103)
+        //   self_swap: 3 (101,103,102)
+        //   cross_swap: 4 (201,103,104,202)
+        //   8x loop scoped_work: 8 * 3 = 24 (201,202,203 x8)
+        //   final 2 releases: 3 (203, 203, 204)
+        //   Total = 40 events!
+        assert(cnt == 40)
+        mut k := 1
+        while k <= cnt {
+            ev := ptr_read_i64(tr, k)
+            assert((ev % 100) != 99)
+            k += 1
+        }
+        // Check critical self-swap order: event[7]=101 (AddRef), event[8]=103 (Release), event[9]=102 (Invoke)
+        assert(ptr_read_i64(tr, 7) == 101)
+        assert(ptr_read_i64(tr, 8) == 103)
+        assert(ptr_read_i64(tr, 9) == 102)
+        // Check critical cross-swap order: event[10]=201 (AddRef obj2), event[11]=103 (Release obj1), event[12]=104 (Destroy obj1), event[13]=202 (Invoke obj2)
+        assert(ptr_read_i64(tr, 10) == 201)
+        assert(ptr_read_i64(tr, 11) == 103)
+        assert(ptr_read_i64(tr, 12) == 104)
+        assert(ptr_read_i64(tr, 13) == 202)
+        // Both objects cleanly destroyed with rc == 0
+        assert(ptr_read_i64(obj1, 1) == 0 and ptr_read_i64(obj1, 4) == 1)
+        assert(ptr_read_i64(obj2, 1) == 0 and ptr_read_i64(obj2, 4) == 1)
+    }
+
+    ffi_free(obj2)
+    ffi_free(obj1)
+    ffi_free(tr)
+    ffi_free(vt)
+}
+
+@test
+fn test_real_win_d2d_com_iunknown_when_available() {
+    // On Windows with Direct2D installed, also verify a real Win64 COM `ID2D1Factory` IUnknown vtable!
+    lib_d2d := ffi_open_one("d2d1.dll")
+    if lib_d2d == 0 {
+        return
+    }
+    f_d2d := ffi_sym(lib_d2d, "D2D1CreateFactory")
+    if f_d2d == 0 {
+        return
+    }
+    iid_d2d := ffi_alloc(16)
+    out_box := ffi_alloc(16)
+    ffi_write_u32_le(iid_d2d, 0, 0x06152247); ffi_write_u16_le(iid_d2d, 4, 0x6f50); ffi_write_u16_le(iid_d2d, 6, 0x465a)
+    ffi_write_u8(iid_d2d, 8, 0x92); ffi_write_u8(iid_d2d, 9, 0x45); ffi_write_u8(iid_d2d, 10, 0x11); ffi_write_u8(iid_d2d, 11, 0x8b)
+    ffi_write_u8(iid_d2d, 12, 0xfd); ffi_write_u8(iid_d2d, 13, 0x3b); ffi_write_u8(iid_d2d, 14, 0x60); ffi_write_u8(iid_d2d, 15, 0x07)
+
+    hr := ffi_call4(f_d2d, 0, iid_d2d, 0, out_box) & 0xFFFFFFFF
+    fac := ffi_read_i64(out_box, 0)
+    ffi_free(iid_d2d)
+    ffi_free(out_box)
+    if hr != 0 or fac == 0 {
+        return
+    }
+
+    // Wrap `fac` in an SRoA-eligible struct and run real Win64 COM IUnknown AddRef (slot 1) -> Release (slot 2) -> Release (slot 2)
+    h := ComHandle(fac, 1)
+    rc_add := ffi_call1(com_vt_slot(h.raw, 1), h.raw) & 0xFFFFFFFF
+    rc_rel1 := ffi_call1(com_vt_slot(h.raw, 2), h.raw) & 0xFFFFFFFF
+    rc_rel2 := ffi_call1(com_vt_slot(h.raw, 2), h.raw) & 0xFFFFFFFF
+    assert(rc_add == 2)
+    assert(rc_rel1 == 1)
+    assert(rc_rel2 == 0)
+}
+
+fn main() -> i32 {
+    test_com_sroa_order_and_dead_cookie_side_effect()
+    test_com_autoinline_perceus_and_self_swap()
+    test_real_win_d2d_com_iunknown_when_available()
+    println("  [79] COM vtable + Perceus AddRef/Release + SRoA + Auto-Inline ABI gate verified cleanly")
+    return 0
+}
