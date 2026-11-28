@@ -1,0 +1,727 @@
+// ==============================================================================
+// AXON LUMINA SVG: FULL INLINE SVG & VECTOR PATH ENGINE (`std/ui_svg.ax`)
+// 100% Pure Axon, Zero-GC, Zero External Dependencies
+//
+// Supports arbitrary web `<svg viewBox="...">` markup:
+//   - `<path d="...">`: M/m, L/l, H/h, V/v, C/c, Q/q, S/s, T/t, A/a, Z/z
+//   - `<circle>`, `<ellipse>`, `<rect>`, `<line>`, `<polyline>`, `<polygon>`
+//   - Per-shape `fill`, `stroke`, `stroke-width`, `opacity`, `currentColor`
+//   - Outputs flat fixed-point (Q24.8) vector geometry consumable by BOTH:
+//       * Direct2D GPU `ID2D1PathGeometry` (infinite-DPI hardware anti-aliased)
+//       * Pure-Axon Software `Canvas` scanline polygon fill & AA thick strokes
+// ==============================================================================
+
+use std::os
+use std::str
+use std::math
+use std::css
+
+fn _svg_sin(x_in: f64) -> f64 {
+    tau := 6.283185307179586
+    pi := 3.141592653589793
+    mut x := x_in - ((x_in / tau) as i64 as f64) * tau
+    if x > pi { x = x - tau }
+    if x < 0.0 - pi { x = x + tau }
+    if x > 1.5707963267948966 { x = pi - x }
+    if x < -1.5707963267948966 { x = (0.0 - pi) - x }
+    x2 := x * x
+    return x * (1.0 - x2 * (0.16666666666666666 - x2 * (0.008333333333333333 - x2 * 0.0001984126984126984)))
+}
+fn _svg_cos(x: f64) -> f64 { return _svg_sin(x + 1.5707963267948966) }
+
+struct SvgViewBox {
+    vx: f64
+    vy: f64
+    vw: f64
+    vh: f64
+}
+
+// Flat vector draw list:
+//   pts: pairs [x_fp, y_fp] where coord = px * 256 (Q24.8 subpixel fixed-point)
+//   subpaths: 6 ints per subpath [pt_start, pt_count, fill_argb, stroke_argb, stroke_w_fp, closed]
+struct SvgGeometry {
+    pts: IntBuf
+    pt_count: i64
+    pts_cap: i64
+    subpaths: IntBuf
+    subpath_count: i64
+    subpaths_cap: i64
+}
+
+fn svg_geom_new() -> SvgGeometry {
+    return SvgGeometry(
+        pts = ibuf_new(1024),
+        pt_count = 0,
+        pts_cap = 1024,
+        subpaths = ibuf_new(256),
+        subpath_count = 0,
+        subpaths_cap = 256
+    )
+}
+
+fn svg_geom_free(move g: SvgGeometry) {
+    buf_free(move g.pts)
+    buf_free(move g.subpaths)
+}
+
+fn _svg_ensure_pts(mut g: SvgGeometry, need: i64) {
+    if g.pt_count * 2 + need <= g.pts_cap { return }
+    mut ncap := g.pts_cap * 2
+    if ncap < g.pt_count * 2 + need + 64 { ncap = g.pt_count * 2 + need + 64 }
+    if ncap > 32768 { return }
+    mut nb := ibuf_new(ncap)
+    n := ibuf_len(g.pts)
+    mut i := 0
+    while i < n {
+        ibuf_push(nb, ibuf_get(g.pts, i))
+        i += 1
+    }
+    buf_free(move g.pts)
+    g.pts = nb
+    g.pts_cap = ncap
+}
+
+fn _svg_push_pt(mut g: SvgGeometry, x_in: f64, y_in: f64) {
+    if g.pt_count >= 16000 { return }
+    if not (x_in == x_in) or not (y_in == y_in) { return } // NaN guard
+    mut x := x_in; mut y := y_in
+    if x < -32768.0 { x = -32768.0 } else if x > 32768.0 { x = 32768.0 }
+    if y < -32768.0 { y = -32768.0 } else if y > 32768.0 { y = 32768.0 }
+    _svg_ensure_pts(mut g, 2)
+    if g.pt_count * 2 + 2 > g.pts_cap { return }
+    ibuf_push(g.pts, (x * 256.0) as i64)
+    ibuf_push(g.pts, (y * 256.0) as i64)
+    g.pt_count += 1
+}
+
+fn _svg_push_subpath(mut g: SvgGeometry, pt_start: i64, pt_cnt: i64, fill_col: i64, stroke_col: i64, stroke_w_fp: i64, closed: i64) {
+    if pt_cnt <= 0 or g.subpath_count >= 512 { return }
+    if (g.subpath_count + 1) * 6 > g.subpaths_cap {
+        mut ncap := g.subpaths_cap * 2
+        if ncap < (g.subpath_count + 8) * 6 { ncap = (g.subpath_count + 8) * 6 }
+        mut nb := ibuf_new(ncap)
+        n := ibuf_len(g.subpaths)
+        mut i := 0
+        while i < n {
+            ibuf_push(nb, ibuf_get(g.subpaths, i))
+            i += 1
+        }
+        buf_free(move g.subpaths)
+        g.subpaths = nb
+        g.subpaths_cap = ncap
+    }
+    ibuf_push(g.subpaths, pt_start)
+    ibuf_push(g.subpaths, pt_cnt)
+    ibuf_push(g.subpaths, fill_col)
+    ibuf_push(g.subpaths, stroke_col)
+    ibuf_push(g.subpaths, stroke_w_fp)
+    ibuf_push(g.subpaths, closed)
+    g.subpath_count += 1
+}
+
+// Fast ASCII float scanner for SVG path `d` and numeric attributes; advances `pos`
+fn _svg_is_sep(b: i64) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 13 or b == 44
+}
+
+fn _svg_skip_sep(s: str, pos: i64, n: i64) -> i64 {
+    mut p := pos
+    while p < n and _svg_is_sep(str_byte(s, p)) { p += 1 }
+    return p
+}
+
+fn _svg_has_num(s: str, pos: i64, n: i64) -> bool {
+    p := _svg_skip_sep(s, pos, n)
+    if p >= n { return false }
+    b := str_byte(s, p)
+    return (b >= 48 and b <= 57) or b == 45 or b == 43 or b == 46
+}
+
+// Returns parsed f64; caller queries `_svg_num_end` for updated cursor
+fn _svg_scan_num_end(s: str, pos: i64, n: i64) -> i64 {
+    mut p := _svg_skip_sep(s, pos, n)
+    if p >= n { return p }
+    if str_byte(s, p) == 45 or str_byte(s, p) == 43 { p += 1 }
+    mut has_dot := false
+    while p < n {
+        b := str_byte(s, p)
+        if b >= 48 and b <= 57 { p += 1 }
+        else if b == 46 and not has_dot { has_dot = true; p += 1 }
+        else { break }
+    }
+    if p < n and (str_byte(s, p) == 101 or str_byte(s, p) == 69) {
+        mut ep := p + 1
+        if ep < n and (str_byte(s, ep) == 45 or str_byte(s, ep) == 43) { ep += 1 }
+        mut any_d := false
+        while ep < n and str_byte(s, ep) >= 48 and str_byte(s, ep) <= 57 { ep += 1; any_d = true }
+        if any_d { p = ep }
+    }
+    return p
+}
+
+fn _svg_parse_f64_slice(s: str, st: i64, en: i64) -> f64 {
+    if en <= st { return 0.0 }
+    mut p := st
+    while p < en and _svg_is_sep(str_byte(s, p)) { p += 1 }
+    if p >= en { return 0.0 }
+    mut neg := false
+    if str_byte(s, p) == 45 { neg = true; p += 1 }
+    else if str_byte(s, p) == 43 { p += 1 }
+    mut val := 0.0
+    while p < en {
+        b := str_byte(s, p)
+        if b >= 48 and b <= 57 {
+            val = val * 10.0 + ((b - 48) as f64)
+            p += 1
+        } else { break }
+    }
+    if p < en and str_byte(s, p) == 46 {
+        p += 1
+        mut scale := 0.1
+        while p < en {
+            b := str_byte(s, p)
+            if b >= 48 and b <= 57 {
+                val = val + ((b - 48) as f64) * scale
+                scale = scale * 0.1
+                p += 1
+            } else { break }
+        }
+    }
+    if p < en and (str_byte(s, p) == 101 or str_byte(s, p) == 69) {
+        p += 1
+        mut eneg := false
+        if p < en and str_byte(s, p) == 45 { eneg = true; p += 1 }
+        else if p < en and str_byte(s, p) == 43 { p += 1 }
+        mut exp := 0
+        while p < en and str_byte(s, p) >= 48 and str_byte(s, p) <= 57 {
+            if exp < 30 { exp = exp * 10 + (str_byte(s, p) - 48) }
+            p += 1
+        }
+        mut mult := 1.0
+        mut ei := 0
+        while ei < exp { mult = mult * 10.0; ei += 1 }
+        if eneg { val = val / mult } else { val = val * mult }
+    }
+    return if neg { 0.0 - val } else { val }
+}
+
+fn svg_parse_viewbox(vb_str: str) -> SvgViewBox {
+    n := str_len(vb_str)
+    if n == 0 { return SvgViewBox(vx = 0.0, vy = 0.0, vw = 24.0, vh = 24.0) }
+    mut p := 0
+    e0 := _svg_scan_num_end(vb_str, p, n); v0 := _svg_parse_f64_slice(vb_str, p, e0); p = e0
+    e1 := _svg_scan_num_end(vb_str, p, n); v1 := _svg_parse_f64_slice(vb_str, p, e1); p = e1
+    e2 := _svg_scan_num_end(vb_str, p, n); v2 := _svg_parse_f64_slice(vb_str, p, e2); p = e2
+    e3 := _svg_scan_num_end(vb_str, p, n); v3 := _svg_parse_f64_slice(vb_str, p, e3)
+    if v2 <= 0.001 or v3 <= 0.001 {
+        return SvgViewBox(vx = 0.0, vy = 0.0, vw = 24.0, vh = 24.0)
+    }
+    return SvgViewBox(vx = v0, vy = v1, vw = v2, vh = v3)
+}
+
+// Extracts attribute value from an SVG element tag slice (e.g. `d="..."`, `fill="..."`)
+fn _svg_get_attr(tag_s: str, attr_name: str) -> str {
+    n := str_len(tag_s)
+    an := str_len(attr_name)
+    mut i := 0
+    while i < n {
+        while i < n and _svg_is_sep(str_byte(tag_s, i)) { i += 1 }
+        if i >= n { break }
+        st := i
+        while i < n {
+            b := str_byte(tag_s, i)
+            if b == 61 or _svg_is_sep(b) or b == 62 or b == 47 { break }
+            i += 1
+        }
+        en := i
+        while i < n and _svg_is_sep(str_byte(tag_s, i)) { i += 1 }
+        if i < n and str_byte(tag_s, i) == 61 {
+            i += 1
+            while i < n and _svg_is_sep(str_byte(tag_s, i)) { i += 1 }
+            mut vst := i
+            mut ven := i
+            if i < n and (str_byte(tag_s, i) == 34 or str_byte(tag_s, i) == 39) {
+                q := str_byte(tag_s, i)
+                i += 1
+                vst = i
+                while i < n and str_byte(tag_s, i) != q { i += 1 }
+                ven = i
+                if i < n { i += 1 }
+            } else {
+                vst = i
+                while i < n and not _svg_is_sep(str_byte(tag_s, i)) and str_byte(tag_s, i) != 62 { i += 1 }
+                ven = i
+            }
+            if en - st == an and str_eq_ignore_case(str_slice(tag_s, st, en), attr_name) {
+                return str_slice(tag_s, vst, ven)
+            }
+        } else {
+            if i == st { i += 1 }
+        }
+    }
+    return ""
+}
+
+fn _svg_resolve_paint(attr_val: str, default_col: i64, has_default: bool) -> i64 {
+    v := str_trim(attr_val)
+    if str_len(v) == 0 {
+        return if has_default { default_col } else { 0 }
+    }
+    if str_eq_ignore_case(v, "none") or str_eq_ignore_case(v, "transparent") { return 0 }
+    if str_eq_ignore_case(v, "currentcolor") { return default_col }
+    c := css_parse_color(v)
+    return if c != 0 { c } else { (if has_default { default_col } else { 0 }) }
+}
+
+// Parses a full W3C SVG Path `d` attribute into mapped viewport subpaths
+fn svg_append_path_d(mut g: SvgGeometry, d_str: str, sx: f64, sy: f64, ox: f64, oy: f64, fill_col: i64, stroke_col: i64, stroke_w_fp: i64) {
+    n := str_len(d_str)
+    mut p := 0
+    mut cmd := 0
+    mut cx := 0.0
+    mut cy := 0.0
+    mut start_x := 0.0
+    mut start_y := 0.0
+    mut last_ctrl_x := 0.0
+    mut last_ctrl_y := 0.0
+    mut last_cmd := 0
+    mut sub_start := g.pt_count
+    mut sub_pts := 0
+    mut guard := 0
+
+    while p < n and guard < 4096 {
+        guard += 1
+        p = _svg_skip_sep(d_str, p, n)
+        if p >= n { break }
+        b := str_byte(d_str, p)
+        if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) {
+            cmd = b
+            p += 1
+        } else if cmd == 0 {
+            break
+        }
+
+        if cmd == 90 or cmd == 122 { // Z / z (closepath)
+            if sub_pts > 0 {
+                _svg_push_subpath(mut g, sub_start, sub_pts, fill_col, stroke_col, stroke_w_fp, 1)
+                sub_start = g.pt_count
+                sub_pts = 0
+            }
+            cx = start_x
+            cy = start_y
+            last_cmd = cmd
+            cmd = 0
+            continue
+        }
+
+        if not _svg_has_num(d_str, p, n) {
+            cmd = 0
+            continue
+        }
+
+        if cmd == 77 or cmd == 109 { // M / m
+            if sub_pts > 0 {
+                _svg_push_subpath(mut g, sub_start, sub_pts, fill_col, stroke_col, stroke_w_fp, 0)
+                sub_start = g.pt_count
+                sub_pts = 0
+            }
+            e1 := _svg_scan_num_end(d_str, p, n); x := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            e2 := _svg_scan_num_end(d_str, p, n); y := _svg_parse_f64_slice(d_str, p, e2); p = e2
+            if cmd == 109 { cx = cx + x; cy = cy + y } else { cx = x; cy = y }
+            start_x = cx; start_y = cy
+            _svg_push_pt(mut g, ox + cx * sx, oy + cy * sy)
+            sub_pts += 1
+            last_cmd = cmd
+            // Subsequent coordinate pairs after M/m are implicit L/l!
+            cmd = if cmd == 109 { 108 } else { 76 }
+        } else if cmd == 76 or cmd == 108 { // L / l
+            e1 := _svg_scan_num_end(d_str, p, n); x := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            e2 := _svg_scan_num_end(d_str, p, n); y := _svg_parse_f64_slice(d_str, p, e2); p = e2
+            if cmd == 108 { cx = cx + x; cy = cy + y } else { cx = x; cy = y }
+            _svg_push_pt(mut g, ox + cx * sx, oy + cy * sy)
+            sub_pts += 1
+            last_cmd = cmd
+        } else if cmd == 72 or cmd == 104 { // H / h
+            e1 := _svg_scan_num_end(d_str, p, n); x := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            if cmd == 104 { cx = cx + x } else { cx = x }
+            _svg_push_pt(mut g, ox + cx * sx, oy + cy * sy)
+            sub_pts += 1
+            last_cmd = cmd
+        } else if cmd == 86 or cmd == 118 { // V / v
+            e1 := _svg_scan_num_end(d_str, p, n); y := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            if cmd == 118 { cy = cy + y } else { cy = y }
+            _svg_push_pt(mut g, ox + cx * sx, oy + cy * sy)
+            sub_pts += 1
+            last_cmd = cmd
+        } else if cmd == 67 or cmd == 99 { // C / c (cubic Bezier)
+            e1 := _svg_scan_num_end(d_str, p, n); mut x1 := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            e2 := _svg_scan_num_end(d_str, p, n); mut y1 := _svg_parse_f64_slice(d_str, p, e2); p = e2
+            e3 := _svg_scan_num_end(d_str, p, n); mut x2 := _svg_parse_f64_slice(d_str, p, e3); p = e3
+            e4 := _svg_scan_num_end(d_str, p, n); mut y2 := _svg_parse_f64_slice(d_str, p, e4); p = e4
+            e5 := _svg_scan_num_end(d_str, p, n); mut x3 := _svg_parse_f64_slice(d_str, p, e5); p = e5
+            e6 := _svg_scan_num_end(d_str, p, n); mut y3 := _svg_parse_f64_slice(d_str, p, e6); p = e6
+            if cmd == 99 {
+                x1 = cx + x1; y1 = cy + y1
+                x2 = cx + x2; y2 = cy + y2
+                x3 = cx + x3; y3 = cy + y3
+            }
+            x0 := cx; y0 := cy
+            mut k := 1
+            while k <= 10 {
+                t := (k as f64) / 10.0
+                mt := 1.0 - t
+                mt2 := mt * mt
+                t2 := t * t
+                px := mt2 * mt * x0 + 3.0 * mt2 * t * x1 + 3.0 * mt * t2 * x2 + t2 * t * x3
+                py := mt2 * mt * y0 + 3.0 * mt2 * t * y1 + 3.0 * mt * t2 * y2 + t2 * t * y3
+                _svg_push_pt(mut g, ox + px * sx, oy + py * sy)
+                sub_pts += 1
+                k += 1
+            }
+            last_ctrl_x = x2; last_ctrl_y = y2
+            cx = x3; cy = y3
+            last_cmd = cmd
+        } else if cmd == 83 or cmd == 115 { // S / s (smooth cubic Bezier)
+            e1 := _svg_scan_num_end(d_str, p, n); mut x2 := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            e2 := _svg_scan_num_end(d_str, p, n); mut y2 := _svg_parse_f64_slice(d_str, p, e2); p = e2
+            e3 := _svg_scan_num_end(d_str, p, n); mut x3 := _svg_parse_f64_slice(d_str, p, e3); p = e3
+            e4 := _svg_scan_num_end(d_str, p, n); mut y3 := _svg_parse_f64_slice(d_str, p, e4); p = e4
+            if cmd == 115 { x2 = cx + x2; y2 = cy + y2; x3 = cx + x3; y3 = cy + y3 }
+            mut x1 := cx; mut y1 := cy
+            if last_cmd == 67 or last_cmd == 99 or last_cmd == 83 or last_cmd == 115 {
+                x1 = 2.0 * cx - last_ctrl_x
+                y1 = 2.0 * cy - last_ctrl_y
+            }
+            x0 := cx; y0 := cy
+            mut k := 1
+            while k <= 10 {
+                t := (k as f64) / 10.0
+                mt := 1.0 - t
+                mt2 := mt * mt
+                t2 := t * t
+                px := mt2 * mt * x0 + 3.0 * mt2 * t * x1 + 3.0 * mt * t2 * x2 + t2 * t * x3
+                py := mt2 * mt * y0 + 3.0 * mt2 * t * y1 + 3.0 * mt * t2 * y2 + t2 * t * y3
+                _svg_push_pt(mut g, ox + px * sx, oy + py * sy)
+                sub_pts += 1
+                k += 1
+            }
+            last_ctrl_x = x2; last_ctrl_y = y2
+            cx = x3; cy = y3
+            last_cmd = cmd
+        } else if cmd == 81 or cmd == 113 { // Q / q (quadratic Bezier)
+            e1 := _svg_scan_num_end(d_str, p, n); mut x1 := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            e2 := _svg_scan_num_end(d_str, p, n); mut y1 := _svg_parse_f64_slice(d_str, p, e2); p = e2
+            e3 := _svg_scan_num_end(d_str, p, n); mut x2 := _svg_parse_f64_slice(d_str, p, e3); p = e3
+            e4 := _svg_scan_num_end(d_str, p, n); mut y2 := _svg_parse_f64_slice(d_str, p, e4); p = e4
+            if cmd == 113 { x1 = cx + x1; y1 = cy + y1; x2 = cx + x2; y2 = cy + y2 }
+            x0 := cx; y0 := cy
+            mut k := 1
+            while k <= 8 {
+                t := (k as f64) / 8.0
+                mt := 1.0 - t
+                px := mt * mt * x0 + 2.0 * mt * t * x1 + t * t * x2
+                py := mt * mt * y0 + 2.0 * mt * t * y1 + t * t * y2
+                _svg_push_pt(mut g, ox + px * sx, oy + py * sy)
+                sub_pts += 1
+                k += 1
+            }
+            last_ctrl_x = x1; last_ctrl_y = y1
+            cx = x2; cy = y2
+            last_cmd = cmd
+        } else if cmd == 84 or cmd == 116 { // T / t (smooth quadratic Bezier)
+            e1 := _svg_scan_num_end(d_str, p, n); mut x2 := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            e2 := _svg_scan_num_end(d_str, p, n); mut y2 := _svg_parse_f64_slice(d_str, p, e2); p = e2
+            if cmd == 116 { x2 = cx + x2; y2 = cy + y2 }
+            mut x1 := cx; mut y1 := cy
+            if last_cmd == 81 or last_cmd == 113 or last_cmd == 84 or last_cmd == 116 {
+                x1 = 2.0 * cx - last_ctrl_x
+                y1 = 2.0 * cy - last_ctrl_y
+            }
+            x0 := cx; y0 := cy
+            mut k := 1
+            while k <= 8 {
+                t := (k as f64) / 8.0
+                mt := 1.0 - t
+                px := mt * mt * x0 + 2.0 * mt * t * x1 + t * t * x2
+                py := mt * mt * y0 + 2.0 * mt * t * y1 + t * t * y2
+                _svg_push_pt(mut g, ox + px * sx, oy + py * sy)
+                sub_pts += 1
+                k += 1
+            }
+            last_ctrl_x = x1; last_ctrl_y = y1
+            cx = x2; cy = y2
+            last_cmd = cmd
+        } else if cmd == 65 or cmd == 97 { // A / a (exact W3C SVG F.6.5/F.6.6 endpoint-to-center elliptical arc!)
+            e1 := _svg_scan_num_end(d_str, p, n); mut rx := _svg_parse_f64_slice(d_str, p, e1); p = e1
+            e2 := _svg_scan_num_end(d_str, p, n); mut ry := _svg_parse_f64_slice(d_str, p, e2); p = e2
+            e3 := _svg_scan_num_end(d_str, p, n); rot_deg := _svg_parse_f64_slice(d_str, p, e3); p = e3
+            e4 := _svg_scan_num_end(d_str, p, n); large_arc := _svg_parse_f64_slice(d_str, p, e4); p = e4
+            e5 := _svg_scan_num_end(d_str, p, n); sweep := _svg_parse_f64_slice(d_str, p, e5); p = e5
+            e6 := _svg_scan_num_end(d_str, p, n); mut tx := _svg_parse_f64_slice(d_str, p, e6); p = e6
+            e7 := _svg_scan_num_end(d_str, p, n); mut ty := _svg_parse_f64_slice(d_str, p, e7); p = e7
+            if cmd == 97 { tx = cx + tx; ty = cy + ty }
+            if rx < 0.0 { rx = 0.0 - rx }
+            if ry < 0.0 { ry = 0.0 - ry }
+            if rx < 0.0001 or ry < 0.0001 or ((tx - cx) * (tx - cx) + (ty - cy) * (ty - cy) < 0.000001) {
+                _svg_push_pt(mut g, ox + tx * sx, oy + ty * sy)
+                sub_pts += 1
+            } else {
+                phi := rot_deg * 0.017453292519943295
+                cphi := _svg_cos(phi); sphi := _svg_sin(phi)
+                dx2 := (cx - tx) * 0.5; dy2 := (cy - ty) * 0.5
+                x1p := cphi * dx2 + sphi * dy2
+                y1p := (0.0 - sphi) * dx2 + cphi * dy2
+                // F.6.6.2: ensure radii are large enough
+                lam := (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+                if lam > 1.0 {
+                    sl := sqrt_f64(lam)
+                    rx = rx * sl; ry = ry * sl
+                }
+                rx2 := rx * rx; ry2 := ry * ry
+                x1p2 := x1p * x1p; y1p2 := y1p * y1p
+                den := rx2 * y1p2 + ry2 * x1p2
+                mut num := rx2 * ry2 - den
+                if num < 0.0 { num = 0.0 }
+                coef := if den > 0.0000001 { sqrt_f64(num / den) } else { 0.0 }
+                sgn := if (large_arc > 0.5) == (sweep > 0.5) { -1.0 } else { 1.0 }
+                cxp := sgn * coef * ((rx * y1p) / ry)
+                cyp := sgn * coef * (0.0 - (ry * x1p) / rx)
+                acx := cphi * cxp - sphi * cyp + (cx + tx) * 0.5
+                acy := sphi * cxp + cphi * cyp + (cy + ty) * 0.5
+                ux := (x1p - cxp) / rx; uy := (y1p - cyp) / ry
+                vx := (0.0 - x1p - cxp) / rx; vy := (0.0 - y1p - cyp) / ry
+                th1 := math_atan2(uy, ux)
+                mut dth := math_atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+                if sweep <= 0.5 and dth > 0.0 { dth = dth - 6.283185307179586 }
+                else if sweep > 0.5 and dth < 0.0 { dth = dth + 6.283185307179586 }
+                mut segs := ((if dth < 0.0 { 0.0 - dth } else { dth }) * 5.0) as i64 + 4
+                if segs < 6 { segs = 6 } else if segs > 24 { segs = 24 }
+                mut k := 1
+                while k <= segs {
+                    ang := th1 + dth * ((k as f64) / (segs as f64))
+                    ca := _svg_cos(ang); sa := _svg_sin(ang)
+                    px := acx + cphi * rx * ca - sphi * ry * sa
+                    py := acy + sphi * rx * ca + cphi * ry * sa
+                    _svg_push_pt(mut g, ox + px * sx, oy + py * sy)
+                    sub_pts += 1
+                    k += 1
+                }
+            }
+            cx = tx; cy = ty
+            last_cmd = cmd
+        } else {
+            p += 1
+        }
+    }
+    if sub_pts > 0 {
+        _svg_push_subpath(mut g, sub_start, sub_pts, fill_col, stroke_col, stroke_w_fp, 0)
+    }
+}
+
+// Parses inline `<svg>` inner markup (`<path>`, `<circle>`, `<ellipse>`, `<rect>`, `<line>`, `<polyline>`, `<polygon>`)
+// OR a raw `d="M..."` path string into viewport-mapped `SvgGeometry`
+fn svg_parse_markup(markup: str, viewbox_str: str, x: i64, y: i64, w: i64, h: i64, default_col: i64) -> SvgGeometry {
+    mut g := svg_geom_new()
+    if w <= 0 or h <= 0 or str_len(markup) == 0 { return g }
+    vb := svg_parse_viewbox(viewbox_str)
+    sx := (w as f64) / vb.vw
+    sy := (h as f64) / vb.vh
+    scale_avg := (sx + sy) * 0.5
+    ox := (x as f64) - vb.vx * sx
+    oy := (y as f64) - vb.vy * sy
+    trimmed := str_trim(markup)
+    n := str_len(trimmed)
+    if n == 0 { return g }
+
+    // Fast path: raw SVG path data string (`M...` or `m...`) passed via `data-path="..."`
+    if str_byte(trimmed, 0) != 60 {
+        b0 := str_byte(trimmed, 0)
+        if b0 == 77 or b0 == 109 {
+            svg_append_path_d(mut g, trimmed, sx, sy, ox, oy, default_col, 0, 256)
+        }
+        return g
+    }
+
+    mut i := 0
+    mut shape_guard := 0
+    while i < n and shape_guard < 256 {
+        lt := str_find_byte(trimmed, 60, i)
+        if lt < 0 { break }
+        gt := str_find_byte(trimmed, 62, lt + 1)
+        if gt < 0 { break }
+        shape_guard += 1
+        i = gt + 1
+        if lt + 1 >= gt or str_byte(trimmed, lt + 1) == 47 or str_byte(trimmed, lt + 1) == 33 { continue }
+        tag_s := str_slice(trimmed, lt + 1, gt)
+        tn := str_len(tag_s)
+        mut ts := 0
+        while ts < tn and not _svg_is_sep(str_byte(tag_s, ts)) and str_byte(tag_s, ts) != 47 { ts += 1 }
+        tname := str_slice(tag_s, 0, ts)
+        attrs := str_slice(tag_s, ts, tn)
+
+        fill_attr := _svg_get_attr(attrs, "fill")
+        stroke_attr := _svg_get_attr(attrs, "stroke")
+        sw_attr := _svg_get_attr(attrs, "stroke-width")
+        mut sw_f := if str_len(sw_attr) > 0 { _svg_parse_f64_slice(sw_attr, 0, str_len(sw_attr)) } else { 1.5 }
+        if sw_f <= 0.0 { sw_f = 1.5 }
+        sw_fp := ((sw_f * scale_avg) * 256.0) as i64
+        eff_sw := if sw_fp < 256 { 256 } else { sw_fp }
+
+        has_stroke_attr := str_len(stroke_attr) > 0 and not str_eq_ignore_case(str_trim(stroke_attr), "none")
+        mut fill_col := _svg_resolve_paint(fill_attr, default_col, not has_stroke_attr)
+        mut stroke_col := _svg_resolve_paint(stroke_attr, default_col, false)
+        op_attr := _svg_get_attr(attrs, "opacity")
+        fop_attr := _svg_get_attr(attrs, "fill-opacity")
+        sop_attr := _svg_get_attr(attrs, "stroke-opacity")
+        base_op := if str_len(op_attr) > 0 { _svg_parse_f64_slice(op_attr, 0, str_len(op_attr)) } else { 1.0 }
+        if fill_col != 0 and (str_len(op_attr) > 0 or str_len(fop_attr) > 0) {
+            mut fm := base_op * (if str_len(fop_attr) > 0 { _svg_parse_f64_slice(fop_attr, 0, str_len(fop_attr)) } else { 1.0 })
+            if fm < 0.0 { fm = 0.0 } else if fm > 1.0 { fm = 1.0 }
+            fa := (((fill_col >> 24) & 255) as f64 * fm) as i64
+            fill_col = (fa << 24) | (fill_col & 0x00FFFFFF)
+        }
+        if stroke_col != 0 and (str_len(op_attr) > 0 or str_len(sop_attr) > 0) {
+            mut sm := base_op * (if str_len(sop_attr) > 0 { _svg_parse_f64_slice(sop_attr, 0, str_len(sop_attr)) } else { 1.0 })
+            if sm < 0.0 { sm = 0.0 } else if sm > 1.0 { sm = 1.0 }
+            sa := (((stroke_col >> 24) & 255) as f64 * sm) as i64
+            stroke_col = (sa << 24) | (stroke_col & 0x00FFFFFF)
+        }
+
+        if str_eq_ignore_case(tname, "path") {
+            d_val := _svg_get_attr(attrs, "d")
+            if str_len(d_val) > 0 {
+                svg_append_path_d(mut g, d_val, sx, sy, ox, oy, fill_col, stroke_col, eff_sw)
+            }
+        } else if str_eq_ignore_case(tname, "circle") {
+            cx_s := _svg_get_attr(attrs, "cx")
+            cy_s := _svg_get_attr(attrs, "cy")
+            r_s := _svg_get_attr(attrs, "r")
+            ccx := _svg_parse_f64_slice(cx_s, 0, str_len(cx_s))
+            ccy := _svg_parse_f64_slice(cy_s, 0, str_len(cy_s))
+            cr := _svg_parse_f64_slice(r_s, 0, str_len(r_s))
+            if cr > 0.0 {
+                st_pt := g.pt_count
+                mut k := 0
+                while k < 24 {
+                    ang := (k as f64) * 6.283185307179586 / 24.0
+                    _svg_push_pt(mut g, ox + (ccx + cr * _svg_cos(ang)) * sx, oy + (ccy + cr * _svg_sin(ang)) * sy)
+                    k += 1
+                }
+                _svg_push_subpath(mut g, st_pt, 24, fill_col, stroke_col, eff_sw, 1)
+            }
+        } else if str_eq_ignore_case(tname, "ellipse") {
+            cx_s := _svg_get_attr(attrs, "cx"); cy_s := _svg_get_attr(attrs, "cy")
+            rx_s := _svg_get_attr(attrs, "rx"); ry_s := _svg_get_attr(attrs, "ry")
+            ccx := _svg_parse_f64_slice(cx_s, 0, str_len(cx_s))
+            ccy := _svg_parse_f64_slice(cy_s, 0, str_len(cy_s))
+            crx := _svg_parse_f64_slice(rx_s, 0, str_len(rx_s))
+            cry := _svg_parse_f64_slice(ry_s, 0, str_len(ry_s))
+            if crx > 0.0 and cry > 0.0 {
+                st_pt := g.pt_count
+                mut k := 0
+                while k < 24 {
+                    ang := (k as f64) * 6.283185307179586 / 24.0
+                    _svg_push_pt(mut g, ox + (ccx + crx * _svg_cos(ang)) * sx, oy + (ccy + cry * _svg_sin(ang)) * sy)
+                    k += 1
+                }
+                _svg_push_subpath(mut g, st_pt, 24, fill_col, stroke_col, eff_sw, 1)
+            }
+        } else if str_eq_ignore_case(tname, "rect") {
+            rx_s := _svg_get_attr(attrs, "x"); ry_s := _svg_get_attr(attrs, "y")
+            rw_s := _svg_get_attr(attrs, "width"); rh_s := _svg_get_attr(attrs, "height")
+            crx_s := _svg_get_attr(attrs, "rx"); cry_s := _svg_get_attr(attrs, "ry")
+            rx := _svg_parse_f64_slice(rx_s, 0, str_len(rx_s))
+            ry := _svg_parse_f64_slice(ry_s, 0, str_len(ry_s))
+            rw := _svg_parse_f64_slice(rw_s, 0, str_len(rw_s))
+            rh := _svg_parse_f64_slice(rh_s, 0, str_len(rh_s))
+            mut rr_x := if str_len(crx_s) > 0 { _svg_parse_f64_slice(crx_s, 0, str_len(crx_s)) } else { 0.0 }
+            mut rr_y := if str_len(cry_s) > 0 { _svg_parse_f64_slice(cry_s, 0, str_len(cry_s)) } else { rr_x }
+            if rr_x == 0.0 and rr_y > 0.0 { rr_x = rr_y }
+            if rw > 0.0 and rh > 0.0 {
+                if rr_x > rw * 0.5 { rr_x = rw * 0.5 }
+                if rr_y > rh * 0.5 { rr_y = rh * 0.5 }
+                st_pt := g.pt_count
+                if rr_x > 0.05 or rr_y > 0.05 {
+                    mut cnt_r := 0
+                    mut k := 0
+                    while k <= 3 {
+                        a := -1.5707963267948966 + (k as f64) * 0.5235987755982988
+                        _svg_push_pt(mut g, ox + (rx + rw - rr_x + _svg_cos(a) * rr_x) * sx, oy + (ry + rr_y + _svg_sin(a) * rr_y) * sy)
+                        cnt_r += 1; k += 1
+                    }
+                    k = 0
+                    while k <= 3 {
+                        a := (k as f64) * 0.5235987755982988
+                        _svg_push_pt(mut g, ox + (rx + rw - rr_x + _svg_cos(a) * rr_x) * sx, oy + (ry + rh - rr_y + _svg_sin(a) * rr_y) * sy)
+                        cnt_r += 1; k += 1
+                    }
+                    k = 0
+                    while k <= 3 {
+                        a := 1.5707963267948966 + (k as f64) * 0.5235987755982988
+                        _svg_push_pt(mut g, ox + (rx + rr_x + _svg_cos(a) * rr_x) * sx, oy + (ry + rh - rr_y + _svg_sin(a) * rr_y) * sy)
+                        cnt_r += 1; k += 1
+                    }
+                    k = 0
+                    while k <= 3 {
+                        a := 3.141592653589793 + (k as f64) * 0.5235987755982988
+                        _svg_push_pt(mut g, ox + (rx + rr_x + _svg_cos(a) * rr_x) * sx, oy + (ry + rr_y + _svg_sin(a) * rr_y) * sy)
+                        cnt_r += 1; k += 1
+                    }
+                    _svg_push_subpath(mut g, st_pt, cnt_r, fill_col, stroke_col, eff_sw, 1)
+                } else {
+                    _svg_push_pt(mut g, ox + rx * sx, oy + ry * sy)
+                    _svg_push_pt(mut g, ox + (rx + rw) * sx, oy + ry * sy)
+                    _svg_push_pt(mut g, ox + (rx + rw) * sx, oy + (ry + rh) * sy)
+                    _svg_push_pt(mut g, ox + rx * sx, oy + (ry + rh) * sy)
+                    _svg_push_subpath(mut g, st_pt, 4, fill_col, stroke_col, eff_sw, 1)
+                }
+            }
+        } else if str_eq_ignore_case(tname, "line") {
+            x1_s := _svg_get_attr(attrs, "x1"); y1_s := _svg_get_attr(attrs, "y1")
+            x2_s := _svg_get_attr(attrs, "x2"); y2_s := _svg_get_attr(attrs, "y2")
+            lx1 := _svg_parse_f64_slice(x1_s, 0, str_len(x1_s))
+            ly1 := _svg_parse_f64_slice(y1_s, 0, str_len(y1_s))
+            lx2 := _svg_parse_f64_slice(x2_s, 0, str_len(x2_s))
+            ly2 := _svg_parse_f64_slice(y2_s, 0, str_len(y2_s))
+            lcol := if stroke_col != 0 { stroke_col } else { default_col }
+            st_pt := g.pt_count
+            _svg_push_pt(mut g, ox + lx1 * sx, oy + ly1 * sy)
+            _svg_push_pt(mut g, ox + lx2 * sx, oy + ly2 * sy)
+            _svg_push_subpath(mut g, st_pt, 2, 0, lcol, eff_sw, 0)
+        } else if str_eq_ignore_case(tname, "polyline") or str_eq_ignore_case(tname, "polygon") {
+            pts_s := _svg_get_attr(attrs, "points")
+            pn := str_len(pts_s)
+            is_poly := str_eq_ignore_case(tname, "polygon")
+            st_pt := g.pt_count
+            mut pp := 0
+            mut cnt := 0
+            while pp < pn and cnt < 512 {
+                if not _svg_has_num(pts_s, pp, pn) { break }
+                e1 := _svg_scan_num_end(pts_s, pp, pn); px := _svg_parse_f64_slice(pts_s, pp, e1); pp = e1
+                if not _svg_has_num(pts_s, pp, pn) { break }
+                e2 := _svg_scan_num_end(pts_s, pp, pn); py := _svg_parse_f64_slice(pts_s, pp, e2); pp = e2
+                _svg_push_pt(mut g, ox + px * sx, oy + py * sy)
+                cnt += 1
+            }
+            if cnt >= 2 {
+                p_fill := if is_poly { fill_col } else { 0 }
+                p_stroke := if stroke_col != 0 { stroke_col } else { (if is_poly { 0 } else { default_col }) }
+                _svg_push_subpath(mut g, st_pt, cnt, p_fill, p_stroke, eff_sw, if is_poly { 1 } else { 0 })
+            }
+        }
+    }
+    return g
+}
+
+// Helper: returns true if `val` looks like raw SVG markup (`<...`) or SVG path data (`M ...`)
+fn svg_is_vector_markup(val: str) -> bool {
+    t := str_trim(val)
+    n := str_len(t)
+    if n < 3 { return false }
+    b0 := str_byte(t, 0)
+    if b0 == 60 { return true } // '<path ...' / '<circle ...'
+    if (b0 == 77 or b0 == 109) and (str_byte(t, 1) == 32 or (str_byte(t, 1) >= 48 and str_byte(t, 1) <= 57)) {
+        return true
+    }
+    return false
+}

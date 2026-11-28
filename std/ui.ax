@@ -11,6 +11,7 @@ use std::ui_layout
 use std::ui_render
 use std::ui_tailwind
 use std::ui_js
+use std::ui_js_vm
 use std::ui_signal
 
 struct UiApp {
@@ -29,11 +30,20 @@ struct UiApp {
     signals: SignalGraph
     scroll_y: i64
     node_scrolls: IntBuf
+    node_scrolls_x: IntBuf
     focused_idx: i64
     is_ready: bool
     doc_height: i64
     layout_dirty: bool
     style_dirty: bool
+    surfaces: IntBuf     // 5 ints per live <canvas> surface: [id_hash, bgra_ptr, w, h, rev]
+    surface_count: i64
+    anim_time_ms: i64
+    mouse_x: i64
+    mouse_y: i64
+    trans_buf: IntBuf
+    trans_count: i64
+    vm: JsVm
 }
 
 fn _ui_compute_doc_height(app: UiApp) -> i64 {
@@ -106,6 +116,10 @@ fn ui_app_free(move app: UiApp) {
     js_state_free(move app.state)
     signal_graph_free(move app.signals)
     buf_free(move app.node_scrolls)
+    buf_free(move app.node_scrolls_x)
+    buf_free(move app.surfaces)
+    buf_free(move app.trans_buf)
+    js_vm_free(move app.vm)
 }
 
 fn ui_app_new(title: str, w: i64, h: i64) -> UiApp {
@@ -138,32 +152,228 @@ fn ui_app_new(title: str, w: i64, h: i64) -> UiApp {
         signals = sig,
         scroll_y = 0,
         node_scrolls = map_new(64),
+        node_scrolls_x = map_new(32),
         focused_idx = -1,
         is_ready = false,
         doc_height = h,
         layout_dirty = false,
-        style_dirty = false
+        style_dirty = false,
+        surfaces = ibuf_new(80),
+        surface_count = 0,
+        anim_time_ms = 0,
+        mouse_x = -1,
+        mouse_y = -1,
+        trans_buf = ibuf_new(384),
+        trans_count = 0,
+        vm = js_vm_new()
     )
 }
 
+fn _ui_sync_vm_canvas(mut app: UiApp) {
+    if app.vm.has_c2d and app.vm.c2d.color_ptr != 0 {
+        eh := app.vm.c2d.elem_id_hash
+        mut free_slot := -1
+        mut i := 0
+        while i < app.surface_count {
+            if ibuf_get(app.surfaces, i * 5) == eh {
+                ibuf_set(app.surfaces, i * 5 + 1, app.vm.c2d.color_ptr)
+                ibuf_set(app.surfaces, i * 5 + 2, app.vm.c2d.width)
+                ibuf_set(app.surfaces, i * 5 + 3, app.vm.c2d.height)
+                ibuf_set(app.surfaces, i * 5 + 4, app.vm.c2d.rev)
+                return
+            }
+            if free_slot < 0 and ibuf_get(app.surfaces, i * 5 + 1) == 0 { free_slot = i }
+            i += 1
+        }
+        if app.surface_count < 16 {
+            ibuf_push(app.surfaces, eh)
+            ibuf_push(app.surfaces, app.vm.c2d.color_ptr)
+            ibuf_push(app.surfaces, app.vm.c2d.width)
+            ibuf_push(app.surfaces, app.vm.c2d.height)
+            ibuf_push(app.surfaces, app.vm.c2d.rev)
+            app.surface_count += 1
+        } else if free_slot >= 0 {
+            ibuf_set(app.surfaces, free_slot * 5 + 0, eh)
+            ibuf_set(app.surfaces, free_slot * 5 + 1, app.vm.c2d.color_ptr)
+            ibuf_set(app.surfaces, free_slot * 5 + 2, app.vm.c2d.width)
+            ibuf_set(app.surfaces, free_slot * 5 + 3, app.vm.c2d.height)
+            ibuf_set(app.surfaces, free_slot * 5 + 4, app.vm.c2d.rev)
+        }
+    }
+}
+
+fn _ui_scrub_surface_ptr(mut app: UiApp, dead_ptr: i64) {
+    if dead_ptr == 0 { return }
+    mut si := 0
+    while si < app.surface_count {
+        if ibuf_get(app.surfaces, si * 5 + 1) == dead_ptr {
+            ibuf_set(app.surfaces, si * 5 + 1, 0)
+            ibuf_set(app.surfaces, si * 5 + 2, 0)
+            ibuf_set(app.surfaces, si * 5 + 3, 0)
+        }
+        si += 1
+    }
+}
+
+fn _ui_drain_vm_invokes(mut app: UiApp) {
+    mut i := 0
+    while i < app.vm.invoke_count {
+        b := i * 4
+        co := ibuf_get(app.vm.invoke_meta, b)
+        cl := ibuf_get(app.vm.invoke_meta, b + 1)
+        ao := ibuf_get(app.vm.invoke_meta, b + 2)
+        al := ibuf_get(app.vm.invoke_meta, b + 3)
+        cmd := _jvm_pool_get(app.vm, co, cl)
+        arg := _jvm_pool_get(app.vm, ao, al)
+        js_push_invoke(app.state, cmd, arg)
+        i += 1
+    }
+    if app.vm.invoke_count > 0 {
+        buf_truncate(app.vm.invoke_meta, 0)
+        app.vm.invoke_count = 0
+    }
+}
+
+fn ui_eval_es6(mut app: UiApp, code: str) -> JsVal {
+    old_c2d_ptr := if app.vm.has_c2d { app.vm.c2d.color_ptr } else { 0 }
+    rv := js_vm_run(mut app.vm, mut app.tree, code)
+    // Security (CWE-416): if JS called `ctx.init` / `getContext('2d')` on a different canvas, scrub the freed old pointer!
+    if old_c2d_ptr != 0 and (not app.vm.has_c2d or app.vm.c2d.color_ptr != old_c2d_ptr) {
+        _ui_scrub_surface_ptr(mut app, old_c2d_ptr)
+    }
+    _ui_drain_vm_invokes(mut app)
+    _ui_sync_vm_canvas(mut app)
+    app.style_dirty = true
+    app.layout_dirty = true
+    return rv
+}
+
+fn ui_tick_js_timers(mut app: UiApp, now_ms: i64) -> bool {
+    if app.vm.timer_count <= 0 { return false }
+    old_c2d_ptr := if app.vm.has_c2d { app.vm.c2d.color_ptr } else { 0 }
+    mutated := js_vm_tick_timers(mut app.vm, mut app.tree, now_ms)
+    if old_c2d_ptr != 0 and (not app.vm.has_c2d or app.vm.c2d.color_ptr != old_c2d_ptr) {
+        _ui_scrub_surface_ptr(mut app, old_c2d_ptr)
+    }
+    _ui_sync_vm_canvas(mut app)
+    if mutated {
+        app.style_dirty = true
+        app.layout_dirty = true
+    }
+    return mutated
+}
+
+fn _ui_hash_str(s: str) -> i64 {
+    n := str_len(s)
+    if n == 0 { return 0 }
+    mut h := 1469598103934665603
+    mut i := 0
+    while i < n {
+        h = (h ^ str_byte(s, i)) *% 1099511628211
+        i += 1
+    }
+    h = h & 0x7FFFFFFFFFFFFFFF
+    return if h == 0 { 1 } else { h }
+}
+
+// Registers or updates a live BGRA pixel surface (e.g. Scene3D or Canvas2D) for `<canvas id="elem_id">`
+fn ui_bind_surface(mut app: UiApp, elem_id: str, bgra_ptr: i64, w: i64, h: i64, rev: i64) {
+    eh := _ui_hash_str(elem_id)
+    if eh == 0 { return }
+    mut free_slot := -1
+    mut i := 0
+    while i < app.surface_count {
+        if ibuf_get(app.surfaces, i * 5) == eh {
+            ibuf_set(app.surfaces, i * 5 + 1, bgra_ptr)
+            ibuf_set(app.surfaces, i * 5 + 2, w)
+            ibuf_set(app.surfaces, i * 5 + 3, h)
+            ibuf_set(app.surfaces, i * 5 + 4, rev)
+            return
+        }
+        if free_slot < 0 and ibuf_get(app.surfaces, i * 5 + 1) == 0 { free_slot = i }
+        i += 1
+    }
+    if bgra_ptr == 0 { return }
+    if app.surface_count < 16 {
+        ibuf_push(app.surfaces, eh)
+        ibuf_push(app.surfaces, bgra_ptr)
+        ibuf_push(app.surfaces, w)
+        ibuf_push(app.surfaces, h)
+        ibuf_push(app.surfaces, rev)
+        app.surface_count += 1
+    } else if free_slot >= 0 {
+        ibuf_set(app.surfaces, free_slot * 5 + 0, eh)
+        ibuf_set(app.surfaces, free_slot * 5 + 1, bgra_ptr)
+        ibuf_set(app.surfaces, free_slot * 5 + 2, w)
+        ibuf_set(app.surfaces, free_slot * 5 + 3, h)
+        ibuf_set(app.surfaces, free_slot * 5 + 4, rev)
+    }
+}
+
+fn ui_find_surface_slot(app: UiApp, elem_id: str) -> i64 {
+    eh := _ui_hash_str(elem_id)
+    if eh == 0 { return -1 }
+    mut i := 0
+    while i < app.surface_count {
+        if ibuf_get(app.surfaces, i * 5) == eh { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn ui_has_animated_nodes(app: UiApp) -> bool {
+    if app.surface_count > 0 { return true }
+    if not app.styles.valid { return false }
+    mut i := 0
+    while i < app.styles.count {
+        if style_cache_has_anim(app.styles, i) { return true }
+        i += 1
+    }
+    return false
+}
+
 fn ui_set_html(mut app: UiApp, html_code: str) -> bool {
+    if str_len(html_code) > 16777216 { return false } // Anti-OOM (CWE-400): reject >16 MB HTML cleanly!
     app.html_src = html_code
     parsed := html_parse(html_code) or return false
+    // Security (CWE-416/CWE-672): detach any Canvas2D surface pointer owned by old VM before freeing old VM!
+    if app.vm.has_c2d and app.vm.c2d.color_ptr != 0 {
+        old_p := app.vm.c2d.color_ptr
+        mut si := 0
+        while si < app.surface_count {
+            if ibuf_get(app.surfaces, si * 5 + 1) == old_p {
+                ibuf_set(app.surfaces, si * 5 + 1, 0)
+                ibuf_set(app.surfaces, si * 5 + 2, 0)
+                ibuf_set(app.surfaces, si * 5 + 3, 0)
+            }
+            si += 1
+        }
+    }
+    js_vm_free(move app.vm)
+    app.vm = js_vm_new()
     dom_tree_free(move app.tree)
     app.tree = parsed
     app.focused_idx = -1
     app.scroll_y = 0
     buf_free(move app.node_scrolls)
     app.node_scrolls = map_new(64)
+    buf_free(move app.node_scrolls_x)
+    app.node_scrolls_x = map_new(32)
     if str_len(parsed.extracted_css) > 0 {
+        old_dm := app.sheet.dark_mode
         app.css_src = parsed.extracted_css
-        new_sheet := css_parse_stylesheet(app.css_src)
+        mut new_sheet := css_parse_stylesheet(app.css_src)
+        new_sheet.dark_mode = old_dm
         css_stylesheet_free(move app.sheet)
         app.sheet = new_sheet
         app.sheet.viewport_w = app.width
     }
     if str_len(parsed.extracted_js) > 0 {
-        _ := js_eval_script(mut app.tree, mut app.state, parsed.extracted_js)
+        // Register legacy `function` / scalar `let` declarations for `js_eval_action`, then run `<script>` once inside `JsVm`
+        js_register_script_decls(mut app.tree, mut app.state, parsed.extracted_js)
+        _ := js_vm_run(mut app.vm, mut app.tree, parsed.extracted_js)
+        _ui_drain_vm_invokes(mut app)
+        _ui_sync_vm_canvas(mut app)
     }
     _ui_relayout(mut app)
     signal_clear_bindings(mut app.signals)
@@ -173,14 +383,50 @@ fn ui_set_html(mut app: UiApp, html_code: str) -> bool {
 }
 
 fn ui_set_css(mut app: UiApp, css_code: str) {
+    old_dm := app.sheet.dark_mode
     app.css_src = css_code
-    new_sheet := css_parse_stylesheet(css_code)
+    mut new_sheet := css_parse_stylesheet(css_code)
+    new_sheet.dark_mode = old_dm
     css_stylesheet_free(move app.sheet)
     app.sheet = new_sheet
     app.sheet.viewport_w = app.width
     if app.is_ready {
         _ui_relayout(mut app)
     }
+}
+
+// Theme-true dark mode switch for Tailwind `dark:*` utilities (triggers StyleCache rebuild + relayout!)
+fn ui_set_dark_mode(mut app: UiApp, dark: bool) {
+    if app.sheet.dark_mode == dark { return }
+    app.sheet.dark_mode = dark
+    if app.is_ready {
+        _ui_relayout(mut app)
+    }
+}
+
+// Returns currently selected <option> (value, label) for an HTML5 <select> element
+fn ui_select_current_label(tree: DomTree, sel_idx: i64) -> str {
+    if sel_idx < 0 or sel_idx >= tree.count { return "" }
+    cur_val := dom_get_text(tree, sel_idx)
+    mut first_lbl := ""
+    mut sel_lbl := ""
+    mut c := dom_first_child(tree, sel_idx)
+    while c >= 0 {
+        if dom_node_type(tree, c) == 1 and str_eq_ignore_case(dom_get_tag(tree, c), "option") {
+            lbl := dom_get_text(tree, c)
+            ov := dom_get_attr(tree, c, "value")
+            eff_v := if str_len(ov) > 0 { ov } else { lbl }
+            if str_len(first_lbl) == 0 { first_lbl = lbl }
+            if str_len(cur_val) > 0 and (str_eq(eff_v, cur_val) or str_eq(lbl, cur_val)) {
+                return lbl
+            }
+            if (str_eq(dom_get_attr(tree, c, "selected"), "1") or str_eq(dom_get_attr(tree, c, "selected"), "true")) { sel_lbl = lbl }
+        }
+        c = dom_next_sibling(tree, c)
+    }
+    if str_len(sel_lbl) > 0 { return sel_lbl }
+    if str_len(first_lbl) > 0 { return first_lbl }
+    return cur_val
 }
 
 // Loads a standard HTML document from disk (e.g. "index.html")
@@ -218,7 +464,7 @@ fn ui_root_bg_color(app: UiApp, fallback_argb: i64 = 0xFF09090B) -> i64 {
         if dom_node_type(app.tree, i) == 1 {
             tag := dom_get_tag(app.tree, i)
             if str_eq_ignore_case(tag, "body") {
-                bg := ibuf_get(app.styles.data, i * 73 + 11)
+                bg := style_cache_bg_color(app.styles, i)
                 if ((bg >> 24) & 0xFF) == 255 { return bg }
                 break
             }
@@ -240,7 +486,7 @@ fn ui_render(mut app: UiApp) -> Canvas {
     _ := ui_flush_layout(mut app)
     _ui_ensure_canvas(mut app)
     canvas_clear(app.canvas, ui_root_bg_color(app, 0xFF0F172A))
-    canvas_paint_dom_cached(app.canvas, app.tree, app.sheet, app.styles, app.layout)
+    canvas_paint_dom_full(app.canvas, app.tree, app.sheet, app.styles, app.layout, app.surfaces, app.surface_count, app.scroll_y)
     return app.canvas
 }
 
@@ -253,6 +499,56 @@ fn ui_node_scroll_y(app: UiApp, node_idx: i64) -> i64 {
     ch := ui_node_content_height(app, node_idx)
     max_s := if ch > bh { ch - bh } else { 0 }
     return if raw_s > max_s { max_s } else { raw_s }
+}
+
+fn ui_node_scroll_x(app: UiApp, node_idx: i64) -> i64 {
+    if node_idx < 0 or node_idx >= app.tree.count { return 0 }
+    raw_s := map_get(app.node_scrolls_x, node_idx + 1, 0)
+    if raw_s <= 0 { return 0 }
+    bw := layout_get_w(app.layout, node_idx)
+    if bw <= 0 { return 0 }
+    cw := ui_node_content_width(app, node_idx)
+    max_s := if cw > bw { cw - bw } else { 0 }
+    return if raw_s > max_s { max_s } else { raw_s }
+}
+
+fn ui_node_content_width(app: UiApp, node_idx: i64) -> i64 {
+    base_x := layout_get_x(app.layout, node_idx)
+    mut max_r := base_x
+    mut c := dom_first_child(app.tree, node_idx)
+    while c >= 0 {
+        cr := layout_get_x(app.layout, c) + layout_get_w(app.layout, c)
+        if cr > max_r { max_r = cr }
+        c = dom_next_sibling(app.tree, c)
+    }
+    return max_r - base_x + 12
+}
+
+// Scrolls the innermost `overflow-x: auto/scroll` container under `(px, py)` horizontally
+fn ui_scroll_x_at(mut app: UiApp, px: i64, py: i64, delta_x: i64) -> bool {
+    mut cur := ui_hit_test(app, px, py)
+    mut depth := 0
+    while cur >= 0 and depth < 64 {
+        ox := if app.styles.valid { style_cache_overflow_x(app.styles, cur) } else { css_compute_node_style(app.tree, cur, app.sheet).overflow_x }
+        if ox == 2 {
+            vw := layout_get_w(app.layout, cur)
+            cw := ui_node_content_width(app, cur)
+            mut max_sx := cw - vw
+            if max_sx < 0 { max_sx = 0 }
+            old_sx := ui_node_scroll_x(app, cur)
+            mut new_sx := old_sx + delta_x
+            if new_sx < 0 { new_sx = 0 }
+            if new_sx > max_sx { new_sx = max_sx }
+            if new_sx != old_sx {
+                _ := map_put(app.node_scrolls_x, cur + 1, new_sx)
+                return true
+            }
+            return false
+        }
+        cur = dom_parent(app.tree, cur)
+        depth += 1
+    }
+    return false
 }
 
 fn ui_reset_node_scroll(mut app: UiApp, container_id: str) -> bool {
@@ -276,7 +572,7 @@ fn ui_node_content_height(app: UiApp, node_idx: i64) -> i64 {
 }
 
 // Zero-allocation O(1)-per-node hit-test using precomputed StyleCache flags (100x+ faster on mouse move!)
-fn _ui_hit_test_fast_rec(app: UiApp, node_idx: i64, px: i64, py: i64, acc_scroll_y: i64, depth: i64 = 0) -> i64 {
+fn _ui_hit_test_fast_rec(app: UiApp, node_idx: i64, px: i64, py: i64, acc_scroll_y: i64, depth: i64 = 0, acc_scroll_x: i64 = 0) -> i64 {
     if depth >= 64 or node_idx < 0 or node_idx >= app.tree.count { return -1 }
     if dom_node_type(app.tree, node_idx) == 0 { return -1 }
     bw := layout_get_w(app.layout, node_idx)
@@ -288,17 +584,26 @@ fn _ui_hit_test_fast_rec(app: UiApp, node_idx: i64, px: i64, py: i64, acc_scroll
     bx := layout_get_x(app.layout, node_idx)
     by := layout_get_y(app.layout, node_idx)
     pos := style_cache_position(sc, node_idx)
-    eff_y := if pos == 2 { by } else { by - acc_scroll_y }
-    inside := bw > 0 and bh > 0 and px >= bx and px < bx + bw and py >= eff_y and py < eff_y + bh
+    eff_x := if pos == 2 { bx } else { bx - acc_scroll_x }
+    mut eff_y := if pos == 2 { by } else { by - acc_scroll_y }
+    if pos == 3 {
+        st_top := ibuf_get(sc.data, node_idx * style_cache_stride() + 31)
+        lim := if st_top > -900000 { st_top } else { 0 }
+        if eff_y < lim { eff_y = lim }
+    }
+    inside := bw > 0 and bh > 0 and px >= eff_x and px < eff_x + bw and py >= eff_y and py < eff_y + bh
 
     ov_scr := style_cache_overflow_scroll(sc, node_idx)
-    if (style_cache_overflow_hidden(sc, node_idx) or ov_scr) and not inside {
+    ox := style_cache_overflow_x(sc, node_idx)
+    if (style_cache_overflow_hidden(sc, node_idx) or ov_scr or ox != 0) and not inside {
         return -1
     }
 
     mut hit := if inside { node_idx } else { -1 }
     own_scroll := if ov_scr { ui_node_scroll_y(app, node_idx) } else { 0 }
     child_scroll := if pos == 2 { own_scroll } else { acc_scroll_y + own_scroll }
+    own_scroll_x := if ox == 2 { ui_node_scroll_x(app, node_idx) } else { 0 }
+    child_scroll_x := if pos == 2 { own_scroll_x } else { acc_scroll_x + own_scroll_x }
 
     mut has_elev := false
     mut ch := dom_first_child(app.tree, node_idx)
@@ -306,7 +611,7 @@ fn _ui_hit_test_fast_rec(app: UiApp, node_idx: i64, px: i64, py: i64, acc_scroll
         if style_cache_z_index(sc, ch) > 0 {
             has_elev = true
         } else {
-            sub := _ui_hit_test_fast_rec(app, ch, px, py, child_scroll, depth + 1)
+            sub := _ui_hit_test_fast_rec(app, ch, px, py, child_scroll, depth + 1, child_scroll_x)
             if sub >= 0 { hit = sub }
         }
         ch = dom_next_sibling(app.tree, ch)
@@ -315,7 +620,7 @@ fn _ui_hit_test_fast_rec(app: UiApp, node_idx: i64, px: i64, py: i64, acc_scroll
         ch = dom_first_child(app.tree, node_idx)
         while ch >= 0 {
             if style_cache_z_index(sc, ch) > 0 {
-                sub := _ui_hit_test_fast_rec(app, ch, px, py, child_scroll, depth + 1)
+                sub := _ui_hit_test_fast_rec(app, ch, px, py, child_scroll, depth + 1, child_scroll_x)
                 if sub >= 0 { hit = sub }
             }
             ch = dom_next_sibling(app.tree, ch)
@@ -385,6 +690,10 @@ fn ui_hit_test_id(app: UiApp, px: i64, py: i64) -> str {
     return dom_get_id(app.tree, node_idx)
 }
 
+fn _ui_is_legacy_dsl_action(act: str) -> bool {
+    return str_starts_with(act, "increment:") or str_starts_with(act, "toggle:") or str_starts_with(act, "set:") or str_starts_with(act, "add_class:") or str_starts_with(act, "remove_class:") or str_starts_with(act, "toggle_class:")
+}
+
 // Fast-path click dispatch when caller already computed hit-test `node_idx` (zero redundant hit-test!)
 fn ui_dispatch_click_node(mut app: UiApp, node_idx: i64) -> str {
     if node_idx < 0 {
@@ -392,12 +701,101 @@ fn ui_dispatch_click_node(mut app: UiApp, node_idx: i64) -> str {
         return ""
     }
     tag := dom_get_tag(app.tree, node_idx)
-    is_chk := str_eq_ignore_case(tag, "input") and str_eq(dom_get_placeholder(app.tree, node_idx), "__type:checkbox")
+    ph_t := dom_get_placeholder(app.tree, node_idx)
+    is_inp := str_eq_ignore_case(tag, "input")
+    is_chk := is_inp and str_eq(ph_t, "__type:checkbox")
+    is_rad := is_inp and str_eq(ph_t, "__type:radio")
+    is_rng := is_inp and str_eq(ph_t, "__type:range")
+    is_sel := str_eq_ignore_case(tag, "select")
+    mut fired_change := false
     if is_chk {
         cur_v := dom_get_text(app.tree, node_idx)
         dom_set_text(mut app.tree, node_idx, if str_eq(cur_v, "1") { "0" } else { "1" })
         app.focused_idx = -1
-    } else if str_eq_ignore_case(tag, "input") or str_eq_ignore_case(tag, "textarea") {
+        fired_change = true
+    } else if is_rad {
+        // HTML5 Radio group exclusivity by `name` attribute!
+        rname := dom_get_attr(app.tree, node_idx, "name")
+        if str_len(rname) > 0 {
+            mut ri := 0
+            while ri < app.tree.count {
+                if dom_node_type(app.tree, ri) == 1 and str_eq_ignore_case(dom_get_tag(app.tree, ri), "input") and str_eq(dom_get_placeholder(app.tree, ri), "__type:radio") {
+                    if str_eq(dom_get_attr(app.tree, ri, "name"), rname) {
+                        dom_set_text(mut app.tree, ri, "0")
+                    }
+                }
+                ri += 1
+            }
+        }
+        dom_set_text(mut app.tree, node_idx, "1")
+        app.focused_idx = -1
+        fired_change = true
+    } else if is_sel {
+        // HTML5 <select>: cycle to next <option> child and sync value + `selected` attr!
+        mut cur_val := dom_get_text(app.tree, node_idx)
+        mut first_opt := -1
+        mut next_opt := -1
+        mut matched_prev := false
+        mut c := dom_first_child(app.tree, node_idx)
+        while c >= 0 {
+            if dom_node_type(app.tree, c) == 1 and str_eq_ignore_case(dom_get_tag(app.tree, c), "option") {
+                if first_opt < 0 { first_opt = c }
+                ov := dom_get_attr(app.tree, c, "value")
+                lbl := dom_get_text(app.tree, c)
+                eff_v := if str_len(ov) > 0 { ov } else { lbl }
+                is_cur := (str_len(cur_val) > 0 and (str_eq(eff_v, cur_val) or str_eq(lbl, cur_val))) or (str_len(cur_val) == 0 and (str_eq(dom_get_attr(app.tree, c, "selected"), "1") or str_eq(dom_get_attr(app.tree, c, "selected"), "true")))
+                if matched_prev and next_opt < 0 { next_opt = c }
+                if is_cur { matched_prev = true }
+            }
+            c = dom_next_sibling(app.tree, c)
+        }
+        if next_opt < 0 {
+            if not matched_prev and first_opt >= 0 {
+                // Default was option 0 -> advance to option 1 if available!
+                mut c2 := dom_next_sibling(app.tree, first_opt)
+                while c2 >= 0 and not (dom_node_type(app.tree, c2) == 1 and str_eq_ignore_case(dom_get_tag(app.tree, c2), "option")) {
+                    c2 = dom_next_sibling(app.tree, c2)
+                }
+                next_opt = if c2 >= 0 { c2 } else { first_opt }
+            } else {
+                next_opt = first_opt
+            }
+        }
+        if next_opt >= 0 {
+            mut c3 := dom_first_child(app.tree, node_idx)
+            while c3 >= 0 {
+                if dom_node_type(app.tree, c3) == 1 and str_eq_ignore_case(dom_get_tag(app.tree, c3), "option") {
+                    dom_set_attr(mut app.tree, c3, "selected", if c3 == next_opt { "1" } else { "0" })
+                }
+                c3 = dom_next_sibling(app.tree, c3)
+            }
+            nv := dom_get_attr(app.tree, next_opt, "value")
+            new_sel := if str_len(nv) > 0 { nv } else { dom_get_text(app.tree, next_opt) }
+            dom_set_text(mut app.tree, node_idx, new_sel)
+            dom_set_attr(mut app.tree, node_idx, "value", new_sel)
+            fired_change = true
+        }
+        app.focused_idx = -1
+    } else if is_rng {
+        // HTML5 <input type="range">: map click X proportionally across [min..max] snapped to step!
+        bx := layout_get_x(app.layout, node_idx)
+        bw := layout_get_w(app.layout, node_idx)
+        rmin := parse_i64(dom_get_attr(app.tree, node_idx, "min")) or 0
+        rmax := parse_i64(dom_get_attr(app.tree, node_idx, "max")) or 100
+        mut rstep := parse_i64(dom_get_attr(app.tree, node_idx, "step")) or 1
+        if rstep <= 0 { rstep = 1 }
+        if bw > 4 and rmax > rmin and app.mouse_x >= bx and app.mouse_x <= bx + bw {
+            raw_v := rmin + ((app.mouse_x - bx) * (rmax - rmin) + bw / 2) / bw
+            snapped := rmin + (((raw_v - rmin) + rstep / 2) / rstep) * rstep
+            mut clamped_v := snapped
+            if clamped_v < rmin { clamped_v = rmin } else if clamped_v > rmax { clamped_v = rmax }
+            vs := str_from_i64(clamped_v)
+            dom_set_text(mut app.tree, node_idx, vs)
+            dom_set_attr(mut app.tree, node_idx, "value", vs)
+            fired_change = true
+        }
+        app.focused_idx = -1
+    } else if is_inp or str_eq_ignore_case(tag, "textarea") {
         app.focused_idx = node_idx
     } else {
         app.focused_idx = -1
@@ -407,6 +805,7 @@ fn ui_dispatch_click_node(mut app: UiApp, node_idx: i64) -> str {
     // Bubble up DOM ancestors until finding an `onclick` handler (and id if target leaf had none)
     mut cur := node_idx
     mut clk := ""
+    mut clk_node := node_idx
     mut depth := 0
     while cur >= 0 and depth < 64 {
         if str_len(id) == 0 {
@@ -416,6 +815,7 @@ fn ui_dispatch_click_node(mut app: UiApp, node_idx: i64) -> str {
         c_act := dom_get_onclick(app.tree, cur)
         if str_len(c_act) > 0 {
             clk = c_act
+            clk_node = cur
             break
         }
         cur = dom_parent(app.tree, cur)
@@ -423,18 +823,56 @@ fn ui_dispatch_click_node(mut app: UiApp, node_idx: i64) -> str {
     }
     app.clicked_id = id
 
+    mut needs_relayout := false
     if str_len(clk) > 0 {
-        did_mutate := js_eval_action(mut app.tree, app.state, clk)
-        if did_mutate {
-            _ui_relayout(mut app)
+        if _ui_is_legacy_dsl_action(clk) {
+            if js_eval_action(mut app.tree, app.state, clk) { needs_relayout = true }
+        } else {
+            old_p := if app.vm.has_c2d { app.vm.c2d.color_ptr } else { 0 }
+            if js_vm_exec_inline_handler(mut app.vm, mut app.tree, clk_node, "click", clk) { needs_relayout = true }
+            new_p := if app.vm.has_c2d { app.vm.c2d.color_ptr } else { 0 }
+            if old_p != 0 and old_p != new_p { _ui_scrub_surface_ptr(mut app, old_p) }
+            _ui_sync_vm_canvas(mut app)
         }
     }
+    // W3C DOM Event Bubbling for `addEventListener('click', fn)` across target & ancestors!
+    if app.vm.ev_count > 0 {
+        mut b_cur := node_idx
+        mut b_dep := 0
+        while b_cur >= 0 and b_dep < 64 {
+            b_id := dom_get_id(app.tree, b_cur)
+            old_p := if app.vm.has_c2d { app.vm.c2d.color_ptr } else { 0 }
+            if js_vm_dispatch_event_node(mut app.vm, mut app.tree, b_cur, b_id, "click", "", "") {
+                needs_relayout = true
+            }
+            new_p := if app.vm.has_c2d { app.vm.c2d.color_ptr } else { 0 }
+            if old_p != 0 and old_p != new_p { _ui_scrub_surface_ptr(mut app, old_p) }
+            _ui_sync_vm_canvas(mut app)
+            b_cur = dom_parent(app.tree, b_cur)
+            b_dep += 1
+        }
+    }
+    if fired_change {
+        ch_id := dom_get_id(app.tree, node_idx)
+        if app.vm.ev_count > 0 and js_vm_dispatch_event_node(mut app.vm, mut app.tree, node_idx, ch_id, "change", dom_get_text(app.tree, node_idx), "") {
+            _ui_sync_vm_canvas(mut app)
+            needs_relayout = true
+        }
+        on_ch := dom_get_attr(app.tree, node_idx, "onchange")
+        if str_len(on_ch) > 0 and js_vm_exec_inline_handler(mut app.vm, mut app.tree, node_idx, "change", on_ch) {
+            _ui_sync_vm_canvas(mut app)
+            needs_relayout = true
+        }
+    }
+    if needs_relayout { _ui_relayout(mut app) }
 
     return id
 }
 
-// Dispatches mouse click event with standard DOM bubbling, focus management for <input>/<textarea>, and JS onclick
+// Dispatches mouse click event with standard DOM bubbling, focus management for <input>/<textarea>/<select>/<radio>/<range>, and JS onclick
 fn ui_dispatch_click(mut app: UiApp, px: i64, py: i64) -> str {
+    app.mouse_x = px
+    app.mouse_y = py
     node_idx := ui_hit_test(app, px, py)
     return ui_dispatch_click_node(mut app, node_idx)
 }
@@ -495,6 +933,12 @@ fn ui_handle_char(mut app: UiApp, cp: i64) -> bool {
             cut -= 1
         }
         dom_set_text(mut app.tree, app.focused_idx, str_slice(cur, 0, cut))
+        if app.vm.ev_count > 0 {
+            fid_s := dom_get_id(app.tree, app.focused_idx)
+            if js_vm_dispatch_event_node(mut app.vm, mut app.tree, app.focused_idx, fid_s, "input", dom_get_text(app.tree, app.focused_idx), "Backspace") {
+                _ui_sync_vm_canvas(mut app); _ui_relayout(mut app)
+            }
+        }
         return true
     }
     if cp == 13 or cp == 10 {
@@ -509,7 +953,9 @@ fn ui_handle_char(mut app: UiApp, cp: i64) -> bool {
         // Pressing Enter on <input> fires its `onsubmit` / `onenter` / `onclick` JS handler!
         sub_act := dom_get_onclick(app.tree, app.focused_idx)
         if str_len(sub_act) > 0 {
-            did_m := js_eval_action(mut app.tree, app.state, sub_act)
+            did_m := if _ui_is_legacy_dsl_action(sub_act) { js_eval_action(mut app.tree, app.state, sub_act) } else { js_vm_exec_inline_handler(mut app.vm, mut app.tree, app.focused_idx, "submit", sub_act) }
+            _ui_drain_vm_invokes(mut app)
+            _ui_sync_vm_canvas(mut app)
             if did_m { _ui_relayout(mut app) }
             return true
         }
@@ -534,6 +980,12 @@ fn ui_handle_char(mut app: UiApp, cp: i64) -> bool {
         buf_push(out, 0x80 | (cp & 0x3F))
     }
     dom_set_text(mut app.tree, app.focused_idx, buf_to_owned_str(move out))
+    if app.vm.ev_count > 0 {
+        fid_s := dom_get_id(app.tree, app.focused_idx)
+        if js_vm_dispatch_event_node(mut app.vm, mut app.tree, app.focused_idx, fid_s, "input", dom_get_text(app.tree, app.focused_idx), "") {
+            _ui_sync_vm_canvas(mut app); _ui_relayout(mut app)
+        }
+    }
     return true
 }
 

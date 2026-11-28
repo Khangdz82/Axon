@@ -6,7 +6,7 @@
 
 ## 1. Golden Project Invariants
 
-1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`19` files, `43,219` LOC**) and standard library module ([`std/`](std/) — **`143` files, `81,151` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
+1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`19` files, `43,202` LOC**) and standard library module ([`std/`](std/) — **`148` files, `95,727` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
 2. **Deterministic 3-Stage Bootstrap Gate:** Any edit to `compiler_ax/*.ax` MUST pass:
    ```powershell
    .\bin\axc.exe build compiler_ax/main.ax -o axc_s1.exe
@@ -15,7 +15,7 @@
    ```
    - Verified `SHA256(axc_s2.exe) == SHA256(axc_s3.exe) == D80317DD8B4C1B4F20C7A422263D9FABB3B2FC4F885145E7AACC870CDE208E3A` (`2,657,280` bytes `win-x64`).
    - Cross-compiled outputs: `bin/axc-linux-x64` (`2,610,728` bytes), `bin/axc-macos-arm64` (`1,491,008` bytes).
-3. **Full Regression Gate:** **`85/85`** [`tests/pass/*.ax`](tests/pass/) + **`42/42`** [`tests/fail_compile/*.ax`](tests/fail_compile/) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
+3. **Full Regression Gate:** **`95/95`** [`tests/pass/*.ax`](tests/pass/) (including **`34/34`** UI/Web/Lumina suites `test_*`, `43`–`65`) + **`42/42`** [`tests/fail_compile/*.ax`](tests/fail_compile/) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
 
 ---
 
@@ -83,41 +83,87 @@
 
 ---
 
-## 6. `std/` 143-Module Ecosystem & Symbol Namespace Rules
+## 6. `std/` 148-Module Ecosystem & Symbol Namespace Rules
 
-Because `load_and_merge_program_v7` merges imported modules into a single flat namespace, **new modules MUST use module-prefixed helper names** (`la_*`, `num_*`, `prob_*`, `bi_*`, `rat_*`, `df_*`, `stats_*`, `ml_*`, `os_auth_*`, `auth_*`, `redis_*`, `kv_*`, `dbp_*`) to guarantee `0` symbol collisions when all 143 modules are imported together.
+Because `load_and_merge_program_v7` merges imported modules into a single flat namespace, **new modules MUST use module-prefixed helper names** (`la_*`, `num_*`, `prob_*`, `bi_*`, `rat_*`, `df_*`, `stats_*`, `ml_*`, `os_auth_*`, `auth_*`, `redis_*`, `kv_*`, `dbp_*`, `lumina_*`, `s3d_*`, `svg_*`, `js_vm_*`, `tw_*`, `ui_aot_*`) to guarantee `0` symbol collisions when modules are imported together.
 
 Key `v1.2.0` additions:
 - **Math:** `linalg.ax`, `numeric.ax` (Reverse-Communication `BrentSolver`/`Rk4State`/`LbfgsState` + `Simplex`), `prob.ax`, `bigint.ax` (base-$10^9$ limbs).
 - **Data Science:** `dataframe.ax` (CSV/JSONL/`AXDF` IPC), `stats.ax` (Welford/Quickselect/`OLS`/`Holt-Winters`), `ml.ax` (Flat-Arena `CartTree`/`RandomForest`/`GBDT`/`PCA`/`Lasso`/`KMeans++`/`DBSCAN`).
 - **OS Auth & Security:** `os_auth.ax` (`std::ffi` Win32 `bcrypt`/`advapi32`/`crypt32` + Unix `libc` with graceful static fallback), `auth.ax` (RFC 9106 `Argon2id` `v=19`, `BLAKE2b`, `PBKDF2`, `HKDF`, `TOTP`, `PKCE`, `RBAC`).
 - **Databases:** `redis.ax`, `kv_acid.ax`, `db_pool.ax`, plus `postgres.ax` (`SCRAM-SHA-256`) and `sqlite.ax` (`f64`/`blob`/`null`/`col_type`).
+- **Web UI / Chromium-Lite Engine:** 14-module pure-Axon HTML5/CSS3/Tailwind/ES6+/Canvas2D/SVG/3D/Direct2D stack (`25,771` LOC — see Section 7).
 
 ---
 
-## 7. Critical Axon Syntax & Pitfalls (Never Forget!)
+## 7. Lumina v2 / Axon Chromium-Lite Web UI & 3D Engine (`25,771` LOC)
+
+### 7.1 Module Map (14 Pure-Axon Modules)
+
+| Module | LOC | Responsibility |
+| :--- | ---: | :--- |
+| `std/html.ax` | 2,255 | HTML5 parser, DOM tree (cap `32,768` nodes), `dom_parse_fragment_into` (CWE-79 sanitized), live `attr_buf` compaction, `<select>`/`<option>`/`radio`/`range`/`password`/`<ul>`/`<ol>`/`<li>`/`<br>`, inline `<svg>` capture |
+| `std/css.ax` | 3,829 | W3C CSS3 selector specificity & combinators (` `, `>`, `+`, `~`, `:nth-child`, `::before`/`::after`), `calc`/`clamp`, `@keyframes`, `@font-face`, scoped `--var` (`:root` -> selector -> ancestor -> inline), `border-dashed`/`dotted`, `text-shadow`, `overflow-x`, `divide-*`, `dark:` theme gating, `css_transition_lerp_style`, **114-slot `StyleCache`** |
+| `std/ui_tailwind.ax` | 1,169 | Full Tailwind utility engine: theme-true `dark:`, negative margins `-m-*`/`-mt-*`/`-ml-*`, `divide-y/x/dashed/dotted/<color>`, `group` + `group-hover:*`, generalized `hover:*`/`focus:*`/`active:*`, `flex-row-reverse`/`col-reverse`, `order-*`, `overflow-x-*` |
+| `std/ui_layout.ax` | 1,364 | Block/Flex/Grid/Real `<table>` (`thead`/`tbody`/`tr`/`th`/`td`/`colspan`), flex `order` + `row-reverse`/`column-reverse` + mirror `justify-content`, `<br>` + rich inline flow/wrapping, unitless `line-height` & `letter-spacing` width calibration |
+| `std/ui_js_vm.ax` | 3,851 | Pure-Axon ES6+ VM (`break`/`continue`/`switch` fallthrough, braceless `if`/`else`/`for`/`while`, up to 16-param + default + `...rest`, `{...obj}` spread/shorthand, `Array.{sort,slice,splice,find,some,every}`, `String.{replace,replaceAll,slice,indexOf,lastIndexOf}`), W3C `Element`/`classList`/`style`/`addEventListener` + `event` object, full Canvas2D Path & Text (`beginPath`/`moveTo`/`lineTo`/`arc`/`fill`/`stroke`/`fillText`) |
+| `std/ui.ax` | 1,346 | `UiApp` lifecycle, `<script>` auto-run + `onclick`/`onchange` -> `JsVm` + event bubbling, `<select>`/`radio`/`range`/`password` interaction, `ui_scroll_x_at`/`ui_node_scroll_x`, O(1) `StyleCache` `ui_hit_test` (with `acc_scroll_x`/`acc_scroll_y`), `ui_set_dark_mode` |
+| `std/gui.ax` | 3,864 | Win32 + Direct2D + DirectWrite GPU presenter (`PhotonD2D`), backdrop blur, 4-corner PathGeometry, dashed/dotted borders, `text-shadow` halo, custom `line-height`/`letter-spacing`, per-node smooth CSS transitions (`d2d.has_active_trans`), HTML5 controls + list markers, 16-slot COM bitmap LRU cache (`d2d.surf_count <= 16`) |
+| `std/ui_3d.ax` / `std/ui_svg.ax` / `std/ui_aot.ax` | 2,944 | PBR 3D `<canvas>` engine (bloom, ground shadows, procedural textures, OBJ, picking), inline SVG path rasterizer, signed AOT bundle packer/verifier |
+| `std/lumina.ax` / `std/photon.ax` / `std/ui_render.ax` / `std/ui_js.ax` | 5,149 | Unified desktop app shell (`lumina_app`, `lumina_step`, theme sync), software fallback renderer, legacy colon-DSL bridge |
+
+### 7.2 Critical UI/Web Invariants (DO NOT BREAK)
+
+1. **`StyleCache` Stride = `114` (`std/css.ax`):** Bitmask `bm` lives at slot `113`. Adding any field to `ComputedStyle` MUST update `style_cache_stride()`, `style_cache_new`, `style_cache_write`, `style_cache_read`, `style_cache_build`, and matching single-load queries.
+2. **Margin Sentinel = `-999999` (`std/css.ax`):** Unset per-side margins (`mar_top/right/bottom/left`) MUST use `-999999` (NEVER `-1`) so negative margins (`-m-*`, `margin-top: -16px`) work natively.
+3. **`line_height` Encoding (`std/css.ax`, `std/ui_layout.ax`, `std/gui.ax`):** `> 0` = explicit px; `< 0` = unitless permille (`-1500` = `1.5×`); `0` = default `1.45×`. Always resolve through `_layout_eff_line_height(fz, lh)`.
+4. **`<option value>` & `selected` Ordering (`std/html.ax`):** For `<option>`, store `value` in `extra_attrs` (so inner text remains the visible label in `dom_get_text`). `dom_get_attr(..., "value")` checks `extra_attrs` BEFORE falling back to `dom_get_text`. `is_selected` (`"1"`) and `opt_val_l` MUST run AFTER `_dom_capture_extra_attrs` (otherwise boolean `selected` gets overwritten to `"true"`).
+5. **Rich Inline Flow Guard (`std/ui_layout.ax`):** For `style.display == 0` blocks, `has_inline_flow` activates ONLY when inline/text/`<br>` children exist AND zero block/flex/grid/table siblings exist (prevents mixing `<h2>` + `<span>` horizontally).
+6. **`JsVal` Tag Table (`std/ui_js_vm.ax`):** `0=undef`, `1=null`, `2=bool`, `3=num`, `4=str`, `5=arr`, `6=obj`, `7=fn`, `8=DOM Element`, `9=DOMTokenList`, `10=CSSStyleDeclaration`, `11=CanvasRenderingContext2D`.
+7. **Zero-Leak JS Arena Watermark (`std/ui_js_vm.ax`):** Save `vm.val_count` BEFORE `_jvm_eval_args_to_slots` and restore after `js_vm_call_fn_slots` so 500+ frame `rAF` loops leak `0` slots.
+8. **Theme-True `dark:` (`std/css.ax`, `std/lumina.ax`):** `Stylesheet.dark_mode` defaults to `true`; `lumina_app(..., theme_id=1)` (Daylight) and `ui_set_dark_mode(mut app, false)` disable `dark:*`; ancestor `.dark`/`.light` classes override per subtree.
+9. **Win64 COM Float-Arg ABI (`std/gui.ax`):** `ffi_call0..8` pass integer registers (`RCX/RDX/R8/R9`); float stack args use `ffi_call_arr`. Dashed/dotted borders & custom `line-height`/`letter-spacing`/`text-shadow` render via Direct2D `FillRoundedRectangle` & DirectWrite `DrawText` (zero float-register ABI risk, 100% layout parity).
+10. **Anti-Crash / Anti-OOM / Security Guardrails (CWE-79 / 125 / 400 / 787 / 1321):** Hard caps on DOM nodes (`32,768`), recursion depth (`64`), JS execution fuel (`50,000`), COM surface LRU (`16`), prototype pollution block (`__proto__`/`constructor`), `createElement('script')` returns `-1`, `innerHTML` strips `<script>`/`on*`, `el.style.*` blocks `javascript:`/`url(` CSS injection.
+
+### 7.3 UI/Web Verification Suites (`57`–`65`)
+
+- `57_lumina_web3d_ultimate_suite.ax` — Lumina v2 unified shell + 3D viewport + SVG + bento/tilt cards.
+- `58_phase1_css_layout_gpu_audit.ax` — W3C CSS3 specificity/combinators/`::before`/`::after`/`calc`/`clamp`/Grid/Direct2D.
+- `59_phase2_es6_js_vm_dom_canvas_audit.ax` — ES6+ VM, `for..of`, `JSON`, `try/catch`, timers/rAF, `ctx.*` Canvas2D, CWE-1321/400.
+- `60_phase3_fonts_3d_tex_aot_full_suite.ax` — `@font-face`, 3D textures/OBJ/picking/bloom, AOT bundle pack/verify.
+- `61_ultra_perf_fidelity_deep_sec_audit.ax` — Zero-leak 500-frame rAF, `StyleCache` speed, deep XSS/SSRF/DoS security audit.
+- `62_anti_crash_oom_ultra_speed_suite.ax` — Live `attr_buf` compaction, 16-slot Direct2D COM bitmap LRU eviction, hostile depth/size stress.
+- `63_pkg1_w3c_js_dom_canvas2d_suite.ax` — `<script>`+`onclick`, W3C `Element`/`classList`/`style`/`addEventListener`+`event`, `break`/`continue`/`switch`/N-param/`{...obj}`/`Array.*`/`String.*`, Canvas2D path/arc/`fillText` pixel check.
+- `64_pkg2_css3_layout_table_gpu_suite.ax` — `border-dashed`/`dotted`, `text-shadow`, `line-height`/`letter-spacing`, smooth `transition` GPU, flex `order`+`row/col-reverse`, `overflow-x`+hit-test, real `<table>`+`colspan`, scoped `--var`.
+- `65_pkg3_html5_controls_tailwind_full_suite.ax` — `<select>`/`password`/`radio`/`range`/`ul`/`ol`/`li`/`<br>` rich inline, theme-true `dark:`, `-m-*`, `divide-*`, `group-hover:*`, generalized `hover:*`, Daylight GPU present.
+
+---
+
+## 8. Critical Axon Syntax & Pitfalls (Never Forget!)
 
 1. **Reserved Keywords:** NEVER name a variable `pass` (`tk_pass` -> `E0020`). Always use `and`, `or`, `not` (NEVER `&&`, `||`, `!`).
 2. **Float Literals:** Write decimal floats (`0.000000000001` or `num_pow2_int(-40)`), NEVER scientific notation `1e-12` (`E0020`).
 3. **Hex 64-bit Constants with Bit 63 Set:** Write `(0xbb67ae85 << 32) | 0x84caa73b` or negative signed `i64` rather than unsigned literals `>= 2^63` in expressions if MSB precision matters.
-4. **If-Expressions:** `x := if cond { a } else { b }` requires `{ ... }` on BOTH branches; for chained expressions, write `else { if c2 { b } else { d } }` or use statement `if ... else if ...`.
+4. **If-Expressions:** `x := if cond { a } else { b }` requires `{ ... }` on BOTH branches; avoid deeply nested `if` expressions with differing branch types (`E0401`) — use `mut x := ...` + statement `if`/`else if`.
 5. **Error Unions (`T ! i64`):** Unwrap with `v := call() or return`, `v := call() or return -1`, or `v := call() or fallback_expr` (NEVER `or { block }`).
 6. **Wrapping vs `--shield` Arithmetic:** Use `+%`, `-%`, `*%`, and `ushr64` for hashes, PRNGs, Argon2id/BLAKE2b, and modular wrap-around.
 7. **Heap Strings from `StrVec`/`StrMap`:** When returning a slice backed by a mutable `StrVec` or `StrMap` (`svec_get`, `smap_get_str`) across mutations or moves, materialize an independent owned string via `"" + svec_get(...)`.
-8. **Struct Construction & Call Sites:** Use `=` for named fields (`Point(x = 1, y = 2)`), and annotate `mut` and `move` explicitly at call sites.
+8. **Struct Construction, `move`, & Raw Intrinsics:** Use `=` for named fields (`Point(x = 1, y = 2)`), annotate `mut` and `move` explicitly, compute error strings BEFORE `ui_app_free(move app)` (`E0201`), and pass 2 args to `ptr_read_u8(base_ptr, offset)` inside `unsafe { ... }` (`E0503`/`E0404`).
 
 ---
 
-## 8. Standard Verification Commands
+## 9. Standard Verification Commands
 
 ```powershell
 # 1. Fast static JSON check (< 35 ms)
 .\bin\axc.exe check --json path/to/file.ax
 
-# 2. Comprehensive v1.2.0 suite across -O2, -O3, -Os, --shield, and --simd=scalar
+# 2. Comprehensive v1.2.0 core & UI/Web verification suites
 .\bin\axc.exe run tests/pass/54_v1_2_ds_math_auth_db_ir.ax
 .\bin\axc.exe run --shield tests/pass/54_v1_2_ds_math_auth_db_ir.ax
-.\bin\axc.exe run --simd=scalar tests/pass/54_v1_2_ds_math_auth_db_ir.ax
+.\bin\axc.exe run tests/pass/63_pkg1_w3c_js_dom_canvas2d_suite.ax
+.\bin\axc.exe run tests/pass/64_pkg2_css3_layout_table_gpu_suite.ax
+.\bin\axc.exe run tests/pass/65_pkg3_html5_controls_tailwind_full_suite.ax
 
 # 3. `axon-anything` v2.0 porting harness (8-Stage Zero-Drift, 10x-Speedup Pipeline)
 #    Workflow: ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL
@@ -128,7 +174,7 @@ Key `v1.2.0` additions:
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- bench path/to/ported.ax
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- speedup "<legacy_cmd>" path/to/ported.ax 5
 
-# 4. Full regression sweep (77 pass + 37 fail_compile)
+# 4. Full regression sweep (95 pass + 42 fail_compile)
 Get-ChildItem tests\pass\*.ax | ForEach-Object { .\bin\axc.exe run $_.FullName }
 Get-ChildItem tests\fail_compile\*.ax | ForEach-Object { .\bin\axc.exe check $_.FullName }
 ```
