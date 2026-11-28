@@ -22,6 +22,7 @@ use std::os
 use std::str
 use std::fs
 use std::sys
+use std::ffi
 
 // --- Literal Type Identifiers (100% synced with `compiler_ax/tokens_ast.ax`) ---
 fn span_lit_none() -> i64       { return 0 }
@@ -95,6 +96,7 @@ struct SpanPatchBatch {
     ops: IntBuf       // 4 words/op: [span_id, val_soff, val_slen, expect_hash_mode (0=auto, 1=explicit, -1=skip)]
     hashes: IntBuf    // 1 word/op: explicit expected hash (if mode == 1)
     val_pool: ByteBuf
+    val_pool_cap: i64
     overflowed: bool
 }
 
@@ -530,7 +532,12 @@ fn span_validate_css_color(c: str) -> bool {
 // Strict literal validator & canonical formatter (blocks CWE-94 code injection into `.ax` files!)
 fn span_format_validated_literal(lit_type: i64, flags: i64, raw_val: str, out: ByteBuf) -> bool {
     n := str_len(raw_val)
-    if n == 0 or n > 4096 { return false }
+    if n > 4096 { return false }
+    if n == 0 {
+        if lit_type == span_lit_str_dq() { buf_push(out, 34); buf_push(out, 34); return true }
+        if lit_type == span_lit_str_sq() { buf_push(out, 39); buf_push(out, 39); return true }
+        return false
+    }
     mut ci := 0
     while ci < n {
         if str_byte(raw_val, ci) == 0 { return false }
@@ -862,6 +869,10 @@ fn _ss_parse_file_spans(mut eng: SourceSpanEngine, fid: i64) -> i64 {
 
     while i < f_slen and not syntax_err {
         b := buf_get(eng.src_arena, f_soff + i)
+        if b == 0 {
+            syntax_err = true
+            break
+        }
         if b == 32 or b == 9 or b == 13 {
             i += 1
             continue
@@ -1746,7 +1757,7 @@ fn span_engine_find_by_role(eng: SourceSpanEngine, file_id: i64, role: i64, nth:
 // ==============================================================================
 
 fn span_batch_new() -> SpanPatchBatch {
-    return SpanPatchBatch(ops = ibuf_new(256 * 4), hashes = ibuf_new(256), val_pool = buf_new(16384), overflowed = false)
+    return SpanPatchBatch(ops = ibuf_new(256 * 4), hashes = ibuf_new(256), val_pool = buf_new(16384), val_pool_cap = 16384, overflowed = false)
 }
 
 fn span_batch_free(move b: SpanPatchBatch) {
@@ -1762,12 +1773,14 @@ fn _ss_batch_push_impl(mut b: SpanPatchBatch, span_id: i64, new_val: str, hmode:
         return
     }
     voff := buf_len(b.val_pool)
-    if voff + vn + 16 > 16384 {
-        // Grow `val_pool` cleanly on large multi-KB string batches (zero OOB!)
-        grown := buf_new((voff + vn + 1024) * 2)
+    if voff + vn + 16 > b.val_pool_cap {
+        // Geometric growth (zero O(N^2) heap thrashing and zero OOB!)
+        new_cap := (voff + vn + 1024) * 2
+        grown := buf_new(new_cap)
         if voff > 0 { buf_push_str(grown, buf_slice_str(b.val_pool, 0, voff)) }
         buf_free(move b.val_pool)
         b.val_pool = grown
+        b.val_pool_cap = new_cap
     }
     buf_push_str(b.val_pool, new_val)
     ibuf_push(b.ops, span_id)
@@ -1775,6 +1788,19 @@ fn _ss_batch_push_impl(mut b: SpanPatchBatch, span_id: i64, new_val: str, hmode:
     ibuf_push(b.ops, vn)
     ibuf_push(b.ops, hmode)
     ibuf_push(b.hashes, expect_hash)
+}
+
+// CWE-59 Symlink / Junction guard: refuses to write over a Win32 reparse point target!
+fn _ss_is_reparse_point(path: str) -> bool {
+    k := ffi_open("kernel32.dll", "", "")
+    if k == 0 { return false }
+    f_attr := ffi_sym(k, "GetFileAttributesA")
+    if f_attr == 0 { return false }
+    cp := ffi_cstr(path)
+    if cp == 0 { return false }
+    attr := ffi_call1(f_attr, cp) & 0xFFFFFFFF
+    ffi_free(cp)
+    return attr != 0xFFFFFFFF and (attr & 0x400) != 0
 }
 
 fn span_batch_push(mut b: SpanPatchBatch, span_id: i64, new_val: str) {
@@ -1895,9 +1921,10 @@ fn span_batch_apply(mut eng: SourceSpanEngine, move batch: SpanPatchBatch, write
         f_slen := ibuf_get(eng.files_meta, fid * 6 + 3)
         if bst < 0 or ben <= bst or ben > f_slen { err_code = span_err_bad_span(); break }
 
-        // Pre-flight disk path safety check BEFORE mutating ANY file or memory
+        // Pre-flight disk path & symlink safety check BEFORE mutating ANY file or memory
         if write_disk and eng.disk_sync {
-            if not span_is_safe_ax_path(span_engine_file_path(eng, fid)) {
+            fp_chk := span_engine_file_path(eng, fid)
+            if not span_is_safe_ax_path(fp_chk) or _ss_is_reparse_point(fp_chk) {
                 err_code = span_err_unsafe_path()
                 break
             }
@@ -1980,6 +2007,26 @@ fn span_batch_apply(mut eng: SourceSpanEngine, move batch: SpanPatchBatch, write
         return HotCompileStats(ok = false, err_code = err_code, patch_us = 0, compile_us = 0, total_us = 0, span_count = scnt, patched_count = 0, revision = eng.revision)
     }
 
+    // Pre-reserve atomic undo ring capacity for the ENTIRE transaction so a multi-span/multi-file
+    // transaction is NEVER split across an undo ring reset!
+    mut txn_undo_bytes := 64
+    mut ti_u := 0
+    while ti_u < ocnt {
+        rb := ti_u * 6
+        txn_undo_bytes += (ibuf_get(recs, rb + 2) - ibuf_get(recs, rb + 1)) + ibuf_get(recs, rb + 4) + 16
+        ti_u += 1
+    }
+    if eng.undo_pos < eng.undo_len {
+        ibuf_truncate(eng.undo_ops, eng.undo_pos * 7)
+        eng.undo_len = eng.undo_pos
+    }
+    if eng.undo_len + ocnt >= 4090 or buf_len(eng.undo_bytes) + txn_undo_bytes > 262144 {
+        ibuf_truncate(eng.undo_ops, 0)
+        buf_truncate(eng.undo_bytes, 0)
+        eng.undo_pos = 0
+        eng.undo_len = 0
+    }
+
     // Apply single-pass O(N) byte splice per touched file + atomic disk sync!
     // Undo entries are buffered and pushed ONLY AFTER disk write + arena replace succeed (atomic undo invariant).
     txn_id := eng.next_txn_id
@@ -2058,10 +2105,10 @@ fn span_batch_apply(mut eng: SourceSpanEngine, move batch: SpanPatchBatch, write
                     buf_push_str(out_buf, buf_slice_str(eng.src_arena, f_soff + cur, f_soff + f_slen))
                 }
 
-                // Atomic disk persistence when enabled (safe `.ax` path + crash-safe `fs_atomic_write`!)
+                // Atomic disk persistence when enabled (safe `.ax` path + symlink guard + crash-safe `fs_atomic_write`!)
                 if write_disk and eng.disk_sync {
                     fpath := span_engine_file_path(eng, fi)
-                    if not span_is_safe_ax_path(fpath) {
+                    if not span_is_safe_ax_path(fpath) or _ss_is_reparse_point(fpath) {
                         err_code = span_err_unsafe_path()
                     } else if not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
                         err_code = span_err_io()
@@ -2287,7 +2334,7 @@ fn span_engine_undo(mut eng: SourceSpanEngine, write_disk: bool = true) -> HotCo
 
         if write_disk and eng.disk_sync {
             fpath := span_engine_file_path(eng, fid)
-            if not span_is_safe_ax_path(fpath) or not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
+            if not span_is_safe_ax_path(fpath) or _ss_is_reparse_point(fpath) or not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
                 buf_free(move out_buf)
                 eng.undo_pos += 1
                 return HotCompileStats(ok = false, err_code = span_err_io(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = undone, revision = eng.revision)
@@ -2348,7 +2395,7 @@ fn span_engine_redo(mut eng: SourceSpanEngine, write_disk: bool = true) -> HotCo
 
         if write_disk and eng.disk_sync {
             fpath := span_engine_file_path(eng, fid)
-            if not span_is_safe_ax_path(fpath) or not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
+            if not span_is_safe_ax_path(fpath) or _ss_is_reparse_point(fpath) or not fs_atomic_write(fpath, buf_slice_str(out_buf, 0, buf_len(out_buf))) {
                 buf_free(move out_buf)
                 return HotCompileStats(ok = false, err_code = span_err_io(), patch_us = 0, compile_us = 0, total_us = 0, span_count = span_engine_span_count(eng), patched_count = redone, revision = eng.revision)
             }
