@@ -23,6 +23,7 @@ const NATIVE_ONLY = new Set([
   "54_sec_test_library_suite.ax",
   "54_v1_2_ds_math_auth_db_ir.ax",
   "55_threading_socket_requests_hostile.ax",
+  "57_frame_pure_blake2b_vram_cache.ax",
   "60_extern_callback_abi_and_audio.ax",
   "60_phase3_fonts_3d_tex_aot_full_suite.ax",
   "61_security_phase4_hostile.ax",

@@ -1,0 +1,1328 @@
+// Axon Frame-Pure Deterministic Graphics & Auto BLAKE2b-256 VRAM Texture Cache (`std/frame_cache.ax`)
+// 100% Pure Axon, Zero External Imports, Zero GC, Thread-Safe for 4-8 Parallel Frame Renders.
+// Auto-imported by `axc` when any function uses `@frame_pure`.
+// Implements:
+//   - RFC 7693 Streaming `BLAKE2b-256` (`out_len = 32`, `--shield`-safe `+%`/`ushr64`)
+//   - TLV Domain-Separated Input Hashing (prevents key-confusion & ASLR/pointer leakage)
+//   - Lock-Guarded Thread-Safe VRAM Texture & Scalar Cache with `t`-Invariant Eviction Protection
+//   - Quiescent-Barrier Retired Buffer List (eliminates concurrent eviction UAF)
+//   - Immutable-on-Cache `VramTex` Pixel Buffers & Deterministic Porter-Duff Alpha Compositing
+
+// --- Core Cache & Texture Types (100% Value Handles: Zero Perceus Double-Free Across Threads) ---
+
+struct FrameKey {
+    h0: i64
+    h1: i64
+    h2: i64
+    h3: i64
+}
+
+struct FrameScalarHit {
+    hit: i64
+    val: i64
+}
+
+struct FrameF64Hit {
+    hit: i64
+    val: f64
+}
+
+// `flags` bitmask:
+//   bit 0 (1): `VRAM_FLAG_CACHED_IMMUTABLE` (resident in VRAM cache; writes refused)
+//   bit 1 (2): `VRAM_FLAG_T_INVARIANT`      (statically proven independent of `t`)
+//   bit 2 (4): `VRAM_FLAG_CACHE_HIT`        (returned directly from VRAM cache without recompute)
+struct VramTex {
+    tex_id: i64
+    width: i64
+    height: i64
+    vram_ptr: i64
+    h0: i64
+    h1: i64
+    h2: i64
+    h3: i64
+    flags: i64
+}
+
+// ============================================================================
+// 1. Self-Contained RFC 7693 Streaming `BLAKE2b-256` (Single 512B Slab Context)
+// ============================================================================
+// `ctx` layout (512 bytes, 64-byte aligned, indexed as i64 words 0..63 or u8 bytes 0..511):
+//   words  0.. 7 (bytes   0.. 63): state `h[0..7]`
+//   bytes 64..191 (words 8.. 23):  128-byte message block buffer `buf`
+//   word  24 (byte 192):           `buflen` (0..128)
+//   word  25 (byte 200):           `t_lo` (byte counter low 64 bits)
+//   word  26 (byte 208):           `t_hi` (byte counter high 64 bits)
+//   words 27..42 (bytes 216..343): compression work vector `v[0..15]`
+//   words 43..58 (bytes 344..471): block message words `m[0..15]`
+//   word  59 (byte 472):           `tmp_f64` scratch for bit-exact IEEE-754 f64 -> i64
+
+@inline
+fn _fc_rotr64(x: i64, n: i64) -> i64 {
+    return ushr64(x, n) | (x << (64 - n))
+}
+
+fn _fc_b2b_iv(i: i64) -> i64 {
+    if i == 0 { return (0x6a09e667 << 32) | 0xf3bcc908 }
+    if i == 1 { return (0xbb67ae85 << 32) | 0x84caa73b }
+    if i == 2 { return (0x3c6ef372 << 32) | 0xfe94f82b }
+    if i == 3 { return (0xa54ff53a << 32) | 0x5f1d36f1 }
+    if i == 4 { return (0x510e527f << 32) | 0xade682d1 }
+    if i == 5 { return (0x9b05688c << 32) | 0x2b3e6c1f }
+    if i == 6 { return (0x1f83d9ab << 32) | 0xfb41bd6b }
+    return (0x5be0cd19 << 32) | 0x137e2179
+}
+
+fn _fc_b2b_sigma(r_mod10: i64, k: i64) -> i64 {
+    if r_mod10 == 0 { return k }
+    mut lo := 0
+    mut hi := 0
+    if r_mod10 == 1      { lo = 0x6DF984AE; hi = 0x357B20C1 }
+    else if r_mod10 == 2 { lo = 0xDF250C8B; hi = 0x491763EA }
+    else if r_mod10 == 3 { lo = 0xEBCD1397; hi = 0x8F04A562 }
+    else if r_mod10 == 4 { lo = 0xFA427509; hi = 0xD386CB1E }
+    else if r_mod10 == 5 { lo = 0x38B0A6C2; hi = 0x91EF57D4 }
+    else if r_mod10 == 6 { lo = 0xA4DEF15C; hi = 0xB8293670 }
+    else if r_mod10 == 7 { lo = 0x931CE7BD; hi = 0xA2684F05 }
+    else if r_mod10 == 8 { lo = 0x803B9EF6; hi = 0x5A417D2C }
+    else                 { lo = 0x5167482A; hi = 0x0DC3E9BF }
+    if k < 8 { return ushr64(lo, k * 4) & 15 }
+    return ushr64(hi, (k - 8) * 4) & 15
+}
+
+fn _fc_b2b_g(ctx: i64, a: i64, b: i64, c: i64, d: i64, x: i64, y: i64) {
+    unsafe {
+    vb_off := 27
+    mut va := ptr_read_i64(ctx, vb_off + a) +% ptr_read_i64(ctx, vb_off + b) +% x
+    mut vd := _fc_rotr64(ptr_read_i64(ctx, vb_off + d) ^ va, 32)
+    mut vc := ptr_read_i64(ctx, vb_off + c) +% vd
+    mut vb := _fc_rotr64(ptr_read_i64(ctx, vb_off + b) ^ vc, 24)
+    va = va +% vb +% y
+    vd = _fc_rotr64(vd ^ va, 16)
+    vc = vc +% vd
+    vb = _fc_rotr64(vb ^ vc, 63)
+    ptr_write_i64(ctx, vb_off + a, va)
+    ptr_write_i64(ctx, vb_off + b, vb)
+    ptr_write_i64(ctx, vb_off + c, vc)
+    ptr_write_i64(ctx, vb_off + d, vd)
+    }
+}
+
+fn _fc_b2b_compress(ctx: i64, inc_bytes: i64, is_last: bool) {
+    unsafe {
+    old_lo := ptr_read_i64(ctx, 25)
+    new_lo := old_lo +% inc_bytes
+    ptr_write_i64(ctx, 25, new_lo)
+    sign_bit := 1 << 63
+    mut t_hi := ptr_read_i64(ctx, 26)
+    if (new_lo ^ sign_bit) < (old_lo ^ sign_bit) {
+        t_hi = t_hi +% 1
+        ptr_write_i64(ctx, 26, t_hi)
+    }
+
+    // Load 16 little-endian 64-bit words from `buf` (bytes 64..191) into `m[0..15]` (words 43..58)
+    mut w := 0
+    while w < 16 {
+        mut word := 0
+        mut bi := 0
+        while bi < 8 {
+            b := ptr_read_u8(ctx, 64 + w * 8 + bi) & 255
+            word = word | (b << (bi * 8))
+            bi += 1
+        }
+        ptr_write_i64(ctx, 43 + w, word)
+        w += 1
+    }
+
+    mut i := 0
+    while i < 8 {
+        ptr_write_i64(ctx, 27 + i, ptr_read_i64(ctx, i))
+        ptr_write_i64(ctx, 35 + i, _fc_b2b_iv(i))
+        i += 1
+    }
+    ptr_write_i64(ctx, 39, ptr_read_i64(ctx, 39) ^ new_lo)
+    ptr_write_i64(ctx, 40, ptr_read_i64(ctx, 40) ^ t_hi)
+    if is_last {
+        ptr_write_i64(ctx, 41, ptr_read_i64(ctx, 41) ^ -1)
+    }
+
+    mut r := 0
+    while r < 12 {
+        rm := r % 10
+        _fc_b2b_g(ctx, 0, 4,  8, 12, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  0)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  1)))
+        _fc_b2b_g(ctx, 1, 5,  9, 13, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  2)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  3)))
+        _fc_b2b_g(ctx, 2, 6, 10, 14, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  4)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  5)))
+        _fc_b2b_g(ctx, 3, 7, 11, 15, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  6)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  7)))
+        _fc_b2b_g(ctx, 0, 5, 10, 15, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  8)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm,  9)))
+        _fc_b2b_g(ctx, 1, 6, 11, 12, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm, 10)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm, 11)))
+        _fc_b2b_g(ctx, 2, 7,  8, 13, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm, 12)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm, 13)))
+        _fc_b2b_g(ctx, 3, 4,  9, 14, ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm, 14)), ptr_read_i64(ctx, 43 + _fc_b2b_sigma(rm, 15)))
+        r += 1
+    }
+
+    i = 0
+    while i < 8 {
+        hv := ptr_read_i64(ctx, i) ^ ptr_read_i64(ctx, 27 + i) ^ ptr_read_i64(ctx, 35 + i)
+        ptr_write_i64(ctx, i, hv)
+        i += 1
+    }
+    }
+}
+
+fn _fc_b2b_ctx_new() -> i64 {
+    unsafe {
+    ctx := mem_alloc_aligned(512)
+    if ctx == 0 { return 0 }
+    mem_set(ctx, 0, 512)
+    mut i := 0
+    while i < 8 {
+        ptr_write_i64(ctx, i, _fc_b2b_iv(i))
+        i += 1
+    }
+    // Parameter block P[0] = 0x01010000 ^ 32 (unkeyed BLAKE2b-256, fanout=1, depth=1)
+    ptr_write_i64(ctx, 0, ptr_read_i64(ctx, 0) ^ (0x01010000 ^ 32))
+    return ctx
+    }
+}
+
+fn _fc_b2b_push_u8(ctx: i64, b: i64) {
+    unsafe {
+    if ctx == 0 { return }
+    mut blen := ptr_read_i64(ctx, 24)
+    if blen == 128 {
+        _fc_b2b_compress(ctx, 128, false)
+        blen = 0
+    }
+    ptr_write_u8(ctx, 64 + blen, b & 255)
+    ptr_write_i64(ctx, 24, blen + 1)
+    }
+}
+
+fn _fc_b2b_push_u64_le(ctx: i64, val: i64) {
+    if ctx == 0 { return }
+    mut v := val
+    mut i := 0
+    while i < 8 {
+        _fc_b2b_push_u8(ctx, v & 255)
+        v = ushr64(v, 8)
+        i += 1
+    }
+}
+
+fn _fc_b2b_push_raw_bytes(ctx: i64, raw_ptr: i64, nbytes: i64) {
+    unsafe {
+    if ctx == 0 or raw_ptr == 0 or nbytes <= 0 { return }
+    mut pos := 0
+    while pos < nbytes {
+        mut blen := ptr_read_i64(ctx, 24)
+        if blen == 128 {
+            _fc_b2b_compress(ctx, 128, false)
+            blen = 0
+            ptr_write_i64(ctx, 24, 0)
+        }
+        mut avail := 128 - blen
+        rem := nbytes - pos
+        if rem < avail { avail = rem }
+        mut k := 0
+        while k < avail {
+            ptr_write_u8(ctx, 64 + blen + k, ptr_read_u8(raw_ptr, pos + k))
+            k += 1
+        }
+        ptr_write_i64(ctx, 24, blen + avail)
+        pos += avail
+    }
+    }
+}
+
+fn _fc_b2b_finish_and_free(ctx: i64) -> FrameKey {
+    unsafe {
+    if ctx == 0 {
+        return FrameKey(h0 = 0, h1 = 0, h2 = 0, h3 = 0)
+    }
+    blen := ptr_read_i64(ctx, 24)
+    mut i := blen
+    while i < 128 {
+        ptr_write_u8(ctx, 64 + i, 0)
+        i += 1
+    }
+    _fc_b2b_compress(ctx, blen, true)
+    k := FrameKey(
+        h0 = ptr_read_i64(ctx, 0),
+        h1 = ptr_read_i64(ctx, 1),
+        h2 = ptr_read_i64(ctx, 2),
+        h3 = ptr_read_i64(ctx, 3)
+    )
+    mem_free_aligned(ctx)
+    return k
+    }
+}
+
+fn _fc_framekey_to_hex(k: FrameKey) -> str {
+    out := buf_new(68)
+    mut wi := 0
+    while wi < 4 {
+        mut w := k.h0
+        if wi == 1 { w = k.h1 }
+        else if wi == 2 { w = k.h2 }
+        else if wi == 3 { w = k.h3 }
+        mut bi := 0
+        while bi < 8 {
+            bv := ushr64(w, bi * 8) & 255
+            hi := (bv >> 4) & 15
+            lo := bv & 15
+            buf_push(out, if hi < 10 { 48 + hi } else { 87 + hi })
+            buf_push(out, if lo < 10 { 48 + lo } else { 87 + lo })
+            bi += 1
+        }
+        wi += 1
+    }
+    s := "" + buf_slice_str(out, 0, buf_len(out))
+    buf_free(move out)
+    return s
+}
+
+// Public RFC 7693 BLAKE2b-256 hex digest helper (pure & deterministic).
+fn fc_blake2b_256_hex(msg: str) -> str {
+    ctx := _fc_b2b_ctx_new()
+    if ctx == 0 { return "" }
+    n := str_len(msg)
+    mut i := 0
+    while i < n {
+        _fc_b2b_push_u8(ctx, str_byte(msg, i))
+        i += 1
+    }
+    k := _fc_b2b_finish_and_free(ctx)
+    return _fc_framekey_to_hex(k)
+}
+
+fn _fc_tex_dims_valid(w: i64, h: i64) -> bool {
+    if w <= 0 or h <= 0 or w > 16384 or h > 16384 { return false }
+    pixels := w * h
+    return pixels > 0 and pixels <= 67108864
+}
+
+fn _fc_hash_tex_content(tex: VramTex) -> FrameKey {
+    ctx := _fc_b2b_ctx_new()
+    if ctx == 0 { return FrameKey(h0 = 0, h1 = 0, h2 = 0, h3 = 0) }
+    // Domain tag for pixel content digest ("AXON_TEX_PIX_V1\0")
+    _fc_b2b_push_u64_le(ctx, (0x5845545F << 32) | 0x4E4F5841)
+    _fc_b2b_push_u64_le(ctx, (0x0031565F << 32) | 0x5849505F)
+    _fc_b2b_push_u64_le(ctx, tex.width)
+    _fc_b2b_push_u64_le(ctx, tex.height)
+    if tex.vram_ptr != 0 and _fc_tex_dims_valid(tex.width, tex.height) {
+        nbytes := tex.width * tex.height * 4
+        _fc_b2b_push_raw_bytes(ctx, tex.vram_ptr, nbytes)
+    }
+    return _fc_b2b_finish_and_free(ctx)
+}
+
+// ============================================================================
+// 2. Compiler-Targeted TLV Key Builders (Domain-Separated, Zero Key-Confusion)
+// ============================================================================
+
+fn _fc_key_begin(site_id: i64, arg_cnt: i64, is_t_inv: i64) -> i64 {
+    ctx := _fc_b2b_ctx_new()
+    if ctx == 0 { return 0 }
+    // 16-byte domain tag: "AXON_FP_B2B_V1\0\0"
+    _fc_b2b_push_u64_le(ctx, (0x5F50465F << 32) | 0x4E4F5841)
+    _fc_b2b_push_u64_le(ctx, (0x00003156 << 32) | 0x5F423242)
+    _fc_b2b_push_u64_le(ctx, site_id)
+    _fc_b2b_push_u64_le(ctx, arg_cnt)
+    _fc_b2b_push_u64_le(ctx, is_t_inv)
+    return ctx
+}
+
+fn _fc_key_i64(ctx: i64, v: i64) {
+    if ctx == 0 { return }
+    _fc_b2b_push_u8(ctx, 1)
+    _fc_b2b_push_u64_le(ctx, v)
+}
+
+fn _fc_key_f64(ctx: i64, v: f64) {
+    unsafe {
+    if ctx == 0 { return }
+    ptr_write_f64(ctx, 59, v)
+    bits := ptr_read_i64(ctx, 59)
+    _fc_b2b_push_u8(ctx, 2)
+    _fc_b2b_push_u64_le(ctx, bits)
+    }
+}
+
+fn _fc_key_bool(ctx: i64, v: bool) {
+    if ctx == 0 { return }
+    _fc_b2b_push_u8(ctx, 3)
+    if v { _fc_b2b_push_u8(ctx, 1) } else { _fc_b2b_push_u8(ctx, 0) }
+}
+
+fn _fc_key_str(ctx: i64, s: str) {
+    if ctx == 0 { return }
+    n := str_len(s)
+    _fc_b2b_push_u8(ctx, 4)
+    _fc_b2b_push_u64_le(ctx, n)
+    mut i := 0
+    while i < n {
+        _fc_b2b_push_u8(ctx, str_byte(s, i))
+        i += 1
+    }
+}
+
+fn _fc_key_tex(ctx: i64, tex: VramTex) {
+    if ctx == 0 { return }
+    _fc_b2b_push_u8(ctx, 5)
+    _fc_b2b_push_u64_le(ctx, tex.width)
+    _fc_b2b_push_u64_le(ctx, tex.height)
+    // Content-addressed digest ONLY (never hash raw `vram_ptr` or thread-order `tex_id`!)
+    if (tex.flags & 1) != 0 {
+        _fc_b2b_push_u64_le(ctx, tex.h0)
+        _fc_b2b_push_u64_le(ctx, tex.h1)
+        _fc_b2b_push_u64_le(ctx, tex.h2)
+        _fc_b2b_push_u64_le(ctx, tex.h3)
+    } else {
+        ck := _fc_hash_tex_content(tex)
+        _fc_b2b_push_u64_le(ctx, ck.h0)
+        _fc_b2b_push_u64_le(ctx, ck.h1)
+        _fc_b2b_push_u64_le(ctx, ck.h2)
+        _fc_b2b_push_u64_le(ctx, ck.h3)
+    }
+}
+
+fn _fc_key_dec(ctx: i64, v: dec) {
+    if ctx == 0 { return }
+    _fc_b2b_push_u8(ctx, 6)
+    _fc_b2b_push_u64_le(ctx, v as i64)
+}
+
+fn _fc_key_finish(ctx: i64) -> FrameKey {
+    return _fc_b2b_finish_and_free(ctx)
+}
+
+// ============================================================================
+// 3. Thread-Safe Lock-Guarded VRAM Cache (4096 Entries, Full 256-Bit Keys)
+// ============================================================================
+// Header layout (`hdr` = 16 i64 words = 128 bytes):
+//   [0]  = spinlock (0=free, 1=held)
+//   [1]  = cap (4096 slots, power of 2)
+//   [2]  = slots_ptr (cap * 16 * 8 = cap * 128 bytes)
+//   [3]  = count (occupied slots)
+//   [4]  = tick (LRU clock)
+//   [5]  = hits
+//   [6]  = misses
+//   [7]  = t_inv_hits
+//   [8]  = t_inv_entries
+//   [9]  = evictions
+//   [10] = next_tex_id (starts at 1)
+//   [11] = vram_used_bytes (live + retired)
+//   [12] = vram_budget_bytes (default 256 MB = 268435456)
+//   [13] = retired_head (linked list of `[next, ptr, bytes]` nodes for UAF-safe quiescent free)
+//   [14] = retired_count
+//   [15] = stores
+//
+// Slot layout (`base = slot * 16` i64 words):
+//   [0..3]  = key h0..h3 (full 256-bit BLAKE2b digest)
+//   [4]     = state (0=empty, 1=VramTex, 2=i64/bool, 3=f64)
+//   [5]     = is_t_inv (0 or 1)
+//   [6]     = last_tick
+//   [7]     = val_tex_id / scalar_val
+//   [8]     = val_width
+//   [9]     = val_height
+//   [10]    = val_vram_ptr (uniquely owned by this slot when state==1)
+//   [11]    = val_flags
+//   [12..15]= tex content digest h0..h3
+
+fn _fc_ensure_cache() -> i64 {
+    unsafe {
+    root := vram_cache_root_ptr()
+    if root == 0 { return 0 }
+    cur := atomic_load_i64(root, 0)
+    if cur != 0 { return cur }
+
+    cap := 4096
+    hdr := mem_alloc_aligned(128)
+    slots := mem_alloc_aligned(cap * 128)
+    if hdr == 0 or slots == 0 {
+        if hdr != 0 { mem_free_aligned(hdr) }
+        if slots != 0 { mem_free_aligned(slots) }
+        return 0
+    }
+    mem_set(hdr, 0, 128)
+    mem_set(slots, 0, cap * 128)
+    ptr_write_i64(hdr, 1, cap)
+    ptr_write_i64(hdr, 2, slots)
+    ptr_write_i64(hdr, 10, 1)
+    ptr_write_i64(hdr, 12, 268435456)
+
+    prev := atomic_cas_i64(root, 0, 0, hdr)
+    if prev != 0 {
+        // Another thread initialized first; free our duplicate cleanly!
+        mem_free_aligned(slots)
+        mem_free_aligned(hdr)
+        return prev
+    }
+    return hdr
+    }
+}
+
+fn _fc_lock(hdr: i64) {
+    unsafe {
+    while atomic_cas_i64(hdr, 0, 0, 1) != 0 {
+        cpu_pause()
+    }
+    }
+}
+
+fn _fc_unlock(hdr: i64) {
+    unsafe {
+    atomic_store_rel_i64(hdr, 0, 0)
+    }
+}
+
+fn _fc_retire_vram_locked(hdr: i64, vptr: i64, nbytes: i64) {
+    unsafe {
+    if vptr == 0 { return }
+    node := mem_alloc_aligned(32)
+    if node == 0 {
+        // Cannot allocate retire node; keep pointer leaked until process exit rather than risking UAF.
+        return
+    }
+    old_head := ptr_read_i64(hdr, 13)
+    ptr_write_i64(node, 0, old_head)
+    ptr_write_i64(node, 1, vptr)
+    ptr_write_i64(node, 2, nbytes)
+    ptr_write_i64(hdr, 13, node)
+    ptr_write_i64(hdr, 14, ptr_read_i64(hdr, 14) + 1)
+    }
+}
+
+fn _fc_empty_tex() -> VramTex {
+    return VramTex(
+        tex_id = 0, width = 0, height = 0, vram_ptr = 0,
+        h0 = 0, h1 = 0, h2 = 0, h3 = 0, flags = 0
+    )
+}
+
+fn _fc_tex_is_hit(tex: VramTex) -> bool {
+    return (tex.flags & 4) != 0
+}
+
+fn _fc_lookup_tex(k: FrameKey) -> VramTex {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return _fc_empty_tex() }
+    _fc_lock(hdr)
+    cap := ptr_read_i64(hdr, 1)
+    slots := ptr_read_i64(hdr, 2)
+    mask := cap - 1
+    mut slot := k.h0 & mask
+    mut probes := 0
+    while probes < 32 {
+        base := slot * 16
+        st := ptr_read_i64(slots, base + 4)
+        if st == 0 { break }
+        if st == 1 and
+           ptr_read_i64(slots, base) == k.h0 and
+           ptr_read_i64(slots, base + 1) == k.h1 and
+           ptr_read_i64(slots, base + 2) == k.h2 and
+           ptr_read_i64(slots, base + 3) == k.h3 {
+            tick := ptr_read_i64(hdr, 4) + 1
+            ptr_write_i64(hdr, 4, tick)
+            ptr_write_i64(slots, base + 6, tick)
+            ptr_write_i64(hdr, 5, ptr_read_i64(hdr, 5) + 1)
+            if ptr_read_i64(slots, base + 5) != 0 {
+                ptr_write_i64(hdr, 7, ptr_read_i64(hdr, 7) + 1)
+            }
+            res := VramTex(
+                tex_id = ptr_read_i64(slots, base + 7),
+                width = ptr_read_i64(slots, base + 8),
+                height = ptr_read_i64(slots, base + 9),
+                vram_ptr = ptr_read_i64(slots, base + 10),
+                h0 = ptr_read_i64(slots, base + 12),
+                h1 = ptr_read_i64(slots, base + 13),
+                h2 = ptr_read_i64(slots, base + 14),
+                h3 = ptr_read_i64(slots, base + 15),
+                flags = ptr_read_i64(slots, base + 11) | 4
+            )
+            _fc_unlock(hdr)
+            return res
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    ptr_write_i64(hdr, 6, ptr_read_i64(hdr, 6) + 1)
+    _fc_unlock(hdr)
+    return _fc_empty_tex()
+    }
+}
+
+fn _fc_store_tex(k: FrameKey, tex: VramTex, is_t_inv: i64) -> VramTex {
+    unsafe {
+    if tex.vram_ptr == 0 or not _fc_tex_dims_valid(tex.width, tex.height) {
+        return tex
+    }
+    nbytes := tex.width * tex.height * 4
+    // Compute deterministic pixel content digest BEFORE acquiring lock (keeps critical section tiny!)
+    mut ck := FrameKey(h0 = tex.h0, h1 = tex.h1, h2 = tex.h2, h3 = tex.h3)
+    if (tex.flags & 1) == 0 {
+        ck = _fc_hash_tex_content(tex)
+    }
+
+    // If `tex` is already immutable-owned by another cache slot, clone pixel bytes so each slot uniquely owns its VRAM buffer!
+    mut own_ptr := tex.vram_ptr
+    mut cloned := false
+    if (tex.flags & 1) != 0 {
+        cp := mem_alloc_aligned(nbytes + 64)
+        if cp == 0 {
+            return tex
+        }
+        _ := mem_copy(cp, tex.vram_ptr, nbytes)
+        own_ptr = cp
+        cloned = true
+    }
+
+    hdr := _fc_ensure_cache()
+    if hdr == 0 {
+        if cloned { mem_free_aligned(own_ptr) }
+        return tex
+    }
+    _fc_lock(hdr)
+
+    cap := ptr_read_i64(hdr, 1)
+    slots := ptr_read_i64(hdr, 2)
+    mask := cap - 1
+    used_b := ptr_read_i64(hdr, 11)
+    budget_b := ptr_read_i64(hdr, 12)
+
+    mut slot := k.h0 & mask
+    mut free_slot := -1
+    mut dyn_evict_slot := -1
+    mut dyn_oldest_tick := 0x7FFFFFFFFFFFFFFF
+    mut any_evict_slot := -1
+    mut any_oldest_tick := 0x7FFFFFFFFFFFFFFF
+
+    mut probes := 0
+    while probes < 32 {
+        base := slot * 16
+        st := ptr_read_i64(slots, base + 4)
+        if st == 0 {
+            if free_slot < 0 { free_slot = slot }
+            break
+        }
+        if st == 1 and
+           ptr_read_i64(slots, base) == k.h0 and
+           ptr_read_i64(slots, base + 1) == k.h1 and
+           ptr_read_i64(slots, base + 2) == k.h2 and
+           ptr_read_i64(slots, base + 3) == k.h3 {
+            // Concurrent worker already published the exact same key! Deduplicate cleanly with 0 leaks.
+            winner := VramTex(
+                tex_id = ptr_read_i64(slots, base + 7),
+                width = ptr_read_i64(slots, base + 8),
+                height = ptr_read_i64(slots, base + 9),
+                vram_ptr = ptr_read_i64(slots, base + 10),
+                h0 = ptr_read_i64(slots, base + 12),
+                h1 = ptr_read_i64(slots, base + 13),
+                h2 = ptr_read_i64(slots, base + 14),
+                h3 = ptr_read_i64(slots, base + 15),
+                flags = ptr_read_i64(slots, base + 11)
+            )
+            _fc_unlock(hdr)
+            if own_ptr != 0 and own_ptr != winner.vram_ptr {
+                mem_free_aligned(own_ptr)
+            }
+            return winner
+        }
+        lt := ptr_read_i64(slots, base + 6)
+        if ptr_read_i64(slots, base + 5) == 0 {
+            if lt < dyn_oldest_tick {
+                dyn_oldest_tick = lt
+                dyn_evict_slot = slot
+            }
+        }
+        if lt < any_oldest_tick {
+            any_oldest_tick = lt
+            any_evict_slot = slot
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+
+    // Enforce VRAM memory budget (overflow-safe subtraction prevents wraparound under `--shield`)
+    if nbytes > budget_b or used_b > budget_b - nbytes {
+        _fc_unlock(hdr)
+        if cloned { mem_free_aligned(own_ptr) }
+        return VramTex(
+            tex_id = tex.tex_id, width = tex.width, height = tex.height,
+            vram_ptr = tex.vram_ptr, h0 = ck.h0, h1 = ck.h1, h2 = ck.h2, h3 = ck.h3,
+            flags = tex.flags
+        )
+    }
+
+    mut target := free_slot
+    mut evicted := false
+    if target < 0 {
+        if dyn_evict_slot >= 0 {
+            target = dyn_evict_slot
+        } else {
+            target = any_evict_slot
+        }
+        evicted = true
+    }
+
+    tb := target * 16
+    if evicted {
+        old_st := ptr_read_i64(slots, tb + 4)
+        if old_st == 1 {
+            old_ptr := ptr_read_i64(slots, tb + 10)
+            old_b := ptr_read_i64(slots, tb + 8) * ptr_read_i64(slots, tb + 9) * 4
+            _fc_retire_vram_locked(hdr, old_ptr, old_b)
+        }
+        if ptr_read_i64(slots, tb + 5) != 0 {
+            ptr_write_i64(hdr, 8, ptr_read_i64(hdr, 8) - 1)
+        }
+        ptr_write_i64(hdr, 9, ptr_read_i64(hdr, 9) + 1)
+    } else {
+        ptr_write_i64(hdr, 3, ptr_read_i64(hdr, 3) + 1)
+    }
+
+    tick := ptr_read_i64(hdr, 4) + 1
+    ptr_write_i64(hdr, 4, tick)
+    tid := ptr_read_i64(hdr, 10)
+    ptr_write_i64(hdr, 10, tid + 1)
+    ptr_write_i64(hdr, 11, used_b + nbytes)
+    ptr_write_i64(hdr, 15, ptr_read_i64(hdr, 15) + 1)
+
+    mut fl := 1
+    if is_t_inv != 0 {
+        fl = fl | 2
+        ptr_write_i64(hdr, 8, ptr_read_i64(hdr, 8) + 1)
+    }
+
+    ptr_write_i64(slots, tb, k.h0)
+    ptr_write_i64(slots, tb + 1, k.h1)
+    ptr_write_i64(slots, tb + 2, k.h2)
+    ptr_write_i64(slots, tb + 3, k.h3)
+    ptr_write_i64(slots, tb + 4, 1)
+    ptr_write_i64(slots, tb + 5, if is_t_inv != 0 { 1 } else { 0 })
+    ptr_write_i64(slots, tb + 6, tick)
+    ptr_write_i64(slots, tb + 7, tid)
+    ptr_write_i64(slots, tb + 8, tex.width)
+    ptr_write_i64(slots, tb + 9, tex.height)
+    ptr_write_i64(slots, tb + 10, own_ptr)
+    ptr_write_i64(slots, tb + 11, fl)
+    ptr_write_i64(slots, tb + 12, ck.h0)
+    ptr_write_i64(slots, tb + 13, ck.h1)
+    ptr_write_i64(slots, tb + 14, ck.h2)
+    ptr_write_i64(slots, tb + 15, ck.h3)
+
+    _fc_unlock(hdr)
+    return VramTex(
+        tex_id = tid,
+        width = tex.width,
+        height = tex.height,
+        vram_ptr = own_ptr,
+        h0 = ck.h0,
+        h1 = ck.h1,
+        h2 = ck.h2,
+        h3 = ck.h3,
+        flags = fl
+    )
+    }
+}
+
+fn _fc_lookup_scalar_raw(k: FrameKey, want_st: i64) -> FrameScalarHit {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return FrameScalarHit(hit = 0, val = 0) }
+    _fc_lock(hdr)
+    cap := ptr_read_i64(hdr, 1)
+    slots := ptr_read_i64(hdr, 2)
+    mask := cap - 1
+    mut slot := k.h0 & mask
+    mut probes := 0
+    while probes < 32 {
+        base := slot * 16
+        st := ptr_read_i64(slots, base + 4)
+        if st == 0 { break }
+        if st == want_st and
+           ptr_read_i64(slots, base) == k.h0 and
+           ptr_read_i64(slots, base + 1) == k.h1 and
+           ptr_read_i64(slots, base + 2) == k.h2 and
+           ptr_read_i64(slots, base + 3) == k.h3 {
+            tick := ptr_read_i64(hdr, 4) + 1
+            ptr_write_i64(hdr, 4, tick)
+            ptr_write_i64(slots, base + 6, tick)
+            ptr_write_i64(hdr, 5, ptr_read_i64(hdr, 5) + 1)
+            if ptr_read_i64(slots, base + 5) != 0 {
+                ptr_write_i64(hdr, 7, ptr_read_i64(hdr, 7) + 1)
+            }
+            v := ptr_read_i64(slots, base + 7)
+            _fc_unlock(hdr)
+            return FrameScalarHit(hit = 1, val = v)
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    ptr_write_i64(hdr, 6, ptr_read_i64(hdr, 6) + 1)
+    _fc_unlock(hdr)
+    return FrameScalarHit(hit = 0, val = 0)
+    }
+}
+
+fn _fc_store_scalar_raw(k: FrameKey, raw_val: i64, st_kind: i64, is_t_inv: i64) {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return }
+    _fc_lock(hdr)
+    cap := ptr_read_i64(hdr, 1)
+    slots := ptr_read_i64(hdr, 2)
+    mask := cap - 1
+    mut slot := k.h0 & mask
+    mut free_slot := -1
+    mut dyn_evict_slot := -1
+    mut dyn_oldest_tick := 0x7FFFFFFFFFFFFFFF
+    mut any_evict_slot := -1
+    mut any_oldest_tick := 0x7FFFFFFFFFFFFFFF
+    mut probes := 0
+    while probes < 32 {
+        base := slot * 16
+        st := ptr_read_i64(slots, base + 4)
+        if st == 0 {
+            if free_slot < 0 { free_slot = slot }
+            break
+        }
+        if st == st_kind and
+           ptr_read_i64(slots, base) == k.h0 and
+           ptr_read_i64(slots, base + 1) == k.h1 and
+           ptr_read_i64(slots, base + 2) == k.h2 and
+           ptr_read_i64(slots, base + 3) == k.h3 {
+            _fc_unlock(hdr)
+            return
+        }
+        lt := ptr_read_i64(slots, base + 6)
+        if ptr_read_i64(slots, base + 5) == 0 {
+            if lt < dyn_oldest_tick {
+                dyn_oldest_tick = lt
+                dyn_evict_slot = slot
+            }
+        }
+        if lt < any_oldest_tick {
+            any_oldest_tick = lt
+            any_evict_slot = slot
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    mut target := free_slot
+    mut evicted := false
+    if target < 0 {
+        target = if dyn_evict_slot >= 0 { dyn_evict_slot } else { any_evict_slot }
+        evicted = true
+    }
+    tb := target * 16
+    if evicted {
+        if ptr_read_i64(slots, tb + 4) == 1 {
+            old_ptr := ptr_read_i64(slots, tb + 10)
+            old_b := ptr_read_i64(slots, tb + 8) * ptr_read_i64(slots, tb + 9) * 4
+            _fc_retire_vram_locked(hdr, old_ptr, old_b)
+        }
+        if ptr_read_i64(slots, tb + 5) != 0 {
+            ptr_write_i64(hdr, 8, ptr_read_i64(hdr, 8) - 1)
+        }
+        ptr_write_i64(hdr, 9, ptr_read_i64(hdr, 9) + 1)
+    } else {
+        ptr_write_i64(hdr, 3, ptr_read_i64(hdr, 3) + 1)
+    }
+    tick := ptr_read_i64(hdr, 4) + 1
+    ptr_write_i64(hdr, 4, tick)
+    ptr_write_i64(hdr, 15, ptr_read_i64(hdr, 15) + 1)
+    if is_t_inv != 0 {
+        ptr_write_i64(hdr, 8, ptr_read_i64(hdr, 8) + 1)
+    }
+    ptr_write_i64(slots, tb, k.h0)
+    ptr_write_i64(slots, tb + 1, k.h1)
+    ptr_write_i64(slots, tb + 2, k.h2)
+    ptr_write_i64(slots, tb + 3, k.h3)
+    ptr_write_i64(slots, tb + 4, st_kind)
+    ptr_write_i64(slots, tb + 5, if is_t_inv != 0 { 1 } else { 0 })
+    ptr_write_i64(slots, tb + 6, tick)
+    ptr_write_i64(slots, tb + 7, raw_val)
+    ptr_write_i64(slots, tb + 8, 0)
+    ptr_write_i64(slots, tb + 9, 0)
+    ptr_write_i64(slots, tb + 10, 0)
+    ptr_write_i64(slots, tb + 11, 0)
+    _fc_unlock(hdr)
+    }
+}
+
+fn _fc_lookup_i64(k: FrameKey) -> FrameScalarHit {
+    return _fc_lookup_scalar_raw(k, 2)
+}
+
+fn _fc_store_i64(k: FrameKey, val: i64, is_t_inv: i64) -> i64 {
+    _fc_store_scalar_raw(k, val, 2, is_t_inv)
+    return val
+}
+
+fn _fc_store_bool(k: FrameKey, val: bool, is_t_inv: i64) -> bool {
+    _fc_store_scalar_raw(k, if val { 1 } else { 0 }, 2, is_t_inv)
+    return val
+}
+
+fn _fc_lookup_f64(k: FrameKey) -> FrameF64Hit {
+    unsafe {
+    r := _fc_lookup_scalar_raw(k, 3)
+    if r.hit == 0 {
+        return FrameF64Hit(hit = 0, val = 0.0)
+    }
+    tmp := mem_alloc_aligned(16)
+    if tmp == 0 {
+        return FrameF64Hit(hit = 0, val = 0.0)
+    }
+    ptr_write_i64(tmp, 0, r.val)
+    fv := ptr_read_f64(tmp, 0)
+    mem_free_aligned(tmp)
+    return FrameF64Hit(hit = 1, val = fv)
+    }
+}
+
+fn _fc_store_f64(k: FrameKey, val: f64, is_t_inv: i64) -> f64 {
+    unsafe {
+    tmp := mem_alloc_aligned(16)
+    if tmp != 0 {
+        ptr_write_f64(tmp, 0, val)
+        bits := ptr_read_i64(tmp, 0)
+        mem_free_aligned(tmp)
+        _fc_store_scalar_raw(k, bits, 3, is_t_inv)
+    }
+    return val
+    }
+}
+
+// ============================================================================
+// 4. Pure Procedural `VramTex` Graphics Primitives (Safe in `@frame_pure`)
+// ============================================================================
+// Pixel format: packed 32-bit RGBA `0xAARRGGBB` (little-endian 4 bytes per pixel).
+
+fn vram_tex_new(w: i64, h: i64) -> VramTex {
+    unsafe {
+    if w <= 0 or h <= 0 or w > 16384 or h > 16384 {
+        return _fc_empty_tex()
+    }
+    pixels := w * h
+    if pixels <= 0 or pixels > 67108864 {
+        return _fc_empty_tex()
+    }
+    nbytes := pixels * 4
+    p := mem_alloc_aligned(nbytes + 64)
+    if p == 0 {
+        return _fc_empty_tex()
+    }
+    mem_set(p, 0, nbytes)
+    return VramTex(
+        tex_id = 0, width = w, height = h, vram_ptr = p,
+        h0 = 0, h1 = 0, h2 = 0, h3 = 0, flags = 0
+    )
+    }
+}
+
+fn vram_tex_free(tex: VramTex) {
+    unsafe {
+    // Immutable cached textures are owned by the VRAM cache; never free them directly!
+    if tex.vram_ptr != 0 and (tex.flags & 1) == 0 {
+        mem_free_aligned(tex.vram_ptr)
+    }
+    }
+}
+
+fn vram_tex_is_cached(tex: VramTex) -> bool {
+    return (tex.flags & 1) != 0
+}
+
+fn vram_tex_is_t_invariant(tex: VramTex) -> bool {
+    return (tex.flags & 2) != 0
+}
+
+fn vram_tex_is_cache_hit(tex: VramTex) -> bool {
+    return (tex.flags & 4) != 0
+}
+
+fn _fc_write_rgba32(ptr: i64, pix_idx: i64, rgba: i64) {
+    unsafe {
+    boff := pix_idx * 4
+    ptr_write_u8(ptr, boff, rgba & 255)
+    ptr_write_u8(ptr, boff + 1, (rgba >> 8) & 255)
+    ptr_write_u8(ptr, boff + 2, (rgba >> 16) & 255)
+    ptr_write_u8(ptr, boff + 3, (rgba >> 24) & 255)
+    }
+}
+
+fn _fc_read_rgba32(ptr: i64, pix_idx: i64) -> i64 {
+    unsafe {
+    boff := pix_idx * 4
+    b0 := ptr_read_u8(ptr, boff) & 255
+    b1 := ptr_read_u8(ptr, boff + 1) & 255
+    b2 := ptr_read_u8(ptr, boff + 2) & 255
+    b3 := ptr_read_u8(ptr, boff + 3) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+}
+
+fn vram_tex_get_pixel(tex: VramTex, x: i64, y: i64) -> i64 {
+    if tex.vram_ptr == 0 or not _fc_tex_dims_valid(tex.width, tex.height) or x < 0 or x >= tex.width or y < 0 or y >= tex.height {
+        return 0
+    }
+    return _fc_read_rgba32(tex.vram_ptr, y * tex.width + x)
+}
+
+fn vram_tex_set_pixel(tex: VramTex, x: i64, y: i64, rgba: i64) {
+    // Immutable cached VRAM guard: refuse in-place writes to cached textures!
+    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return }
+    if x < 0 or x >= tex.width or y < 0 or y >= tex.height { return }
+    _fc_write_rgba32(tex.vram_ptr, y * tex.width + x, rgba)
+}
+
+fn vram_tex_fill(tex: VramTex, rgba: i64) {
+    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return }
+    total := tex.width * tex.height
+    mut i := 0
+    while i < total {
+        _fc_write_rgba32(tex.vram_ptr, i, rgba)
+        i += 1
+    }
+}
+
+fn vram_tex_fill_gradient(tex: VramTex, top_rgba: i64, bot_rgba: i64) {
+    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) { return }
+    tr := (top_rgba >> 16) & 255
+    tg := (top_rgba >> 8) & 255
+    tb := top_rgba & 255
+    ta := (top_rgba >> 24) & 255
+    br := (bot_rgba >> 16) & 255
+    bg := (bot_rgba >> 8) & 255
+    bb := bot_rgba & 255
+    ba := (bot_rgba >> 24) & 255
+    denom := if tex.height > 1 { tex.height - 1 } else { 1 }
+
+    mut y := 0
+    while y < tex.height {
+        r := tr + ((br - tr) * y) / denom
+        g := tg + ((bg - tg) * y) / denom
+        b := tb + ((bb - tb) * y) / denom
+        a := ta + ((ba - ta) * y) / denom
+        col := (a << 24) | (r << 16) | (g << 8) | b
+        row_base := y * tex.width
+        mut x := 0
+        while x < tex.width {
+            _fc_write_rgba32(tex.vram_ptr, row_base + x, col)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn vram_tex_draw_rect(tex: VramTex, rx: i64, ry: i64, rw: i64, rh: i64, rgba: i64) {
+    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) or rw <= 0 or rh <= 0 { return }
+    mut x0 := rx
+    mut y0 := ry
+    mut x1 := rx +% rw
+    mut y1 := ry +% rh
+    if x1 < x0 { x1 = tex.width }
+    if y1 < y0 { y1 = tex.height }
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > tex.width { x1 = tex.width }
+    if y1 > tex.height { y1 = tex.height }
+    if x0 >= x1 or y0 >= y1 { return }
+
+    mut y := y0
+    while y < y1 {
+        row_base := y * tex.width
+        mut x := x0
+        while x < x1 {
+            _fc_write_rgba32(tex.vram_ptr, row_base + x, rgba)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn vram_tex_draw_circle(tex: VramTex, cx: i64, cy: i64, radius: i64, rgba: i64) {
+    if tex.vram_ptr == 0 or (tex.flags & 1) != 0 or not _fc_tex_dims_valid(tex.width, tex.height) or radius <= 0 { return }
+    mut rad := radius
+    if rad > 16384 { rad = 16384 }
+    // Overflow-safe early cull: texture dims <= 16384 and rad <= 16384, so |cx|/|cy| > 32768 cannot intersect!
+    if cx < -32768 or cx > 32768 or cy < -32768 or cy > 32768 { return }
+    mut x0 := cx - rad
+    mut y0 := cy - rad
+    mut x1 := cx + rad + 1
+    mut y1 := cy + rad + 1
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > tex.width { x1 = tex.width }
+    if y1 > tex.height { y1 = tex.height }
+    if x0 >= x1 or y0 >= y1 { return }
+
+    r2 := rad * rad
+    mut y := y0
+    while y < y1 {
+        dy := y - cy
+        dy2 := dy * dy
+        row_base := y * tex.width
+        mut x := x0
+        while x < x1 {
+            dx := x - cx
+            if dx * dx + dy2 <= r2 {
+                _fc_write_rgba32(tex.vram_ptr, row_base + x, rgba)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn _fc_alpha_blend_rgba(dst: i64, src: i64) -> i64 {
+    sa := (src >> 24) & 255
+    if sa == 0 { return dst }
+    if sa == 255 { return src }
+    inv := 255 - sa
+    sr := (src >> 16) & 255
+    sg := (src >> 8) & 255
+    sb := src & 255
+    dr := (dst >> 16) & 255
+    dg := (dst >> 8) & 255
+    db := dst & 255
+    da := (dst >> 24) & 255
+    or_c := (sr * sa + dr * inv) / 255
+    og_c := (sg * sa + dg * inv) / 255
+    ob_c := (sb * sa + db * inv) / 255
+    oa_c := sa + (da * inv) / 255
+    return (oa_c << 24) | (or_c << 16) | (og_c << 8) | ob_c
+}
+
+// Deterministic integer Porter-Duff src-over compositing of two VRAM textures.
+fn vram_tex_composite(bg: VramTex, fg: VramTex) -> VramTex {
+    if bg.vram_ptr == 0 or not _fc_tex_dims_valid(bg.width, bg.height) {
+        return _fc_empty_tex()
+    }
+    out := vram_tex_new(bg.width, bg.height)
+    if out.vram_ptr == 0 { return out }
+    total := bg.width * bg.height
+    if fg.vram_ptr == 0 or not _fc_tex_dims_valid(fg.width, fg.height) {
+        unsafe { _ := mem_copy(out.vram_ptr, bg.vram_ptr, total * 4) }
+        return out
+    }
+    if fg.width == bg.width and fg.height == bg.height {
+        mut i := 0
+        while i < total {
+            c0 := _fc_read_rgba32(bg.vram_ptr, i)
+            c1 := _fc_read_rgba32(fg.vram_ptr, i)
+            _fc_write_rgba32(out.vram_ptr, i, _fc_alpha_blend_rgba(c0, c1))
+            i += 1
+        }
+        return out
+    }
+    mut y := 0
+    while y < bg.height {
+        mut x := 0
+        while x < bg.width {
+            idx := y * bg.width + x
+            mut c := _fc_read_rgba32(bg.vram_ptr, idx)
+            if x < fg.width and y < fg.height {
+                c = _fc_alpha_blend_rgba(c, _fc_read_rgba32(fg.vram_ptr, y * fg.width + x))
+            }
+            _fc_write_rgba32(out.vram_ptr, idx, c)
+            x += 1
+        }
+        y += 1
+    }
+    return out
+}
+
+fn vram_tex_composite3(l0: VramTex, l1: VramTex, l2: VramTex) -> VramTex {
+    tmp := vram_tex_composite(l0, l1)
+    out := vram_tex_composite(tmp, l2)
+    vram_tex_free(tmp)
+    return out
+}
+
+fn vram_tex_blake2b_hex(tex: VramTex) -> str {
+    ck := _fc_hash_tex_content(tex)
+    return _fc_framekey_to_hex(ck)
+}
+
+fn vram_tex_eq_bits(a: VramTex, b: VramTex) -> bool {
+    unsafe {
+    if a.width != b.width or a.height != b.height { return false }
+    if not _fc_tex_dims_valid(a.width, a.height) { return a.vram_ptr == 0 and b.vram_ptr == 0 }
+    if a.vram_ptr == 0 or b.vram_ptr == 0 { return false }
+    if a.vram_ptr == b.vram_ptr { return true }
+    nbytes := a.width * a.height * 4
+    mut i := 0
+    while i < nbytes {
+        if ptr_read_u8(a.vram_ptr, i) != ptr_read_u8(b.vram_ptr, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+    }
+}
+
+// ============================================================================
+// 5. Host Telemetry & Quiescent-Barrier VRAM Cache Management
+// ============================================================================
+// Note: Cache admin/mutation APIs (`vram_cache_clear`, `vram_cache_flush_retired`,
+// `vram_cache_set_budget_bytes`) are statically forbidden (`E0504`) inside `@frame_pure`.
+
+fn vram_cache_hits() -> i64 {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return 0 }
+    _fc_lock(hdr)
+    v := ptr_read_i64(hdr, 5)
+    _fc_unlock(hdr)
+    return v
+    }
+}
+
+fn vram_cache_misses() -> i64 {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return 0 }
+    _fc_lock(hdr)
+    v := ptr_read_i64(hdr, 6)
+    _fc_unlock(hdr)
+    return v
+    }
+}
+
+fn vram_cache_t_inv_hits() -> i64 {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return 0 }
+    _fc_lock(hdr)
+    v := ptr_read_i64(hdr, 7)
+    _fc_unlock(hdr)
+    return v
+    }
+}
+
+fn vram_cache_stores() -> i64 {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return 0 }
+    _fc_lock(hdr)
+    v := ptr_read_i64(hdr, 15)
+    _fc_unlock(hdr)
+    return v
+    }
+}
+
+fn vram_cache_evictions() -> i64 {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return 0 }
+    _fc_lock(hdr)
+    v := ptr_read_i64(hdr, 9)
+    _fc_unlock(hdr)
+    return v
+    }
+}
+
+fn vram_cache_count() -> i64 {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return 0 }
+    _fc_lock(hdr)
+    v := ptr_read_i64(hdr, 3)
+    _fc_unlock(hdr)
+    return v
+    }
+}
+
+fn vram_cache_used_bytes() -> i64 {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return 0 }
+    _fc_lock(hdr)
+    v := ptr_read_i64(hdr, 11)
+    _fc_unlock(hdr)
+    return v
+    }
+}
+
+fn vram_cache_set_budget_bytes(max_bytes: i64) {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return }
+    mut b := max_bytes
+    if b < 65536 { b = 65536 }
+    _fc_lock(hdr)
+    ptr_write_i64(hdr, 12, b)
+    _fc_unlock(hdr)
+    }
+}
+
+// Reclaims retired evicted VRAM buffers safely at a quiescent frame barrier (after worker threads join).
+fn vram_cache_flush_retired() {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return }
+    _fc_lock(hdr)
+    mut cur := ptr_read_i64(hdr, 13)
+    ptr_write_i64(hdr, 13, 0)
+    ptr_write_i64(hdr, 14, 0)
+    mut freed_bytes := 0
+    while cur != 0 {
+        nxt := ptr_read_i64(cur, 0)
+        vptr := ptr_read_i64(cur, 1)
+        nb := ptr_read_i64(cur, 2)
+        if vptr != 0 { mem_free_aligned(vptr) }
+        mem_free_aligned(cur)
+        freed_bytes += nb
+        cur = nxt
+    }
+    used := ptr_read_i64(hdr, 11)
+    ptr_write_i64(hdr, 11, if used > freed_bytes { used - freed_bytes } else { 0 })
+    _fc_unlock(hdr)
+    }
+}
+
+// Clears all cached entries, counters, and reclaims all VRAM memory (call only at quiescent barrier).
+fn vram_cache_clear() {
+    unsafe {
+    hdr := _fc_ensure_cache()
+    if hdr == 0 { return }
+    _fc_lock(hdr)
+    cap := ptr_read_i64(hdr, 1)
+    slots := ptr_read_i64(hdr, 2)
+    mut i := 0
+    while i < cap {
+        base := i * 16
+        if ptr_read_i64(slots, base + 4) == 1 {
+            vptr := ptr_read_i64(slots, base + 10)
+            if vptr != 0 { mem_free_aligned(vptr) }
+        }
+        i += 1
+    }
+    mem_set(slots, 0, cap * 128)
+    mut cur := ptr_read_i64(hdr, 13)
+    while cur != 0 {
+        nxt := ptr_read_i64(cur, 0)
+        vptr := ptr_read_i64(cur, 1)
+        if vptr != 0 { mem_free_aligned(vptr) }
+        mem_free_aligned(cur)
+        cur = nxt
+    }
+    ptr_write_i64(hdr, 3, 0)
+    ptr_write_i64(hdr, 4, 0)
+    ptr_write_i64(hdr, 5, 0)
+    ptr_write_i64(hdr, 6, 0)
+    ptr_write_i64(hdr, 7, 0)
+    ptr_write_i64(hdr, 8, 0)
+    ptr_write_i64(hdr, 9, 0)
+    ptr_write_i64(hdr, 10, 1)
+    ptr_write_i64(hdr, 11, 0)
+    ptr_write_i64(hdr, 13, 0)
+    ptr_write_i64(hdr, 14, 0)
+    ptr_write_i64(hdr, 15, 0)
+    _fc_unlock(hdr)
+    }
+}
