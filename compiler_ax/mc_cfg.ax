@@ -171,8 +171,14 @@ fn cfg_decode_rbp_mov(c: ByteBuf, fn_start: i64, off: i64, ln: i64, lim_sl: i64)
 
 // Main Phase 15 Machine-Level CFG Dataflow Optimizer:
 //   - Returns `added_recs | (colored_flag << 40)` where `colored_flag == 1` means `ph_dinfo[sl*3+2]` holds final slot colors!
-fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k: i64, seq_in: i64, has_secret: i64, has_rbp_escape: bool, max_slot: i64, lim_sl: i64, stub_rel: i64, is_win64: bool, ph_insns: IntBuf, ph_flags: IntBuf, ph_dinfo: IntBuf, cfg: CfgArenas) -> i64 {
+fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k: i64, seq_in: i64, has_secret: i64, has_rbp_escape: bool, max_slot: i64, lim_sl: i64, stub_rel_pk: i64, is_win64: bool, ph_insns: IntBuf, ph_flags: IntBuf, ph_dinfo: IntBuf, cfg: CfgArenas) -> i64 {
     if has_rbp_escape or max_slot < 1 or max_slot >= 512 or lim_sl > 512 { return 0 }
+    mut stub_rel := stub_rel_pk
+    mut has_nn_multi := false
+    if stub_rel_pk > 0 {
+        has_nn_multi = (stub_rel_pk >> 32) != 0
+        stub_rel = stub_rel_pk & 0xFFFFFFFF
+    }
     icnt := ibuf_len(ph_insns) / 2
     if icnt < 4 { return 0 }
 
@@ -341,9 +347,14 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
 
     // =========================================================================
     // 15A. Backward Inter-Block Liveness Dataflow & Cross-BB Dead-Store Elim!
+    //      Phase 17 Fast-Skip: single-BB (`nb == 1`) with `max_slot <= 16 or has_secret != 0`
+    //      was already fully handled by Pass 1 & Pass 2 -> skip bitvector work straight to 15D!
     // =========================================================================
     mut zi := 0
-    while zi < sz_bw * 4 { ibuf_set(cfg_bits, zi, 0); zi += 1 }
+    mut dse_deleted := 0
+    mut l_iter := 0
+    if nb >= 2 or (has_secret == 0 and max_slot > 16) {
+        while zi < sz_bw * 4 { ibuf_set(cfg_bits, zi, 0); zi += 1 }
 
     // Compute per-BB `Gen` (read before write) and `Kill` (written before read) for unpinned slots
     bi = 0
@@ -382,7 +393,7 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
     }
 
     // Iterate backward fixed point (`LiveOut[b] = U LiveIn[s]`, `LiveIn[b] = Gen[b] | (LiveOut[b] & ~Kill[b])`)
-    mut l_iter := 0
+    l_iter = 0
     while l_iter < 32 {
         mut changed := false
         bi = nb - 1
@@ -418,8 +429,7 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
     }
 
     // Delete provably dead unpinned stores across ALL BBs when `has_secret == 0`!
-    mut dse_deleted := 0
-    if has_secret == 0 {
+    if has_secret == 0 and nb >= 2 {
         cur_base := sz_bw * 4
         bi = 0
         while bi < nb {
@@ -471,6 +481,7 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
             }
             bi += 1
         }
+    }
     }
 
     // =========================================================================
@@ -636,24 +647,49 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
                 bi += 1
             }
 
-            // Greedy frequency-ordered coalescing: pack hot `17..max_slot` into non-interfering golden `1..16` slots!
-            mut packed_cnt := 0
-            mut p_iter := 0
-            while p_iter < max_slot {
-                mut best_s := 0
-                mut best_f := 0
+            // Phase 17: O(m log m) active-slot descending sort instead of O(max_slot^2) scan!
+            // Reuse `cfg_bits[cur_base .. cur_base + max_slot)`? No, store active list at `interf_base + lim_sl * W` (fits safely within 262140!)
+            act_base := interf_base + lim_sl * W
+            mut act_n := 0
+            if act_base + max_slot + 4 <= 262140 {
+                while ibuf_len(cfg_bits) < act_base + max_slot + 4 { ibuf_push(cfg_bits, 0) }
                 mut cand := 17
                 while cand <= max_slot {
-                    if ibuf_get(ph_dinfo, cand * 3 + 1) == 0 and ibuf_get(ph_dinfo, cand * 3 + 2) == cand {
-                        cf := ibuf_get(ph_dinfo, cand * 3)
-                        if cf > best_f {
-                            best_f = cf
-                            best_s = cand
-                        }
+                    if ibuf_get(ph_dinfo, cand * 3 + 1) == 0 and ibuf_get(ph_dinfo, cand * 3) > 0 {
+                        ibuf_set(cfg_bits, act_base + act_n, cand)
+                        act_n += 1
                     }
                     cand += 1
                 }
-                if best_s <= 0 { break }
+                // Shell-sort active candidates descending by `ph_dinfo[cand * 3]`
+                mut agap := 1
+                while agap < act_n / 3 { agap = agap * 3 + 1 }
+                while agap >= 1 {
+                    mut ai := agap
+                    while ai < act_n {
+                        sv := ibuf_get(cfg_bits, act_base + ai)
+                        sf := ibuf_get(ph_dinfo, sv * 3)
+                        mut aj := ai
+                        while aj >= agap {
+                            pv := ibuf_get(cfg_bits, act_base + aj - agap)
+                            if ibuf_get(ph_dinfo, pv * 3) < sf {
+                                ibuf_set(cfg_bits, act_base + aj, pv)
+                                aj -= agap
+                            } else { break }
+                        }
+                        ibuf_set(cfg_bits, act_base + aj, sv)
+                        ai += 1
+                    }
+                    agap = agap / 3
+                }
+            }
+
+            // Greedy frequency-ordered coalescing: pack hot `17..max_slot` into non-interfering golden `1..16` slots!
+            mut packed_cnt := 0
+            mut p_iter := 0
+            while p_iter < act_n {
+                best_s := ibuf_get(cfg_bits, act_base + p_iter)
+                best_f := ibuf_get(ph_dinfo, best_s * 3)
 
                 // Find an unpinned golden slot `g` in `1..16` that does NOT interfere with `best_s`!
                 c_wi := best_s >> 6
@@ -696,20 +732,11 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
                         w += 1
                     }
                     packed_cnt += 1
-                } else {
-                    // Mark uncolorable for this greedy sweep by temporarily negating freq (restore below!)
-                    ibuf_set(ph_dinfo, best_s * 3, 0 - best_f)
                 }
                 p_iter += 1
             }
 
-            // Restore negated freqs for uncolored slots, then perform 1-to-1 frequency swap of coldest `1..16` class vs hottest uncolored `>= 17`!
-            s = 17
-            while s <= max_slot {
-                fv := ibuf_get(ph_dinfo, s * 3)
-                if fv < 0 { ibuf_set(ph_dinfo, s * 3, 0 - fv) }
-                s += 1
-            }
+            // Perform 1-to-1 frequency swap of coldest `1..16` class vs hottest uncolored `>= 17`!
             mut sw_iter := 0
             while sw_iter < 16 {
                 mut cold_g := 0
@@ -757,200 +784,27 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
 
     // =========================================================================
     // 15B. Forward Inter-Block Dominator Non-Null Must-Analysis (`AvailNN`)!
+    //      Phase 17: Single-Pass `GenNN`/`KillNN` Precomputation + O(nb * W) Pure Bitvector Fixed-Point!
+    //      `cfg_bits` layout: GenNN=[0..sz_bw), KillNN=[sz_bw..2*sz_bw), AvailIn=[2*sz_bw..3*sz_bw), AvailOut=[3*sz_bw..4*sz_bw),
+    //                         cur=[4*sz_bw..4*sz_bw+W), reg_sl=[4*sz_bw+W..+16)
     // =========================================================================
-    if stub_rel > 0 and nb >= 2 {
-        // Reuse `cfg_bits`: AvailIn = [0..sz_bw), AvailOut = [sz_bw..2*sz_bw), cur = [2*sz_bw..2*sz_bw+W), reg_sl = [2*sz_bw+W..+16)
-        rsl_base := sz_bw * 2 + W
+    if has_nn_multi and stub_rel > 0 and nb >= 2 {
+        cur_nn_base := sz_bw * 4
+        rsl_base := cur_nn_base + W
         if rsl_base + 32 <= 262140 {
+            while ibuf_len(cfg_bits) < rsl_base + 32 { ibuf_push(cfg_bits, 0) }
             zi = 0
-            while zi < sz_bw { ibuf_set(cfg_bits, zi, 0); zi += 1 }
-            // AvailOut[0] = 0; AvailOut[b > 0] = ALL_ONES for reachable blocks (top of meet-semilattice!), 0 for unreachable
-            bi = 0
-            while bi < nb {
-                mut init_v := 0
-                if bi > 0 and ibuf_get(cfg_work, 1 + bi) != 0 { init_v = -1 }
-                mut w := 0
-                while w < W { ibuf_set(cfg_bits, sz_bw + bi * W + w, init_v); w += 1 }
-                bi += 1
-            }
+            while zi < sz_bw * 3 { ibuf_set(cfg_bits, zi, 0); zi += 1 }
 
             mut keep_call_mask := (1 << 3) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15)
             if is_win64 { keep_call_mask = keep_call_mask | (1 << 6) | (1 << 7) }
 
-            mut f_iter := 0
-            while f_iter < 24 {
-                mut changed := false
-                bi = 0
-                while bi < nb {
-                    if ibuf_get(cfg_work, 1 + bi) != 0 {
-                        // Meet over all reachable predecessors
-                        if bi > 0 {
-                            ph := ibuf_get(cfg_bb, bi * 6 + 4)
-                            pc := ibuf_get(cfg_bb, bi * 6 + 5)
-                            mut w := 0
-                            while w < W {
-                                mut acc := -1
-                                mut has_rp := false
-                                mut pi := 0
-                                while pi < pc {
-                                    pr_b := ibuf_get(cfg_work, ph + pi)
-                                    if ibuf_get(cfg_work, 1 + pr_b) != 0 {
-                                        acc = acc & ibuf_get(cfg_bits, sz_bw + pr_b * W + w)
-                                        has_rp = true
-                                    }
-                                    pi += 1
-                                }
-                                if not has_rp { acc = 0 }
-                                ibuf_set(cfg_bits, bi * W + w, acc)
-                                w += 1
-                            }
-                        }
-                        // Copy AvailIn[bi] -> cur
-                        mut w := 0
-                        while w < W { ibuf_set(cfg_bits, sz_bw * 2 + w, ibuf_get(cfg_bits, bi * W + w)); w += 1 }
-                        mut r := 0
-                        while r < 16 { ibuf_set(cfg_bits, rsl_base + r, 0); r += 1 }
-                        mut reg_nn := 0
-
-                        s_ii := ibuf_get(cfg_bb, bi * 6)
-                        e_ii := ibuf_get(cfg_bb, bi * 6 + 1)
-                        mut k := s_ii
-                        while k < e_ii {
-                            off := ibuf_get(ph_insns, k * 2)
-                            ln := ibuf_get(ph_insns, k * 2 + 1)
-                            fl := ibuf_get(ph_flags, off)
-                            if (fl & 64) != 0 {
-                                // `br_mov_rr` (original `MOV rdst, [RBP+d]`) loads the EXACT same slot value -> track normally!
-                                // `br_mov_u32` (original `MOV rdst, imm64`) overwrites ONLY `rdst` -> clear only `rdst`!
-                                if cfg_decode_rbp_mov(c, fn_start, off, ln, lim_sl) >> 32 != 2 {
-                                    b0_w := buf_get(c, fn_start + off) & 255
-                                    op1_w := buf_get(c, fn_start + off + 1) & 255
-                                    if ln == 10 and (b0_w == 0x48 or b0_w == 0x49) and op1_w >= 0xB8 and op1_w <= 0xBF {
-                                        mut r_w := op1_w - 0xB8
-                                        if b0_w == 0x49 { r_w += 8 }
-                                        ibuf_set(cfg_bits, rsl_base + r_w, 0)
-                                        reg_nn = reg_nn & (-1 ^ (1 << r_w))
-                                    } else {
-                                        r = 0
-                                        while r < 16 { ibuf_set(cfg_bits, rsl_base + r, 0); r += 1 }
-                                        reg_nn = 0
-                                    }
-                                    k += 1
-                                    continue
-                                }
-                            } else if (fl & 48) != 0 {
-                                k += 1
-                                continue
-                            }
-                            b0 := buf_get(c, fn_start + off) & 255
-                            dm := cfg_decode_rbp_mov(c, fn_start, off, ln, lim_sl)
-                            if dm != 0 {
-                                sl := dm & 0xFFFF
-                                reg := (dm >> 16) & 15
-                                unp := ibuf_get(ph_dinfo, sl * 3 + 1) == 0
-                                if (dm >> 32) == 1 {
-                                    // Store to sl
-                                    mut rk := 0
-                                    while rk < 16 {
-                                        if ibuf_get(cfg_bits, rsl_base + rk) == sl { ibuf_set(cfg_bits, rsl_base + rk, 0) }
-                                        rk += 1
-                                    }
-                                    ibuf_set(cfg_bits, rsl_base + reg, sl)
-                                    if unp {
-                                        wi := sl >> 6
-                                        bit := 1 << (sl & 63)
-                                        if (reg_nn & (1 << reg)) != 0 {
-                                            ibuf_set(cfg_bits, sz_bw * 2 + wi, ibuf_get(cfg_bits, sz_bw * 2 + wi) | bit)
-                                        } else {
-                                            ibuf_set(cfg_bits, sz_bw * 2 + wi, ibuf_get(cfg_bits, sz_bw * 2 + wi) & (-1 ^ bit))
-                                        }
-                                    }
-                                } else {
-                                    // Load from sl
-                                    ibuf_set(cfg_bits, rsl_base + reg, sl)
-                                    if unp and (ibuf_get(cfg_bits, sz_bw * 2 + (sl >> 6)) & (1 << (sl & 63))) != 0 {
-                                        reg_nn = reg_nn | (1 << reg)
-                                    } else {
-                                        reg_nn = reg_nn & (-1 ^ (1 << reg))
-                                    }
-                                }
-                                k += 1
-                                continue
-                            }
-                            if ln == 3 and (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and (buf_get(c, fn_start + off + 1) & 255) == 0x89 {
-                                md := buf_get(c, fn_start + off + 2) & 255
-                                if (md & 0xC0) == 0xC0 {
-                                    mut rsrc := (md >> 3) & 7
-                                    if (b0 & 4) != 0 { rsrc += 8 }
-                                    mut rdst := md & 7
-                                    if (b0 & 1) != 0 { rdst += 8 }
-                                    ibuf_set(cfg_bits, rsl_base + rdst, ibuf_get(cfg_bits, rsl_base + rsrc))
-                                    if (reg_nn & (1 << rsrc)) != 0 { reg_nn = reg_nn | (1 << rdst) }
-                                    else { reg_nn = reg_nn & (-1 ^ (1 << rdst)) }
-                                    k += 1
-                                    continue
-                                }
-                            }
-                            if (b0 == 0x48 or b0 == 0x4D) and ln == 3 and (buf_get(c, fn_start + off + 1) & 255) == 0x85 and k + 1 < e_ii {
-                                md := buf_get(c, fn_start + off + 2) & 255
-                                if (md & 0xC0) == 0xC0 and ((md >> 3) & 7) == (md & 7) {
-                                    off2 := ibuf_get(ph_insns, (k + 1) * 2)
-                                    ln2 := ibuf_get(ph_insns, (k + 1) * 2 + 1)
-                                    fl2 := ibuf_get(ph_flags, off2)
-                                    if (fl2 & 17) == 0 and ln2 == 6 and (buf_get(c, fn_start + off2) & 255) == 0x0F and (buf_get(c, fn_start + off2 + 1) & 255) == 0x84 {
-                                        if off2 + 6 + mc_i32_le(c, fn_start + off2 + 2) == stub_rel {
-                                            mut rt := md & 7
-                                            if b0 == 0x4D { rt += 8 }
-                                            reg_nn = reg_nn | (1 << rt)
-                                            sl_r := ibuf_get(cfg_bits, rsl_base + rt)
-                                            if sl_r >= 1 and sl_r < lim_sl and ibuf_get(ph_dinfo, sl_r * 3 + 1) == 0 {
-                                                ibuf_set(cfg_bits, sz_bw * 2 + (sl_r >> 6), ibuf_get(cfg_bits, sz_bw * 2 + (sl_r >> 6)) | (1 << (sl_r & 63)))
-                                            }
-                                            k += 2
-                                            continue
-                                        }
-                                    }
-                                }
-                            }
-                            if b0 == 0xE8 and ln == 5 {
-                                reg_nn = reg_nn & keep_call_mask
-                                r = 0
-                                while r < 16 {
-                                    if (keep_call_mask & (1 << r)) == 0 { ibuf_set(cfg_bits, rsl_base + r, 0) }
-                                    r += 1
-                                }
-                                k += 1
-                                continue
-                            }
-                            // Conservative: wipe reg tracking (unpinned `cur` slot bits stay intact since `not has_rbp_escape`!)
-                            r = 0
-                            while r < 16 { ibuf_set(cfg_bits, rsl_base + r, 0); r += 1 }
-                            reg_nn = 0
-                            k += 1
-                        }
-                        // Store AvailOut[bi] and check convergence
-                        w = 0
-                        while w < W {
-                            nv := ibuf_get(cfg_bits, sz_bw * 2 + w)
-                            if nv != ibuf_get(cfg_bits, sz_bw + bi * W + w) {
-                                ibuf_set(cfg_bits, sz_bw + bi * W + w, nv)
-                                changed = true
-                            }
-                            w += 1
-                        }
-                    }
-                    bi += 1
-                }
-                if not changed { break }
-                f_iter += 1
-            }
-
-            // Final elimination pass using converged `AvailIn[bi]`!
+            // Pass 1: Precompute per-BB `GenNN[bi]` and `KillNN[bi]` in ONE single scan over `ph_insns`!
             bi = 0
             while bi < nb {
                 if ibuf_get(cfg_work, 1 + bi) != 0 {
-                    mut w := 0
-                    while w < W { ibuf_set(cfg_bits, sz_bw * 2 + w, ibuf_get(cfg_bits, bi * W + w)); w += 1 }
+                    gb := bi * W
+                    kb := sz_bw + bi * W
                     mut r := 0
                     while r < 16 { ibuf_set(cfg_bits, rsl_base + r, 0); r += 1 }
                     mut reg_nn := 0
@@ -998,12 +852,195 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
                                 if unp {
                                     wi := sl >> 6
                                     bit := 1 << (sl & 63)
-                                    if (reg_nn & (1 << reg)) != 0 { ibuf_set(cfg_bits, sz_bw * 2 + wi, ibuf_get(cfg_bits, sz_bw * 2 + wi) | bit) }
-                                    else { ibuf_set(cfg_bits, sz_bw * 2 + wi, ibuf_get(cfg_bits, sz_bw * 2 + wi) & (-1 ^ bit)) }
+                                    if (reg_nn & (1 << reg)) != 0 {
+                                        ibuf_set(cfg_bits, gb + wi, ibuf_get(cfg_bits, gb + wi) | bit)
+                                        ibuf_set(cfg_bits, kb + wi, ibuf_get(cfg_bits, kb + wi) & (-1 ^ bit))
+                                    } else {
+                                        ibuf_set(cfg_bits, gb + wi, ibuf_get(cfg_bits, gb + wi) & (-1 ^ bit))
+                                        ibuf_set(cfg_bits, kb + wi, ibuf_get(cfg_bits, kb + wi) | bit)
+                                    }
                                 }
                             } else {
                                 ibuf_set(cfg_bits, rsl_base + reg, sl)
-                                if unp and (ibuf_get(cfg_bits, sz_bw * 2 + (sl >> 6)) & (1 << (sl & 63))) != 0 {
+                                if unp and (ibuf_get(cfg_bits, gb + (sl >> 6)) & (1 << (sl & 63))) != 0 {
+                                    reg_nn = reg_nn | (1 << reg)
+                                } else {
+                                    reg_nn = reg_nn & (-1 ^ (1 << reg))
+                                }
+                            }
+                            k += 1
+                            continue
+                        }
+                        if ln == 3 and (b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D) and (buf_get(c, fn_start + off + 1) & 255) == 0x89 {
+                            md := buf_get(c, fn_start + off + 2) & 255
+                            if (md & 0xC0) == 0xC0 {
+                                mut rsrc := (md >> 3) & 7
+                                if (b0 & 4) != 0 { rsrc += 8 }
+                                mut rdst := md & 7
+                                if (b0 & 1) != 0 { rdst += 8 }
+                                ibuf_set(cfg_bits, rsl_base + rdst, ibuf_get(cfg_bits, rsl_base + rsrc))
+                                if (reg_nn & (1 << rsrc)) != 0 { reg_nn = reg_nn | (1 << rdst) }
+                                else { reg_nn = reg_nn & (-1 ^ (1 << rdst)) }
+                                k += 1
+                                continue
+                            }
+                        }
+                        if (b0 == 0x48 or b0 == 0x4D) and ln == 3 and (buf_get(c, fn_start + off + 1) & 255) == 0x85 and k + 1 < e_ii {
+                            md := buf_get(c, fn_start + off + 2) & 255
+                            if (md & 0xC0) == 0xC0 and ((md >> 3) & 7) == (md & 7) {
+                                off2 := ibuf_get(ph_insns, (k + 1) * 2)
+                                ln2 := ibuf_get(ph_insns, (k + 1) * 2 + 1)
+                                fl2 := ibuf_get(ph_flags, off2)
+                                if (fl2 & 17) == 0 and ln2 == 6 and (buf_get(c, fn_start + off2) & 255) == 0x0F and (buf_get(c, fn_start + off2 + 1) & 255) == 0x84 {
+                                    if off2 + 6 + mc_i32_le(c, fn_start + off2 + 2) == stub_rel {
+                                        mut rt := md & 7
+                                        if b0 == 0x4D { rt += 8 }
+                                        reg_nn = reg_nn | (1 << rt)
+                                        sl_r := ibuf_get(cfg_bits, rsl_base + rt)
+                                        if sl_r >= 1 and sl_r < lim_sl and ibuf_get(ph_dinfo, sl_r * 3 + 1) == 0 {
+                                            wi := sl_r >> 6
+                                            bit := 1 << (sl_r & 63)
+                                            ibuf_set(cfg_bits, gb + wi, ibuf_get(cfg_bits, gb + wi) | bit)
+                                            ibuf_set(cfg_bits, kb + wi, ibuf_get(cfg_bits, kb + wi) & (-1 ^ bit))
+                                        }
+                                        k += 2
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        if b0 == 0xE8 and ln == 5 {
+                            reg_nn = reg_nn & keep_call_mask
+                            r = 0
+                            while r < 16 {
+                                if (keep_call_mask & (1 << r)) == 0 { ibuf_set(cfg_bits, rsl_base + r, 0) }
+                                r += 1
+                            }
+                            k += 1
+                            continue
+                        }
+                        r = 0
+                        while r < 16 { ibuf_set(cfg_bits, rsl_base + r, 0); r += 1 }
+                        reg_nn = 0
+                        k += 1
+                    }
+                }
+                bi += 1
+            }
+
+            // Init AvailOut: BB 0 = GenNN[0]; reachable BB > 0 = ALL_ONES (top of meet-semilattice); unreachable = 0
+            mut w0 := 0
+            while w0 < W { ibuf_set(cfg_bits, sz_bw * 3 + w0, ibuf_get(cfg_bits, w0)); w0 += 1 }
+            bi = 1
+            while bi < nb {
+                mut init_v := 0
+                if ibuf_get(cfg_work, 1 + bi) != 0 { init_v = -1 }
+                mut w := 0
+                while w < W { ibuf_set(cfg_bits, sz_bw * 3 + bi * W + w, init_v); w += 1 }
+                bi += 1
+            }
+
+            // Pass 2: Pure O(nb * W) bitvector fixed-point convergence (ZERO instruction decoding inside loop!)
+            mut f_iter := 0
+            while f_iter < 24 {
+                mut changed := false
+                bi = 1
+                while bi < nb {
+                    if ibuf_get(cfg_work, 1 + bi) != 0 {
+                        ph := ibuf_get(cfg_bb, bi * 6 + 4)
+                        pc := ibuf_get(cfg_bb, bi * 6 + 5)
+                        gb := bi * W
+                        kb := sz_bw + bi * W
+                        aib := sz_bw * 2 + bi * W
+                        aob := sz_bw * 3 + bi * W
+                        mut w := 0
+                        while w < W {
+                            mut acc := -1
+                            mut has_rp := false
+                            mut pi := 0
+                            while pi < pc {
+                                pr_b := ibuf_get(cfg_work, ph + pi)
+                                if ibuf_get(cfg_work, 1 + pr_b) != 0 {
+                                    acc = acc & ibuf_get(cfg_bits, sz_bw * 3 + pr_b * W + w)
+                                    has_rp = true
+                                }
+                                pi += 1
+                            }
+                            if not has_rp { acc = 0 }
+                            ibuf_set(cfg_bits, aib + w, acc)
+                            nv := ibuf_get(cfg_bits, gb + w) | (acc & (-1 ^ ibuf_get(cfg_bits, kb + w)))
+                            if nv != ibuf_get(cfg_bits, aob + w) {
+                                ibuf_set(cfg_bits, aob + w, nv)
+                                changed = true
+                            }
+                            w += 1
+                        }
+                    }
+                    bi += 1
+                }
+                if not changed { break }
+                f_iter += 1
+            }
+
+            // Pass 3: Final elimination pass using converged `AvailIn[bi]` (at `sz_bw * 2 + bi * W`)!
+            bi = 0
+            while bi < nb {
+                if ibuf_get(cfg_work, 1 + bi) != 0 {
+                    mut w := 0
+                    while w < W { ibuf_set(cfg_bits, cur_nn_base + w, ibuf_get(cfg_bits, sz_bw * 2 + bi * W + w)); w += 1 }
+                    mut r := 0
+                    while r < 16 { ibuf_set(cfg_bits, rsl_base + r, 0); r += 1 }
+                    mut reg_nn := 0
+                    s_ii := ibuf_get(cfg_bb, bi * 6)
+                    e_ii := ibuf_get(cfg_bb, bi * 6 + 1)
+                    mut k := s_ii
+                    while k < e_ii {
+                        off := ibuf_get(ph_insns, k * 2)
+                        ln := ibuf_get(ph_insns, k * 2 + 1)
+                        fl := ibuf_get(ph_flags, off)
+                        if (fl & 64) != 0 {
+                            if cfg_decode_rbp_mov(c, fn_start, off, ln, lim_sl) >> 32 != 2 {
+                                b0_w := buf_get(c, fn_start + off) & 255
+                                op1_w := buf_get(c, fn_start + off + 1) & 255
+                                if ln == 10 and (b0_w == 0x48 or b0_w == 0x49) and op1_w >= 0xB8 and op1_w <= 0xBF {
+                                    mut r_w := op1_w - 0xB8
+                                    if b0_w == 0x49 { r_w += 8 }
+                                    ibuf_set(cfg_bits, rsl_base + r_w, 0)
+                                    reg_nn = reg_nn & (-1 ^ (1 << r_w))
+                                } else {
+                                    r = 0
+                                    while r < 16 { ibuf_set(cfg_bits, rsl_base + r, 0); r += 1 }
+                                    reg_nn = 0
+                                }
+                                k += 1
+                                continue
+                            }
+                        } else if (fl & 48) != 0 {
+                            k += 1
+                            continue
+                        }
+                        b0 := buf_get(c, fn_start + off) & 255
+                        dm := cfg_decode_rbp_mov(c, fn_start, off, ln, lim_sl)
+                        if dm != 0 {
+                            sl := dm & 0xFFFF
+                            reg := (dm >> 16) & 15
+                            unp := ibuf_get(ph_dinfo, sl * 3 + 1) == 0
+                            if (dm >> 32) == 1 {
+                                mut rk := 0
+                                while rk < 16 {
+                                    if ibuf_get(cfg_bits, rsl_base + rk) == sl { ibuf_set(cfg_bits, rsl_base + rk, 0) }
+                                    rk += 1
+                                }
+                                ibuf_set(cfg_bits, rsl_base + reg, sl)
+                                if unp {
+                                    wi := sl >> 6
+                                    bit := 1 << (sl & 63)
+                                    if (reg_nn & (1 << reg)) != 0 { ibuf_set(cfg_bits, cur_nn_base + wi, ibuf_get(cfg_bits, cur_nn_base + wi) | bit) }
+                                    else { ibuf_set(cfg_bits, cur_nn_base + wi, ibuf_get(cfg_bits, cur_nn_base + wi) & (-1 ^ bit)) }
+                                }
+                            } else {
+                                ibuf_set(cfg_bits, rsl_base + reg, sl)
+                                if unp and (ibuf_get(cfg_bits, cur_nn_base + (sl >> 6)) & (1 << (sl & 63))) != 0 {
                                     reg_nn = reg_nn | (1 << reg)
                                 } else {
                                     reg_nn = reg_nn & (-1 ^ (1 << reg))
@@ -1039,10 +1076,9 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
                                         sl_r := ibuf_get(cfg_bits, rsl_base + rt)
                                         mut is_nn := (reg_nn & (1 << rt)) != 0
                                         if not is_nn and sl_r >= 1 and sl_r < lim_sl and ibuf_get(ph_dinfo, sl_r * 3 + 1) == 0 {
-                                            if (ibuf_get(cfg_bits, sz_bw * 2 + (sl_r >> 6)) & (1 << (sl_r & 63))) != 0 { is_nn = true }
+                                            if (ibuf_get(cfg_bits, cur_nn_base + (sl_r >> 6)) & (1 << (sl_r & 63))) != 0 { is_nn = true }
                                         }
                                         if is_nn and (fl & 6) == 0 and (fl2 & 4) == 0 {
-                                            // Find next surviving instruction after `JE stub_rel`
                                             mut k3 := k + 2
                                             while k3 < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, k3 * 2)) & 80) == 16 { k3 += 1 }
                                             if k3 < icnt and (ibuf_get(ph_flags, ibuf_get(ph_insns, k3 * 2)) & 64) == 0 and ph_next_clobbers_or_ignores_flags(c, fn_start, ibuf_get(ph_insns, k3 * 2), ibuf_get(ph_insns, k3 * 2 + 1)) {
@@ -1067,7 +1103,7 @@ fn mc_cfg_optimize_fn(c: ByteBuf, fn_start: i64, flen: i64, recs: IntBuf, orig_k
                                         } else {
                                             reg_nn = reg_nn | (1 << rt)
                                             if sl_r >= 1 and sl_r < lim_sl and ibuf_get(ph_dinfo, sl_r * 3 + 1) == 0 {
-                                                ibuf_set(cfg_bits, sz_bw * 2 + (sl_r >> 6), ibuf_get(cfg_bits, sz_bw * 2 + (sl_r >> 6)) | (1 << (sl_r & 63)))
+                                                ibuf_set(cfg_bits, cur_nn_base + (sl_r >> 6), ibuf_get(cfg_bits, cur_nn_base + (sl_r >> 6)) | (1 << (sl_r & 63)))
                                             }
                                         }
                                         k += 2
