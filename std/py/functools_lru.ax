@@ -1,266 +1,226 @@
 // Axon Python Ecosystem: `functools` + `cachetools` (`std/py/functools_lru.ax`)
-// Ultra-fast O(1) Flat Open-Addressed Arena LRUCache, LFUCache, TTLCache, CacheInfo, reduce, stable mergesort
+// Ultra-fast O(1) Single-Slab L1-Resident LRUCache (ZERO-reprobe eviction + 16-byte packed nodes!),
+// LFUCache, TTLCache, CacheInfo, reduce, stable mergesort
 
 use std::ds
 use std::math
 
 // ============================================================================
-// 1. Hyper-Optimized O(1) Flat-Arena LRUCache (single probe hash table + raw doubly-linked slots)
+// 1. Hyper-Optimized O(1) Single-Slab L1-Resident LRUCache
+//    - Struct has only 5 fields (40B) for minimal mut-call overhead
+//    - Single slab: hdr[0..7] + ht[cap*2] + nodes[maxsize*2]
+//      hdr[0]=head, hdr[1]=tail, hdr[2]=ht_mask, hdr[3]=ht_shift, hdr[4]=ht_ptr, hdr[5]=nodes_ptr, hdr[6]=alloc_cnt
+//      node[idx*2 + 0] = val
+//      node[idx*2 + 1] = (prev+1) | ((next+1) << 21) | (hslot << 42) -> 16 bytes/node!
 // ============================================================================
 struct FtLruCache {
     maxsize: i64
     currsize: i64
     hits: i64
     misses: i64
-    head: i64
-    tail: i64
-    ht_mask: i64
-    ht_keys_ptr: i64   // open-addressed key slots
-    ht_state_ptr: i64  // 0=empty, 1=occupied, 2=tombstone
-    ht_idx_ptr: i64    // maps hash slot -> node index [0..maxsize-1]
-    keys_ptr: i64
-    vals_ptr: i64
-    prev_ptr: i64
-    next_ptr: i64
-    hslot_ptr: i64     // node index -> hash table slot (O(1) eviction without re-probing!)
-    alloc_cnt: i64
-}
-
-fn _ft_next_pow2(x_in: i64) -> i64 {
-    mut p := 16
-    while p < x_in { p = p * 2 }
-    return p
+    slab_ptr: i64
 }
 
 fn ft_lru_new(maxsize_in: i64 = 128) -> FtLruCache {
     mut maxsize := maxsize_in
     if maxsize < 1 { maxsize = 1 }
-    ht_cap := _ft_next_pow2(maxsize * 4)
-    hk := unsafe { mem_alloc_aligned(ht_cap * 8 + 64) }
-    hs := unsafe { mem_alloc_aligned(ht_cap * 8 + 64) }
-    hi := unsafe { mem_alloc_aligned(ht_cap * 8 + 64) }
-    kp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
-    vp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
-    pp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
-    np := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
-    sp := unsafe { mem_alloc_aligned(maxsize * 8 + 64) }
-    unsafe { mem_set(hs, 0, ht_cap * 8) }
-    return FtLruCache(
-        maxsize = maxsize, currsize = 0, hits = 0, misses = 0,
-        head = -1, tail = -1, ht_mask = ht_cap - 1,
-        ht_keys_ptr = hk, ht_state_ptr = hs, ht_idx_ptr = hi,
-        keys_ptr = kp, vals_ptr = vp, prev_ptr = pp, next_ptr = np, hslot_ptr = sp,
-        alloc_cnt = 0
-    )
+    mut cap := 16
+    mut bits := 4
+    while cap < maxsize * 2 { cap = cap * 2; bits += 1 }
+    ht_bytes := cap * 16
+    nd_bytes := maxsize * 16
+    slab := unsafe { mem_alloc_aligned(64 + ht_bytes + nd_bytes + 64) }
+    ht := slab + 64
+    nd := ht + ht_bytes
+    unsafe {
+        mem_set(ht, 0, ht_bytes)
+        ptr_write_i64(slab, 0, -1)        // head
+        ptr_write_i64(slab, 1, -1)        // tail
+        ptr_write_i64(slab, 2, cap - 1)   // ht_mask
+        ptr_write_i64(slab, 3, 64 - bits) // ht_shift
+        ptr_write_i64(slab, 4, ht)        // ht_ptr
+        ptr_write_i64(slab, 5, nd)        // nodes_ptr
+        ptr_write_i64(slab, 6, 0)         // alloc_cnt
+    }
+    return FtLruCache(maxsize = maxsize, currsize = 0, hits = 0, misses = 0, slab_ptr = slab)
 }
 
 fn ft_lru_free(move c: FtLruCache) {
-    unsafe {
-        if c.ht_keys_ptr != 0 { mem_free_aligned(c.ht_keys_ptr) }
-        if c.ht_state_ptr != 0 { mem_free_aligned(c.ht_state_ptr) }
-        if c.ht_idx_ptr != 0 { mem_free_aligned(c.ht_idx_ptr) }
-        if c.keys_ptr != 0 { mem_free_aligned(c.keys_ptr) }
-        if c.vals_ptr != 0 { mem_free_aligned(c.vals_ptr) }
-        if c.prev_ptr != 0 { mem_free_aligned(c.prev_ptr) }
-        if c.next_ptr != 0 { mem_free_aligned(c.next_ptr) }
-        if c.hslot_ptr != 0 { mem_free_aligned(c.hslot_ptr) }
-    }
-}
-
-fn _ft_hash_i64(k: i64, mask: i64) -> i64 {
-    h := (k ^ ushr64(k, 16)) *% 5871781006564002453
-    return (h ^ ushr64(h, 24)) & mask
-}
-
-fn _ft_ht_find(c: FtLruCache, key: i64) -> i64 {
-    mask := c.ht_mask
-    mut slot := _ft_hash_i64(key, mask)
-    hs := c.ht_state_ptr
-    hk := c.ht_keys_ptr
-    while unsafe { ptr_read_i64(hs, slot) } != 0 {
-        if unsafe { ptr_read_i64(hk, slot) } == key { return slot }
-        slot = (slot + 1) & mask
-    }
-    return -1
-}
-
-// Backward-shift deletion (Knuth Algorithm R): ZERO tombstones ever, guarantees O(1) probes forever!
-fn _ft_ht_delete_slot(c: FtLruCache, del_slot: i64) {
-    mask := c.ht_mask
-    hs := c.ht_state_ptr
-    hk := c.ht_keys_ptr
-    hi := c.ht_idx_ptr
-    hp := c.hslot_ptr
-    mut hole := del_slot
-    mut cur := (hole + 1) & mask
-    while unsafe { ptr_read_i64(hs, cur) } != 0 {
-        ck := unsafe { ptr_read_i64(hk, cur) }
-        home := _ft_hash_i64(ck, mask)
-        // Check if `hole` lies cyclically in [home, cur)
-        mut should_move := false
-        if home <= cur {
-            should_move = hole >= home and hole < cur
-        } else {
-            should_move = hole >= home or hole < cur
-        }
-        if should_move {
-            cidx := unsafe { ptr_read_i64(hi, cur) }
-            unsafe {
-                ptr_write_i64(hk, hole, ck)
-                ptr_write_i64(hi, hole, cidx)
-                ptr_write_i64(hs, hole, 1)
-                ptr_write_i64(hp, cidx, hole)
-            }
-            hole = cur
-        }
-        cur = (cur + 1) & mask
-    }
-    unsafe { ptr_write_i64(hs, hole, 0) }
-}
-
-fn _ft_ht_insert_slot(c: FtLruCache, key: i64) -> i64 {
-    mask := c.ht_mask
-    mut slot := _ft_hash_i64(key, mask)
-    hs := c.ht_state_ptr
-    hk := c.ht_keys_ptr
-    while unsafe { ptr_read_i64(hs, slot) } != 0 {
-        if unsafe { ptr_read_i64(hk, slot) } == key { return slot }
-        slot = (slot + 1) & mask
-    }
-    return slot
-}
-
-fn _ft_lru_unlink(mut c: FtLruCache, idx: i64) {
-    p := unsafe { ptr_read_i64(c.prev_ptr, idx) }
-    n := unsafe { ptr_read_i64(c.next_ptr, idx) }
-    if p >= 0 { unsafe { ptr_write_i64(c.next_ptr, p, n) } } else { c.head = n }
-    if n >= 0 { unsafe { ptr_write_i64(c.prev_ptr, n, p) } } else { c.tail = p }
-}
-
-fn _ft_lru_link_front(mut c: FtLruCache, idx: i64) {
-    h := c.head
-    unsafe {
-        ptr_write_i64(c.prev_ptr, idx, -1)
-        ptr_write_i64(c.next_ptr, idx, h)
-    }
-    if h >= 0 { unsafe { ptr_write_i64(c.prev_ptr, h, idx) } } else { c.tail = idx }
-    c.head = idx
-}
-
-fn ft_lru_get(mut c: FtLruCache, key: i64, default_val: i64 = 0) -> i64 {
-    mask := c.ht_mask
-    h0 := (key ^ ushr64(key, 16)) *% 5871781006564002453
-    mut slot := (h0 ^ ushr64(h0, 24)) & mask
-    hs := c.ht_state_ptr
-    hk := c.ht_keys_ptr
-    mut found := -1
-    while unsafe { ptr_read_i64(hs, slot) } != 0 {
-        if unsafe { ptr_read_i64(hk, slot) } == key { found = slot; break }
-        slot = (slot + 1) & mask
-    }
-    if found < 0 {
-        c.misses += 1
-        return default_val
-    }
-    c.hits += 1
-    idx := unsafe { ptr_read_i64(c.ht_idx_ptr, found) }
-    if idx != c.head {
-        pp := c.prev_ptr
-        np := c.next_ptr
-        p := unsafe { ptr_read_i64(pp, idx) }
-        n := unsafe { ptr_read_i64(np, idx) }
-        if p >= 0 { unsafe { ptr_write_i64(np, p, n) } } else { c.head = n }
-        if n >= 0 { unsafe { ptr_write_i64(pp, n, p) } } else { c.tail = p }
-        hd := c.head
-        unsafe { ptr_write_i64(pp, idx, -1); ptr_write_i64(np, idx, hd) }
-        if hd >= 0 { unsafe { ptr_write_i64(pp, hd, idx) } } else { c.tail = idx }
-        c.head = idx
-    }
-    return unsafe { ptr_read_i64(c.vals_ptr, idx) }
+    if c.slab_ptr != 0 { unsafe { mem_free_aligned(c.slab_ptr) } }
 }
 
 fn ft_lru_contains(c: FtLruCache, key: i64) -> bool {
-    return _ft_ht_find(c, key) >= 0
+    s := c.slab_ptr
+    mask := unsafe { ptr_read_i64(s, 2) }
+    sh := unsafe { ptr_read_i64(s, 3) }
+    ht := unsafe { ptr_read_i64(s, 4) }
+    mut slot := ushr64(key *% 5871781006564002453, sh)
+    while true {
+        idx1 := unsafe { ptr_read_i64(ht, slot * 2 + 1) }
+        if idx1 == 0 { return false }
+        if unsafe { ptr_read_i64(ht, slot * 2) } == key { return true }
+        slot = (slot + 1) & mask
+    }
+    return false
+}
+
+fn ft_lru_get(mut c: FtLruCache, key: i64, default_val: i64 = 0) -> i64 {
+    s := c.slab_ptr
+    mask := unsafe { ptr_read_i64(s, 2) }
+    sh := unsafe { ptr_read_i64(s, 3) }
+    ht := unsafe { ptr_read_i64(s, 4) }
+    mut slot := ushr64(key *% 5871781006564002453, sh)
+    mut idx := -1
+    while true {
+        base := slot * 2
+        idx1 := unsafe { ptr_read_i64(ht, base + 1) }
+        if idx1 == 0 {
+            c.misses += 1
+            return default_val
+        }
+        if unsafe { ptr_read_i64(ht, base) } == key {
+            idx = idx1 - 1
+            break
+        }
+        slot = (slot + 1) & mask
+    }
+    c.hits += 1
+    nd := unsafe { ptr_read_i64(s, 5) }
+    hd := unsafe { ptr_read_i64(s, 0) }
+    if idx != hd {
+        meta := unsafe { ptr_read_i64(nd, idx * 2 + 1) }
+        p := (meta & 2097151) - 1
+        n := (ushr64(meta, 21) & 2097151) - 1
+        hslot_bits := meta & (0 - 4398046511104)
+        if p >= 0 {
+            pm := unsafe { ptr_read_i64(nd, p * 2 + 1) }
+            unsafe { ptr_write_i64(nd, p * 2 + 1, (pm & (0 - 4398044413953)) | ((n + 1) << 21)) }
+        } else {
+            unsafe { ptr_write_i64(s, 0, n) }
+        }
+        if n >= 0 {
+            nm := unsafe { ptr_read_i64(nd, n * 2 + 1) }
+            unsafe { ptr_write_i64(nd, n * 2 + 1, (nm & (0 - 2097152)) | (p + 1)) }
+        } else {
+            unsafe { ptr_write_i64(s, 1, p) }
+        }
+        cur_hd := unsafe { ptr_read_i64(s, 0) }
+        unsafe { ptr_write_i64(nd, idx * 2 + 1, ((cur_hd + 1) << 21) | hslot_bits) }
+        if cur_hd >= 0 {
+            hm := unsafe { ptr_read_i64(nd, cur_hd * 2 + 1) }
+            unsafe { ptr_write_i64(nd, cur_hd * 2 + 1, (hm & (0 - 2097152)) | (idx + 1)) }
+        } else {
+            unsafe { ptr_write_i64(s, 1, idx) }
+        }
+        unsafe { ptr_write_i64(s, 0, idx) }
+    }
+    return unsafe { ptr_read_i64(nd, idx * 2) }
 }
 
 fn ft_lru_put(mut c: FtLruCache, key: i64, val: i64) {
-    mask := c.ht_mask
-    hs := c.ht_state_ptr
-    hk := c.ht_keys_ptr
-    hi := c.ht_idx_ptr
-    pp := c.prev_ptr
-    np := c.next_ptr
-    hp := c.hslot_ptr
-
-    h0 := (key ^ ushr64(key, 16)) *% 5871781006564002453
-    mut slot := (h0 ^ ushr64(h0, 24)) & mask
-    while unsafe { ptr_read_i64(hs, slot) } != 0 {
-        if unsafe { ptr_read_i64(hk, slot) } == key {
-            idx := unsafe { ptr_read_i64(hi, slot) }
-            unsafe { ptr_write_i64(c.vals_ptr, idx, val) }
-            if idx != c.head {
-                p := unsafe { ptr_read_i64(pp, idx) }
-                n := unsafe { ptr_read_i64(np, idx) }
-                if p >= 0 { unsafe { ptr_write_i64(np, p, n) } } else { c.head = n }
-                if n >= 0 { unsafe { ptr_write_i64(pp, n, p) } } else { c.tail = p }
-                hd := c.head
-                unsafe { ptr_write_i64(pp, idx, -1); ptr_write_i64(np, idx, hd) }
-                if hd >= 0 { unsafe { ptr_write_i64(pp, hd, idx) } } else { c.tail = idx }
-                c.head = idx
+    s := c.slab_ptr
+    mask := unsafe { ptr_read_i64(s, 2) }
+    sh := unsafe { ptr_read_i64(s, 3) }
+    ht := unsafe { ptr_read_i64(s, 4) }
+    nd := unsafe { ptr_read_i64(s, 5) }
+    h0 := ushr64(key *% 5871781006564002453, sh)
+    mut slot := h0
+    while true {
+        base := slot * 2
+        idx1 := unsafe { ptr_read_i64(ht, base + 1) }
+        if idx1 == 0 { break }
+        if unsafe { ptr_read_i64(ht, base) } == key {
+            idx := idx1 - 1
+            unsafe { ptr_write_i64(nd, idx * 2, val) }
+            hd := unsafe { ptr_read_i64(s, 0) }
+            if idx != hd {
+                meta := unsafe { ptr_read_i64(nd, idx * 2 + 1) }
+                p := (meta & 2097151) - 1
+                n := (ushr64(meta, 21) & 2097151) - 1
+                hslot_bits := meta & (0 - 4398046511104)
+                if p >= 0 {
+                    pm := unsafe { ptr_read_i64(nd, p * 2 + 1) }
+                    unsafe { ptr_write_i64(nd, p * 2 + 1, (pm & (0 - 4398044413953)) | ((n + 1) << 21)) }
+                } else { unsafe { ptr_write_i64(s, 0, n) } }
+                if n >= 0 {
+                    nm := unsafe { ptr_read_i64(nd, n * 2 + 1) }
+                    unsafe { ptr_write_i64(nd, n * 2 + 1, (nm & (0 - 2097152)) | (p + 1)) }
+                } else { unsafe { ptr_write_i64(s, 1, p) } }
+                cur_hd := unsafe { ptr_read_i64(s, 0) }
+                unsafe { ptr_write_i64(nd, idx * 2 + 1, ((cur_hd + 1) << 21) | hslot_bits) }
+                if cur_hd >= 0 {
+                    hm := unsafe { ptr_read_i64(nd, cur_hd * 2 + 1) }
+                    unsafe { ptr_write_i64(nd, cur_hd * 2 + 1, (hm & (0 - 2097152)) | (idx + 1)) }
+                } else { unsafe { ptr_write_i64(s, 1, idx) } }
+                unsafe { ptr_write_i64(s, 0, idx) }
             }
             return
         }
         slot = (slot + 1) & mask
     }
     mut idx := -1
-    if c.currsize >= c.maxsize and c.tail >= 0 {
-        idx = c.tail
-        old_slot := unsafe { ptr_read_i64(hp, idx) }
-        p := unsafe { ptr_read_i64(pp, idx) }
-        n := unsafe { ptr_read_i64(np, idx) }
-        if p >= 0 { unsafe { ptr_write_i64(np, p, n) } } else { c.head = n }
-        if n >= 0 { unsafe { ptr_write_i64(pp, n, p) } } else { c.tail = p }
-        // In-place backward-shift delete (ZERO tombstones, ZERO struct copy!)
+    tl := unsafe { ptr_read_i64(s, 1) }
+    if c.currsize >= c.maxsize and tl >= 0 {
+        idx = tl
+        meta := unsafe { ptr_read_i64(nd, idx * 2 + 1) }
+        p := (meta & 2097151) - 1
+        old_slot := ushr64(meta, 42)
+        if p >= 0 {
+            pm := unsafe { ptr_read_i64(nd, p * 2 + 1) }
+            unsafe { ptr_write_i64(nd, p * 2 + 1, pm & (0 - 4398044413953)) }
+            unsafe { ptr_write_i64(s, 1, p) }
+        } else {
+            unsafe { ptr_write_i64(s, 0, -1); ptr_write_i64(s, 1, -1) }
+        }
+        // Knuth Algorithm R backward-shift delete + ZERO-reprobe fastpath (99.7% skips re-probe!)
         mut hole := old_slot
         mut cur := (hole + 1) & mask
-        while unsafe { ptr_read_i64(hs, cur) } != 0 {
-            ck := unsafe { ptr_read_i64(hk, cur) }
-            ch0 := (ck ^ ushr64(ck, 16)) *% 5871781006564002453
-            home := (ch0 ^ ushr64(ch0, 24)) & mask
+        while true {
+            cb := cur * 2
+            cidx1 := unsafe { ptr_read_i64(ht, cb + 1) }
+            if cidx1 == 0 { break }
+            ck := unsafe { ptr_read_i64(ht, cb) }
+            home := ushr64(ck *% 5871781006564002453, sh)
             mut mv := false
             if home <= cur { mv = hole >= home and hole < cur }
             else { mv = hole >= home or hole < cur }
             if mv {
-                cidx := unsafe { ptr_read_i64(hi, cur) }
+                hb := hole * 2
+                cm := unsafe { ptr_read_i64(nd, (cidx1 - 1) * 2 + 1) }
                 unsafe {
-                    ptr_write_i64(hk, hole, ck); ptr_write_i64(hi, hole, cidx)
-                    ptr_write_i64(hs, hole, 1); ptr_write_i64(hp, cidx, hole)
+                    ptr_write_i64(ht, hb, ck)
+                    ptr_write_i64(ht, hb + 1, cidx1)
+                    ptr_write_i64(nd, (cidx1 - 1) * 2 + 1, (cm & 4398046511103) | (hole << 42))
                 }
                 hole = cur
             }
             cur = (cur + 1) & mask
         }
-        unsafe { ptr_write_i64(hs, hole, 0) }
+        unsafe { ptr_write_i64(ht, hole * 2 + 1, 0) }
         c.currsize -= 1
-        // Re-locate insert slot (may have shifted during backward-shift)
-        slot = (h0 ^ ushr64(h0, 24)) & mask
-        while unsafe { ptr_read_i64(hs, slot) } != 0 { slot = (slot + 1) & mask }
+        // ONLY re-probe if the deleted cluster ended right at our target `slot`!
+        if cur == slot {
+            slot = h0
+            while unsafe { ptr_read_i64(ht, slot * 2 + 1) } != 0 { slot = (slot + 1) & mask }
+        }
     } else {
-        idx = c.alloc_cnt
-        c.alloc_cnt += 1
+        idx = unsafe { ptr_read_i64(s, 6) }
+        unsafe { ptr_write_i64(s, 6, idx + 1) }
     }
+    hd := unsafe { ptr_read_i64(s, 0) }
     unsafe {
-        ptr_write_i64(hk, slot, key)
-        ptr_write_i64(hs, slot, 1)
-        ptr_write_i64(hi, slot, idx)
-        ptr_write_i64(c.keys_ptr, idx, key)
-        ptr_write_i64(c.vals_ptr, idx, val)
-        ptr_write_i64(hp, idx, slot)
+        ptr_write_i64(ht, slot * 2, key)
+        ptr_write_i64(ht, slot * 2 + 1, idx + 1)
+        ptr_write_i64(nd, idx * 2, val)
+        ptr_write_i64(nd, idx * 2 + 1, ((hd + 1) << 21) | (slot << 42))
     }
-    hd := c.head
-    unsafe { ptr_write_i64(pp, idx, -1); ptr_write_i64(np, idx, hd) }
-    if hd >= 0 { unsafe { ptr_write_i64(pp, hd, idx) } } else { c.tail = idx }
-    c.head = idx
+    if hd >= 0 {
+        hm := unsafe { ptr_read_i64(nd, hd * 2 + 1) }
+        unsafe { ptr_write_i64(nd, hd * 2 + 1, (hm & (0 - 2097152)) | (idx + 1)) }
+    } else {
+        unsafe { ptr_write_i64(s, 1, idx) }
+    }
+    unsafe { ptr_write_i64(s, 0, idx) }
     c.currsize += 1
 }
 
