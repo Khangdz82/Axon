@@ -444,6 +444,40 @@ fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: 
                     mc_u32(out_tmp, nd)
                     mc_u32(out_tmp, imm32)
                 }
+            } else if kd == br_cmp_m64_imm() {
+                nsl := (tgt >> 32) & 0xFFFF
+                imm32 := tgt & 0xFFFFFFFF
+                nd := 0 - (nsl * 8)
+                is_i8 := imm32 <= 127 or imm32 >= 0xFFFFFF80
+                if is_i8 {
+                    if nd >= -128 and nd <= 127 {
+                        mc_b4(out_tmp, 0x48, 0x83, 0x7D, nd & 255)
+                        mc_b1(out_tmp, imm32 & 255)
+                    } else {
+                        mc_b3(out_tmp, 0x48, 0x83, 0xBD)
+                        mc_u32(out_tmp, nd)
+                        mc_b1(out_tmp, imm32 & 255)
+                    }
+                } else {
+                    if nd >= -128 and nd <= 127 {
+                        mc_b4(out_tmp, 0x48, 0x81, 0x7D, nd & 255)
+                        mc_u32(out_tmp, imm32)
+                    } else {
+                        mc_b3(out_tmp, 0x48, 0x81, 0xBD)
+                        mc_u32(out_tmp, nd)
+                        mc_u32(out_tmp, imm32)
+                    }
+                }
+            } else if kd == br_mov_load_reg() {
+                rdst := tgt & 15
+                mc_b1(out_tmp, (buf_get(c, fn_start + roff) & 255) | ((rdst >> 3) << 2))
+                mc_b1(out_tmp, 0x8B)
+                mc_b1(out_tmp, (buf_get(c, fn_start + roff + 2) & 255) | ((rdst & 7) << 3))
+                mut mi := 3
+                while mi < olen {
+                    mc_b1(out_tmp, buf_get(c, fn_start + roff + mi) & 255)
+                    mi += 1
+                }
             } else {
                 src_s := roff + ibuf_get(off_map, rj)
                 dst_s := mc_map_off_sparse(recs, off_map, k, tgt)
@@ -666,8 +700,9 @@ fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mar
                 }
                 j += 1
             }
-        } else if is_opt_size and ibuf_len(ph_stores) + 4 <= 262140 {
-            // `-Os` only: check 7B skipped island (`EB 05 E8 rel32`) at instruction boundary near `t0 + 96`!
+        } else if (is_opt_size or ibuf_get(cg.sym, 35) == 2) and ibuf_len(ph_stores) + 4 <= 262140 {
+            // `-Os` (`cov >= 3`) & `-O2` (`cov >= 5`): 7B skipped island (`EB 05 E8 rel32`) at instruction boundary near `t0 + 96`!
+            min_skip_cov := if is_opt_size { 3 } else { 5 }
             mut target_p := t0 + 96
             if target_p >= stub_rel { target_p = stub_rel - 1 }
             while ins_lo < icnt and ibuf_get(ph_insns, ins_lo * 2) <= last_isl_pos {
@@ -693,7 +728,7 @@ fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mar
                     }
                     j += 1
                 }
-                if cov >= 3 {
+                if cov >= min_skip_cov {
                     isl_id := ibuf_len(ph_stores) / 4
                     ibuf_push(ph_stores, pick_p)
                     ibuf_push(ph_stores, 1)
@@ -1126,4 +1161,568 @@ fn mc_icf_try_fold(cg: CodegenCtx, icf_tab: IntBuf, fni: i64, fn_start: i64, fn_
         ibuf_push(icf_tab, fni)
     }
     return -1
+}
+
+// ============================================================================
+// Wave 2 Phase 4C: Online Single-Pass Call-Thunk Outliner (Win64 SEH-Clean Leaf Tail-Thunks)
+// Replaces repeated `[safe_data_setup_prefix (6..28B); CALL tgt_f]` with `CALL __ol_thunk_id` (5B),
+// where `__ol_thunk_id` is `[prefix; JMP tgt_f]`. Zero RSP/RBP modification -> caller RBP stays valid,
+// exact backtraces preserved, 0 RUNTIME_FUNCTION entries needed!
+// ============================================================================
+
+struct OlCtx {
+    ht: IntBuf,    // 262144 open-addressing slots (0 = empty, else meta_idx + 1)
+    meta: IntBuf,  // 5 words/entry: [0]=hash, [1]=tgt_f, [2]=boff, [3]=plen, [4]=state (>0 seen, <0 -(tid+1))
+    bytes: ByteBuf,// concatenated pattern bytes
+    offs: IntBuf   // thunk_id -> emitted offset in `cg.code`
+}
+
+fn ol_is_safe_prefix_insn(c: ByteBuf, fn_start: i64, off: i64, ln: i64) -> bool {
+    if ln < 2 or ln > 11 { return false }
+    p := fn_start + off
+    b0 := buf_get(c, p) & 255
+    // 1. 32-bit zeroing `XOR r32, r32`
+    if ln == 2 and (b0 == 0x31 or b0 == 0x33) {
+        md := buf_get(c, p + 1) & 255
+        if (md & 0xC0) == 0xC0 {
+            reg := (md >> 3) & 7
+            rm := md & 7
+            return reg == rm and reg != 4 and reg != 5
+        }
+        return false
+    }
+    if ln == 3 and (b0 == 0x41 or b0 == 0x44 or b0 == 0x45) {
+        b1 := buf_get(c, p + 1) & 255
+        if b1 == 0x31 or b1 == 0x33 {
+            md := buf_get(c, p + 2) & 255
+            if (md & 0xC0) == 0xC0 {
+                reg := ((b0 & 4) << 1) | ((md >> 3) & 7)
+                rm := ((b0 & 1) << 3) | (md & 7)
+                return reg == rm and reg != 4 and reg != 5
+            }
+        }
+        return false
+    }
+    // 2. `MOV r32, imm32`
+    if ln == 5 and b0 >= 0xB8 and b0 <= 0xBF {
+        dst := b0 - 0xB8
+        return dst != 4 and dst != 5
+    }
+    if ln == 6 and b0 == 0x41 {
+        b1 := buf_get(c, p + 1) & 255
+        return b1 >= 0xB8 and b1 <= 0xBF
+    }
+    // 3. REX.W (`48/49/4C/4D`) pure data-setup instructions (no RSP, no RBP write, no RIP-rel, no SIB)
+    if b0 == 0x48 or b0 == 0x49 or b0 == 0x4C or b0 == 0x4D {
+        b1 := buf_get(c, p + 1) & 255
+        rex_r := (b0 >> 2) & 1
+        rex_b := b0 & 1
+        if ln == 10 and (b0 == 0x48 or b0 == 0x49) and b1 >= 0xB8 and b1 <= 0xBF {
+            dst := (rex_b << 3) | (b1 - 0xB8)
+            return dst != 4 and dst != 5
+        }
+        if (b0 == 0x48 or b0 == 0x49) and b1 == 0xC7 {
+            md := buf_get(c, p + 2) & 255
+            if ln == 7 and md >= 0xC0 and md <= 0xC7 {
+                dst := (rex_b << 3) | (md & 7)
+                return dst != 4 and dst != 5
+            }
+            if b0 == 0x48 and ((ln == 8 and md == 0x45) or (ln == 11 and md == 0x85)) {
+                return true
+            }
+            return false
+        }
+        if ln == 3 and (b1 == 0x89 or b1 == 0x8B) {
+            md := buf_get(c, p + 2) & 255
+            if (md & 0xC0) == 0xC0 {
+                reg := (rex_r << 3) | ((md >> 3) & 7)
+                rm := (rex_b << 3) | (md & 7)
+                dst := if b1 == 0x89 { rm } else { reg }
+                src := if b1 == 0x89 { reg } else { rm }
+                return dst != 4 and dst != 5 and src != 4
+            }
+            return false
+        }
+        if b1 == 0x8B {
+            md := buf_get(c, p + 2) & 255
+            m := (md >> 6) & 3
+            rm := md & 7
+            if m == 3 or rm == 4 or (m == 0 and rm == 5) { return false }
+            dst := (rex_r << 3) | ((md >> 3) & 7)
+            if dst == 4 or dst == 5 { return false }
+            if m == 0 { return ln == 3 }
+            if m == 1 { return ln == 4 }
+            return ln == 7
+        }
+        if (b0 == 0x48 or b0 == 0x4C) and b1 == 0x89 {
+            md := buf_get(c, p + 2) & 255
+            m := (md >> 6) & 3
+            rm := md & 7
+            src := (rex_r << 3) | ((md >> 3) & 7)
+            if rm == 5 and src != 4 {
+                if m == 1 { return ln == 4 }
+                if m == 2 { return ln == 7 }
+            }
+            return false
+        }
+        if (b0 == 0x48 or b0 == 0x4C) and b1 == 0x8D {
+            md := buf_get(c, p + 2) & 255
+            m := (md >> 6) & 3
+            rm := md & 7
+            dst := (rex_r << 3) | ((md >> 3) & 7)
+            if rm == 5 and dst != 4 and dst != 5 {
+                if m == 1 { return ln == 4 }
+                if m == 2 { return ln == 7 }
+            }
+            return false
+        }
+        return false
+    }
+    // 4. `MOVQ xmm, r64`
+    if ln == 5 and b0 == 0x66 {
+        b1 := buf_get(c, p + 1) & 255
+        if (b1 == 0x48 or b1 == 0x49 or b1 == 0x4C or b1 == 0x4D) and (buf_get(c, p + 2) & 255) == 0x0F and (buf_get(c, p + 3) & 255) == 0x6E {
+            md := buf_get(c, p + 4) & 255
+            if (md & 0xC0) == 0xC0 {
+                rm := ((b1 & 1) << 3) | (md & 7)
+                return rm != 4
+            }
+        }
+        return false
+    }
+    // 5. `MOVSD xmm, [rbp + disp8/32]`
+    if b0 == 0xF2 and (buf_get(c, p + 1) & 255) == 0x0F and (buf_get(c, p + 2) & 255) == 0x10 {
+        md := buf_get(c, p + 3) & 255
+        m := (md >> 6) & 3
+        rm := md & 7
+        if rm == 5 {
+            if m == 1 { return ln == 5 }
+            if m == 2 { return ln == 8 }
+        }
+        return false
+    }
+    return false
+}
+
+fn ol_hash_prefix(c: ByteBuf, fn_start: i64, off_p: i64, plen: i64, tgt_f: i64) -> i64 {
+    mut h := (0xCBF29CE484222325 ^ tgt_f) *% 0x100000001B3
+    h = (h ^ plen) *% 0x100000001B3
+    mut i := 0
+    while i < plen {
+        h = (h ^ (buf_get(c, fn_start + off_p + i) & 255)) *% 0x100000001B3
+        i += 1
+    }
+    return h
+}
+
+fn ol_bytes_eq(ol_bytes: ByteBuf, boff: i64, c: ByteBuf, abs_p: i64, plen: i64) -> bool {
+    mut i := 0
+    while i < plen {
+        if buf_get(ol_bytes, boff + i) != buf_get(c, abs_p + i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn ol_lookup_existing(ol: OlCtx, c: ByteBuf, fn_start: i64, off_p: i64, plen: i64, tgt_f: i64) -> i64 {
+    mask := ibuf_len(ol.ht) - 1
+    if mask <= 0 { return -1 }
+    h := ol_hash_prefix(c, fn_start, off_p, plen, tgt_f)
+    mut slot := h & mask
+    mut pr := 0
+    while pr < 64 {
+        v := ibuf_get(ol.ht, slot)
+        if v == 0 { return -1 }
+        mb := (v - 1) * 5
+        if ibuf_get(ol.meta, mb) == h and ibuf_get(ol.meta, mb + 1) == tgt_f and ibuf_get(ol.meta, mb + 3) == plen {
+            if ol_bytes_eq(ol.bytes, ibuf_get(ol.meta, mb + 2), c, fn_start + off_p, plen) {
+                st := ibuf_get(ol.meta, mb + 4)
+                if st < 0 { return (0 - st) - 1 }
+                return -1
+            }
+        }
+        slot = (slot + 1) & mask
+        pr += 1
+    }
+    return -1
+}
+
+fn ol_touch_pattern(ol: OlCtx, c: ByteBuf, fn_start: i64, off_p: i64, plen: i64, tgt_f: i64, min_seen: i64, allow_alloc: bool) -> i64 {
+    mask := ibuf_len(ol.ht) - 1
+    if mask <= 0 { return -1 }
+    h := ol_hash_prefix(c, fn_start, off_p, plen, tgt_f)
+    mut slot := h & mask
+    mut pr := 0
+    while pr < 64 {
+        v := ibuf_get(ol.ht, slot)
+        if v == 0 {
+            if ibuf_len(ol.meta) + 5 > 1048570 or buf_len(ol.bytes) + plen > 2097140 { return -1 }
+            mid := ibuf_len(ol.meta) / 5
+            boff := buf_len(ol.bytes)
+            buf_push_str(ol.bytes, buf_slice_str(c, fn_start + off_p, fn_start + off_p + plen))
+            ibuf_push(ol.meta, h)
+            ibuf_push(ol.meta, tgt_f)
+            ibuf_push(ol.meta, boff)
+            ibuf_push(ol.meta, plen)
+            ibuf_push(ol.meta, 1)
+            ibuf_set(ol.ht, slot, mid + 1)
+            return -1
+        }
+        mb := (v - 1) * 5
+        if ibuf_get(ol.meta, mb) == h and ibuf_get(ol.meta, mb + 1) == tgt_f and ibuf_get(ol.meta, mb + 3) == plen {
+            if ol_bytes_eq(ol.bytes, ibuf_get(ol.meta, mb + 2), c, fn_start + off_p, plen) {
+                st := ibuf_get(ol.meta, mb + 4)
+                if st < 0 { return (0 - st) - 1 }
+                nseen := st + 1
+                if allow_alloc and nseen >= min_seen and ibuf_len(ol.offs) < 32760 {
+                    tid := ibuf_len(ol.offs)
+                    ibuf_push(ol.offs, 0)
+                    ibuf_set(ol.meta, mb + 4, 0 - (tid + 1))
+                    return tid
+                }
+                ibuf_set(ol.meta, mb + 4, nseen)
+                return -1
+            }
+        }
+        slot = (slot + 1) & mask
+        pr += 1
+    }
+    return -1
+}
+
+fn mc_outline_call_thunks_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, ol: OlCtx, min_seen: i64, recs: IntBuf, off_map: IntBuf, out_tmp: ByteBuf, ph_insns: IntBuf, ph_flags: IntBuf, jt_recs: IntBuf) -> i64 {
+    c := cg.code
+    fixups := cg.fixups
+    flen := fn_end - fn_start
+    if flen < 48 or flen > 440000 { return fn_end }
+
+    // 1. Exact instruction walk of the finalized function
+    ibuf_truncate(ph_insns, 0)
+    mut p := 0
+    while p < flen {
+        ln := mc_decode_insn_len(c, fn_start, p, flen)
+        if ln <= 0 or p + ln > flen or ibuf_len(ph_insns) + 2 > 262140 { return fn_end }
+        ibuf_push(ph_insns, p)
+        ibuf_push(ph_insns, ln)
+        p += ln
+    }
+    if p != flen { return fn_end }
+    icnt := ibuf_len(ph_insns) / 2
+    if flen + 2 > 524280 { return fn_end }
+
+    while ibuf_len(ph_flags) <= flen { ibuf_push(ph_flags, 0) }
+    mut zi := 0
+    while zi <= flen {
+        ibuf_set(ph_flags, zi, 0)
+        zi += 1
+    }
+
+    // Mark jump-table targets (bit 1) and anchor (bit 2)
+    jt_len := ibuf_len(jt_recs)
+    mut ji := 0
+    while ji < jt_len {
+        ja := ibuf_get(jt_recs, ji + 1)
+        jt := ibuf_get(jt_recs, ji + 2)
+        if ja >= 0 and ja <= flen { ibuf_set(ph_flags, ja, ibuf_get(ph_flags, ja) | 2) }
+        if jt >= 0 and jt <= flen { ibuf_set(ph_flags, jt, ibuf_get(ph_flags, jt) | 1) }
+        ji += 3
+    }
+
+    // 2. Mark fixups & collect all intra-function branches into `recs` (`[off, seq, kind, olen, tgt, clen]`)
+    fix_end := ibuf_len(fixups)
+    ibuf_truncate(recs, 0)
+    mut fx_cur := fix_mark
+    mut ii := 0
+    while ii < icnt {
+        off := ibuf_get(ph_insns, ii * 2)
+        ln := ibuf_get(ph_insns, ii * 2 + 1)
+        while fx_cur < fix_end and (ibuf_get(fixups, fx_cur + 2) == 0 or ibuf_get(fixups, fx_cur) - fn_start < off) {
+            fx_cur += 4
+        }
+        mut has_fx := false
+        if fx_cur < fix_end {
+            fdp := ibuf_get(fixups, fx_cur) - fn_start
+            if fdp >= off and fdp < off + ln {
+                has_fx = true
+                fx_id := ((fx_cur - fix_mark) / 4) + 1
+                ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 2 | (fx_id << 8))
+            }
+        }
+        if not has_fx {
+            b0 := buf_get(c, fn_start + off) & 255
+            if b0 == 0x0F and ln == 6 {
+                b1 := buf_get(c, fn_start + off + 1) & 255
+                if b1 >= 0x80 and b1 <= 0x8F {
+                    tgt := off + 6 + mc_i32_le(c, fn_start + off + 2)
+                    if tgt >= 0 and tgt <= flen {
+                        ibuf_set(ph_flags, tgt, ibuf_get(ph_flags, tgt) | 1)
+                        ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 4)
+                        if ibuf_len(recs) + 6 <= 393210 {
+                            ibuf_push(recs, off); ibuf_push(recs, 0); ibuf_push(recs, 10)
+                            ibuf_push(recs, 6); ibuf_push(recs, tgt); ibuf_push(recs, 6)
+                        }
+                    }
+                }
+            } else if b0 == 0xE9 and ln == 5 {
+                tgt := off + 5 + mc_i32_le(c, fn_start + off + 1)
+                if tgt >= 0 and tgt <= flen {
+                    ibuf_set(ph_flags, tgt, ibuf_get(ph_flags, tgt) | 1)
+                    ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 4)
+                    if ibuf_len(recs) + 6 <= 393210 {
+                        ibuf_push(recs, off); ibuf_push(recs, 0); ibuf_push(recs, 11)
+                        ibuf_push(recs, 5); ibuf_push(recs, tgt); ibuf_push(recs, 5)
+                    }
+                }
+            } else if ((b0 >= 0x70 and b0 <= 0x7F) or b0 == 0xEB) and ln == 2 {
+                tgt := off + 2 + mc_i8_at(c, fn_start + off + 1)
+                if tgt >= 0 and tgt <= flen {
+                    ibuf_set(ph_flags, tgt, ibuf_get(ph_flags, tgt) | 1)
+                    ibuf_set(ph_flags, off, ibuf_get(ph_flags, off) | 4)
+                    if ibuf_len(recs) + 6 <= 393210 {
+                        ibuf_push(recs, off); ibuf_push(recs, 0); ibuf_push(recs, 12)
+                        ibuf_push(recs, 2); ibuf_push(recs, tgt); ibuf_push(recs, 2)
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+
+    // 3. Scan for outlineable `CALL rel32` sites (non-overlapping, safely past SEH prologue `>= 36`)
+    mut last_used_end := 36
+    mut outlined_cnt := 0
+    ii = 0
+    while ii < icnt {
+        off_c := ibuf_get(ph_insns, ii * 2)
+        ln_c := ibuf_get(ph_insns, ii * 2 + 1)
+        if ln_c == 5 and off_c >= last_used_end and off_c + 5 < flen and (buf_get(c, fn_start + off_c) & 255) == 0xE8 {
+            fl_c := ibuf_get(ph_flags, off_c)
+            if (fl_c & 1) == 0 and (fl_c & 2) != 0 and (fl_c >> 8) > 0 {
+                fk_c := fix_mark + ((fl_c >> 8) - 1) * 4
+                if ibuf_get(fixups, fk_c + 2) == fx_fn() {
+                    tgt_f := ibuf_get(fixups, fk_c + 3)
+                    if tgt_f != h_sec_trap() and tgt_f != h_chkstk() and tgt_f != h_shield_verify() {
+                        // Find longest contiguous safe prefix (up to 5 insns, <= 28B)
+                        mut max_k := 0
+                        mut acc_len := 0
+                        mut k := 1
+                        while k <= 5 and ii - k >= 0 {
+                            j := ii - k
+                            oj := ibuf_get(ph_insns, j * 2)
+                            lj := ibuf_get(ph_insns, j * 2 + 1)
+                            if oj < last_used_end { break }
+                            if k > 1 {
+                                oj_nxt := ibuf_get(ph_insns, (j + 1) * 2)
+                                if (ibuf_get(ph_flags, oj_nxt) & 1) != 0 { break }
+                            }
+                            fl_j := ibuf_get(ph_flags, oj)
+                            if (fl_j & 6) != 0 { break }
+                            if not ol_is_safe_prefix_insn(c, fn_start, oj, lj) { break }
+                            acc_len += lj
+                            if acc_len > 28 { break }
+                            max_k = k
+                            k += 1
+                        }
+                        if max_k > 0 {
+                            mut pick_off := -1
+                            mut pick_plen := 0
+                            mut pick_tid := -1
+                            // Pass A: prefer longest existing allocated thunk
+                            k = max_k
+                            while k >= 1 {
+                                off_p := ibuf_get(ph_insns, (ii - k) * 2)
+                                plen := off_c - off_p
+                                if plen >= 6 {
+                                    tid := ol_lookup_existing(ol, c, fn_start, off_p, plen, tgt_f)
+                                    if tid >= 0 {
+                                        pick_off = off_p
+                                        pick_plen = plen
+                                        pick_tid = tid
+                                        break
+                                    }
+                                }
+                                k -= 1
+                            }
+                            // Pass B: bump seen counts & allocate on threshold
+                            if pick_tid < 0 {
+                                k = max_k
+                                while k >= 1 {
+                                    off_p := ibuf_get(ph_insns, (ii - k) * 2)
+                                    plen := off_c - off_p
+                                    if plen >= 6 {
+                                        tid := ol_touch_pattern(ol, c, fn_start, off_p, plen, tgt_f, min_seen, pick_tid < 0)
+                                        if pick_tid < 0 and tid >= 0 {
+                                            pick_off = off_p
+                                            pick_plen = plen
+                                            pick_tid = tid
+                                        }
+                                    }
+                                    k -= 1
+                                }
+                            }
+                            if pick_tid >= 0 and ibuf_len(recs) + 6 <= 393210 {
+                                ibuf_push(recs, pick_off); ibuf_push(recs, 1); ibuf_push(recs, br_del())
+                                ibuf_push(recs, pick_plen); ibuf_push(recs, 0); ibuf_push(recs, 0)
+                                ibuf_set(fixups, fk_c + 2, fx_ol())
+                                ibuf_set(fixups, fk_c + 3, pick_tid)
+                                last_used_end = off_c + 5
+                                outlined_cnt += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+    if outlined_cnt == 0 { return fn_end }
+
+    // 4. Sort `recs` & converge shrinking branches via O(log k) sparse prefix-sum map
+    rcnt := ibuf_len(recs) / 6
+    mc_sort_recs(recs, rcnt)
+    while ibuf_len(off_map) <= rcnt { ibuf_push(off_map, 0) }
+    mut opass := 0
+    while opass < 4 {
+        mut delta := 0
+        mut ri := 0
+        while ri < rcnt {
+            ibuf_set(off_map, ri, delta)
+            rb := ri * 6
+            delta += ibuf_get(recs, rb + 5) - ibuf_get(recs, rb + 3)
+            ri += 1
+        }
+        ibuf_set(off_map, rcnt, delta)
+        mut changed := false
+        ri = 0
+        while ri < rcnt {
+            rb := ri * 6
+            kd := ibuf_get(recs, rb + 2)
+            if kd == 10 or kd == 11 {
+                clen := ibuf_get(recs, rb + 5)
+                if clen > 2 {
+                    src_s := mc_map_off_sparse(recs, off_map, rcnt, ibuf_get(recs, rb))
+                    dst_s := mc_map_off_sparse(recs, off_map, rcnt, ibuf_get(recs, rb + 4))
+                    rel8 := dst_s - (src_s + 2)
+                    if rel8 >= -126 and rel8 <= 126 {
+                        ibuf_set(recs, rb + 5, 2)
+                        changed = true
+                    }
+                }
+            }
+            ri += 1
+        }
+        if not changed { break }
+        opass += 1
+    }
+    mut final_delta := 0
+    mut ri := 0
+    while ri < rcnt {
+        ibuf_set(off_map, ri, final_delta)
+        rb := ri * 6
+        final_delta += ibuf_get(recs, rb + 5) - ibuf_get(recs, rb + 3)
+        ri += 1
+    }
+    ibuf_set(off_map, rcnt, final_delta)
+    if flen + final_delta > 520000 { return fn_end }
+
+    // 5. Emit compacted function bytes into `out_tmp`
+    buf_truncate(out_tmp, 0)
+    mut cur_old := 0
+    ri = 0
+    while ri < rcnt {
+        rb := ri * 6
+        roff := ibuf_get(recs, rb)
+        kd := ibuf_get(recs, rb + 2)
+        olen := ibuf_get(recs, rb + 3)
+        tgt := ibuf_get(recs, rb + 4)
+        clen := ibuf_get(recs, rb + 5)
+        if roff > cur_old {
+            buf_push_str(out_tmp, buf_slice_str(c, fn_start + cur_old, fn_start + roff))
+        }
+        if kd == br_del() {
+            // deleted prefix bytes
+        } else {
+            src_s := mc_map_off_sparse(recs, off_map, rcnt, roff)
+            dst_s := mc_map_off_sparse(recs, off_map, rcnt, tgt)
+            if kd == 10 {
+                op2 := buf_get(c, fn_start + roff + 1) & 255
+                if clen == 2 {
+                    mc_b2(out_tmp, op2 - 0x10, (dst_s - (src_s + 2)) & 255)
+                } else {
+                    mc_b2(out_tmp, 0x0F, op2)
+                    mc_u32(out_tmp, dst_s - (src_s + 6))
+                }
+            } else if kd == 11 {
+                if clen == 2 {
+                    mc_b2(out_tmp, 0xEB, (dst_s - (src_s + 2)) & 255)
+                } else {
+                    mc_b1(out_tmp, 0xE9)
+                    mc_u32(out_tmp, dst_s - (src_s + 5))
+                }
+            } else {
+                op0 := buf_get(c, fn_start + roff) & 255
+                mc_b2(out_tmp, op0, (dst_s - (src_s + 2)) & 255)
+            }
+        }
+        cur_old = roff + olen
+        ri += 1
+    }
+    if cur_old < flen {
+        buf_push_str(out_tmp, buf_slice_str(c, fn_start + cur_old, fn_start + flen))
+    }
+
+    // 6. Commit compacted bytes & remap fixups + `.rdata` jump tables
+    buf_truncate(c, fn_start)
+    buf_push_str(c, buf_slice_str(out_tmp, 0, buf_len(out_tmp)))
+
+    mut fk := fix_mark
+    while fk < fix_end {
+        if ibuf_get(fixups, fk + 2) != 0 {
+            old_dp := ibuf_get(fixups, fk) - fn_start
+            old_nr := ibuf_get(fixups, fk + 1) - fn_start
+            if old_dp >= 0 and old_dp <= flen and old_nr >= old_dp and old_nr <= flen {
+                ndp := fn_start + mc_map_off_sparse(recs, off_map, rcnt, old_dp)
+                ibuf_set(fixups, fk, ndp)
+                ibuf_set(fixups, fk + 1, ndp + (old_nr - old_dp))
+            }
+        }
+        fk += 4
+    }
+    ji = 0
+    while ji < jt_len {
+        rdata_e := ibuf_get(jt_recs, ji)
+        new_anch := mc_map_off_sparse(recs, off_map, rcnt, ibuf_get(jt_recs, ji + 1))
+        new_tgt := mc_map_off_sparse(recs, off_map, rcnt, ibuf_get(jt_recs, ji + 2))
+        ibuf_set(jt_recs, ji + 1, new_anch)
+        ibuf_set(jt_recs, ji + 2, new_tgt)
+        buf_put_u32(cg.rdata, rdata_e, (new_tgt - (new_anch + 7)) & 0xFFFFFFFF)
+        ji += 3
+    }
+    return buf_len(c)
+}
+
+fn mc_emit_ol_thunks(cg: CodegenCtx, ol: OlCtx) {
+    mcnt := ibuf_len(ol.meta) / 5
+    c := cg.code
+    mut mi := 0
+    while mi < mcnt {
+        mb := mi * 5
+        st := ibuf_get(ol.meta, mb + 4)
+        if st < 0 {
+            tid := (0 - st) - 1
+            tgt_f := ibuf_get(ol.meta, mb + 1)
+            boff := ibuf_get(ol.meta, mb + 2)
+            plen := ibuf_get(ol.meta, mb + 3)
+            toff := buf_len(c)
+            ibuf_set(ol.offs, tid, toff)
+            buf_push_str(c, buf_slice_str(ol.bytes, boff, boff + plen))
+            cg_mark_helper_used(cg, tgt_f)
+            mc_b1(c, 0xE9)
+            dp := buf_len(c)
+            mc_u32(c, 0)
+            nr := buf_len(c)
+            cg_add_fixup(cg.fixups, dp, nr, fx_fn() | (tgt_f << 8))
+        }
+        mi += 1
+    }
 }
