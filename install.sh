@@ -65,8 +65,9 @@ elif [ "${TARGET}" = "macos-arm64" ] && [ -f "./bin/axc-macos-arm64" ] && [ -d "
 fi
 
 if [ "${INSTALLED_LOCAL}" = "1" ]; then
-    rm -f "${INSTALL_STD}"/*.ax
-    cp ./std/*.ax "${INSTALL_STD}/"
+    rm -rf "${INSTALL_STD}"
+    mkdir -p "${INSTALL_STD}"
+    cp -R ./std/. "${INSTALL_STD}/"
     for f in AXON_LLM_SPEC.md axon_mcp.json; do
         [ -f "./${f}" ] && cp "./${f}" "${AXON_ROOT}/"
     done
@@ -112,8 +113,9 @@ else
 
     tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
     cp "${TMP_DIR}/bin/axc" "${AXC_BIN}"
-    rm -f "${INSTALL_STD}"/*.ax
-    cp "${TMP_DIR}/std/"*.ax "${INSTALL_STD}/"
+    rm -rf "${INSTALL_STD}"
+    mkdir -p "${INSTALL_STD}"
+    cp -R "${TMP_DIR}/std/." "${INSTALL_STD}/"
     for f in AXON_LLM_SPEC.md axon_mcp.json; do
         [ -f "${TMP_DIR}/${f}" ] && cp "${TMP_DIR}/${f}" "${AXON_ROOT}/"
     done

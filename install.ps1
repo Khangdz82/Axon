@@ -51,8 +51,13 @@ $ZipPkg = Join-Path $LocalRoot "dist\axon-v$Version-win-x64.zip"
 
 if ((Test-Path -LiteralPath $CurrentAxc) -and (Test-Path -LiteralPath $LocalStd)) {
     Copy-Item -LiteralPath $CurrentAxc -Destination $AxcExe -Force
-    Remove-Item -Path (Join-Path $InstallStd "*.ax") -Force -ErrorAction SilentlyContinue
-    Copy-Item -Path (Join-Path $LocalStd "*.ax") -Destination $InstallStd -Force
+    $CurrentJit = Join-Path $LocalRoot "bin\axc_jit.dll"
+    if (Test-Path -LiteralPath $CurrentJit) {
+        Copy-Item -LiteralPath $CurrentJit -Destination (Join-Path $InstallBin "axc_jit.dll") -Force
+    }
+    if (Test-Path -LiteralPath $InstallStd) { Remove-Item -LiteralPath $InstallStd -Recurse -Force }
+    New-Item -ItemType Directory -Path $InstallStd -Force | Out-Null
+    Copy-Item -Path (Join-Path $LocalStd "*") -Destination $InstallStd -Recurse -Force
     foreach ($extra in @("AXON_LLM_SPEC.md", "axon_mcp.json")) {
         $p = Join-Path $LocalRoot $extra
         if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $AxonRoot -Force }

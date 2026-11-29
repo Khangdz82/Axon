@@ -58,9 +58,39 @@ def find_vcvars64():
     return None
 
 
-def capture_first_line(cmd, shell=False):
+def load_vcvars_env(vcvars_path):
+    """Capture Visual Studio x64 toolchain environment via argument-list invocation."""
+    if not vcvars_path or not os.path.isfile(vcvars_path):
+        return None
+    bat = os.path.normpath(vcvars_path)
+    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"axon_vcenv_{os.getpid()}.cmd")
     try:
-        p = subprocess.run(cmd, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+        with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
+            wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
+        p = subprocess.run(
+            ["cmd.exe", "/d", "/c", tmp_wrapper],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        if os.path.exists(tmp_wrapper):
+            os.remove(tmp_wrapper)
+    if p.returncode != 0:
+        return None
+    env = {}
+    for line in p.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k:
+                env[k] = v
+    return env or None
+
+
+def capture_first_line(cmd, env=None):
+    try:
+        p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
         for line in p.stdout.splitlines():
             s = line.strip()
             if s:
@@ -72,10 +102,19 @@ def capture_first_line(cmd, shell=False):
 
 def get_cpu_name():
     if IS_WIN:
-        out = capture_first_line("wmic cpu get Name", shell=True)
-        lines = [l.strip() for l in subprocess.run("wmic cpu get Name", shell=True, stdout=subprocess.PIPE, text=True).stdout.splitlines() if l.strip() and l.strip() != "Name"]
-        if lines:
-            return lines[0]
+        try:
+            p = subprocess.run(
+                ["wmic", "cpu", "get", "Name"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            lines = [l.strip() for l in p.stdout.splitlines() if l.strip() and l.strip() != "Name"]
+            if lines:
+                return lines[0]
+        except Exception:
+            pass
     return platform.processor() or platform.machine()
 
 
@@ -92,7 +131,7 @@ def parse_results(stdout):
     return out
 
 
-def measure_cold_build(cmd, out_path, trials=3, shell=False, pre_clean=None):
+def measure_cold_build(cmd, out_path, trials=3, env=None, pre_clean=None):
     times = []
     size_bytes = 0
     for _ in range(trials):
@@ -101,7 +140,7 @@ def measure_cold_build(cmd, out_path, trials=3, shell=False, pre_clean=None):
         if pre_clean:
             pre_clean()
         t0 = time.perf_counter()
-        subprocess.run(cmd, check=True, cwd=ROOT, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(cmd, check=True, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         times.append((time.perf_counter() - t0) * 1000.0)
         if out_path and os.path.isfile(out_path):
             size_bytes = os.path.getsize(out_path)
@@ -196,34 +235,36 @@ def main():
         ax_o3 = os.path.join(tmp, f"axon_fair_o3{EXE}")
         ax_os = os.path.join(tmp, f"axon_fair_os{EXE}")
         report["toolchains"]["Axon"] = f"axc v1.2.1 ({report['environment']['git_commit']})"
-        targets.append(("Axon (-O3)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-O3", "-o", ax_o3], False, [ax_o3], ax_o3, args.trials, 1, None))
-        targets.append(("Axon (-Os --strip)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-Os", "--strip", "-o", ax_os], False, [ax_os], ax_os, args.trials, 1, None))
+        targets.append(("Axon (-O3)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-O3", "-o", ax_o3], None, [ax_o3], ax_o3, args.trials, 1, None))
+        targets.append(("Axon (-Os --strip)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-Os", "--strip", "-o", ax_os], None, [ax_os], ax_os, args.trials, 1, None))
 
         # 2. C++20 (MSVC /O2 /arch:AVX2 or clang++/g++ -O3 -march=native)
         cpp_src = os.path.join(SUITE, "cpp_fair.cpp")
         cpp_bin = os.path.join(tmp, f"cpp_fair{EXE}")
-        if vcvars:
+        vc_env = load_vcvars_env(vcvars) if vcvars else None
+        cl_exe = shutil.which("cl.exe", path=vc_env.get("PATH", "")) if vc_env else None
+        if vc_env and cl_exe:
             cpp_obj = os.path.join(tmp, "cpp_fair.obj")
-            vc_ver = capture_first_line(f'cmd /c ""{vcvars}" >nul 2>&1 && cl 2>&1"', shell=True)
+            vc_ver = capture_first_line([cl_exe], env=vc_env)
             report["toolchains"]["C++20"] = vc_ver
-            bcmd = f'cmd /c ""{vcvars}" >nul 2>&1 && cl /nologo /O2 /EHsc /std:c++20 /arch:AVX2 /Fo:"{cpp_obj}" /Fe:"{cpp_bin}" "{cpp_src}""'
-            targets.append(("C++20 (MSVC /O2 AVX2)", bcmd, True, [cpp_bin], cpp_bin, args.trials, 1, lambda: os.path.exists(cpp_obj) and os.remove(cpp_obj)))
+            bcmd = [cl_exe, "/nologo", "/O2", "/EHsc", "/std:c++20", "/arch:AVX2", f"/Fo:{cpp_obj}", f"/Fe:{cpp_bin}", cpp_src]
+            targets.append(("C++20 (MSVC /O2 AVX2)", bcmd, vc_env, [cpp_bin], cpp_bin, args.trials, 1, lambda: os.path.exists(cpp_obj) and os.remove(cpp_obj)))
         elif shutil.which("clang++") or shutil.which("g++"):
             cxx = shutil.which("clang++") or shutil.which("g++")
             report["toolchains"]["C++20"] = capture_first_line([cxx, "--version"])
-            targets.append(("C++20 (-O3 native)", [cxx, "-O3", "-std=c++20", "-march=native", "-s", cpp_src, "-o", cpp_bin], False, [cpp_bin], cpp_bin, args.trials, 1, None))
+            targets.append(("C++20 (-O3 native)", [cxx, "-O3", "-std=c++20", "-march=native", "-s", cpp_src, "-o", cpp_bin], None, [cpp_bin], cpp_bin, args.trials, 1, None))
 
         # 3. Rust (-O3 target-cpu=native)
         if shutil.which("rustc"):
             rs_bin = os.path.join(tmp, f"rust_fair{EXE}")
             report["toolchains"]["Rust"] = capture_first_line(["rustc", "--version"])
-            targets.append(("Rust (-O3 native)", ["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "strip=symbols", os.path.join(SUITE, "rust_fair.rs"), "-o", rs_bin], False, [rs_bin], rs_bin, args.trials, 1, None))
+            targets.append(("Rust (-O3 native)", ["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "strip=symbols", os.path.join(SUITE, "rust_fair.rs"), "-o", rs_bin], None, [rs_bin], rs_bin, args.trials, 1, None))
 
         # 4. Go
         if shutil.which("go"):
             go_bin = os.path.join(tmp, f"go_fair{EXE}")
             report["toolchains"]["Go"] = capture_first_line(["go", "version"])
-            targets.append(("Go", ["go", "build", "-ldflags=-s -w", "-o", go_bin, os.path.join(SUITE, "go_fair.go")], False, [go_bin], go_bin, args.trials, 1, None))
+            targets.append(("Go", ["go", "build", "-ldflags=-s -w", "-o", go_bin, os.path.join(SUITE, "go_fair.go")], None, [go_bin], go_bin, args.trials, 1, None))
 
         # 5. C# (.NET 10 Release)
         if shutil.which("dotnet"):
@@ -233,7 +274,7 @@ def main():
             cs_obj = os.path.join(tmp, "cs_obj")
             report["toolchains"]["C# (.NET)"] = f"dotnet {capture_first_line(['dotnet', '--version'])}"
             cs_cmd = ["dotnet", "build", cs_proj, "-c", "Release", "--no-incremental", f"-o", cs_out, f"-p:BaseIntermediateOutputPath={cs_obj}{os.sep}"]
-            targets.append(("C# (.NET 10)", cs_cmd, False, ["dotnet", cs_dll], cs_dll, args.trials, 1, lambda: shutil.rmtree(cs_out, ignore_errors=True)))
+            targets.append(("C# (.NET 10)", cs_cmd, None, ["dotnet", cs_dll], cs_dll, args.trials, 1, lambda: shutil.rmtree(cs_out, ignore_errors=True)))
 
         # 6. Java 21 LTS (HotSpot C2)
         if shutil.which("javac") and shutil.which("java"):
@@ -241,29 +282,29 @@ def main():
             os.makedirs(jv_out, exist_ok=True)
             jv_cls = os.path.join(jv_out, "JavaFair.class")
             report["toolchains"]["Java"] = capture_first_line(["java", "-version"])
-            targets.append(("Java 21 (HotSpot)", ["javac", "-d", jv_out, os.path.join(SUITE, "JavaFair.java")], False, ["java", "-cp", jv_out, "JavaFair"], jv_cls, args.trials, 1, None))
+            targets.append(("Java 21 (HotSpot)", ["javac", "-d", jv_out, os.path.join(SUITE, "JavaFair.java")], None, ["java", "-cp", jv_out, "JavaFair"], jv_cls, args.trials, 1, None))
 
         # 7. Bun (JavaScriptCore FTL)
         if shutil.which("bun"):
             report["toolchains"]["Bun"] = f"bun {capture_first_line(['bun', '--version'])}"
-            targets.append(("Bun (JSC)", None, False, ["bun", os.path.join(SUITE, "node_fair.mjs")], None, args.trials, 1, None))
+            targets.append(("Bun (JSC)", None, None, ["bun", os.path.join(SUITE, "node_fair.mjs")], None, args.trials, 1, None))
 
         # 8. Node.js (V8 TurboFan)
         if shutil.which("node"):
             report["toolchains"]["Node.js"] = f"node {capture_first_line(['node', '--version'])}"
-            targets.append(("Node.js (V8)", None, False, ["node", os.path.join(SUITE, "node_fair.mjs")], None, args.trials, 1, None))
+            targets.append(("Node.js (V8)", None, None, ["node", os.path.join(SUITE, "node_fair.mjs")], None, args.trials, 1, None))
 
         # 9. Python 3
         if args.include_python:
             report["toolchains"]["Python 3"] = capture_first_line([sys.executable, "--version"])
-            targets.append(("Python 3", None, False, [sys.executable, os.path.join(SUITE, "python_fair.py")], None, 1, 0, None))
+            targets.append(("Python 3", None, None, [sys.executable, os.path.join(SUITE, "python_fair.py")], None, 1, 0, None))
 
         ref_chk = None
-        for name, build_cmd, use_shell, run_cmd, bin_path, trials, warmup, pre_clean in targets:
+        for name, build_cmd, build_env, run_cmd, bin_path, trials, warmup, pre_clean in targets:
             print(f"[*] Benchmarking {name} (warmup={warmup}, trials={trials})...", flush=True)
             build_ms, bin_bytes = (None, None)
             if build_cmd:
-                build_ms, bin_bytes = measure_cold_build(build_cmd, bin_path, trials=3, shell=use_shell, pre_clean=pre_clean)
+                build_ms, bin_bytes = measure_cold_build(build_cmd, bin_path, trials=3, env=build_env, pre_clean=pre_clean)
             medians, stats, chks = run_trials(run_cmd, trials=trials, warmup=warmup)
             if ref_chk is None:
                 ref_chk = chks
@@ -297,8 +338,6 @@ def main():
             json.dump(report, fh, indent=2)
 
         print(f"\n=== ULTRA-STRICT BENCHMARK RESULTS (n={args.trials} median, CPU={report['environment']['cpu']}, commit={report['environment']['git_commit']}) ===")
-        hdr = f"{'Language':22s} | {'Build':>8s} | {'Size':>8s} | " + " | ".join(f"{b:>10s}" for b in BENCHES) + " | {'vsC++(6)':>8s} | {'vsC++(5)':>8s}"
-        # fix f-string literal alignment
         hdr = f"{'Language':22s} | {'Build':>8s} | {'Size':>8s} | " + " | ".join(f"{b:>10s}" for b in BENCHES) + f" | {'vsC++(6)':>8s} | {'vsC++(5)':>8s}"
         print(hdr)
         print("-" * len(hdr))

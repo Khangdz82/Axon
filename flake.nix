@@ -23,7 +23,7 @@
               mkdir -p $out/bin $out/std
               cp ${binSrc} $out/bin/axc
               chmod +x $out/bin/axc
-              cp -r std/*.ax $out/std/
+              cp -r std/. $out/std/
               [ -f AXON_LLM_SPEC.md ] && cp AXON_LLM_SPEC.md $out/ || true
               [ -f axon_mcp.json ] && cp axon_mcp.json $out/ || true
             '';
