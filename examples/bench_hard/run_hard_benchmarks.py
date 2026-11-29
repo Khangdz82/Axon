@@ -1,10 +1,10 @@
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, shutil, statistics, subprocess, sys, tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DIR = os.path.dirname(os.path.abspath(__file__))
 AXC = os.path.join(ROOT, "bin", "axc.exe")
 
-def run_json(cmd, cwd=DIR, env=None):
+def run_json_once(cmd, cwd=DIR, env=None):
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(f"Failed ({cmd}): {p.stderr or p.stdout}")
@@ -13,6 +13,16 @@ def run_json(cmd, cwd=DIR, env=None):
         if line.startswith("{"):
             return json.loads(line)
     raise RuntimeError(f"No JSON output from {cmd}: {p.stdout}")
+
+def run_json(cmd, cwd=DIR, env=None, trials=5, warmup=1):
+    cols = ["nbody", "matmul64", "arx", "dijkstra", "knapsack", "hashmap"]
+    for _ in range(warmup):
+        run_json_once(cmd, cwd=cwd, env=env)
+    samples = [run_json_once(cmd, cwd=cwd, env=env) for _ in range(trials)]
+    out = dict(samples[0])
+    for c in cols:
+        out[c] = round(statistics.median(s[c] for s in samples), 2)
+    return out
 
 def find_vcvars():
     vswhere = os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe")
@@ -47,10 +57,12 @@ def main():
             subprocess.run(["cl", "/nologo", "/O2", "/arch:AVX2", f"/Fo{c_obj}", f"/Fe{c_exe}", os.path.join(DIR, "c_hard.c")], cwd=DIR, env=msvc_env, check=True)
             results.append(run_json([c_exe]))
         if shutil.which("rustc"):
-            print("[2/7] Rust (rustc -O3)...")
+            print("[2/7] Rust (rustc -C opt-level=3 -C target-cpu=native)...")
             r_exe = os.path.join(tmp, "rust_hard.exe")
-            subprocess.run(["rustc", "-C", "opt-level=3", os.path.join(DIR, "rust_hard.rs"), "-o", r_exe], check=True)
-            results.append(run_json([r_exe]))
+            subprocess.run(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", os.path.join(DIR, "rust_hard.rs"), "-o", r_exe], check=True)
+            r = run_json([r_exe])
+            r["lang"] = "Rust (rustc -O3 native)"
+            results.append(r)
         if shutil.which("go"):
             print("[3/7] Go (go 1.26)...")
             g_exe = os.path.join(tmp, "go_hard.exe")
@@ -63,11 +75,13 @@ def main():
             print("[5/7] Bun (JSC)...")
             results.append(run_json(["bun", os.path.join(DIR, "js_hard.js")]))
         print("[6/7] Python 3.11...")
-        results.append(run_json([sys.executable, os.path.join(DIR, "python_hard.py")]))
-        print("[7/7] Axon v1.0.0 (Native Zero-GC)...")
+        results.append(run_json([sys.executable, os.path.join(DIR, "python_hard.py")], trials=1, warmup=0))
+        print("[7/7] Axon v1.2.1 (-O3 Native Zero-GC)...")
         a_exe = os.path.join(tmp, "axon_hard.exe")
-        subprocess.run([AXC, "build", os.path.join(DIR, "axon_hard.ax"), "-o", a_exe], check=True)
-        results.append(run_json([a_exe]))
+        subprocess.run([AXC, "build", os.path.join(DIR, "axon_hard.ax"), "-O3", "-o", a_exe], check=True)
+        a = run_json([a_exe])
+        a["lang"] = "Axon v1.2.1 (-O3 Zero-GC)"
+        results.append(a)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -59,48 +59,202 @@ unsafe fn qsort_raw_i64(arr: i64, lo_in: i64, hi_in: i64) {
     }
 }
 
-// Ultra-fast O(N) 11-bit/10-bit 6-pass LSD Radix Sort (6 passes instead of 8 -> 25% fewer DRAM passes, 16KB L1D-hot buckets!).
-// Bit-exact across all signed 64-bit integers (`INT64_MIN .. INT64_MAX`) via `^ 0x200` on MSB 10-bit pass 5.
+// Dedicated zero-spill 2-pass 11-bit LSD Radix Sort with 8KB L1D-hot `u32` buckets (6 live regs = 0 spills!).
+unsafe fn radix_sort_2pass_i64(arr: i64, tmp: i64, h01: i64, n: i64, mn: i64) {
+    mut i := 0
+    while i < n {
+        v := ptr_read_i64(arr, i)
+        bk := v & 2047
+        pos := ptr_read_u32(h01, bk)
+        ptr_write_u32(h01, bk, pos + 1)
+        ptr_write_i64(tmp, pos, v)
+        d1 := 2048 + (ushr64(v -% mn, 11) & 2047)
+        ptr_write_u32(h01, d1, ptr_read_u32(h01, d1) + 1)
+        i += 1
+    }
+    mut sum1 := 0
+    i = 2048
+    while i < 4096 {
+        c1 := ptr_read_u32(h01, i)
+        ptr_write_u32(h01, i, sum1)
+        sum1 += c1
+        i += 1
+    }
+    i = 0
+    while i < n {
+        v := ptr_read_i64(tmp, i)
+        d1 := 2048 + (ushr64(v -% mn, 11) & 2047)
+        pos := ptr_read_u32(h01, d1)
+        ptr_write_u32(h01, d1, pos + 1)
+        ptr_write_i64(arr, pos, v)
+        i += 1
+    }
+}
+
+// Ultra-fast O(N) Adaptive Range-Shifted 11-bit/10-bit LSD Radix Sort (1..6 passes, 8KB L1D-hot u32 buckets!).
+// Fuses min/max + sortedness detection + low-11-bit cyclic histogram in 1 single scan, eliminating a full 1.6MB pass.
+// Order-preserving unsigned shift `u = v -% min_val` is 100% bit-exact across `[INT64_MIN..INT64_MAX]`.
 unsafe fn radix_sort_raw_i64(arr: i64, n: i64) {
     if n <= 1 { return }
     if n <= 48 {
         isort_raw_i64(arr, 0, n - 1)
         return
     }
-    // 6 histograms: 4 x 2048 (bits 0..43) + 2 x 1024 (bits 44..63) = 10240 i64s (80KB L2-hot, each active pass 16KB L1D-hot!)
-    hist := mem_alloc_aligned(10240 * 8 + 64)
-    tmp := mem_alloc_aligned(n * 8 + 64)
-    if hist == 0 or tmp == 0 {
-        if hist != 0 { mem_free_aligned(hist) }
-        if tmp != 0 { mem_free_aligned(tmp) }
+
+    // 1. Single fused sequential scan: `[mn, mx]`, branch-predicted sorted check, AND low-11-bit `u32` histogram!
+    h01 := if n < 2147483647 { mem_alloc_aligned(4096 * 4 + 64) } else { 0 }
+    mut mn := ptr_read_i64(arr, 0)
+    mut mx := mn
+    mut prev := mn
+    mut is_sorted := true
+    if h01 != 0 {
+        ptr_write_u32(h01, mn & 2047, 1)
+        mut i := 1
+        while i < n {
+            v := ptr_read_i64(arr, i)
+            if v < mn { mn = v }
+            if v > mx { mx = v }
+            if is_sorted {
+                if v < prev { is_sorted = false }
+                prev = v
+            }
+            b0 := v & 2047
+            ptr_write_u32(h01, b0, ptr_read_u32(h01, b0) + 1)
+            i += 1
+        }
+    } else {
+        mut i := 1
+        while i < n {
+            v := ptr_read_i64(arr, i)
+            if v < mn { mn = v }
+            if v > mx { mx = v }
+            if is_sorted {
+                if v < prev { is_sorted = false }
+                prev = v
+            }
+            i += 1
+        }
+    }
+    if is_sorted or mn == mx {
+        if h01 != 0 { mem_free_aligned(h01) }
+        return
+    }
+
+    // 2. Exact active pass count from unsigned span `mx -% mn` (works across full signed i64 range!).
+    span := mx -% mn
+    mut np := 6
+    mut h_words := 10240
+    if ushr64(span, 11) == 0 { np = 1; h_words = 2048 }
+    else if ushr64(span, 22) == 0 { np = 2; h_words = 4096 }
+    else if ushr64(span, 33) == 0 { np = 3; h_words = 6144 }
+    else if ushr64(span, 44) == 0 { np = 4; h_words = 8192 }
+    else if ushr64(span, 54) == 0 { np = 5; h_words = 9216 }
+
+    rot := mn & 2047
+    if np == 1 and h01 != 0 {
+        mut pos := 0
+        mut k := 0
+        while k < 2048 {
+            mut c0 := ptr_read_u32(h01, (k + rot) & 2047)
+            if c0 > 0 {
+                val := mn +% k
+                while c0 > 0 {
+                    ptr_write_i64(arr, pos, val)
+                    pos += 1
+                    c0 -= 1
+                }
+            }
+            k += 1
+        }
+        mem_free_aligned(h01)
+        return
+    }
+
+    // Use unzeroed `ibuf_new(n)` (`h_alloc_mem_raw`) for `tmp` so OS avoids redundant zero-fill of `n * 8` bytes!
+    tmp_buf := ibuf_new(n)
+    tmp_hdr := tmp_buf as i64
+    if tmp_hdr == 0 {
+        if h01 != 0 { mem_free_aligned(h01) }
         qsort_raw_i64(arr, 0, n - 1)
         return
     }
-    mem_set(hist, 0, 10240 * 8)
+    tmp := tmp_hdr + 16
 
-    // Single-pass histogram build across all 6 radices (11,11,11,11,10,10 bits)
+    if np == 2 and h01 != 0 {
+        mut sum0 := 0
+        mut b := 0
+        while b < 2048 {
+            rb := (b + rot) & 2047
+            c0 := ptr_read_u32(h01, rb)
+            ptr_write_u32(h01, rb, sum0)
+            sum0 += c0
+            b += 1
+        }
+        radix_sort_2pass_i64(arr, tmp, h01, n, mn)
+        mem_free_aligned(h01)
+        buf_free(move tmp_buf)
+        return
+    }
+    if h01 != 0 { mem_free_aligned(h01) }
+
     mut i := 0
+    if np == 1 {
+        hist := mem_alloc_aligned(2048 * 8 + 64)
+        if hist == 0 { buf_free(move tmp_buf); qsort_raw_i64(arr, 0, n - 1); return }
+        while i < n {
+            d0 := (ptr_read_i64(arr, i) -% mn) & 2047
+            ptr_write_i64(hist, d0, ptr_read_i64(hist, d0) + 1)
+            i += 1
+        }
+        mut pos := 0
+        mut k := 0
+        while k < 2048 {
+            mut c0 := ptr_read_i64(hist, k)
+            if c0 > 0 {
+                val := mn +% k
+                while c0 > 0 { ptr_write_i64(arr, pos, val); pos += 1; c0 -= 1 }
+            }
+            k += 1
+        }
+        mem_free_aligned(hist)
+        buf_free(move tmp_buf)
+        return
+    }
+
+    hist := mem_alloc_aligned(h_words * 8 + 64)
+    if hist == 0 {
+        buf_free(move tmp_buf)
+        qsort_raw_i64(arr, 0, n - 1)
+        return
+    }
+    i = 0
     while i < n {
-        v := ptr_read_i64(arr, i)
-        d0 := v & 2047
-        d1 := ushr64(v, 11) & 2047
-        d2 := ushr64(v, 22) & 2047
-        d3 := ushr64(v, 33) & 2047
-        d4 := ushr64(v, 44) & 1023
-        d5 := (ushr64(v, 54) ^ 512) & 1023
+        u := ptr_read_i64(arr, i) -% mn
+        d0 := u & 2047
+        d1 := ushr64(u, 11) & 2047
+        d2 := ushr64(u, 22) & 2047
         ptr_write_i64(hist, d0, ptr_read_i64(hist, d0) + 1)
         ptr_write_i64(hist, 2048 + d1, ptr_read_i64(hist, 2048 + d1) + 1)
         ptr_write_i64(hist, 4096 + d2, ptr_read_i64(hist, 4096 + d2) + 1)
-        ptr_write_i64(hist, 6144 + d3, ptr_read_i64(hist, 6144 + d3) + 1)
-        ptr_write_i64(hist, 8192 + d4, ptr_read_i64(hist, 8192 + d4) + 1)
-        ptr_write_i64(hist, 9216 + d5, ptr_read_i64(hist, 9216 + d5) + 1)
+        if np >= 4 {
+            d3 := ushr64(u, 33) & 2047
+            ptr_write_i64(hist, 6144 + d3, ptr_read_i64(hist, 6144 + d3) + 1)
+            if np >= 5 {
+                d4 := ushr64(u, 44) & 1023
+                ptr_write_i64(hist, 8192 + d4, ptr_read_i64(hist, 8192 + d4) + 1)
+                if np >= 6 {
+                    d5 := ushr64(u, 54) & 1023
+                    ptr_write_i64(hist, 9216 + d5, ptr_read_i64(hist, 9216 + d5) + 1)
+                }
+            }
+        }
         i += 1
     }
 
     mut src := arr
     mut dst := tmp
     mut rp := 0
-    while rp < 6 {
+    while rp < np {
         mut hbase := 0
         mut bcnt := 2048
         if rp == 1 { hbase = 2048 }
@@ -131,7 +285,7 @@ unsafe fn radix_sort_raw_i64(arr: i64, n: i64) {
                 i = 0
                 while i < n {
                     v := ptr_read_i64(src, i)
-                    bk := v & 2047
+                    bk := (v -% mn) & 2047
                     pos := ptr_read_i64(hist, bk)
                     ptr_write_i64(hist, bk, pos + 1)
                     ptr_write_i64(dst, pos, v)
@@ -141,7 +295,7 @@ unsafe fn radix_sort_raw_i64(arr: i64, n: i64) {
                 i = 0
                 while i < n {
                     v := ptr_read_i64(src, i)
-                    bk := 9216 + ((ushr64(v, 54) ^ 512) & 1023)
+                    bk := 9216 + (ushr64(v -% mn, 54) & 1023)
                     pos := ptr_read_i64(hist, bk)
                     ptr_write_i64(hist, bk, pos + 1)
                     ptr_write_i64(dst, pos, v)
@@ -151,7 +305,7 @@ unsafe fn radix_sort_raw_i64(arr: i64, n: i64) {
                 i = 0
                 while i < n {
                     v := ptr_read_i64(src, i)
-                    bk := 8192 + (ushr64(v, 44) & 1023)
+                    bk := 8192 + (ushr64(v -% mn, 44) & 1023)
                     pos := ptr_read_i64(hist, bk)
                     ptr_write_i64(hist, bk, pos + 1)
                     ptr_write_i64(dst, pos, v)
@@ -162,7 +316,7 @@ unsafe fn radix_sort_raw_i64(arr: i64, n: i64) {
                 i = 0
                 while i < n {
                     v := ptr_read_i64(src, i)
-                    bk := hbase + (ushr64(v, sh) & 2047)
+                    bk := hbase + (ushr64(v -% mn, sh) & 2047)
                     pos := ptr_read_i64(hist, bk)
                     ptr_write_i64(hist, bk, pos + 1)
                     ptr_write_i64(dst, pos, v)
@@ -178,72 +332,28 @@ unsafe fn radix_sort_raw_i64(arr: i64, n: i64) {
         mem_copy(arr, src, n << 3)
     }
     mem_free_aligned(hist)
-    mem_free_aligned(tmp)
+    buf_free(move tmp_buf)
 }
 
-// Safe wrapper: sorts an `IntBuf` in ascending signed order in O(N) time via LSD Radix Sort.
+// Safe wrapper: sorts an `IntBuf` directly in-place in O(N) time via zero-copy Adaptive LSD Radix Sort.
 fn sort_i64(b: IntBuf) {
     n := ibuf_len(b)
     if n <= 1 { return }
-    if n <= 64 {
-        sort_i64_range(b, 0, n - 1)
-        return
-    }
     unsafe {
-        raw := mem_alloc_aligned(n * 8 + 64)
-        if raw == 0 {
-            sort_i64_range(b, 0, n - 1)
-            return
-        }
-        mut i := 0
-        while i < n {
-            ptr_write_i64(raw, i, ibuf_get(b, i))
-            i += 1
-        }
-        radix_sort_raw_i64(raw, n)
-        i = 0
-        while i < n {
-            ibuf_set(b, i, ptr_read_i64(raw, i))
-            i += 1
-        }
-        mem_free_aligned(raw)
+        bp := b as i64
+        if bp == 0 { return }
+        radix_sort_raw_i64(bp + 16, n)
     }
 }
 
-// Fallback safe IntBuf sort if caller prefers custom subrange `[lo..hi]` inclusive.
+// Fallback safe IntBuf sort for subrange `[lo..hi]` inclusive (zero-copy in-place).
 fn sort_i64_range(b: IntBuf, lo: i64, hi: i64) {
     n := ibuf_len(b)
     if lo < 0 or hi >= n or lo >= hi { return }
-    mut i := lo + 1
-    if hi - lo <= 48 {
-        while i <= hi {
-            key := ibuf_get(b, i)
-            mut j := i - 1
-            while j >= lo and ibuf_get(b, j) > key {
-                ibuf_set(b, j + 1, ibuf_get(b, j))
-                j -= 1
-            }
-            ibuf_set(b, j + 1, key)
-            i += 1
-        }
-        return
-    }
-    len := hi - lo + 1
     unsafe {
-        tmp := mem_alloc_aligned(len * 8 + 64)
-        if tmp == 0 { return }
-        mut k := 0
-        while k < len {
-            ptr_write_i64(tmp, k, ibuf_get(b, lo + k))
-            k += 1
-        }
-        radix_sort_raw_i64(tmp, len)
-        k = 0
-        while k < len {
-            ibuf_set(b, lo + k, ptr_read_i64(tmp, k))
-            k += 1
-        }
-        mem_free_aligned(tmp)
+        bp := b as i64
+        if bp == 0 { return }
+        radix_sort_raw_i64(bp + 16 + (lo << 3), hi - lo + 1)
     }
 }
 
