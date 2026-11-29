@@ -1,3 +1,5 @@
+# Template formula — release SHA-256 digests are injected automatically by `.github/workflows/release.yml`
+# into `release_assets/axon.rb` when publishing a tagged release.
 class Axon < Formula
   desc "Self-hosted Pythonic native systems language with Perceus 0-GC, capability security, LSP & MCP"
   homepage "https://github.com/Khangdz82/Axon"
