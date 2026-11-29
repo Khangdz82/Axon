@@ -7,7 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
-- Standardized repository structure, institutional OSS governance (`CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `.editorconfig`, structured GitHub issue/PR templates), and documentation index (`docs/README.md`).
+- Standardized repository structure, moved long-form tutorials into `docs/guides/`, added formal specification (`docs/SPECIFICATION.md`), bootstrap trust model (`docs/TRUST_AND_BOOTSTRAP.md`), institutional OSS governance (`CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `.editorconfig`, structured GitHub issue/PR templates), and documentation index (`docs/README.md`).
+- Hardened multi-OS CI (`.github/workflows/ci-protect.yml`) with real Apple Silicon Mach-O build/execution, Win64 `--strict-seh` & `Alive2-lite` gates, and automated repository hygiene checks (`tools/check_repo_hygiene.py`).
+- Added SLSA Build Provenance attestations and automated Homebrew/Scoop SHA-256 manifest rendering to `.github/workflows/release.yml`, and made legacy `.github/workflows/pages.yml` manual-only to avoid overwriting `deploy-wasm-demo.yml`.
 - Archived historical internal planning notes and pre-`v1.2.1` snapshots under `docs/internal/archive/` (preserving full git history).
 - Added [`benchmarks/README.md`](benchmarks/README.md) with explicit methodology, statistical protocol, and algorithmic/codegen disclosures.
 - Synchronized `README.md`, `docs/PY50_BENCHMARK_REPORT.md`, and `axon_mcp.json` (`v1.2.1`, 18 MCP tools) against live-verified `v1.2.1` metrics.

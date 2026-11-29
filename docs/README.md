@@ -6,10 +6,12 @@ Canonical engineering documentation for the Axon programming language (`.ax`), s
 
 | Document | Audience | Description |
 | :--- | :--- | :--- |
-| [`LEARN_AXON_EN.md`](../LEARN_AXON_EN.md) | Developers (English) | Comprehensive language tutorial covering Flow Syntax, types, Perceus 0-GC, and systems workflows |
-| [`LEARN_AXON_VI.md`](../LEARN_AXON_VI.md) | Developers (Vietnamese) | Full Vietnamese Axon language curriculum |
+| [`SPECIFICATION.md`](SPECIFICATION.md) | Language / Systems Engineers | Normative core EBNF grammar, static type/Perceus ownership rules, security gates (`E0501`–`E0504`), ABI & SemVer policy |
+| [`TRUST_AND_BOOTSTRAP.md`](TRUST_AND_BOOTSTRAP.md) | Security / OSPO Reviewers | Self-hosted bootstrap verification, SLSA provenance, known trust-chain limitations & Stage-0 seed roadmap |
+| [`guides/LEARN_AXON_EN.md`](guides/LEARN_AXON_EN.md) | Developers (English) | Comprehensive language tutorial covering Flow Syntax, types, Perceus 0-GC, and systems workflows |
+| [`guides/LEARN_AXON_VI.md`](guides/LEARN_AXON_VI.md) | Developers (Vietnamese) | Full Vietnamese Axon language curriculum |
 | [`LEARN_AXON_HUMAN.md`](LEARN_AXON_HUMAN.md) | Developers | Concise developer handbook from scripts to native apps |
-| [`AXON_LLM_SPEC.md`](../AXON_LLM_SPEC.md) | Tooling / AI Agents | Compact formal syntax and safety quick reference |
+| [`AXON_LLM_SPEC.md`](../AXON_LLM_SPEC.md) | Tooling / AI Agents | Compact syntax and safety quick reference |
 
 ## Architecture & Standard Library
 

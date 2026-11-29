@@ -235,6 +235,7 @@ Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew]
 
 ## Documentation & Governance
 
-- **Documentation Hub:** [`docs/README.md`](docs/README.md) · [`LEARN_AXON_EN.md`](LEARN_AXON_EN.md) · [`LEARN_AXON_VI.md`](LEARN_AXON_VI.md) · [`AXON_LLM_SPEC.md`](AXON_LLM_SPEC.md)
+- **Documentation Hub:** [`docs/README.md`](docs/README.md) · [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) · [`docs/TRUST_AND_BOOTSTRAP.md`](docs/TRUST_AND_BOOTSTRAP.md) · [`AXON_LLM_SPEC.md`](AXON_LLM_SPEC.md)
+- **Tutorials:** [`docs/guides/LEARN_AXON_EN.md`](docs/guides/LEARN_AXON_EN.md) · [`docs/guides/LEARN_AXON_VI.md`](docs/guides/LEARN_AXON_VI.md)
 - **Project Governance:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`CHANGELOG.md`](CHANGELOG.md)
 - **License:** MIT — see [`LICENSE`](LICENSE).
