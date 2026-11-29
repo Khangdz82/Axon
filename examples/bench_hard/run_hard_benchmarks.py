@@ -49,12 +49,13 @@ def main():
     results = []
     try:
         vcvars = find_vcvars()
-        msvc_env = capture_vcvars_env(vcvars)
-        if msvc_env:
+        if vcvars and os.path.isfile(vcvars) and '"' not in vcvars:
             print("[1/7] C (MSVC /O2 /arch:AVX2)...")
             c_exe = os.path.join(tmp, "c_hard.exe")
             c_obj = os.path.join(tmp, "c_hard.obj")
-            subprocess.run(["cl", "/nologo", "/O2", "/arch:AVX2", f"/Fo{c_obj}", f"/Fe{c_exe}", os.path.join(DIR, "c_hard.c")], cwd=DIR, env=msvc_env, check=True)
+            c_src = os.path.join(DIR, "c_hard.c")
+            bcmd = f'cmd /c ""{vcvars}" >nul 2>&1 && cl /nologo /O2 /arch:AVX2 /Fo:"{c_obj}" /Fe:"{c_exe}" "{c_src}""'
+            subprocess.run(bcmd, cwd=DIR, shell=True, check=True)
             results.append(run_json([c_exe]))
         if shutil.which("rustc"):
             print("[2/7] Rust (rustc -C opt-level=3 -C target-cpu=native)...")
