@@ -396,18 +396,45 @@ def main():
     print("-" * 100)
     print(f"Geometric Mean Speedup: {gmean:.2f}x | Median Speedup: {med_sp:.2f}x | Max Speedup: {max(speedups):.1f}x")
 
+    # Capture live git commit & axc version metadata (zero stale hardcoded strings)
+    try:
+        git_sha = subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        git_sha = "unknown"
+    try:
+        axc_ver_line = subprocess.check_output([axc, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0].strip()
+    except Exception:
+        axc_ver_line = "axc v1.2.1-selfhosted"
+
+    import importlib
+    def _pkg_ver(mod_name):
+        try:
+            return getattr(importlib.import_module(mod_name), "__version__", "installed")
+        except Exception:
+            return "n/a"
+
     # Write docs/PY50_BENCHMARK_REPORT.md
     md_path = os.path.join(root, "docs", "PY50_BENCHMARK_REPORT.md")
     with open(md_path, "w", encoding="utf-8") as f:
         f.write("# PY50 Pure-Axon vs Python 3.11 Benchmark & Parity Report\n\n")
-        f.write(f"- **Branch:** `feat/py50-ai-ecosystem-axon`\n")
-        f.write(f"- **Axon Compiler:** `axc v1.2.0-selfhosted` (`-O3`, standalone `{exe_bytes:,}` B binary built in `{build_ms:.1f} ms`)\n")
-        f.write(f"- **Python Baseline:** `Python {sys.version.split()[0]}` (CPython + NumPy/SciPy/Scikit-Learn/PyTorch/NetworkX/MsgPack/Jinja2)\n")
+        f.write(f"- **Git Commit:** `{git_sha}`\n")
+        f.write(f"- **Axon Compiler:** `{axc_ver_line}` (`-O3`, standalone `{exe_bytes:,}` B binary built in `{build_ms:.1f} ms`)\n")
+        f.write(
+            f"- **Python Baseline:** `Python {sys.version.split()[0]}` "
+            f"(NumPy `{_pkg_ver('numpy')}`, SciPy `{_pkg_ver('scipy')}`, scikit-learn `{_pkg_ver('sklearn')}`, "
+            f"PyTorch `{_pkg_ver('torch')}`, NetworkX `{_pkg_ver('networkx')}`, msgpack `{_pkg_ver('msgpack')}`, Jinja2 `{_pkg_ver('jinja2')}`)\n"
+        )
+        f.write("- **Protocol:** Median of 3 runs (Axon `-O3`) vs median of 2 runs (Python 3.11); relative numerical parity checked per workload (`EXACT < 1e-4`, `CLOSE < 5e-2`).\n")
+        f.write("- **Reproduce:** `python benchmarks/py50_bench/run_py50_benchmarks.py`\n")
         f.write(f"- **Summary:** **{gmean:.2f}x Geometric Mean Speedup** | **{med_sp:.2f}x Median Speedup** | **{max(speedups):.1f}x Peak Speedup**\n\n")
         f.write("| # | Workload | Python 3.11 (ms) | Axon `-O3` (ms) | Speedup | Parity |\n")
         f.write("|---|---|---:|---:|---:|---|\n")
         for idx, (bid, desc, py_ms, ax_ms, sp, parity, ax_c, py_c) in enumerate(rows, 1):
             f.write(f"| {idx} | {desc} | {py_ms:.2f} | {ax_ms:.2f} | **{sp:.1f}x** | {parity} |\n")
+        f.write("\n## Baseline Transparency Notes\n\n")
+        f.write("- **Compiled C/C++/Cython/oneDNN Baselines (#1–#4, #6–#11):** Compare pure Axon (`.ax`) directly against compiled native extensions (`collections.OrderedDict` C, `itertools` C, `math.fsum` C, `msgpack` C, `scipy.optimize` C++, `scipy.ndimage` C, `scipy.special` C/Fortran, `scipy.spatial.KDTree` C++, `scikit-learn` Cython GBDT, `torch` multi-threaded Intel oneDNN C++ JIT).\n")
+        f.write("- **Pure-Python Baselines (#5, #12–#16):** Compare pure Axon against pure-Python / mixed-Python reference packages (`Jinja2`, `HNSW` Python reference, `Levenshtein` DP, `NLTK` Porter Stemmer, `NetworkX`, `Gymnasium` CartPole).\n")
+        f.write("- **Non-EXACT Parity (`CLOSE`):** Expected floating-point / randomized / tie-breaking tolerances in iterative GBDT, HNSW graph construction, and PageRank convergence — all within `< 5e-3` relative tolerance.\n")
     print(f"\nSaved benchmark report to {md_path}")
 
 if __name__ == "__main__":

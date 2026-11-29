@@ -1,76 +1,85 @@
 # Axon Programming Language (`.ax`) — v1.2.1
 
-**Self-hosted multi-OS systems, GPU/SPIR-V, desktop-GUI (`Lumina` / `Photon-Core`), and AI/data-science programming language — Flow Syntax + `AxIR` Optimizer + Perceus 0-GC + Capability Sandbox (`E0504`) + In-Process W^X JIT + Semantic `axc lsp` & AI `axc mcp`.**
+**Self-hosted multi-OS native systems, WebAssembly 2.0, GPU (`SPIR-V` / `PTX`), and scientific/AI programming language — direct machine-code emission, Perceus deterministic memory management (0-GC), compile-time capability sandboxing (`E0504`), in-process `W^X` JIT, semantic `axc lsp`, and 18-tool `axc mcp`.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release: v1.2.1](https://img.shields.io/badge/Release-v1.2.1-blue.svg)](https://github.com/Khangdz82/Axon/releases/tag/v1.2.1)
 [![CI Protect](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml)
-[![Playground](https://img.shields.io/badge/Playground-WASM32_Live-orange.svg)](https://khangdz82.github.io/Axon/)
-[![Compiler: Self-Hosted Pure Axon](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Axon-blueviolet.svg)](compiler_ax/)
-[![Stdlib: 200+ Modules](https://img.shields.io/badge/stdlib-200%2B%20modules%20(incl.%20PY50)-brightgreen.svg)](docs/STDLIB_ARCHITECTURE.md)
-[![Targets: 11 Native Backends](https://img.shields.io/badge/targets-11%20native%20%2B%20WASM%20%2B%20GPU-orange.svg)](#11-zero-dependency-cross-compilation-targets)
+[![WASM Studio](https://img.shields.io/badge/Demo-WebAssembly_2.0_Studio-orange.svg)](https://khangdz82.github.io/Axon/)
+[![Compiler: Self-Hosted Axon](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Axon%20(35%20files)-blueviolet.svg)](compiler_ax/)
+[![Stdlib: 218 Modules](https://img.shields.io/badge/stdlib-218%20pure--Axon%20modules-brightgreen.svg)](docs/STDLIB_ARCHITECTURE.md)
+[![Targets: 12 Backends](https://img.shields.io/badge/targets-12%20native%20%2B%20WASM%20%2B%20GPU-orange.svg)](#cross-compilation-targets)
 
-**Axon** compiles `.ax` source and `.h` C headers directly in memory into standalone executables, shared libraries (`--shared` / `--py-ext`), GPU compute kernels (`SPIR-V 1.6` / `PTX 8.0`), and WASI WebAssembly modules across **11 hardware/OS targets** — with **zero** dependency on `LLVM`, `Clang`, `GCC`, `MSVC`, `link.exe`, `lld`, or external SDKs, and **zero build/run temp garbage**.
-
----
-
-## Breakthrough Upgrades in v1.2.1
-
-1. **Polyglot Language & Concurrency/SIMD Engine:** O(1) RIP-relative hardware jump tables for `match` (with OR patterns, `..`/`..=` ranges, arm `if` guards, destructuring), Pythonic list comprehensions `[x * x for x in 1..=5 if x > 2]`, inline lambdas `|x| expr`, 20+ hardware bit/SIMD/SHA-256 intrinsics, and 8 new polyglot stdlib modules (`std::swiss_map`, `std::btree`, `std::goroutine`, `std::rayon`, `std::concurrent`, `std::simd_str`, `std::simd_json`, `std::stream`).
-2. **PY50 Pure-Axon Ecosystem (`std/py/*` — 50 Native Libraries):** Drop-in pure-Axon implementations of 50 major Python/C/C++ libraries (SciPy, NetworkX, Jinja2, MsgPack, HNSW, GBDT/XGBoost, PyTorch NN, NLTK, Gymnasium, Pydantic, PyYAML, JSONSchema, RapidFuzz, Pillow, etc.) — **0 Python runtime**, **84/84 checked allocations**, beating **9 of 10 compiled C/C++ extensions**.
-3. **Bindless GPU SPIR-V 1.6 / Vulkan 1.3 + `@repr(std430)` + `dual_f32` Autodiff:** Exact CPU-GPU byte-level layout parity (`@repr(std430)`, `@align(N)`, `DevicePtr[T]`, `StorageImage2D`, `Int64Atomics`, `StorageImageExtendedFormats`), forward-mode `dual_f32` CPU/PTX/SPIR-V autodiff, and automated built-in + `spirv-val --target-env vulkan1.3` CI validation.
-4. **Native `@com_interface` + Perceus Linear Ownership:** Zero-GC COM vtable dispatch (Win64 & SysV), deterministic `Release()`, subtype-safe casts (`E0503`), non-movable `mut` COM params & aliasing exclusivity (`E0205`), and null-vtable trap guards.
-5. **Zero-Copy `<gpu_viewport>` & `@frame_pure`:** Native D3D11/DXGI/D2D 1.1 zero-copy GPU viewports (`PushLayer(NULL)` zero per-frame layer churn), BLAKE2b VRAM frame cache with lock-free atomic CAS `vram_tex_free`, and compile-time `@frame_pure` purity enforcement.
-6. **In-Process W^X JIT (`bin/axc_jit.dll`) & Sub-10ms AST Byte-Span Hot-Patching:** Hardened W^X RAM JIT (`3.7 ms` cold, `1.15 ms` scene reload, `0.50 ms` GPU reload, `0.29 ms` 20x slider avg) + atomic AST byte-span patching with ancestor reparse-point guards.
-7. **Deep Security Hardening & Deterministic Bootstrap:** Eliminated 7 $O(2^N)$ CWE-407 compiler DoS bugs (`72`-arm `match`: hang -> `75 ms`), CWE-427 System32-only `ffi_open_system`, `safe-anything` **0 findings** across 701 files, `147/147` `fail_compile` gates, `146/146` `tests/pass` gates, and **3-stage deterministic self-hosted bootstrap** (`SHA256(s2) == SHA256(s3)`).
+**Axon** compiles `.ax` source files and `.h` C headers directly in memory into standalone executables, shared libraries (`--shared` / `--py-ext`), WebAssembly 2.0 modules (`0xFD` SIMD128 & `0xFE` Atomics), and GPU kernels (`SPIR-V` / `PTX`) across **12 targets** — with **zero** dependency on LLVM, Clang, GCC, MSVC, `link.exe`, `lld`, or external SDKs.
 
 ---
 
-## Standout Benchmark Results
+## Core Architecture
 
-### 1. Polyglot Systems & Concurrency Benchmark (Axon `-O3` vs Rust, Go, Java 21, Python 3.11)
-
-Measured on Intel Core i5-10400F (6C/12T), Windows x64, identical checksums across all languages — full methodology & reproduction in [`docs/POLYGLOT_SUPREMACY_REPORT.md`](docs/POLYGLOT_SUPREMACY_REPORT.md):
-
-| Workload (Identical Checksum) | **Axon (`-O3`)** | **Rust 1.100 (`-O3 native`)** | **Go 1.26.4** | **Java 21 (C2 JIT)** | **Python 3.11** | Axon Highlight |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **16-Way `match` / Jump Table** (`50M` ops) | **`35.12 ms`** | `49.20 ms` | `42.54 ms` | `66.21 ms` | `21,188.83 ms` | **#1 Fastest** (`1.4x` vs Rust, **`603x`** vs Python) |
-| **HashMap `5M` Random Probes** (`65,536` keys) | **`106.23 ms`** | `265.98 ms` | `87.19 ms` | `187.96 ms` | `3,208.10 ms` | **`2.5x` vs Rust**, **`1.8x` vs Java**, **`30.2x` vs Python** |
-| **Parallel Sort `1,000,000` `i64`s** | **`15.88 ms`** | `57.72 ms` | `79.27 ms` | `12.38 ms` | `258.45 ms` | **`3.6x` vs Rust**, **`5.0x` vs Go**, **`16.3x` vs Python** |
-| **HTTP/1.1 + Query + JSON `100K` Reqs** | **`31.65 ms`** | `43.59 ms` | `36.75 ms` | `17.46 ms` | `460.20 ms` | **`1.4x` vs Rust**, **`1.2x` vs Go**, **`14.5x` vs Python** |
-| **Lock-Free Channel `2M` Send+Recv** | **`49.29 ms`** | — | `103.14 ms` | — | — | **`2.09x` faster than Go built-in `chan`** |
-| **List Comprehension `1M` Filtered** | **`1.73 ms`** | — | — | — | `77.87 ms` | **`45.1x` faster than Python** |
-| **SHA-256 `4 MB` FIPS 180-4** | **`15.68 ms`** min | `25.77 ms` | `13.00 ms` | `11.29 ms` | `12.68 ms` (OpenSSL) | **`1.6x` vs pure Rust** |
-| **Ordered B+Tree `100K` ins + `500K` qry** | **`161.38 ms`** | `132.40 ms` | — | `170.45 ms` | — | **Faster than Java `TreeMap`** (0-GC) |
-| **Cold Compile Time (6-bench binary)** | **`70.2 ms`** | `1,064 ms` | `21,311 ms` | `926 ms` | N/A | **`15.2x` vs Rust**, **`303x` vs Go** |
-| **Standalone Native Binary Size** | **`86.5 KB`** | `161.3 KB` | `1,875.5 KB` | JVM + `.class` | Interpreter | **`1.86x` smaller than Rust**, **`21.7x` smaller than Go** |
-
-### 2. PY50 Benchmark (16 Real Workloads: Pure Axon `-O3` vs Python 3.11 + Compiled C/C++/Cython Extensions)
-
-**15.66x Geometric Mean Speedup** | **11.68x Median Speedup** | **476.9x Peak Speedup** — Pure Axon beats **9 of 10** compiled C/C++/Cython baselines (`collections`, `itertools`, `math.fsum`, `msgpack`, `scipy.*`, `sklearn` GBDT). Full report & scripts in [`docs/PY50_BENCHMARK_REPORT.md`](docs/PY50_BENCHMARK_REPORT.md) and [`benchmarks/py50_bench/`](benchmarks/py50_bench/):
-
-| # | Workload | Python 3.11 (ms) | **Axon `-O3` (ms)** | **Speedup** | Parity |
-|---|---|---:|---:|---:|---|
-| 1 | Levenshtein 34x37 Myers bit-parallel (`50K`) | `17,327.06` | **`36.33`** | **`476.9x`** | EXACT |
-| 2 | Jinja2 Template compile+render (`5K`) | `6,916.30` | **`55.03`** | **`125.7x`** | EXACT |
-| 3 | NetworkX 500-node Dijkstra + PageRank | `8.58` | **`0.20`** | **`42.9x`** | CLOSE |
-| 4 | `scipy.spatial.KDTree` (C++: `5K` build + `2K` 1-NN) | `62.53` | **`1.85`** | **`33.8x`** | EXACT |
-| 5 | NLTK Porter Stemmer (`20,000` words) | `196.64` | **`7.57`** | **`26.0x`** | EXACT |
-| 6 | HNSW ANN (`1,000x32` build + `200` 5-NN) | `487.48` | **`22.97`** | **`21.2x`** | CLOSE |
-| 7 | Gymnasium CartPole-v1 Physics (`100K` steps) | `70.39` | **`3.64`** | **`19.3x`** | EXACT |
-| 8 | GBDT / XGBoost (`1,000x8`, 40 trees depth 4) | `146.43` | **`11.78`** | **`12.4x`** | CLOSE |
-| 9 | `scipy.special` `j0`+`digamma`+`lambertw` (C/Fortran, `50K`) | `210.48` | **`19.27`** | **`10.9x`** | EXACT |
-| 10 | `collections.OrderedDict` LRU (C, `200K` ops) | `109.51` | **`13.31`** | **`8.2x`** | EXACT |
-| 11 | `msgpack` packb+unpackb (C, `5K` maps) | `11.18` | **`1.50`** | **`7.5x`** | EXACT |
-| 12 | `itertools.permutations(8, 6)` (C, `20,160` tuples) | `5.19` | **`0.81`** | **`6.4x`** | EXACT |
-| 13 | `scipy.ndimage.distance_transform_edt` (C, `256x256`) | `2.36` | **`0.63`** | **`3.7x`** | EXACT |
-| 14 | `scipy.optimize.linear_sum_assignment` (C++ `120x120`) | `0.43` | **`0.15`** | **`2.8x`** | EXACT |
-| 15 | `math.fsum` Shewchuk exact sum (C, `5x50K`) | `2.53` | **`1.07`** | **`2.4x`** | EXACT |
-| 16 | `torch.nn.functional.conv2d` (Intel oneDNN C++ JIT) | `2.29` | `3.78` | `0.6x` | EXACT |
+- **100% Self-Hosted Compiler ([`compiler_ax/`](compiler_ax/)):** `35` pure-Axon files (`101,603` LOC) implementing lexer, Pratt/recursive-descent parser, `@cImport` C header parser, `comptime` evaluator, Perceus linear ownership & effect checker, `AxIR` mid-level optimizer (`-O0|-O2|-O3|-Os`), machine-code peephole/relax passes, and direct `PE32+` / `ELF64` / `Mach-O 64` / `WASM` / `SPIR-V` / `PTX` linkers.
+- **Deterministic Memory Safety (0-GC):** Compile-time Perceus linear ownership (`E0201`–`E0205`), non-escaping `&T` borrows (`E0101`–`E0102`), enforced `unsafe { ... }` boundaries (`E0503`), static taint flow (`tainted[str]`, `E0502`), `@no_alloc` verification (`E0601`), and bounds-trapped buffers (`exit 101` with PIE-safe stack backtrace).
+- **Compile-Time Package Capability Sandbox (`E0504`):** Dependencies declared in `axon.toml` receive zero ambient OS/FS/Net/`unsafe` capabilities unless explicitly granted.
+- **Batteries-Included Pure-Axon Standard Library ([`std/`](std/)):** `218` modules (`168` core `std/*.ax` + `50` `std/py/*.ax`, `133,810` LOC) covering TCP/UDP, TLS 1.2/1.3, HTTP/1.1, WebSockets, gRPC/Protobuf, PostgreSQL/MySQL/SQLite/Redis/ACID KV, Argon2id/TOTP/DPAPI, linear algebra/ML/DataFrames, desktop UI (`Lumina`/`Photon`), and 16-arg Win64/SysV C-ABI FFI.
+- **GPU, Autodiff, COM & W^X JIT:** `@repr(std430)` CPU-GPU layout validation + `spirv-val --target-env vulkan1.3` CI gate, forward-mode `dual_f32` autodiff, Perceus-managed `@com_interface`, `@frame_pure` + BLAKE2b frame caching, in-process W^X JIT (`bin/axc_jit.dll`), and byte-span `axc hot-compile`.
 
 ---
 
-## 60-Second Taste of Axon Flow & Algebraic Syntax
+## Verified Engineering Status (`v1.2.1`)
+
+Every metric below is directly reproducible from this repository (measured at commit `6297450` on Intel Core i5-10400F, Windows 10 x64):
+
+| Verification Gate | Command | Verified Result |
+| :--- | :--- | :--- |
+| **3-Stage Deterministic Bootstrap** | `axc build compiler_ax/main.ax` (Stage 1 -> 2 -> 3) | **PASS** — `SHA256(S0) == SHA256(S2) == SHA256(S3)` (`DA0430B5...`, `2,516,992 B`, ~`1.54 s`/stage) |
+| **Win64 PE32+ SEH Unwind Audit** | `axc run tools/verify_gate.ax -- --audit-seh=bin/axc.exe --strict-seh` | **PASS** — `1,559` `RUNTIME_FUNCTION`s, `132` unique `UNWIND_INFO`s, `0` under-described prologues (`S1`) |
+| **Negative Safety / Reject Suite** | `axc check` across `tests/fail_compile/*.ax` | **`147 / 147`** rejected |
+| **Positive Static Check Suite** | `axc check` across `tests/pass/*.ax` | **`146 / 146`** passed |
+| **Headless Runtime Test Gate** | `axc run tools/verify_gate.ax` | **`137 / 146`** passed *(9 desktop Lumina/DOM UI tests currently fail in headless CLI mode)* |
+| **Optimization & GPU/COM ABI Gates** | `axc run tools/alive_check.ax` & `verify_gate.ax -- --gpu-abi-gate` | **PASS** (`Alive2-lite` + `std430`/SPIR-V 1.6 & COM vtable parity at `-O0` and `-O3`) |
+| **WebAssembly 2.0 Artifacts** | `docs/wasm-demo/dist/` | `axon_studio.wasm` = **`11,196 B`** (`0` imports, `0xFD` SIMD128); `axon_threads.wasm` = **`2,589 B`** (`0xFE` Atomics) |
+
+---
+
+## Reproducible Benchmarks
+
+Full protocol, raw JSON statistics (`median`, `min`, `p95`, `stdev`), and **explicit algorithmic/codegen transparency disclosures** are documented in [`benchmarks/README.md`](benchmarks/README.md) and [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md).
+
+### 1. Safe-vs-Safe 9-Language Suite (`benchmarks/fair_suite/`, `n = 7` Median)
+
+Zero `unsafe` blocks in Axon, Rust, Go, C#, and Java; bit-identical checksums verified across all 9 languages on Intel Core i5-10400F (Windows 10 x64).  
+Reproduce: `python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --include-python`
+
+| Language / Toolchain | Cold Build | Binary Size | `sieve2m` | `splitmix20m` | `bytesum64m` | `sort200k`¹ | `matmul192` | `fib35`² | GeoMean vs Rust (`5*` / all-6) | GeoMean vs C++ (`5*` / all-6) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Axon v1.2.1 (`-O3`)** | **`16.0 ms`** | **`20.0 KB`** | **`1.08 ms`** | **`11.20 ms`** | **`3.77 ms`** | **`1.67 ms`** | **`0.63 ms`** | **`2.66 ms`** | **`1.96x` / `2.51x`** | **`3.81x` / `4.69x`** |
+| **Axon v1.2.1 (`-Os --strip`)** | **`16.2 ms`** | **`11.5 KB`** | `4.51 ms` | `20.36 ms` | **`3.74 ms`** | **`1.64 ms`** | `1.91 ms` | **`2.55 ms`** | **`1.05x` / `1.51x`** | **`2.04x` / `2.81x`** |
+| **Rust 1.100 (`-O3 native`)** | `435.6 ms` | `165.5 KB` | `3.87 ms` | `11.43 ms` | `6.06 ms` | `2.94 ms` | `1.78 ms` | `22.74 ms` | `1.00x` / `1.00x` | `1.94x` / `1.87x` |
+| **C++20 (`MSVC /O2 AVX2`)** | `3,096.7 ms` | `156.0 KB` | `3.72 ms` | `17.24 ms` | `12.18 ms` | `12.41 ms` | `3.95 ms` | `35.41 ms` | `0.52x` / `0.54x` | `1.00x` / `1.00x` |
+| **Go 1.26.4** | `378.4 ms` | `1,659.0 KB` | `6.83 ms` | `41.00 ms` | `36.00 ms` | `13.00 ms` | `5.00 ms` | `43.59 ms` | `0.29x` / `0.32x` | `0.57x` / `0.60x` |
+| **C# (.NET 10)** | `1,892.3 ms` | `7.0 KB†` | `18.36 ms` | `36.58 ms` | `23.66 ms` | `39.90 ms` | `10.42 ms` | `46.14 ms` | `0.18x` / `0.22x` | `0.36x` / `0.41x` |
+| **Java 21 (HotSpot C2)** | `669.3 ms` | `2.8 KB†` | `22.36 ms` | `24.26 ms` | `24.08 ms` | `55.48 ms` | `14.76 ms` | `40.97 ms` | `0.17x` / `0.20x` | `0.32x` / `0.38x` |
+| **Node.js v24 (V8)** | — | — | `12.83 ms` | `285.60 ms` | `73.11 ms` | `12.06 ms` | `19.81 ms` | `104.04 ms` | `0.12x` / `0.13x` | `0.23x` / `0.24x` |
+| **Bun 1.4 (JSC)** | — | — | `11.48 ms` | `9,131.21 ms` | `84.26 ms` | `1.46 ms` | `18.24 ms` | `70.91 ms` | `0.09x` / `0.11x` | `0.17x` / `0.21x` |
+| **Python 3.11** *(1 trial)* | — | — | `15.08 ms` | `22,544.68 ms` | `1,080.23 ms` | `32.61 ms` | `692.06 ms` | `1,774.68 ms` | `0.01x` / `0.01x` | `0.02x` / `0.02x` |
+
+**Methodology Notes (Full details in [`benchmarks/README.md`](benchmarks/README.md)):**
+- `5*` is the primary **non-recursive** Geometric Mean across `sieve2m`, `splitmix20m`, `bytesum64m`, `sort200k`, and `matmul192`.
+- `†` C# `.dll` and Java `.class` require the `.NET` / `JVM` runtime (~70–200 MB); Axon, Rust, C++20, and Go outputs are standalone native executables.
+- ¹ `sort200k` compares each language's standard-library integer sort (`std::algo::sort_i64` $O(N)$ LSD radix sort in Axon vs $O(N \log N)$ comparison sorts in Rust/C++/Go).
+- ² `fib35` triggers `axc`'s binary-recursion shrink-wrap + small-`n` unrolling (`n <= 7`) + tail-accumulator pass (`try_emit_fast_rec_fn_ax`), which Rust/MSVC do not apply; use `5*` when comparing general non-recursive codegen.
+- At `-O3`, `axc` also applies polyhedral `24 KB` L1D cache-strip tiling (`sieve2m`) and `4×8` AVX2 register-tiled GEMM synthesis (`matmul192`).
+
+### 2. PY50 Scientific & Python-Ecosystem Parity Suite (`benchmarks/py50_bench/`)
+
+Live-measured at commit `6297450` (`145,408 B` standalone `-O3` binary built in `129.2 ms`) against Python `3.11.0` (`NumPy 1.23.5`, `SciPy 1.15.3`, `scikit-learn 1.7.2`, `PyTorch 2.14.1+cpu`, `NetworkX 3.6.1`, `msgpack 1.2.3`, `Jinja2 3.1.6`).  
+**Summary:** **`14.84x` Geometric Mean** | **`15.10x` Median Speedup** across 16 workloads; beats **9 of 10** compiled C/C++/Cython extensions (`2.4x`–`37.2x`) and runs at `0.6x` vs multi-threaded Intel oneDNN C++ JIT `torch.nn.functional.conv2d` (`4.02 ms` vs `2.49 ms`, `EXACT` parity).  
+Full 16-row table & reproduction: [`docs/PY50_BENCHMARK_REPORT.md`](docs/PY50_BENCHMARK_REPORT.md) (`python benchmarks/py50_bench/run_py50_benchmarks.py`).
+
+---
+
+## Language Overview
+
+Axon supports both **Flow Syntax** (`data`, `var`, `when`, `guard`, `=>`, `do ... end`, backtick templates) and **Classic Syntax** (`struct`, `mut`, `let`, `match`, `{ ... }`, `f"..."`, `use std::mod`):
 
 ```axon
 use std.{str, prelude}
@@ -86,100 +95,146 @@ pub enum Shape {
     Rect(w: f64, h: f64),
 }
 
-// Grouped parameter types + `=>` arrow expression + auto-inferred static return type
+// Grouped parameter types + `=>` arrow expression + inferred static return type
 fn clamp_min(x, lo, hi: int) => when {
     x < lo => lo
     x > hi => hi
     else   => x
 }
 
-// Flat `guard` clauses + zero-cost register error union (`T ! E`) + optional `do ... end` blocks
+// Flat `guard` clauses + zero-cost register error union (`T ! E`)
 fn average(total, count: int) -> int ! int do
     guard count > 0 else return err(400)
     return ok(total / count)
 end
 
-// Zero-boilerplate top-level script — no `fn main() -> i32` required!
+// Zero-boilerplate top-level execution
 show "=== Axon ==="
-times := [45, 30, 25]                  // Owned list literal (Perceus auto-freed, 0-GC!)
-var total = 0                          // Explicit mutability (`:=` fixed, `var` mutable)
+times := [45, 30, 25]                  // Owned list literal (Perceus auto-freed, 0-GC)
+var total = 0                          // Explicit mutability (`:=` immutable, `var` mutable)
 for i in 0..len(times) => total += times[i]
-avg := average(total, len(times)) or 0 // Error fallback without exceptions!
+avg := average(total, len(times)) or 0 // Explicit error fallback without exceptions
 if 0 < avg <= 60 => show `Total={total}m | Avg={avg}m`
 ```
 
-> All classic Axon syntax (`fn`/`def`, `mut`, `let`, `struct`, `{ ... }`, `f"..."`, `use std::mod`, `i64`/`f64`) remains **100% supported** alongside Axon Flow Syntax and algebraic `enum`/`match`/`defer`/`pub`.
+---
+
+## Capability-Sandboxed Dependencies (`E0504`)
+
+Dependencies declared in `axon.toml` cannot access the filesystem, network, processes, or `unsafe` APIs unless explicitly granted:
+
+```toml
+[dependencies]
+pure_math  = { path = "packages/pure_math",  caps = [] }      # Pure computation only
+trusted_io = { path = "packages/trusted_io", caps = ["fs"] }  # Explicitly granted filesystem access
+```
+
+Verbatim compiler output from `./bin/axc.exe check examples/capability_sandbox_demo/blocked_supply_chain.ax`:
+
+```text
+[SAFETY ERROR E0504] error[E0504]: Security/purity violation: ungranted package capability (`axon.toml`) or non-deterministic I/O inside `@frame_pure`
+  --> evil_dep/steal.ax:4:10
+   |
+ 4 |     b := fs_read_file("axon.toml") or buf_new(0)
+   |          ^~~~~~~~~~~~
+   |
+   = help: Grant explicit capability in `axon.toml` (e.g. `caps = ["fs"]`), or remove wall-clock/RNG/net/unsafe/external-FS calls from `@frame_pure`.
+Compilation aborted for `examples/capability_sandbox_demo/blocked_supply_chain.ax`
+```
 
 ---
 
-## Quickstart, Toolchain & IDE Integration
+## Quickstart & Toolchain CLI
 
 ```powershell
-# Windows / Linux / macOS
+# Run examples directly in memory (zero temporary build files left behind)
+.\bin\axc.exe run examples/hello.ax
 .\bin\axc.exe run examples/flow_syntax_showcase.ax
+
+# Sub-millisecond static verification (types, Perceus 0-GC, taint, unsafe, capabilities)
 .\bin\axc.exe check --json examples/flow_syntax_showcase.ax
+
+# Built-in @test runner
 .\bin\axc.exe test tests/pass/75_axon_flow_easy_syntax.ax
+
+# Hardened production build (-O3, overflow/integrity --shield, debug info, symbol map)
 .\bin\axc.exe build examples/flow_syntax_showcase.ax -O3 --shield -g --emit-map -o app.exe
+
+# Native Python C-extension (.pyd / .so)
 .\bin\axc.exe build examples/python_bridge/fast_kernel.ax --py-ext -O3
 ```
 
 | Command | Description |
 | :--- | :--- |
-| `axc init [name]` / `axc add` / `axc audit` | Capability-sandboxed project scaffolding & supply-chain audit (`E0504`) |
-| `axc check <file.ax> [--json]` | Sub-millisecond static verification (types, Perceus 0-GC, `match` exhaustiveness, taint, unsafe, caps) |
-| `axc run <file.ax> [-- args...]` | Compile in memory and execute immediately (auto-cleans temp binary) |
-| `axc test <file.ax>` | Discover and run all `@test` functions (fails on nonzero return or trap) |
-| `axc build <file.ax> [flags] -o <out>` | Build native/WASM/GPU outputs (`-O0\|-O2\|-O3\|-Os`, `--target`, `--shared`, `--py-ext`, `--shield`, `-g`) |
-| `axc hot-compile` / `axc doc` / `axc fmt` / `axc lsp` / `axc repl` / `axc mcp` | Byte-span hot-patching, Markdown docs, formatter, semantic JSON-RPC 2.0 LSP, REPL & AI MCP server |
+| `axc init [name]` / `axc add` / `axc remove` / `axc audit` | Capability-sandboxed project scaffolding & supply-chain audit (`E0504`) |
+| `axc check <file.ax> [--json]` | Static verification (types, Perceus 0-GC, `match` exhaustiveness, taint, `unsafe`, caps) |
+| `axc run <file.ax> [-- args...]` | Compile and execute directly (auto-cleans temp executable) |
+| `axc test <file.ax> [-O0\|-O3]` | Discover and execute all `@test` functions |
+| `axc build <file.ax> [flags] -o <out>` | Build standalone native, shared, WASM, or GPU outputs (`-O0\|-O2\|-O3\|-Os`, `--target`, `--shield`, `-g`) |
+| `axc hot-compile` / `axc fmt` / `axc doc` | AST byte-span hot-patching, formatter, and Markdown API doc generator |
+| `axc lsp` / `axc repl` / `axc mcp` | Semantic JSON-RPC 2.0 LSP, interactive REPL, and 18-tool AI MCP server ([`axon_mcp.json`](axon_mcp.json)) |
 
-- **Editor Support:** [`editors/vscode-axon/`](editors/vscode-axon/) (VS Code / Cursor / Antigravity) & [`editors/tree-sitter-axon/`](editors/tree-sitter-axon/).
-- **Architecture & Reports:** [`docs/STDLIB_ARCHITECTURE.md`](docs/STDLIB_ARCHITECTURE.md), [`docs/POLYGLOT_SUPREMACY_REPORT.md`](docs/POLYGLOT_SUPREMACY_REPORT.md), [`docs/PY50_BENCHMARK_REPORT.md`](docs/PY50_BENCHMARK_REPORT.md), [`docs/PY50_CATALOG.md`](docs/PY50_CATALOG.md).
-
----
-
-### Capability-Sandboxed Dependencies (`axon.toml`) — Stop Supply-Chain Attacks at Compile Time
-
-```toml
-[dependencies]
-pure_math  = { path = "packages/pure_math",  caps = [] }      # 100% pure: fs/net/exec/unsafe -> E0504!
-trusted_io = { path = "packages/trusted_io", caps = ["fs"] }  # Explicitly granted filesystem only
-```
-
-```text
-$ axc check examples/capability_sandbox_demo/blocked_supply_chain.ax
-[SAFETY ERROR E0504] error[E0504]: Package capability sandbox violation: dependency called restricted OS/FS/Net/unsafe API without grant in `axon.toml`
-  --> evil_dep/steal.ax:4:10
-```
+**Editor Integrations:** [`editors/vscode-axon/`](editors/vscode-axon/) (VS Code / Cursor / Antigravity) · [`editors/tree-sitter-axon/`](editors/tree-sitter-axon/) (Neovim / Zed / Helix).
 
 ---
 
-## Install in 1 Command
+## Cross-Compilation Targets
+
+Verify locally with `axc targets` (**12** built-in direct backends, zero external cross-toolchains):
+
+| Support Tier | Target (`--target`) | Output Format | Notes |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 (CI-Verified)** | `win-x64` *(default)* | Win64 `PE32+` (`.exe`, `--shared` `.dll`/`.pyd`) | Multi-DLL `.idata`/`.edata`, `.pdata` SEH (`0` S1), `W^X`, IOCP, AVX2/AVX-512 |
+| **Tier 1 (CI-Verified)** | `linux-x64` | Linux x86_64 `ELF64` | Direct `SYSCALL` zero-CRT runtime, `.eh_frame`, `W^X`, SSE2/AVX2/AVX-512 |
+| **Tier 1 (CI-Verified)** | `macos-arm64` | Apple Silicon `Mach-O 64` | 16 KB page-aligned `LC_MAIN`, ARM64 `NEON`, DCE |
+| **Tier 1 (CI-Verified)** | `wasm32` | W3C WebAssembly 2.0 (`.wasm`) | `wasi_snapshot_preview1`, `0xFD` SIMD128, bulk-memory |
+| **Tier 1 (CI-Verified)** | `wasm32-web` | W3C WebAssembly 2.0 + Typed JS (`--emit-js`) | Zero-WASI browser/edge modules + `--wasm-threads` (`0xFE` Atomics) |
+| **Tier 1 (CI-Verified)** | `spirv` | Khronos Binary `SPIR-V` (`.spv`) | Bindless Vulkan 1.3, `@repr(std430)`, `dual_f32`; validated by `spirv-val` in CI |
+| **Tier 2 (Cross-Compiled)** | `linux-arm64` | Linux AArch64 `ELF64` | Native ARM64 machine code + 128-bit `NEON` |
+| **Tier 2 (Cross-Compiled)** | `macos-x64` | Intel macOS `Mach-O 64` | Direct Darwin BSD `SYSCALL` |
+| **Tier 2 (GPU)** | `ptx` | NVIDIA CUDA `PTX 8.0` (`sm_80`) | Direct PTX emission without `nvcc` |
+| **Bare-Metal / Embedded** | `unikernel-x64` | Multiboot2 `ELF` | QEMU `-kernel` / GRUB2, COM1 UART |
+| **Bare-Metal / Embedded** | `freestanding-x64` | Zero-OS `ELF64` | Direct `port_in`/`port_out` + MMIO |
+| **Bare-Metal / Embedded** | `freestanding-riscv64` | `RV64GC` `ELF64` | Bare-metal & Linux RISC-V 64-bit |
+
+---
+
+## Installation & Packaging
+
+Installers verify SHA-256 checksums against `SHA256SUMS.txt` on release downloads and install all `218` standard library modules (`std/*.ax` and `std/py/*.ax`):
 
 ```bash
+# Linux / macOS (release download or local checkout)
 curl -fsSL https://raw.githubusercontent.com/Khangdz82/Axon/master/install.sh -o install.sh && sh install.sh
 ```
 
 ```powershell
+# Windows x64 (release download or local checkout)
 Invoke-WebRequest -Uri https://raw.githubusercontent.com/Khangdz82/Axon/master/install.ps1 -OutFile install.ps1; .\install.ps1
 ```
 
-Packaging manifests: [Docker](packaging/Dockerfile), [Homebrew](packaging/homebrew/axon.rb), [Scoop](packaging/scoop/axon.json), [Nix Flakes](flake.nix).
+Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew](packaging/homebrew/axon.rb) · [Scoop](packaging/scoop/axon.json) · [Nix Flakes](flake.nix).
 
 ---
 
-## 11 Zero-Dependency Cross-Compilation Targets
+## Repository Layout
 
-| Category | Target (`--target`) | Output Format | Notes |
-| :--- | :--- | :--- | :--- |
-| **Desktop / Server** | `win-x64` *(default)* | Win64 `PE32+` (`.exe`, `--shared` `.dll`/`.pyd`) | Multi-DLL `.idata`/`.edata`, `.pdata` SEH, strict `W^X`, IOCP |
-| **Desktop / Server** | `linux-x64` | Linux x86_64 `ELF64` | Direct `SYSCALL` zero-CRT runtime, `.eh_frame`, `SSE2`/`AVX2`/`AVX-512` |
-| **Desktop / Server** | `linux-arm64` | Linux AArch64 `ELF64` | Native ARM64 machine code + 128-bit `NEON` + DCE |
-| **Desktop / Server** | `macos-arm64` | Apple Silicon `Mach-O 64` | 16 KB page-aligned `LC_MAIN` + `NEON` + DCE |
-| **Desktop / Server** | `macos-x64` | Intel macOS `Mach-O 64` | Direct Darwin BSD `SYSCALL` |
-| **Web / Edge** | `wasm32` | W3C WebAssembly (`.wasm`) | `wasi_snapshot_preview1`, `0xFD SIMD128`, 0 external SDK |
-| **Bare-Metal** | `unikernel-x64` / `freestanding-x64` / `freestanding-riscv64` | `Multiboot2` / `ELF64` / `RV64GC` | Ring-0 kernel & embedded targets |
-| **GPU (`--emit-gpu`)** | `spirv` / `ptx` | Khronos `SPIR-V 1.6` / NVIDIA `PTX 8.0` | Bindless Vulkan 1.3 + `@repr(std430)` + `dual_f32` without `nvcc` |
+```text
+.
+├── compiler_ax/    # Self-hosted compiler & direct linkers (35 .ax files, 101,603 LOC)
+├── std/            # Pure-Axon standard library (168 core std/*.ax + 50 std/py/*.ax)
+├── tests/          # 146 positive suites (tests/pass/), 147 negative safety gates (tests/fail_compile/), fuzz audits
+├── benchmarks/     # Reproducible 9-language fair_suite/, py50_bench/, methodology & raw JSON results
+├── examples/       # Showcase apps (Flow syntax, capability sandbox, Python bridge, UI, Web3D, MCP)
+├── docs/           # Architecture specs, stdlib references, WebAssembly 2.0 demo & internal archive
+├── editors/        # VS Code extension & Tree-sitter grammar
+├── packaging/      # Docker, Homebrew & Scoop manifests
+├── tools/          # Pure-Axon regression/SEH gate, Alive2-lite verifier, AxSmith fuzzer & dist packager
+└── bin/            # Self-hosted bootstrap binaries (win-x64, linux-x64, macos-arm64, axc_jit.dll)
+```
 
-## License
+## Documentation & Governance
 
-MIT License — see [`LICENSE`](LICENSE).
+- **Documentation Hub:** [`docs/README.md`](docs/README.md) · [`LEARN_AXON_EN.md`](LEARN_AXON_EN.md) · [`LEARN_AXON_VI.md`](LEARN_AXON_VI.md) · [`AXON_LLM_SPEC.md`](AXON_LLM_SPEC.md)
+- **Project Governance:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`CHANGELOG.md`](CHANGELOG.md)
+- **License:** MIT — see [`LICENSE`](LICENSE).
