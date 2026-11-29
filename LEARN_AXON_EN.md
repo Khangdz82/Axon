@@ -138,7 +138,7 @@ lang := "Axon"
 tpl   := `Hello {lang}! 2 + 2 = {2 + 2}`       // Backtick template (no `f` prefix, multi-line native!)
 lit   := "literal {braces} untouched"           // Standard literal (ideal for JSON/SQL/regex)
 squot := '{"ok": true}'                         // Single-quoted (no \" escapes needed)
-raw   := r"C:\Users\Admin\project\main.ax"      // Raw string (zero backslash escaping)
+raw   := r"C:\Users\dev\project\main.ax"        // Raw string (zero backslash escaping)
 multi := """Line 1
 Line 2"""                                       // Triple-quoted multi-line (`f"""..."""` also works)
 ```

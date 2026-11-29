@@ -6,16 +6,16 @@
 
 ## 1. Golden Project Invariants
 
-1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](compiler_ax/) — **`31` files, `70,230` LOC**) and standard library module ([`std/`](std/) — **`158` files, `101,860` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
+1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](../../compiler_ax/) — **`35` files, `101,603` LOC**) and standard library module ([`std/`](../../std/) — **`218` files (`168` core + `50` `std/py`), `133,810` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
 2. **Deterministic 3-Stage Bootstrap Gate (`axc v1.2.1`):** Any edit to `compiler_ax/*.ax` MUST pass:
    ```powershell
    .\bin\axc.exe build compiler_ax/main.ax -O2 -o _s1.exe
    .\_s1.exe build compiler_ax/main.ax -O2 --verify-ir -o _s2.exe
    .\_s2.exe build compiler_ax/main.ax -O2 -o _s3.exe
    ```
-   - Verified `SHA256(_s2.exe) == SHA256(_s3.exe) == 31E62539DF053C40B7954D4065C1965F59ED9E07EE8E616E7FD322D8E1D8EF89` (`2,393,600` bytes `win-x64`).
-   - Cross-compiled & JIT artifacts: `bin/axc_jit.dll` (`1,732,608` bytes), `bin/axc-linux-x64` (`2,383,832` bytes), `bin/axc-macos-arm64` (`3,162,176` bytes).
-3. **Full Regression Gate:** [`tests/pass/*.ax`](tests/pass/) (`126` suites) + [`tests/fail_compile/*.ax`](tests/fail_compile/) (`77` suites) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
+   - Verified `SHA256(_s2.exe) == SHA256(_s3.exe) == DA0430B5B84735BEC36BD3995A83B5D3045D61D26CF96A8D675EB0048B4C3F2D` (`2,516,992` bytes `win-x64`, commit `6297450`).
+   - Cross-compiled & JIT artifacts: `bin/axc_jit.dll` (`1,399,296` bytes), `bin/axc-linux-x64` (`2,509,752` bytes), `bin/axc-macos-arm64` (`5,324,864` bytes).
+3. **Full Regression Gate:** [`tests/pass/*.ax`](../../tests/pass/) (`146` suites; `146/146` static check, `137/146` headless runtime gate) + [`tests/fail_compile/*.ax`](../../tests/fail_compile/) (`147` suites; `147/147` rejected) + `--shield` / `--simd=scalar` / `-O3` / `-Os` / `wasm32` WASI suites must pass before promoting changes.
 
 ---
 

@@ -1,6 +1,8 @@
 # Axon v1.2.1 Standard Library Architecture (Two-Tier Design)
 
-To ensure clean ergonomics and SemVer API stability while retaining Axon's zero-dependency batteries-included power, the standard library is organized into **two clean tiers**:
+Axon v1.2.1 ships **`218` pure-Axon standard library modules** (`168` core `std/*.ax` modules + `50` `std/py/*.ax` scientific/AI/Python-ecosystem modules, `133,810` total lines) with zero external C/Python runtime dependencies.
+
+To ensure clean ergonomics and SemVer API stability while retaining zero-dependency batteries-included coverage, the standard library is organized into **two tiers**:
 
 ## Tier 1 — Stable Core `std` (Recommended Canonical Imports)
 

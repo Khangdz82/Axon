@@ -1,6 +1,6 @@
-# Axon Complete Standard Library Reference (`143` Pure Axon Modules)
+# Axon Core Standard Library Reference (`v1.2.1`)
 
-> **100% Verified Against Source (`std/*.ax`):** **`143` modules** · **`81,008` lines** · **`304` structs** · **`3,208` public functions** — zero C/Python helper dependencies.
+> **Core API Reference Snapshot:** Documents `143` core `std/*.ax` modules (`304` structs, `3,208` public functions). The full `v1.2.1` repository ships **`218` total pure-Axon modules** (`168` core `std/*.ax` + `50` `std/py/*.ax`, `133,810` lines). See [`PY50_CATALOG.md`](PY50_CATALOG.md) for the 50 `std/py/*` libraries, or run `axc doc std` to inspect live source signatures.
 >
 > Import any module cleanly using Axon Flow dot-path (`use std.str`), classic path (`use std::str`), or grouped import (`use std.{str, math, ds}`).
 

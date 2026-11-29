@@ -164,7 +164,7 @@ plain := "hello world"
 json_s := '{"user": "Minh", "active": true}'
 
 // 4. Chuỗi thô Raw `r"..."` / `r'...'` (không xử lý dấu `\`, cực tiện cho đường dẫn Windows & Regex!)
-win_path := r"C:\Users\Admin\Documents\app.ax"
+win_path := r"C:\Users\dev\Documents\app.ax"
 
 // 5. Chuỗi ba nháy `"""..."""` và `f"""..."""` (nhiều dòng)
 doc := """Dòng 1

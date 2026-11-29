@@ -23,7 +23,7 @@ Axon (`.ax`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native
    - Paren-free unpack & swap: `a, b := 10, 20`, `lo, hi := min_max(x, y)`, `a, b = b, a`
 3. **Strings & Numeric Literals:**
    - Backtick template interpolation (multi-line native): `` `Hello {name}, sum={a + b}` `` (plus `f"..."`, `f"""..."""`)
-   - Literal `"..."`, single-quoted `'{"ok":true}'`, raw `r"C:\Users\Admin"`, triple-quoted `"""..."""`
+   - Literal `"..."`, single-quoted `'{"ok":true}'`, raw `r"C:\Users\dev"`, triple-quoted `"""..."""`
    - Numbers: `1_000_000`, `0xFF`, `0b1010_0101`, `0o755`, `3.14`, `2.5e-3`, `1e6`, `19.99d` (exact 4-decimal `dec`)
 4. **Block Styles (Zero Indentation Bugs):**
    - Brace blocks `{ ... }`, brace-free `do ... end` blocks, and single-statement/expression `=>` flow arrow (`if x < 0 => return 0`, `repeat 3 => show "hi"`).
