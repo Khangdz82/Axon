@@ -20,6 +20,22 @@ struct CodegenCtx {
     fn_ranges: IntBuf
     interns: IntBuf
     state: IntBuf
+    str_ht: IntBuf
+}
+
+fn cg_str_ht_new(max_entries: i64) -> IntBuf {
+    ht := ibuf_new(16640 + max_entries * 2 + 16)
+    mut i := 0
+    while i < 16384 {
+        ibuf_push(ht, 0)
+        i += 1
+    }
+    mut b := 0
+    while b < 256 {
+        ibuf_push(ht, -1)
+        b += 1
+    }
+    return ht
 }
 
 // Runtime Helper IDs (`10000001..10000060`, flags in `state[100 + hid - 10000000]`, offsets in `state[170 + hid - 10000000]`)
@@ -376,6 +392,40 @@ fn mc_load_reg_from_base_disp(code: ByteBuf, dst_r3: i64, dst_hi: i64, base_r3: 
     }
 }
 
+// Phase 19: Exact x86-64 `MOV [base_reg + disp], src_reg` for Zero-Copy Indirect Mut Large-Struct ABI (`pmode_mut_indir`).
+fn mc_store_reg_to_base_disp(code: ByteBuf, src_r3: i64, src_hi: i64, base_r3: i64, base_hi: i64, disp: i64) {
+    rex := 0x48 | ((src_hi & 1) << 2) | (base_hi & 1)
+    s3 := (src_r3 & 7) << 3
+    b3 := base_r3 & 7
+    if b3 == 4 {
+        if disp == 0 {
+            mc_b4(code, rex, 0x89, 0x04 | s3, 0x24)
+        } else if disp >= -128 and disp <= 127 {
+            mc_b4(code, rex, 0x89, 0x44 | s3, 0x24)
+            mc_b1(code, disp & 255)
+        } else {
+            mc_b4(code, rex, 0x89, 0x84 | s3, 0x24)
+            mc_u32(code, disp)
+        }
+    } else if b3 == 5 {
+        if disp >= -128 and disp <= 127 {
+            mc_b4(code, rex, 0x89, 0x45 | s3, disp & 255)
+        } else {
+            mc_b3(code, rex, 0x89, 0x85 | s3)
+            mc_u32(code, disp)
+        }
+    } else {
+        if disp == 0 {
+            mc_b3(code, rex, 0x89, b3 | s3)
+        } else if disp >= -128 and disp <= 127 {
+            mc_b4(code, rex, 0x89, 0x40 | s3 | b3, disp & 255)
+        } else {
+            mc_b3(code, rex, 0x89, 0x80 | s3 | b3)
+            mc_u32(code, disp)
+        }
+    }
+}
+
 fn mc_mov_reg_imm(code: ByteBuf, ridx: i64, val: i64) {
     if ridx >= 6 {
         mc_mov_rax_imm(code, val)
@@ -613,43 +663,63 @@ fn cg_emit_exit_imm(cg: CodegenCtx, exit_code: i64) {
 }
 
 fn cg_intern_pool_slice(cg: CodegenCtx, soff: i64, slen: i64) -> i64 {
-    icnt := ibuf_len(cg.interns) / 4
-    mut i := 0
-    while i < icnt {
-        base := i * 4
-        if ibuf_get(cg.interns, base) == 1 and ibuf_get(cg.interns, base + 2) == slen {
+    ht := cg.str_ht
+    h := pool_fnv_slice(cg.pool, soff, slen)
+    mut slot := h & 16383
+    mut probes := 0
+    mut ins_slot := -1
+    while probes < 128 {
+        ent := ibuf_get(ht, slot)
+        if ent == 0 {
+            ins_slot = slot
+            break
+        }
+        base := ent - 1
+        if ibuf_get(cg.interns, base + 2) == slen {
             prev_soff := ibuf_get(cg.interns, base + 1)
             if pool_str_eq2(cg.pool, prev_soff, slen, soff) {
                 return ibuf_get(cg.interns, base + 3)
             }
         }
-        i += 1
+        slot = (slot + 1) & 16383
+        probes += 1
     }
-    // Phase 5: `.rdata` NUL-safe string suffix tail-merging (shares trailing bytes with longer strings!)
-    if slen >= 1 and slen <= 64 {
-        last_b := buf_get(cg.pool, soff + slen - 1)
-        first_b := buf_get(cg.pool, soff)
-        i = 0
+    if ins_slot < 0 {
+        icnt := ibuf_len(cg.interns) / 4
+        mut i := 0
         while i < icnt {
             base := i * 4
-            if ibuf_get(cg.interns, base) == 1 {
-                elen := ibuf_get(cg.interns, base + 2)
-                if elen > slen {
-                    prev_soff := ibuf_get(cg.interns, base + 1)
-                    diff := elen - slen
-                    if buf_get(cg.pool, prev_soff + elen - 1) == last_b and buf_get(cg.pool, prev_soff + diff) == first_b {
-                        if pool_str_eq2(cg.pool, prev_soff + diff, slen, soff) {
-                            tail_roff := ibuf_get(cg.interns, base + 3) + diff
-                            ibuf_push(cg.interns, 1)
-                            ibuf_push(cg.interns, soff)
-                            ibuf_push(cg.interns, slen)
-                            ibuf_push(cg.interns, tail_roff)
-                            return tail_roff
-                        }
-                    }
+            if ibuf_get(cg.interns, base) == 1 and ibuf_get(cg.interns, base + 2) == slen {
+                if pool_str_eq2(cg.pool, ibuf_get(cg.interns, base + 1), slen, soff) {
+                    return ibuf_get(cg.interns, base + 3)
                 }
             }
             i += 1
+        }
+    }
+    // Phase 5: O(1)-bucketed `.rdata` NUL-safe string suffix tail-merging (indexed by last byte!)
+    if slen >= 1 and slen <= 64 {
+        last_b := buf_get(cg.pool, soff + slen - 1)
+        first_b := buf_get(cg.pool, soff)
+        mut cur := ibuf_get(ht, 16384 + last_b)
+        while cur >= 16640 {
+            base := ibuf_get(ht, cur)
+            elen := ibuf_get(cg.interns, base + 2)
+            if elen > slen {
+                prev_soff := ibuf_get(cg.interns, base + 1)
+                diff := elen - slen
+                if buf_get(cg.pool, prev_soff + diff) == first_b and pool_str_eq2(cg.pool, prev_soff + diff, slen, soff) {
+                    tail_roff := ibuf_get(cg.interns, base + 3) + diff
+                    new_base := ibuf_len(cg.interns)
+                    ibuf_push(cg.interns, 1)
+                    ibuf_push(cg.interns, soff)
+                    ibuf_push(cg.interns, slen)
+                    ibuf_push(cg.interns, tail_roff)
+                    if ins_slot >= 0 { ibuf_set(ht, ins_slot, new_base + 1) }
+                    return tail_roff
+                }
+            }
+            cur = ibuf_get(ht, cur + 1)
         }
     }
     roff := buf_len(cg.rdata)
@@ -659,10 +729,19 @@ fn cg_intern_pool_slice(cg: CodegenCtx, soff: i64, slen: i64) -> i64 {
         j += 1
     }
     buf_push(cg.rdata, 0)
+    new_base := ibuf_len(cg.interns)
     ibuf_push(cg.interns, 1)
     ibuf_push(cg.interns, soff)
     ibuf_push(cg.interns, slen)
     ibuf_push(cg.interns, roff)
+    if ins_slot >= 0 { ibuf_set(ht, ins_slot, new_base + 1) }
+    if slen >= 2 {
+        last_b := buf_get(cg.pool, soff + slen - 1)
+        node := ibuf_len(ht)
+        ibuf_push(ht, new_base)
+        ibuf_push(ht, ibuf_get(ht, 16384 + last_b))
+        ibuf_set(ht, 16384 + last_b, node)
+    }
     return roff
 }
 

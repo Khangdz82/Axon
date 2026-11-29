@@ -24,6 +24,7 @@ fn br_jcc8() -> i64     { return 12 }
 fn br_del() -> i64      { return 13 }
 fn br_subrsp8() -> i64  { return 14 }
 fn br_subrsp32() -> i64 { return 15 }
+fn br_jt_slot() -> i64  { return 23 }
 
 fn cg_log_br(fixups: IntBuf, kind: i64, insn_start: i64, orig_len: i64, target: i64) {
     ibuf_push(fixups, insn_start)
@@ -172,19 +173,33 @@ fn mc_isl_map_sparse(ev: IntBuf, ecnt: i64, x: i64) -> i64 {
     return x + ibuf_get(ev, eb + 3)
 }
 
-fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: IntBuf, off_map: IntBuf, out_tmp: ByteBuf, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf, cfg: CfgArenas) -> i64 {
+fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: IntBuf, off_map: IntBuf, out_tmp: ByteBuf, ph_insns: IntBuf, ph_flags: IntBuf, ph_regs: IntBuf, ph_dinfo: IntBuf, ph_stores: IntBuf, cfg: CfgArenas, jt_recs: IntBuf) -> i64 {
     flen := fn_end - fn_start
     fixups := cg.fixups
     fend := ibuf_len(fixups)
 
-    // 1. Extract valid intra-function branch/prologue records (`kind >= 10`) into `recs` AND compact real fixups (`1..9`)!
+    // 1. Extract valid intra-function branch/prologue records (`kind >= 10`) into `recs`,
+    //    jump-table slot records (`kind == 23`) into `jt_recs`, AND compact real fixups (`1..9`)!
     ibuf_truncate(recs, 0)
+    ibuf_truncate(jt_recs, 0)
+    mut jt_overflow := false
     mut real_dst := fix_mark
     mut fk := fix_mark
     mut seq := 0
     while fk < fend {
         kd := ibuf_get(fixups, fk + 2)
-        if kd >= 10 {
+        if kd == br_jt_slot() {
+            rdata_e := ibuf_get(fixups, fk)
+            anch_abs := ibuf_get(fixups, fk + 1)
+            tgt_abs := ibuf_get(fixups, fk + 3)
+            if flen > 0 and flen <= 450000 and anch_abs >= fn_start and anch_abs + 7 <= fn_end and tgt_abs >= fn_start and tgt_abs <= fn_end and ibuf_len(jt_recs) + 3 <= 65532 {
+                ibuf_push(jt_recs, rdata_e)
+                ibuf_push(jt_recs, anch_abs - fn_start)
+                ibuf_push(jt_recs, tgt_abs - fn_start)
+            } else {
+                jt_overflow = true
+            }
+        } else if kd >= 10 {
             ist := ibuf_get(fixups, fk)
             olen := ibuf_get(fixups, fk + 1)
             tgt := ibuf_get(fixups, fk + 3)
@@ -222,7 +237,8 @@ fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: 
     }
     ibuf_truncate(fixups, real_dst)
 
-    if flen <= 0 or flen > 450000 {
+    if flen <= 0 or flen > 450000 or jt_overflow {
+        ibuf_truncate(jt_recs, 0)
         return fn_end
     }
     mut k := ibuf_len(recs) / 6
@@ -268,7 +284,7 @@ fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: 
     max_slot := ibuf_get(cg.state, 14)
     pin_base := fb_r + 160
     is_win64 := ibuf_get(cg.state, 16) <= 1
-    ph_added := mc_peephole_fn(cg.code, fixups, cg.state, fn_start, flen, fix_mark, real_dst, recs, k, has_sec, max_slot, pin_base, stub_rel, epil_rel, is_win64, ph_insns, ph_flags, ph_regs, ph_dinfo, ph_stores, cfg)
+    ph_added := mc_peephole_fn(cg.code, fixups, cg.state, fn_start, flen, fix_mark, real_dst, recs, k, has_sec, max_slot, pin_base, stub_rel, epil_rel, is_win64, ph_insns, ph_flags, ph_regs, ph_dinfo, ph_stores, cfg, jt_recs)
     if ph_added > 0 {
         k = ibuf_len(recs) / 6
         mc_sort_recs(recs, k)
@@ -482,15 +498,27 @@ fn mc_relax_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, recs: 
         }
         fk += 4
     }
+    // 8. Remap `.rdata` PIE jump-table relative offsets (`new_tgt - (new_anch + 7)`)!
+    mut ji := 0
+    jt_len := ibuf_len(jt_recs)
+    while ji < jt_len {
+        rdata_e := ibuf_get(jt_recs, ji)
+        new_anch := mc_map_off_sparse(recs, off_map, k, ibuf_get(jt_recs, ji + 1))
+        new_tgt := mc_map_off_sparse(recs, off_map, k, ibuf_get(jt_recs, ji + 2))
+        ibuf_set(jt_recs, ji + 1, new_anch)
+        ibuf_set(jt_recs, ji + 2, new_tgt)
+        buf_put_u32(cg.rdata, rdata_e, (new_tgt - (new_anch + 7)) & 0xFFFFFFFF)
+        ji += 3
+    }
     return buf_len(c)
 }
 
 // ============================================================================
-// Phase 9B: Cold Trap Islands (`CALL h_sec_trap` placed after JMP/RET -> 6B Jcc32 shrinks to 2B Jcc8!)
-//   - `-O2`/`-O3`: ONLY zero-runtime-cost islands after unconditional JMP/RET (0 cycles overhead!)
+// Phase 9B: Cold Trap Islands (`CALL h_sec_trap` placed after JMP/RET/UD2 -> 6B Jcc32 shrinks to 2B Jcc8!)
+//   - `-O2`/`-O3`: ONLY zero-runtime-cost islands after unconditional JMP/RET/UD2 (0 cycles overhead!)
 //   - `-Os`: ALSO inserts 7B skipped islands (`EB 05 E8 rel32`) when covering >= 3 far traps
 // ============================================================================
-fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, is_opt_size: bool, recs: IntBuf, off_map: IntBuf, out_tmp: ByteBuf, ph_insns: IntBuf, ph_spots: IntBuf, ph_stores: IntBuf) -> i64 {
+fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mark: i64, is_opt_size: bool, recs: IntBuf, off_map: IntBuf, out_tmp: ByteBuf, ph_insns: IntBuf, ph_spots: IntBuf, ph_stores: IntBuf, jt_recs: IntBuf) -> i64 {
     c := cg.code
     fixups := cg.fixups
     flen := fn_end - fn_start
@@ -563,9 +591,9 @@ fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mar
                 }
             }
         }
-        // Zero-cost island spot: immediately AFTER unconditional `RET`, `JMP rel32`, or `JMP rel8` (and `>= 48` to preserve SEH prologue!)
+        // Zero-cost island spot: immediately AFTER unconditional `RET`, `JMP`, `UD2`, or indirect `JMP rdx` (and `>= 48` to preserve SEH prologue!)
         end_p := off + ln
-        if end_p >= 48 and end_p < stub_rel and (b0 == 0xC3 or b0 == 0xE9 or b0 == 0xEB) {
+        if end_p >= 48 and end_p < stub_rel and (b0 == 0xC3 or b0 == 0xE9 or b0 == 0xEB or (b0 == 0x0F and ln == 2 and (buf_get(c, fn_start + off + 1) & 255) == 0x0B) or (b0 == 0xFF and ln == 2 and (buf_get(c, fn_start + off + 1) & 255) == 0xE2)) {
             if ibuf_len(ph_spots) < 65500 {
                 ibuf_push(ph_spots, end_p)
             }
@@ -776,6 +804,19 @@ fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mar
                         changed = true
                     }
                 }
+            } else if kd == 10 or kd == 11 {
+                roff := ibuf_get(recs, bb)
+                src_s := mc_isl_map_sparse(off_map, ecnt, roff)
+                dst_s := mc_isl_map_sparse(off_map, ecnt, ibuf_get(recs, bb + 3))
+                rel8 := dst_s - (src_s + 2)
+                if clen >= 5 and ipass < 4 and rel8 >= -124 and rel8 <= 124 {
+                    ibuf_set(recs, bb + 4, 2)
+                    changed = true
+                } else if clen == 2 and (rel8 < -128 or rel8 > 127) {
+                    if kd == 10 { ibuf_set(recs, bb + 4, 6) }
+                    else { ibuf_set(recs, bb + 4, 5) }
+                    changed = true
+                }
             }
             b_i += 1
         }
@@ -873,12 +914,20 @@ fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mar
             } else if kd == 10 {
                 op2 := buf_get(c, fn_start + cur_old + 1) & 255
                 dst_s := mc_isl_map_sparse(off_map, ecnt, tgt)
-                mc_b2(out_tmp, 0x0F, op2)
-                mc_u32(out_tmp, dst_s - (src_s + 6))
+                if clen == 2 {
+                    mc_b2(out_tmp, op2 - 0x10, (dst_s - (src_s + 2)) & 255)
+                } else {
+                    mc_b2(out_tmp, 0x0F, op2)
+                    mc_u32(out_tmp, dst_s - (src_s + 6))
+                }
             } else if kd == 11 {
                 dst_s := mc_isl_map_sparse(off_map, ecnt, tgt)
-                mc_b1(out_tmp, 0xE9)
-                mc_u32(out_tmp, dst_s - (src_s + 5))
+                if clen == 2 {
+                    mc_b2(out_tmp, 0xEB, (dst_s - (src_s + 2)) & 255)
+                } else {
+                    mc_b1(out_tmp, 0xE9)
+                    mc_u32(out_tmp, dst_s - (src_s + 5))
+                }
             } else {
                 op0 := buf_get(c, fn_start + cur_old) & 255
                 dst_s := mc_isl_map_sparse(off_map, ecnt, tgt)
@@ -921,6 +970,19 @@ fn mc_insert_trap_islands_fn(cg: CodegenCtx, fn_start: i64, fn_end: i64, fix_mar
         ibuf_push(fixups, fx_fn())
         ibuf_push(fixups, h_sec_trap())
         ii2 += 1
+    }
+
+    // 6b. Remap `.rdata` PIE jump-table relative offsets (`new_tgt - (new_anch + 7)`)!
+    mut ji := 0
+    jt_len := ibuf_len(jt_recs)
+    while ji < jt_len {
+        rdata_e := ibuf_get(jt_recs, ji)
+        new_anch := mc_isl_map_sparse(off_map, ecnt, ibuf_get(jt_recs, ji + 1))
+        new_tgt := mc_isl_map_sparse(off_map, ecnt, ibuf_get(jt_recs, ji + 2))
+        ibuf_set(jt_recs, ji + 1, new_anch)
+        ibuf_set(jt_recs, ji + 2, new_tgt)
+        buf_put_u32(cg.rdata, rdata_e, (new_tgt - (new_anch + 7)) & 0xFFFFFFFF)
+        ji += 3
     }
 
     // 7. Keep `fixups[fix_mark .. new_fix_end)` strictly sorted by `disp_pos` ascending (required by Safe ICF!)
