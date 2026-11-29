@@ -2,22 +2,37 @@
 
 ## Supported Versions
 
-| Version | Supported |
-| :--- | :--- |
-| `v1.2.1` (`master`) | Yes |
-| `< v1.2.1` | No |
+| Version | Status | Security Fixes |
+| :--- | :--- | :--- |
+| `v1.2.1` (`master`) | Active | Supported |
+| `< v1.2.1` | End of life | Unsupported |
 
 ## Reporting a Vulnerability
 
-**Please do not report security vulnerabilities through public GitHub Issues.**
+**Do not report security vulnerabilities via public GitHub Issues or Pull Requests.**
 
-If you discover a security issue in the Axon compiler (`compiler_ax/`), `--shield` runtime protections, capability/taint analysis (`E0501`–`E0504`), `axpm` dependency sandboxing, or standard library modules (`std/`):
+If you discover a vulnerability in the Axon compiler (`compiler_ax/`), generated machine code or `--shield` runtime protections, static safety gates (`E0101`–`E0605`), `axpm` capability sandboxing (`E0504`), in-process W^X JIT (`bin/axc_jit.dll`), `axc mcp`/`axc lsp`, or standard library modules (`std/`):
 
-1. Open a **private Security Advisory** directly on GitHub:
-   `https://github.com/Khangdz82/Axon/security/advisories/new`
+1. Submit a **private Security Advisory** on GitHub:
+   [https://github.com/Khangdz82/Axon/security/advisories/new](https://github.com/Khangdz82/Axon/security/advisories/new)
 2. Include:
-   - Affected target (`win-x64`, `linux-x64`, `macos-arm64`, `wasm32`, etc.) and `axc --version`.
-   - Minimal reproducible `.ax` snippet or command.
-   - Expected vs. actual behavior and security impact.
+   - Exact `axc version` output and target architecture (`win-x64`, `linux-x64`, `macos-arm64`, `wasm32`, `spirv`, etc.).
+   - Minimal reproducible `.ax` input or command line.
+   - Expected behavior, observed behavior, and security impact (e.g., sandbox escape, memory corruption, CWE classification).
 
-We will acknowledge reports within 72 hours and coordinate a fix before public disclosure.
+Maintainers aim to acknowledge valid reports within **72 hours** and coordinate remediation before public disclosure.
+
+## Built-In Security Guarantees & Verification
+
+Axon enforces defense-in-depth at both compile time and runtime:
+
+- **Compile-Time Safety Gates (`147/147` negative regression tests in `tests/fail_compile/`):**
+  - Borrow escape prevention (`E0101`/`E0102`) and Perceus linear ownership (`E0201`–`E0205`).
+  - Explicit capability attenuation (`E0501`) and `axon.toml` package capability sandboxing (`E0504`).
+  - Static taint flow enforcement (`tainted[str]`, `E0502`) across SQL/shell/FFI/buffer sinks.
+  - Strict `unsafe { ... }` boundary enforcement (`E0503`) for raw memory, FFI, and Ring-0 intrinsics.
+- **Hardened Binaries & Supply-Chain Integrity:**
+  - Strict `W^X` memory permissions in native outputs and in-process JIT (`VirtualAlloc(RW)` -> `VirtualProtect(RX)`).
+  - `--shield` signed-overflow trapping and integrity verification, plus bounds-trapped buffers (`exit 101` with PIE-safe stack backtrace).
+  - Deterministic 3-stage self-hosted bootstrap (`SHA256(Stage2) == SHA256(Stage3)`) verified on every CI run.
+  - Release archives ship with `SHA256SUMS.txt` verified automatically by `install.sh` and `install.ps1`.
