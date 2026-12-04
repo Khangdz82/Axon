@@ -1,0 +1,477 @@
+// Axon Breakthrough-08 Runtime: Zero-Copy Actor Mailbox & Arbitrary-Replica Delta-State CRDT Mesh (`std/actor_mesh.ax`)
+// 100% Pure Axon, Zero GC, Lock-Free SPSC Actor Mailboxes + Mathematically Sound Delta-State CRDTs:
+//   - `VectorClock` (arbitrary N replicas, causal partial order & concurrent detection)
+//   - `DeltaPNCounter` (increment/decrement + delta extraction + semilattice merge)
+//   - `DeltaORSet` (Observed-Remove Set with unique (replica, seq) dots — add-wins)
+//   - `DeltaLWWMap` (Last-Writer-Wins Element Map with (ts, replica) tie-break)
+//   - `ActorMailbox` (fixed-capacity zero-alloc ringbuf) & `MeshFrame` (CRC32 + bounded framing <= 1 MB)
+
+// ============================================================================
+// 1. VectorClock (Arbitrary N Replicas)
+// ============================================================================
+struct VectorClock {
+    entries: IntBuf   // flat [replica_id, counter] pairs
+}
+
+fn vc_new(cap_replicas: i64 = 16) -> VectorClock {
+    c := if cap_replicas < 4 { 4 } else { cap_replicas }
+    return VectorClock(entries = ibuf_new(c * 2))
+}
+
+fn vc_free(move vc: VectorClock) {
+    buf_free(move vc.entries)
+}
+
+fn vc_get(vc: VectorClock, replica: i64) -> i64 {
+    n := ibuf_len(vc.entries) / 2
+    mut i := 0
+    while i < n {
+        if ibuf_get(vc.entries, i * 2) == replica {
+            return ibuf_get(vc.entries, i * 2 + 1)
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn vc_set(vc: VectorClock, replica: i64, val: i64) {
+    n := ibuf_len(vc.entries) / 2
+    mut i := 0
+    while i < n {
+        if ibuf_get(vc.entries, i * 2) == replica {
+            ibuf_set(vc.entries, i * 2 + 1, val)
+            return
+        }
+        i += 1
+    }
+    ibuf_push(vc.entries, replica)
+    ibuf_push(vc.entries, val)
+}
+
+fn vc_inc(vc: VectorClock, replica: i64) -> i64 {
+    nv := vc_get(vc, replica) + 1
+    vc_set(vc, replica, nv)
+    return nv
+}
+
+fn vc_merge(dst: VectorClock, src: VectorClock) {
+    n := ibuf_len(src.entries) / 2
+    mut i := 0
+    while i < n {
+        r := ibuf_get(src.entries, i * 2)
+        v := ibuf_get(src.entries, i * 2 + 1)
+        cur := vc_get(dst, r)
+        if v > cur { vc_set(dst, r, v) }
+        i += 1
+    }
+}
+
+fn vc_happens_before(a: VectorClock, b: VectorClock) -> bool {
+    mut strictly_less := false
+    na := ibuf_len(a.entries) / 2
+    mut i := 0
+    while i < na {
+        r := ibuf_get(a.entries, i * 2)
+        va := ibuf_get(a.entries, i * 2 + 1)
+        vb := vc_get(b, r)
+        if va > vb { return false }
+        if va < vb { strictly_less = true }
+        i += 1
+    }
+    nb := ibuf_len(b.entries) / 2
+    mut j := 0
+    while j < nb {
+        r := ibuf_get(b.entries, j * 2)
+        vb := ibuf_get(b.entries, j * 2 + 1)
+        va := vc_get(a, r)
+        if va > vb { return false }
+        if va < vb { strictly_less = true }
+        j += 1
+    }
+    return strictly_less
+}
+
+// ============================================================================
+// 2. Delta-State PN-Counter (Arbitrary Replicas, Semilattice Join)
+// ============================================================================
+struct DeltaPNCounter {
+    pos: IntBuf   // [replica, p_val]
+    neg: IntBuf   // [replica, n_val]
+}
+
+fn pnc_new(cap_replicas: i64 = 16) -> DeltaPNCounter {
+    c := if cap_replicas < 4 { 4 } else { cap_replicas }
+    return DeltaPNCounter(pos = ibuf_new(c * 2), neg = ibuf_new(c * 2))
+}
+
+fn pnc_free(move c: DeltaPNCounter) {
+    buf_free(move c.pos)
+    buf_free(move c.neg)
+}
+
+fn _pnc_map_get(m: IntBuf, r: i64) -> i64 {
+    n := ibuf_len(m) / 2
+    mut i := 0
+    while i < n {
+        if ibuf_get(m, i * 2) == r { return ibuf_get(m, i * 2 + 1) }
+        i += 1
+    }
+    return 0
+}
+
+fn _pnc_map_set_max(m: IntBuf, r: i64, v: i64) {
+    n := ibuf_len(m) / 2
+    mut i := 0
+    while i < n {
+        if ibuf_get(m, i * 2) == r {
+            if v > ibuf_get(m, i * 2 + 1) { ibuf_set(m, i * 2 + 1, v) }
+            return
+        }
+        i += 1
+    }
+    ibuf_push(m, r)
+    ibuf_push(m, v)
+}
+
+fn pnc_inc(c: DeltaPNCounter, replica: i64, amount: i64) {
+    if amount <= 0 { return }
+    _pnc_map_set_max(c.pos, replica, _pnc_map_get(c.pos, replica) + amount)
+}
+
+fn pnc_dec(c: DeltaPNCounter, replica: i64, amount: i64) {
+    if amount <= 0 { return }
+    _pnc_map_set_max(c.neg, replica, _pnc_map_get(c.neg, replica) + amount)
+}
+
+// Extract minimal 1-replica delta suitable for network gossip
+fn pnc_delta_for(c: DeltaPNCounter, replica: i64) -> DeltaPNCounter {
+    d := pnc_new(2)
+    pv := _pnc_map_get(c.pos, replica)
+    nv := _pnc_map_get(c.neg, replica)
+    if pv > 0 { _pnc_map_set_max(d.pos, replica, pv) }
+    if nv > 0 { _pnc_map_set_max(d.neg, replica, nv) }
+    return d
+}
+
+fn pnc_merge(dst: DeltaPNCounter, src: DeltaPNCounter) {
+    np := ibuf_len(src.pos) / 2
+    mut i := 0
+    while i < np {
+        _pnc_map_set_max(dst.pos, ibuf_get(src.pos, i * 2), ibuf_get(src.pos, i * 2 + 1))
+        i += 1
+    }
+    nn := ibuf_len(src.neg) / 2
+    i = 0
+    while i < nn {
+        _pnc_map_set_max(dst.neg, ibuf_get(src.neg, i * 2), ibuf_get(src.neg, i * 2 + 1))
+        i += 1
+    }
+}
+
+fn pnc_value(c: DeltaPNCounter) -> i64 {
+    mut s := 0
+    np := ibuf_len(c.pos) / 2
+    mut i := 0
+    while i < np { s = s +% ibuf_get(c.pos, i * 2 + 1); i += 1 }
+    nn := ibuf_len(c.neg) / 2
+    i = 0
+    while i < nn { s = s -% ibuf_get(c.neg, i * 2 + 1); i += 1 }
+    return s
+}
+
+// ============================================================================
+// 3. Delta-State OR-Set (Observed-Remove Set, Add-Wins with Unique Dots)
+// ============================================================================
+struct DeltaORSet {
+    adds: IntBuf     // [elem, replica, seq]
+    tomb: IntBuf     // [replica, seq]
+    seq_box: IntBuf  // [0] local seq counter
+}
+
+fn orset_new(cap: i64 = 64) -> DeltaORSet {
+    c := if cap < 8 { 8 } else { cap }
+    sb := ibuf_new(2)
+    ibuf_push(sb, 0)
+    return DeltaORSet(adds = ibuf_new(c * 3), tomb = ibuf_new(c * 2), seq_box = sb)
+}
+
+fn orset_free(move s: DeltaORSet) {
+    buf_free(move s.adds)
+    buf_free(move s.tomb)
+    buf_free(move s.seq_box)
+}
+
+fn _orset_is_tomb(s: DeltaORSet, r: i64, q: i64) -> bool {
+    nt := ibuf_len(s.tomb) / 2
+    mut i := 0
+    while i < nt {
+        if ibuf_get(s.tomb, i * 2) == r and ibuf_get(s.tomb, i * 2 + 1) == q { return true }
+        i += 1
+    }
+    return false
+}
+
+fn _orset_has_dot(s: DeltaORSet, elem: i64, r: i64, q: i64) -> bool {
+    na := ibuf_len(s.adds) / 3
+    mut i := 0
+    while i < na {
+        b := i * 3
+        if ibuf_get(s.adds, b) == elem and ibuf_get(s.adds, b + 1) == r and ibuf_get(s.adds, b + 2) == q { return true }
+        i += 1
+    }
+    return false
+}
+
+fn orset_add(s: DeltaORSet, replica: i64, elem: i64) -> i64 {
+    nq := ibuf_get(s.seq_box, 0) + 1
+    ibuf_set(s.seq_box, 0, nq)
+    ibuf_push(s.adds, elem)
+    ibuf_push(s.adds, replica)
+    ibuf_push(s.adds, nq)
+    return nq
+}
+
+fn orset_remove(s: DeltaORSet, elem: i64) {
+    na := ibuf_len(s.adds) / 3
+    mut i := 0
+    while i < na {
+        b := i * 3
+        if ibuf_get(s.adds, b) == elem {
+            r := ibuf_get(s.adds, b + 1)
+            q := ibuf_get(s.adds, b + 2)
+            if not _orset_is_tomb(s, r, q) {
+                ibuf_push(s.tomb, r)
+                ibuf_push(s.tomb, q)
+            }
+        }
+        i += 1
+    }
+}
+
+fn orset_contains(s: DeltaORSet, elem: i64) -> bool {
+    na := ibuf_len(s.adds) / 3
+    mut i := 0
+    while i < na {
+        b := i * 3
+        if ibuf_get(s.adds, b) == elem {
+            if not _orset_is_tomb(s, ibuf_get(s.adds, b + 1), ibuf_get(s.adds, b + 2)) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn orset_merge(dst: DeltaORSet, src: DeltaORSet) {
+    mut max_seq := ibuf_get(dst.seq_box, 0)
+    na := ibuf_len(src.adds) / 3
+    mut i := 0
+    while i < na {
+        b := i * 3
+        e := ibuf_get(src.adds, b)
+        r := ibuf_get(src.adds, b + 1)
+        q := ibuf_get(src.adds, b + 2)
+        if q > max_seq { max_seq = q }
+        if not _orset_has_dot(dst, e, r, q) {
+            ibuf_push(dst.adds, e)
+            ibuf_push(dst.adds, r)
+            ibuf_push(dst.adds, q)
+        }
+        i += 1
+    }
+    nt := ibuf_len(src.tomb) / 2
+    i = 0
+    while i < nt {
+        r := ibuf_get(src.tomb, i * 2)
+        q := ibuf_get(src.tomb, i * 2 + 1)
+        if q > max_seq { max_seq = q }
+        if not _orset_is_tomb(dst, r, q) {
+            ibuf_push(dst.tomb, r)
+            ibuf_push(dst.tomb, q)
+        }
+        i += 1
+    }
+    ibuf_set(dst.seq_box, 0, max_seq)
+}
+
+// ============================================================================
+// 4. Delta-State LWW-Map (Last-Writer-Wins Key-Value Map)
+// ============================================================================
+struct DeltaLWWMap {
+    rows: IntBuf   // [key, val, ts, replica]
+}
+
+fn lwwm_new(cap: i64 = 64) -> DeltaLWWMap {
+    c := if cap < 8 { 8 } else { cap }
+    return DeltaLWWMap(rows = ibuf_new(c * 4))
+}
+
+fn lwwm_free(move m: DeltaLWWMap) {
+    buf_free(move m.rows)
+}
+
+fn lwwm_put(m: DeltaLWWMap, key: i64, val: i64, ts: i64, replica: i64) {
+    n := ibuf_len(m.rows) / 4
+    mut i := 0
+    while i < n {
+        b := i * 4
+        if ibuf_get(m.rows, b) == key {
+            cts := ibuf_get(m.rows, b + 2)
+            crep := ibuf_get(m.rows, b + 3)
+            if ts > cts or (ts == cts and replica > crep) {
+                ibuf_set(m.rows, b + 1, val)
+                ibuf_set(m.rows, b + 2, ts)
+                ibuf_set(m.rows, b + 3, replica)
+            }
+            return
+        }
+        i += 1
+    }
+    ibuf_push(m.rows, key)
+    ibuf_push(m.rows, val)
+    ibuf_push(m.rows, ts)
+    ibuf_push(m.rows, replica)
+}
+
+fn lwwm_get(m: DeltaLWWMap, key: i64, fallback: i64) -> i64 {
+    n := ibuf_len(m.rows) / 4
+    mut i := 0
+    while i < n {
+        b := i * 4
+        if ibuf_get(m.rows, b) == key { return ibuf_get(m.rows, b + 1) }
+        i += 1
+    }
+    return fallback
+}
+
+fn lwwm_merge(dst: DeltaLWWMap, src: DeltaLWWMap) {
+    n := ibuf_len(src.rows) / 4
+    mut i := 0
+    while i < n {
+        b := i * 4
+        lwwm_put(dst, ibuf_get(src.rows, b), ibuf_get(src.rows, b + 1), ibuf_get(src.rows, b + 2), ibuf_get(src.rows, b + 3))
+        i += 1
+    }
+}
+
+// ============================================================================
+// 5. Zero-Copy Actor Mailbox (SPSC Ringbuf) & Integrity-Checked Mesh Framing
+// ============================================================================
+struct ActorMailbox {
+    ring: IntBuf    // [src_actor, msg_tag, payload0, payload1] * cap
+    ctrl: IntBuf    // [head, tail, cap]
+}
+
+fn mb_new(cap: i64 = 64) -> ActorMailbox {
+    c := if cap < 4 { 4 } else { cap }
+    ring := ibuf_new(c * 4 + 4)
+    mut i := 0
+    while i < c * 4 { ibuf_push(ring, 0); i += 1 }
+    ctrl := ibuf_new(4)
+    ibuf_push(ctrl, 0)
+    ibuf_push(ctrl, 0)
+    ibuf_push(ctrl, c)
+    return ActorMailbox(ring = ring, ctrl = ctrl)
+}
+
+fn mb_free(move mb: ActorMailbox) {
+    buf_free(move mb.ring)
+    buf_free(move mb.ctrl)
+}
+
+@no_alloc
+fn mb_try_send(mb: ActorMailbox, src_id: i64, tag: i64, p0: i64, p1: i64) -> bool {
+    head := ibuf_get(mb.ctrl, 0)
+    tail := ibuf_get(mb.ctrl, 1)
+    cap := ibuf_get(mb.ctrl, 2)
+    nxt := (tail + 1) % cap
+    if nxt == head { return false }
+    b := tail * 4
+    ibuf_set(mb.ring, b, src_id)
+    ibuf_set(mb.ring, b + 1, tag)
+    ibuf_set(mb.ring, b + 2, p0)
+    ibuf_set(mb.ring, b + 3, p1)
+    ibuf_set(mb.ctrl, 1, nxt)
+    return true
+}
+
+@no_alloc
+fn mb_try_recv(mb: ActorMailbox, out_msg: IntBuf) -> bool {
+    if ibuf_len(out_msg) < 4 { return false }
+    head := ibuf_get(mb.ctrl, 0)
+    tail := ibuf_get(mb.ctrl, 1)
+    cap := ibuf_get(mb.ctrl, 2)
+    if head == tail { return false }
+    b := head * 4
+    ibuf_set(out_msg, 0, ibuf_get(mb.ring, b))
+    ibuf_set(out_msg, 1, ibuf_get(mb.ring, b + 1))
+    ibuf_set(out_msg, 2, ibuf_get(mb.ring, b + 2))
+    ibuf_set(out_msg, 3, ibuf_get(mb.ring, b + 3))
+    ibuf_set(mb.ctrl, 0, (head + 1) % cap)
+    return true
+}
+
+// Integrity hash (FNV-1a 64-bit over header `magic || msg_type || plen` + `payload`, wrapping `*%` for `--shield`)
+fn _mesh_frame_hash(msg_type: i64, plen: i64, payload: ByteBuf, start: i64) -> i64 {
+    mut h := -3750763034362895579 // 0xCBF29CE484222325
+    h = (h ^ 65) *% 1099511628211
+    h = (h ^ 88) *% 1099511628211
+    h = (h ^ 77) *% 1099511628211
+    h = (h ^ 49) *% 1099511628211
+    h = (h ^ (msg_type & 255)) *% 1099511628211
+    h = (h ^ ((msg_type >> 8) & 255)) *% 1099511628211
+    h = (h ^ ((msg_type >> 16) & 255)) *% 1099511628211
+    h = (h ^ ((msg_type >> 24) & 255)) *% 1099511628211
+    h = (h ^ (plen & 255)) *% 1099511628211
+    h = (h ^ ((plen >> 8) & 255)) *% 1099511628211
+    h = (h ^ ((plen >> 16) & 255)) *% 1099511628211
+    h = (h ^ ((plen >> 24) & 255)) *% 1099511628211
+    mut i := 0
+    while i < plen {
+        h = (h ^ buf_get(payload, start + i)) *% 1099511628211
+        i += 1
+    }
+    return h
+}
+
+// Bounded Wire Frame: [4B magic "AXM1"][4B msg_type][4B payload_len <= 1MB][8B FNV64(hdr||payload)][payload...]
+fn mesh_encode_frame(msg_type: i64, payload: ByteBuf, out: ByteBuf) -> bool {
+    plen := buf_len(payload)
+    if plen < 0 or plen > 1048576 { return false }
+    buf_push(out, 65); buf_push(out, 88); buf_push(out, 77); buf_push(out, 49) // "AXM1"
+    buf_push_u32(out, msg_type)
+    buf_push_u32(out, plen)
+    chk := _mesh_frame_hash(msg_type, plen, payload, 0)
+    buf_push_u64(out, chk)
+    mut i := 0
+    while i < plen { buf_push(out, buf_get(payload, i)); i += 1 }
+    return true
+}
+
+fn mesh_decode_frame(frame: ByteBuf, out_type_len: IntBuf, out_payload: ByteBuf) -> bool {
+    if ibuf_len(out_type_len) < 2 { return false }
+    flen := buf_len(frame)
+    if flen < 20 { return false }
+    if buf_get(frame, 0) != 65 or buf_get(frame, 1) != 88 or buf_get(frame, 2) != 77 or buf_get(frame, 3) != 49 {
+        return false
+    }
+    mtype := buf_get(frame, 4) | (buf_get(frame, 5) << 8) | (buf_get(frame, 6) << 16) | (buf_get(frame, 7) << 24)
+    plen := buf_get(frame, 8) | (buf_get(frame, 9) << 8) | (buf_get(frame, 10) << 16) | (buf_get(frame, 11) << 24)
+    if plen < 0 or plen > 1048576 or 20 + plen != flen { return false }
+    mut stored_chk := 0
+    mut k := 0
+    while k < 8 {
+        stored_chk = stored_chk | (buf_get(frame, 12 + k) << (k * 8))
+        k += 1
+    }
+    calc_chk := _mesh_frame_hash(mtype, plen, frame, 20)
+    // Constant-time checksum compare
+    diff := calc_chk ^ stored_chk
+    if (diff | (0 -% diff)) < 0 { return false }
+    ibuf_set(out_type_len, 0, mtype)
+    ibuf_set(out_type_len, 1, plen)
+    mut i := 0
+    while i < plen { buf_push(out_payload, buf_get(frame, 20 + i)); i += 1 }
+    return true
+}
