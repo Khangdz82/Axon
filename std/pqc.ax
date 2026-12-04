@@ -16,8 +16,9 @@ use std::sign
 // ============================================================================
 
 fn _pqc_rotl64(x: i64, n: i64) -> i64 {
-    if n == 0 { return x }
-    return (x << n) | ushr64(x, 64 - n)
+    s := n & 63
+    if s == 0 { return x }
+    return (x << s) | ushr64(x, 64 - s)
 }
 
 fn _pqc_load64_le(b: ByteBuf, off: i64) -> i64 {
@@ -284,10 +285,11 @@ fn _mlkem_ntt(f: IntBuf, f_off: i64, zetas: IntBuf) {
                 a := ibuf_get(f, f_off + j)
                 b := ibuf_get(f, f_off + j + step)
                 t := (zeta * b) % 3329
-                mut sub := a - t
-                if sub < 0 { sub += 3329 }
-                mut add := a + t
-                if add >= 3329 { add -= 3329 }
+                // Constant-time branchless mod-q butterfly (eliminates timing branches on secret polynomials!)
+                sub0 := a - t
+                sub := sub0 + ((sub0 >> 63) & 3329)
+                add0 := a + t - 3329
+                add := add0 + ((add0 >> 63) & 3329)
                 ibuf_set(f, f_off + j, add)
                 ibuf_set(f, f_off + j + step, sub)
                 j += 1
@@ -310,10 +312,10 @@ fn _mlkem_inv_ntt(f: IntBuf, f_off: i64, zetas: IntBuf) {
             while j < start + step {
                 t := ibuf_get(f, f_off + j)
                 u := ibuf_get(f, f_off + j + step)
-                mut s := t + u
-                if s >= 3329 { s -= 3329 }
-                mut d := u - t
-                if d < 0 { d += 3329 }
+                s0 := t + u - 3329
+                s := s0 + ((s0 >> 63) & 3329)
+                d0 := u - t
+                d := d0 + ((d0 >> 63) & 3329)
                 ibuf_set(f, f_off + j, s)
                 ibuf_set(f, f_off + j + step, (zeta * d) % 3329)
                 j += 1
@@ -355,8 +357,8 @@ fn _mlkem_sample_ntt(rho32: ByteBuf, b_j: i64, b_i: i64, out: IntBuf, out_off: i
     while i < 32 { buf_push(seed, buf_get(rho32, i)); i += 1 }
     buf_push(seed, b_j & 255)
     buf_push(seed, b_i & 255)
-    // 840 bytes (5 SHAKE128 blocks) yields > 256 rejections with overwhelming probability (>1 - 2^-128)
-    xof := shake128_bytes(seed, 840)
+    // 1008 bytes (6 SHAKE128 blocks) guarantees >= 256 samples with failure prob < 2^-256
+    xof := shake128_bytes(seed, 1008)
     buf_free(move seed)
     mut pos := 0
     mut cnt := 0
@@ -407,23 +409,28 @@ fn _mlkem_sample_cbd2(sigma32: ByteBuf, nonce: i64, out: IntBuf, out_off: i64) {
 }
 
 fn _mlkem_compress(x: i64, d: i64) -> i64 {
-    mask := (1 << d) - 1
-    return (((x << d) + 1664) / 3329) & mask
+    dc := d & 15
+    mask := (1 << dc) - 1
+    return (((x << dc) + 1664) / 3329) & mask
 }
 
 fn _mlkem_decompress(y: i64, d: i64) -> i64 {
-    return ((y * 3329) + (1 << (d - 1))) >> d
+    dc := d & 15
+    if dc == 0 { return 0 }
+    return ((y * 3329) + (1 << (dc - 1))) >> dc
 }
 
 // Bit-exact FIPS 203 ByteEncode_d for 256 coefficients
 fn _mlkem_encode_poly(f: IntBuf, f_off: i64, d: i64, out: ByteBuf) {
+    dc := d & 15
+    mask := (1 << dc) - 1
     mut acc := 0
     mut bits := 0
     mut i := 0
     while i < 256 {
-        v := ibuf_get(f, f_off + i) & ((1 << d) - 1)
-        acc = acc | (v << bits)
-        bits += d
+        v := ibuf_get(f, f_off + i) & mask
+        acc = acc | (v << (bits & 63))
+        bits += dc
         while bits >= 8 {
             buf_push(out, acc & 255)
             acc = ushr64(acc, 8)
@@ -435,21 +442,22 @@ fn _mlkem_encode_poly(f: IntBuf, f_off: i64, d: i64, out: ByteBuf) {
 
 // Bit-exact FIPS 203 ByteDecode_d for 256 coefficients; returns false if strict_mod_q and any coeff >= 3329
 fn _mlkem_decode_poly(inp: ByteBuf, in_off: i64, d: i64, strict_mod_q: bool, out: IntBuf, out_off: i64) -> bool {
-    mask := (1 << d) - 1
+    dc := d & 15
+    mask := (1 << dc) - 1
     mut acc := 0
     mut bits := 0
     mut pos := in_off
     mut i := 0
     mut valid := true
     while i < 256 {
-        while bits < d {
-            acc = acc | ((buf_get(inp, pos) & 255) << bits)
+        while bits < dc {
+            acc = acc | ((buf_get(inp, pos) & 255) << (bits & 63))
             pos += 1
             bits += 8
         }
         v := acc & mask
-        acc = ushr64(acc, d)
-        bits -= d
+        acc = ushr64(acc, dc)
+        bits -= dc
         if strict_mod_q and v >= 3329 { valid = false }
         ibuf_set(out, out_off + i, v)
         i += 1
@@ -823,14 +831,22 @@ fn mlkem768_decaps(dk: ByteBuf, ct: ByteBuf) -> ByteBuf ! i64 {
     _aead_wipe_bytes(r_prime); buf_free(move r_prime)
     buf_free(move ek)
 
-    mut match_ct := false
-    if buf_len(ct_prime) == 1088 {
-        match_ct = aead_ct_eq_bytes(ct, 0, ct_prime, 0, 1088)
+    // Constant-time branchless comparison & FO implicit-rejection key selection (zero timing oracle!)
+    mut ct_diff := 0
+    if buf_len(ct_prime) != 1088 {
+        ct_diff = 1
+    } else {
+        i = 0
+        while i < 1088 {
+            ct_diff = ct_diff | ((buf_get(ct, i) ^ buf_get(ct_prime, i)) & 255)
+            i += 1
+        }
     }
     buf_free(move ct_prime)
 
-    // Constant-time select between k_real (match_ct == true) and k_bar (match_ct == false)
-    mask := if match_ct { 255 } else { 0 }
+    // `diff_nz` = 1 if ct_diff != 0 else 0 -> `mask` = 0xFF if match else 0x00 (zero branches!)
+    diff_nz := ushr64(ct_diff | (0 -% ct_diff), 63) & 1
+    mask := ((diff_nz -% 1) & 255)
     nmask := mask ^ 255
     ss := buf_new(32)
     i = 0
