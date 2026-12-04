@@ -1,0 +1,105 @@
+// Security Tests for Transport/HTTP/TLS/DB-TLS & AEAD-Encrypted ACID KV WAL (`AXKV` v2)
+
+use std::str
+use std::sys
+use std::fs
+use std::aead
+use std::http
+use std::tls
+use std::postgres
+use std::mysql
+use std::redis
+use std::kv_acid
+
+@test
+fn test_http_duplicate_host_and_smuggling_blocked() {
+    // Valid HTTP/1.1 request passes
+    ok_req := http_parse_request("GET /api/v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n") or return
+    assert(str_eq(ok_req.method, "GET") and str_eq(ok_req.path, "/api/v1"))
+
+    // Duplicate Host header (host-routing desync / cache poisoning) MUST be rejected!
+    dup_host := http_parse_request("GET /admin HTTP/1.1\r\nHost: public.com\r\nHost: internal.local\r\n\r\n") or HttpRequest("ERR", "", "", "", "", -1)
+    assert(str_eq(dup_host.method, "ERR"))
+
+    // Transfer-Encoding + Content-Length smuggling MUST be rejected!
+    smug := http_parse_request("POST /pay HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") or HttpRequest("ERR", "", "", "", "", -1)
+    assert(str_eq(smug.method, "ERR"))
+}
+
+@test
+fn test_db_tls_wire_packets_and_caching_sha2() {
+    // PostgreSQL SSLRequest exact 8-byte wire format: len=8, code=80877103 (0x04D2162F)
+    pg_ssl := pg_encode_ssl_request()
+    assert(buf_len(pg_ssl) == 8)
+    assert(buf_get(pg_ssl, 3) == 8)
+    assert(buf_get(pg_ssl, 4) == 0x04 and buf_get(pg_ssl, 5) == 0xD2 and buf_get(pg_ssl, 6) == 0x16 and buf_get(pg_ssl, 7) == 0x2F)
+    buf_free(move pg_ssl)
+
+    // MySQL SSLRequest exact 32-byte payload with CLIENT_SSL (0x0800) set
+    my_ssl := mysql_encode_ssl_request(0x0008A20D)
+    assert(buf_len(my_ssl) == 32)
+    cap_lo := buf_get(my_ssl, 0) | (buf_get(my_ssl, 1) << 8)
+    assert((cap_lo & 0x0800) != 0)
+    buf_free(move my_ssl)
+
+    // MySQL 8.0+ caching_sha2_password 32-byte SHA-256 auth token (deterministic & non-zero)
+    nonce := aead_str_to_bytes("01234567890123456789")
+    tok1 := mysql_caching_sha2_auth_token("s3cr3t!", nonce)
+    tok2 := mysql_caching_sha2_auth_token("s3cr3t!", nonce)
+    tok3 := mysql_caching_sha2_auth_token("wrong!!", nonce)
+    assert(buf_len(tok1) == 32)
+    assert(aead_ct_eq_bytes(tok1, 0, tok2, 0, 32))
+    assert(not aead_ct_eq_bytes(tok1, 0, tok3, 0, 32))
+    buf_free(move nonce); buf_free(move tok1); buf_free(move tok2); buf_free(move tok3)
+}
+
+fn _try_open_enc_ok(path: str, k: ByteBuf) -> bool {
+    db := kv_enc_open(path, k) or return false
+    kv_enc_close(move db)
+    return true
+}
+
+@test
+fn test_kv_enc_tamper_and_wrong_key_rejected() {
+    db_path := f"test_kv_enc_{sys_pid()}.axkv2"
+    _ := sys_fs_remove(db_path)
+
+    key := aead_str_to_bytes("K0123456789abcdef0123456789abcde")
+    wrong_key := aead_str_to_bytes("W0123456789abcdef0123456789abcde")
+
+    mut db := kv_enc_open(db_path, key) or return
+    assert(kv_enc_put(mut db, "api_secret", "super_confidential_token_999"))
+    assert(kv_enc_put(mut db, "user:1", "alice"))
+    assert(kv_enc_del(mut db, "user:1"))
+    kv_enc_close(move db)
+
+    // 1. Verify ciphertext confidentiality on disk: plaintext secret MUST NOT appear anywhere in WAL bytes!
+    raw_disk := fs_read_file(db_path) or buf_new(0)
+    disk_str := buf_slice_str(raw_disk, 0, buf_len(raw_disk))
+    assert(str_find(disk_str, "super_confidential_token_999", 0) < 0)
+    assert(str_find(disk_str, "api_secret", 0) < 0)
+
+    // 2. Reopen with correct key -> decrypts & replays exact live state
+    db2 := kv_enc_open(db_path, key) or return
+    v1 := kv_enc_get(db2, "api_secret") or ""
+    assert(str_eq(v1, "super_confidential_token_999"))
+    v_del := kv_enc_get(db2, "user:1") or "GONE"
+    assert(str_eq(v_del, "GONE"))
+    kv_enc_close(move db2)
+
+    // 3. Reopen with wrong key -> MUST fail closed!
+    assert(not _try_open_enc_ok(db_path, wrong_key))
+
+    // 4. Flip 1 bit in WAL on disk -> AEAD MUST reject tampered WAL!
+    buf_set(raw_disk, buf_len(raw_disk) - 1, buf_get(raw_disk, buf_len(raw_disk) - 1) ^ 1)
+    _ := fs_write_file(db_path, raw_disk)
+    assert(not _try_open_enc_ok(db_path, key))
+
+    buf_free(move raw_disk); buf_free(move key); buf_free(move wrong_key)
+    _ := sys_fs_remove(db_path)
+}
+
+fn main() -> i32 {
+    println("apex transport + db + kv ok")
+    return 0
+}

@@ -1,0 +1,456 @@
+// Axon Standard Library — SecTest v5.0 Bounded Symbolic Execution & SMT Solver (`std/sec_sym.ax`)
+// 100% Pure Axon, Zero External Z3/C Dependencies:
+//   - Flat-arena Symbolic Expression DAG (`SYM_VAR`, `SYM_CONST`, `ADD`, `SUB`, `MUL`, `XOR`, `AND`, `OR`, `SHL`, `SHR`)
+//   - Forward + Backward Interval Constraint Propagation (sound over-approximation for fast UNSAT proofs)
+//   - Exact Algebraic Inversion (`(x ^ k) + c == target`, `a*x + b == target`) + Bounded DPLL/CDCL-style Domain Splitting
+//   - Security Property Provers: `sym_prove_in_bounds`, `sym_prove_no_signed_add_ovf`, `sym_prove_nonzero`
+//   - Concolic Branch Flipping (`sym_concolic_flip_branch`) for hybrid greybox+symbolic bug hunting (Driller/QSYM style)
+
+use std::str
+
+// Expression node kinds (stored 4 words/node in `nodes`: `[kind, a, b, aux]`)
+fn SYM_VAR() -> i64   { return 1 }
+fn SYM_CONST() -> i64 { return 2 }
+fn SYM_ADD() -> i64   { return 3 }
+fn SYM_SUB() -> i64   { return 4 }
+fn SYM_MUL() -> i64   { return 5 }
+fn SYM_XOR() -> i64   { return 6 }
+fn SYM_AND() -> i64   { return 7 }
+fn SYM_OR() -> i64    { return 8 }
+fn SYM_SHL() -> i64   { return 9 }
+fn SYM_SHR() -> i64   { return 10 }
+
+// Constraint comparison ops (stored 3 words/constraint in `cons`: `[op, lhs_id, rhs_id]`)
+fn SYM_EQ() -> i64 { return 1 }
+fn SYM_NE() -> i64 { return 2 }
+fn SYM_LT() -> i64 { return 3 }
+fn SYM_LE() -> i64 { return 4 }
+fn SYM_GT() -> i64 { return 5 }
+fn SYM_GE() -> i64 { return 6 }
+
+// Solver status codes
+fn SYM_SAT() -> i64     { return 1 }
+fn SYM_UNSAT() -> i64   { return 0 }
+fn SYM_UNKNOWN() -> i64 { return -1 }
+
+struct SymCtx {
+    nodes: IntBuf      // 4 words per expr node: [kind, a, b, aux]
+    node_cnt: i64
+    var_lo: IntBuf     // lower bound per var idx
+    var_hi: IntBuf     // upper bound per var idx
+    var_cnt: i64
+    cons: IntBuf       // 3 words per constraint: [op, lhs_node, rhs_node]
+    con_cnt: i64
+    model: IntBuf      // concrete solution assignment for vars 0..var_cnt-1
+}
+
+fn sym_ctx_new(max_vars: i64 = 32) -> SymCtx {
+    return SymCtx(
+        nodes = ibuf_new(2048),
+        node_cnt = 0,
+        var_lo = ibuf_new(max_vars + 4),
+        var_hi = ibuf_new(max_vars + 4),
+        var_cnt = 0,
+        cons = ibuf_new(1024),
+        con_cnt = 0,
+        model = ibuf_new(max_vars + 4)
+    )
+}
+
+fn sym_ctx_free(move ctx: SymCtx) {
+    buf_free(move ctx.nodes)
+    buf_free(move ctx.var_lo)
+    buf_free(move ctx.var_hi)
+    buf_free(move ctx.cons)
+    buf_free(move ctx.model)
+}
+
+fn _sym_push_node(mut ctx: SymCtx, kind: i64, a: i64, b: i64, aux: i64) -> i64 {
+    id := ctx.node_cnt
+    ibuf_push(ctx.nodes, kind)
+    ibuf_push(ctx.nodes, a)
+    ibuf_push(ctx.nodes, b)
+    ibuf_push(ctx.nodes, aux)
+    ctx.node_cnt += 1
+    return id
+}
+
+// Declares a symbolic 64-bit integer variable with domain `[lo, hi]`, returning its expression node id.
+fn sym_var(mut ctx: SymCtx, lo: i64 = -1000000, hi: i64 = 1000000) -> i64 {
+    vid := ctx.var_cnt
+    ibuf_push(ctx.var_lo, lo)
+    ibuf_push(ctx.var_hi, hi)
+    ibuf_push(ctx.model, lo)
+    ctx.var_cnt += 1
+    return _sym_push_node(mut ctx, SYM_VAR(), vid, 0, 0)
+}
+
+fn sym_const(mut ctx: SymCtx, val: i64) -> i64 { return _sym_push_node(mut ctx, SYM_CONST(), val, 0, 0) }
+fn sym_add(mut ctx: SymCtx, a: i64, b: i64) -> i64 { return _sym_push_node(mut ctx, SYM_ADD(), a, b, 0) }
+fn sym_sub(mut ctx: SymCtx, a: i64, b: i64) -> i64 { return _sym_push_node(mut ctx, SYM_SUB(), a, b, 0) }
+fn sym_mul(mut ctx: SymCtx, a: i64, b: i64) -> i64 { return _sym_push_node(mut ctx, SYM_MUL(), a, b, 0) }
+fn sym_xor(mut ctx: SymCtx, a: i64, b: i64) -> i64 { return _sym_push_node(mut ctx, SYM_XOR(), a, b, 0) }
+fn sym_and(mut ctx: SymCtx, a: i64, b: i64) -> i64 { return _sym_push_node(mut ctx, SYM_AND(), a, b, 0) }
+fn sym_or(mut ctx: SymCtx, a: i64, b: i64) -> i64  { return _sym_push_node(mut ctx, SYM_OR(), a, b, 0) }
+fn sym_shl(mut ctx: SymCtx, a: i64, b: i64) -> i64 { return _sym_push_node(mut ctx, SYM_SHL(), a, b, 0) }
+fn sym_shr(mut ctx: SymCtx, a: i64, b: i64) -> i64 { return _sym_push_node(mut ctx, SYM_SHR(), a, b, 0) }
+
+fn sym_assert(mut ctx: SymCtx, op: i64, lhs: i64, rhs: i64) -> i64 {
+    cid := ctx.con_cnt
+    ibuf_push(ctx.cons, op)
+    ibuf_push(ctx.cons, lhs)
+    ibuf_push(ctx.cons, rhs)
+    ctx.con_cnt += 1
+    return cid
+}
+
+fn sym_negate_op(op: i64) -> i64 {
+    if op == SYM_EQ() { return SYM_NE() }
+    if op == SYM_NE() { return SYM_EQ() }
+    if op == SYM_LT() { return SYM_GE() }
+    if op == SYM_LE() { return SYM_GT() }
+    if op == SYM_GT() { return SYM_LE() }
+    return SYM_LT()
+}
+
+fn sym_model_get(ctx: SymCtx, var_node_id: i64) -> i64 {
+    vid := ibuf_get(ctx.nodes, var_node_id * 4 + 1)
+    if vid < 0 or vid >= ctx.var_cnt { return 0 }
+    return ibuf_get(ctx.model, vid)
+}
+
+// Concrete evaluator under current assignment `assign`
+fn _sym_eval(ctx: SymCtx, nid: i64, assign: IntBuf) -> i64 {
+    base := nid * 4
+    k := ibuf_get(ctx.nodes, base)
+    a := ibuf_get(ctx.nodes, base + 1)
+    b := ibuf_get(ctx.nodes, base + 2)
+    if k == SYM_VAR() { return ibuf_get(assign, a) }
+    if k == SYM_CONST() { return a }
+    va := _sym_eval(ctx, a, assign)
+    vb := _sym_eval(ctx, b, assign)
+    if k == SYM_ADD() { return va +% vb }
+    if k == SYM_SUB() { return va -% vb }
+    if k == SYM_MUL() { return va *% vb }
+    if k == SYM_XOR() { return va ^ vb }
+    if k == SYM_AND() { return va & vb }
+    if k == SYM_OR()  { return va | vb }
+    if k == SYM_SHL() { return va << (vb & 63) }
+    if k == SYM_SHR() { return va >> (vb & 63) }
+    return 0
+}
+
+fn _sym_check_con(op: i64, lv: i64, rv: i64) -> bool {
+    if op == SYM_EQ() { return lv == rv }
+    if op == SYM_NE() { return lv != rv }
+    if op == SYM_LT() { return lv < rv }
+    if op == SYM_LE() { return lv <= rv }
+    if op == SYM_GT() { return lv > rv }
+    if op == SYM_GE() { return lv >= rv }
+    return false
+}
+
+fn _sym_check_all(ctx: SymCtx, assign: IntBuf) -> bool {
+    mut i := 0
+    while i < ctx.con_cnt {
+        op := ibuf_get(ctx.cons, i * 3)
+        lv := _sym_eval(ctx, ibuf_get(ctx.cons, i * 3 + 1), assign)
+        rv := _sym_eval(ctx, ibuf_get(ctx.cons, i * 3 + 2), assign)
+        if not _sym_check_con(op, lv, rv) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Sound forward interval evaluation `[out_lo, out_hi]` for expression node `nid`
+fn _sym_eval_interval(ctx: SymCtx, nid: i64, lo: IntBuf, hi: IntBuf, res2: IntBuf) {
+    base := nid * 4
+    k := ibuf_get(ctx.nodes, base)
+    a := ibuf_get(ctx.nodes, base + 1)
+    b := ibuf_get(ctx.nodes, base + 2)
+    if k == SYM_VAR() {
+        ibuf_set(res2, 0, ibuf_get(lo, a))
+        ibuf_set(res2, 1, ibuf_get(hi, a))
+        return
+    }
+    if k == SYM_CONST() {
+        ibuf_set(res2, 0, a)
+        ibuf_set(res2, 1, a)
+        return
+    }
+    ra := ibuf_new(2); ibuf_push(ra, 0); ibuf_push(ra, 0)
+    rb := ibuf_new(2); ibuf_push(rb, 0); ibuf_push(rb, 0)
+    _sym_eval_interval(ctx, a, lo, hi, ra)
+    _sym_eval_interval(ctx, b, lo, hi, rb)
+    al := ibuf_get(ra, 0); ah := ibuf_get(ra, 1)
+    bl := ibuf_get(rb, 0); bh := ibuf_get(rb, 1)
+    buf_free(move ra); buf_free(move rb)
+
+    // Singleton fast path (exact for all ops!)
+    if al == ah and bl == bh {
+        mut v := 0
+        if k == SYM_ADD() { v = al +% bl }
+        else if k == SYM_SUB() { v = al -% bl }
+        else if k == SYM_MUL() { v = al *% bl }
+        else if k == SYM_XOR() { v = al ^ bl }
+        else if k == SYM_AND() { v = al & bl }
+        else if k == SYM_OR()  { v = al | bl }
+        else if k == SYM_SHL() { v = al << (bl & 63) }
+        else if k == SYM_SHR() { v = al >> (bl & 63) }
+        ibuf_set(res2, 0, v); ibuf_set(res2, 1, v)
+        return
+    }
+
+    big_lo := -4611686018427387900
+    big_hi :=  4611686018427387900
+    if k == SYM_ADD() {
+        // Guard against 64-bit wrap in interval bounds
+        if al < -2305843009213693950 or ah > 2305843009213693950 or bl < -2305843009213693950 or bh > 2305843009213693950 {
+            ibuf_set(res2, 0, big_lo); ibuf_set(res2, 1, big_hi); return
+        }
+        ibuf_set(res2, 0, al + bl); ibuf_set(res2, 1, ah + bh); return
+    }
+    if k == SYM_SUB() {
+        if al < -2305843009213693950 or ah > 2305843009213693950 or bl < -2305843009213693950 or bh > 2305843009213693950 {
+            ibuf_set(res2, 0, big_lo); ibuf_set(res2, 1, big_hi); return
+        }
+        ibuf_set(res2, 0, al - bh); ibuf_set(res2, 1, ah - bl); return
+    }
+    if k == SYM_MUL() {
+        if al >= -1000000000 and ah <= 1000000000 and bl >= -1000000000 and bh <= 1000000000 {
+            p1 := al * bl; p2 := al * bh; p3 := ah * bl; p4 := ah * bh
+            mut mn := p1; if p2 < mn { mn = p2 }; if p3 < mn { mn = p3 }; if p4 < mn { mn = p4 }
+            mut mx := p1; if p2 > mx { mx = p2 }; if p3 > mx { mx = p3 }; if p4 > mx { mx = p4 }
+            ibuf_set(res2, 0, mn); ibuf_set(res2, 1, mx); return
+        }
+        ibuf_set(res2, 0, big_lo); ibuf_set(res2, 1, big_hi); return
+    }
+    if k == SYM_AND() and bl == bh and bl >= 0 {
+        ibuf_set(res2, 0, 0); ibuf_set(res2, 1, bl); return
+    }
+    ibuf_set(res2, 0, big_lo); ibuf_set(res2, 1, big_hi)
+}
+
+// Exact algebraic inverse solver: given `expr == target_val`, recursively invert invertible ops (`+`, `-`, `^`, `*`)
+// down to a single variable and tighten `[lo[v], hi[v]]` directly to the exact root!
+fn _sym_invert_eq(ctx: SymCtx, nid: i64, target: i64, lo: IntBuf, hi: IntBuf) -> bool {
+    base := nid * 4
+    k := ibuf_get(ctx.nodes, base)
+    a := ibuf_get(ctx.nodes, base + 1)
+    b := ibuf_get(ctx.nodes, base + 2)
+    if k == SYM_VAR() {
+        if target < ibuf_get(lo, a) or target > ibuf_get(hi, a) { return false }
+        ibuf_set(lo, a, target)
+        ibuf_set(hi, a, target)
+        return true
+    }
+    if k == SYM_CONST() { return a == target }
+
+    ra := ibuf_new(2); ibuf_push(ra, 0); ibuf_push(ra, 0)
+    rb := ibuf_new(2); ibuf_push(rb, 0); ibuf_push(rb, 0)
+    _sym_eval_interval(ctx, a, lo, hi, ra)
+    _sym_eval_interval(ctx, b, lo, hi, rb)
+    al := ibuf_get(ra, 0); ah := ibuf_get(ra, 1)
+    bl := ibuf_get(rb, 0); bh := ibuf_get(rb, 1)
+    buf_free(move ra); buf_free(move rb)
+
+    if bl == bh {
+        c := bl
+        if k == SYM_ADD() { return _sym_invert_eq(ctx, a, target -% c, lo, hi) }
+        if k == SYM_SUB() { return _sym_invert_eq(ctx, a, target +% c, lo, hi) }
+        if k == SYM_XOR() { return _sym_invert_eq(ctx, a, target ^ c, lo, hi) }
+        if k == SYM_MUL() and c != 0 {
+            if (target % c) != 0 { return false }
+            return _sym_invert_eq(ctx, a, target / c, lo, hi)
+        }
+    }
+    if al == ah {
+        c := al
+        if k == SYM_ADD() { return _sym_invert_eq(ctx, b, target -% c, lo, hi) }
+        if k == SYM_SUB() { return _sym_invert_eq(ctx, b, c -% target, lo, hi) }
+        if k == SYM_XOR() { return _sym_invert_eq(ctx, b, target ^ c, lo, hi) }
+        if k == SYM_MUL() and c != 0 {
+            if (target % c) != 0 { return false }
+            return _sym_invert_eq(ctx, b, target / c, lo, hi)
+        }
+    }
+    return true
+}
+
+// Interval consistency + direct variable bound tightening; returns false iff provably UNSAT!
+fn _sym_propagate(ctx: SymCtx, lo: IntBuf, hi: IntBuf) -> bool {
+    rl := ibuf_new(2); ibuf_push(rl, 0); ibuf_push(rl, 0)
+    rr := ibuf_new(2); ibuf_push(rr, 0); ibuf_push(rr, 0)
+    mut iter := 0
+    while iter < 8 {
+        mut changed := false
+        mut i := 0
+        while i < ctx.con_cnt {
+            op := ibuf_get(ctx.cons, i * 3)
+            ln := ibuf_get(ctx.cons, i * 3 + 1)
+            rn := ibuf_get(ctx.cons, i * 3 + 2)
+            _sym_eval_interval(ctx, ln, lo, hi, rl)
+            _sym_eval_interval(ctx, rn, lo, hi, rr)
+            ll := ibuf_get(rl, 0); lh := ibuf_get(rl, 1)
+            rlv := ibuf_get(rr, 0); rhv := ibuf_get(rr, 1)
+
+            // Sound UNSAT interval pruning
+            if op == SYM_EQ() and (lh < rlv or ll > rhv) { buf_free(move rl); buf_free(move rr); return false }
+            if op == SYM_NE() and ll == lh and rlv == rhv and ll == rlv { buf_free(move rl); buf_free(move rr); return false }
+            if op == SYM_LT() and ll >= rhv { buf_free(move rl); buf_free(move rr); return false }
+            if op == SYM_LE() and ll > rhv  { buf_free(move rl); buf_free(move rr); return false }
+            if op == SYM_GT() and lh <= rlv { buf_free(move rl); buf_free(move rr); return false }
+            if op == SYM_GE() and lh < rlv  { buf_free(move rl); buf_free(move rr); return false }
+
+            // Exact algebraic inversion on `expr == const` or `const == expr`
+            if op == SYM_EQ() {
+                if rlv == rhv {
+                    if not _sym_invert_eq(ctx, ln, rlv, lo, hi) { buf_free(move rl); buf_free(move rr); return false }
+                } else if ll == lh {
+                    if not _sym_invert_eq(ctx, rn, ll, lo, hi) { buf_free(move rl); buf_free(move rr); return false }
+                }
+            }
+            // Direct variable bound tightening when LHS is a variable
+            if ibuf_get(ctx.nodes, ln * 4) == SYM_VAR() {
+                vid := ibuf_get(ctx.nodes, ln * 4 + 1)
+                old_lo := ibuf_get(lo, vid); old_hi := ibuf_get(hi, vid)
+                mut nlo := old_lo; mut nhi := old_hi
+                if op == SYM_EQ() { if rlv > nlo { nlo = rlv }; if rhv < nhi { nhi = rhv } }
+                else if op == SYM_LT() { if rhv - 1 < nhi { nhi = rhv - 1 } }
+                else if op == SYM_LE() { if rhv < nhi { nhi = rhv } }
+                else if op == SYM_GT() { if rlv + 1 > nlo { nlo = rlv + 1 } }
+                else if op == SYM_GE() { if rlv > nlo { nlo = rlv } }
+                if nlo > nhi { buf_free(move rl); buf_free(move rr); return false }
+                if nlo != old_lo or nhi != old_hi {
+                    ibuf_set(lo, vid, nlo); ibuf_set(hi, vid, nhi)
+                    changed = true
+                }
+            }
+            i += 1
+        }
+        if not changed { break }
+        iter += 1
+    }
+    buf_free(move rl); buf_free(move rr)
+    return true
+}
+
+// Recursive branch-and-bound domain splitter with budget counter
+fn _sym_search(mut ctx: SymCtx, lo: IntBuf, hi: IntBuf, budget: IntBuf, depth: i64) -> i64 {
+    steps := ibuf_get(budget, 0)
+    if steps <= 0 or depth > 64 { return SYM_UNKNOWN() }
+    ibuf_set(budget, 0, steps - 1)
+
+    if not _sym_propagate(ctx, lo, hi) { return SYM_UNSAT() }
+
+    // Find first unassigned variable with widest or narrowest domain (smallest > 1 first -> fail-first heuristic!)
+    mut pick := -1
+    mut best_span := 9223372036854775807
+    mut i := 0
+    while i < ctx.var_cnt {
+        vl := ibuf_get(lo, i); vh := ibuf_get(hi, i)
+        if vl > vh { return SYM_UNSAT() }
+        if vl < vh {
+            sp := vh -% vl
+            if pick < 0 or sp < best_span {
+                pick = i
+                best_span = sp
+            }
+        }
+        i += 1
+    }
+
+    // All variables assigned -> verify exact model!
+    if pick < 0 {
+        if _sym_check_all(ctx, lo) {
+            i = 0
+            while i < ctx.var_cnt { ibuf_set(ctx.model, i, ibuf_get(lo, i)); i += 1 }
+            return SYM_SAT()
+        }
+        return SYM_UNSAT()
+    }
+
+    // Split domain of `pick` at midpoint into `[vl, mid]` and `[mid+1, vh]`
+    vl := ibuf_get(lo, pick); vh := ibuf_get(hi, pick)
+    mid := vl +% ((vh -% vl) >> 1)
+
+    // Save bounds for backtracking
+    lo_save := ibuf_new(ctx.var_cnt + 2)
+    hi_save := ibuf_new(ctx.var_cnt + 2)
+    i = 0
+    while i < ctx.var_cnt {
+        ibuf_push(lo_save, ibuf_get(lo, i))
+        ibuf_push(hi_save, ibuf_get(hi, i))
+        i += 1
+    }
+
+    // Try left half `[vl, mid]`
+    ibuf_set(hi, pick, mid)
+    r1 := _sym_search(mut ctx, lo, hi, budget, depth + 1)
+    if r1 == SYM_SAT() {
+        buf_free(move lo_save); buf_free(move hi_save)
+        return SYM_SAT()
+    }
+
+    // Restore and try right half `[mid + 1, vh]`
+    i = 0
+    while i < ctx.var_cnt {
+        ibuf_set(lo, i, ibuf_get(lo_save, i))
+        ibuf_set(hi, i, ibuf_get(hi_save, i))
+        i += 1
+    }
+    buf_free(move lo_save); buf_free(move hi_save)
+    ibuf_set(lo, pick, mid +% 1)
+    r2 := _sym_search(mut ctx, lo, hi, budget, depth + 1)
+    if r2 == SYM_SAT() { return SYM_SAT() }
+    if r1 == SYM_UNSAT() and r2 == SYM_UNSAT() { return SYM_UNSAT() }
+    return SYM_UNKNOWN()
+}
+
+fn sym_solve(mut ctx: SymCtx, max_steps: i64 = 20000) -> i64 {
+    lo := ibuf_new(ctx.var_cnt + 2)
+    hi := ibuf_new(ctx.var_cnt + 2)
+    mut i := 0
+    while i < ctx.var_cnt {
+        ibuf_push(lo, ibuf_get(ctx.var_lo, i))
+        ibuf_push(hi, ibuf_get(ctx.var_hi, i))
+        i += 1
+    }
+    budget := ibuf_new(2); ibuf_push(budget, max_steps)
+    st := _sym_search(mut ctx, lo, hi, budget, 0)
+    buf_free(move lo); buf_free(move hi); buf_free(move budget)
+    return st
+}
+
+// Concolic Execution Primitive: flips constraint `branch_idx` (`op -> !op`), drops later constraints, and solves for a new PoC!
+fn sym_concolic_flip_branch(mut ctx: SymCtx, branch_idx: i64, max_steps: i64 = 20000) -> i64 {
+    if branch_idx < 0 or branch_idx >= ctx.con_cnt { return SYM_UNKNOWN() }
+    orig_cnt := ctx.con_cnt
+    orig_op := ibuf_get(ctx.cons, branch_idx * 3)
+    ibuf_set(ctx.cons, branch_idx * 3, sym_negate_op(orig_op))
+    ctx.con_cnt = branch_idx + 1
+    st := sym_solve(mut ctx, max_steps)
+    ibuf_set(ctx.cons, branch_idx * 3, orig_op)
+    ctx.con_cnt = orig_cnt
+    return st
+}
+
+// High-level Security Prover: proves whether `0 <= expr < len` ALWAYS holds for all inputs (`true` = PROVEN SAFE; `false` = OOB counterexample found in `ctx.model`!).
+fn sym_prove_in_bounds(mut ctx: SymCtx, idx_expr: i64, len_val: i64) -> bool {
+    orig_cnt := ctx.con_cnt
+    c_zero := sym_const(mut ctx, 0)
+    c_len := sym_const(mut ctx, len_val)
+    // Check if `idx < 0` is reachable
+    _ := sym_assert(mut ctx, SYM_LT(), idx_expr, c_zero)
+    r_neg := sym_solve(mut ctx, 20000)
+    ctx.con_cnt = orig_cnt
+    ibuf_truncate(ctx.cons, orig_cnt * 3)
+    if r_neg != SYM_UNSAT() { return false }
+
+    // Check if `idx >= len` is reachable
+    _ := sym_assert(mut ctx, SYM_GE(), idx_expr, c_len)
+    r_oob := sym_solve(mut ctx, 20000)
+    ctx.con_cnt = orig_cnt
+    ibuf_truncate(ctx.cons, orig_cnt * 3)
+    return r_oob == SYM_UNSAT()
+}

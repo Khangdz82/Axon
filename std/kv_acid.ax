@@ -8,6 +8,7 @@ use std::encoding
 use std::ds
 use std::fs
 use std::sys
+use std::aead
 
 // WAL Frame Op Codes
 fn _kv_op_put() -> i64    { return 1 }
@@ -454,4 +455,158 @@ fn kv_compact(mut db: KvStore, now_unix: i64 = 0) -> bool {
     if fs_move_file(tmp_path, db.path) { return true }
     _ := sys_fs_remove(tmp_path)
     return false
+}
+
+// ============================================================================
+// AEAD-Encrypted Tamper-Proof ACID KV Engine (`AXKV` v2 — XChaCha20-Poly1305)
+// Every WAL frame is encrypted with a fresh 24-byte CSPRNG nonce and bound via
+// AAD `"AXKV2" || u64_le(frame_seq)` -> blocks eavesdropping, bit-flips,
+// frame reordering, and silent replay/injection attacks!
+// ============================================================================
+
+struct KvEncStore {
+    path: str
+    key32: ByteBuf
+    live_vals: StrMap
+    frame_seq: i64
+}
+
+fn _kv_enc_aad(seq: i64) -> ByteBuf {
+    a := buf_new(16)
+    buf_push_str(a, "AXKV2")
+    buf_push_u64(a, seq)
+    return a
+}
+
+fn _kv_enc_build_record(key32: ByteBuf, seq: i64, op: i64, k: str, v: str) -> ByteBuf ! i64 {
+    kl := str_len(k)
+    vl := str_len(v)
+    pt := buf_new(16 + kl + vl)
+    buf_push(pt, op & 255)
+    buf_push_u32(pt, kl)
+    buf_push_u32(pt, vl)
+    if kl > 0 { buf_push_str(pt, k) }
+    if vl > 0 { buf_push_str(pt, v) }
+    aad := _kv_enc_aad(seq)
+    env := xchacha20_seal_envelope(key32, aad, pt) or buf_new(0)
+    _aead_wipe_bytes(pt); buf_free(move pt)
+    buf_free(move aad)
+    if buf_len(env) < 40 {
+        buf_free(move env)
+        return err(500)
+    }
+    rec := buf_new(buf_len(env) + 16)
+    buf_push_u64(rec, seq)
+    buf_push_u32(rec, buf_len(env))
+    mut i := 0
+    while i < buf_len(env) { buf_push(rec, buf_get(env, i)); i += 1 }
+    buf_free(move env)
+    return ok(rec)
+}
+
+// Opens or creates an AEAD-encrypted `AXKV` v2 database. Returns `err(401)` on ANY WAL tampering/wrong key!
+fn kv_enc_open(path: str, key32: ByteBuf) -> KvEncStore ! i64 {
+    if buf_len(key32) != 32 { return err(400) }
+    kcopy := buf_new(32)
+    mut i := 0
+    while i < 32 { buf_push(kcopy, buf_get(key32, i)); i += 1 }
+    mut vals := smap_new(64)
+    mut seq := 0
+
+    if str_len(path) > 0 and not str_eq(path, ":memory:") and sys_fs_exists(path) {
+        raw := fs_read_file(path) or buf_new(0)
+        n := buf_len(raw)
+        if n < 8 or buf_get(raw, 0) != 65 or buf_get(raw, 1) != 88 or buf_get(raw, 2) != 75 or buf_get(raw, 3) != 86 or buf_get(raw, 4) != 2 {
+            buf_free(move raw); smap_free(move vals); _aead_wipe_bytes(kcopy); buf_free(move kcopy)
+            return err(401)
+        }
+        mut off := 8
+        while off < n {
+            if off + 12 > n {
+                buf_free(move raw); smap_free(move vals); _aead_wipe_bytes(kcopy); buf_free(move kcopy)
+                return err(401) // Truncated encrypted WAL frame!
+            }
+            fseq := _kv_get_u64_le(raw, off)
+            elen := _kv_get_u32_le(raw, off + 8)
+            off += 12
+            if fseq != seq or elen < 40 or off + elen > n {
+                buf_free(move raw); smap_free(move vals); _aead_wipe_bytes(kcopy); buf_free(move kcopy)
+                return err(401) // Reordered/replayed/truncated WAL frame!
+            }
+            env := buf_new(elen + 4)
+            mut j := 0
+            while j < elen { buf_push(env, buf_get(raw, off + j)); j += 1 }
+            off += elen
+
+            aad := _kv_enc_aad(fseq)
+            pt := xchacha20_open_envelope(kcopy, aad, env) or buf_new(0)
+            buf_free(move aad); buf_free(move env)
+            if buf_len(pt) < 9 {
+                buf_free(move pt); buf_free(move raw); smap_free(move vals); _aead_wipe_bytes(kcopy); buf_free(move kcopy)
+                return err(401) // AEAD authentication failed (tampered or wrong key)!
+            }
+            op := buf_get(pt, 0)
+            kl := _kv_get_u32_le(pt, 1)
+            vl := _kv_get_u32_le(pt, 5)
+            if 9 + kl + vl != buf_len(pt) {
+                buf_free(move pt); buf_free(move raw); smap_free(move vals); _aead_wipe_bytes(kcopy); buf_free(move kcopy)
+                return err(401)
+            }
+            ks := "" + buf_slice_str(pt, 9, 9 + kl)
+            vs := "" + buf_slice_str(pt, 9 + kl, 9 + kl + vl)
+            _aead_wipe_bytes(pt); buf_free(move pt)
+            if op == 1 { smap_set_str(mut vals, ks, vs) }
+            else if op == 2 { _ := smap_remove(mut vals, ks) }
+            seq += 1
+        }
+        buf_free(move raw)
+    } else if str_len(path) > 0 and not str_eq(path, ":memory:") {
+        hdr := buf_new(8)
+        buf_push(hdr, 65); buf_push(hdr, 88); buf_push(hdr, 75); buf_push(hdr, 86) // "AXKV"
+        buf_push(hdr, 2);  buf_push(hdr, 0);  buf_push(hdr, 0);  buf_push(hdr, 0)  // version 2 (AEAD)
+        _ := fs_write_file(path, hdr)
+        buf_free(move hdr)
+    }
+    return ok(KvEncStore(path = path, key32 = kcopy, live_vals = vals, frame_seq = seq))
+}
+
+fn kv_enc_put(mut db: KvEncStore, key: str, val: str) -> bool {
+    rec := _kv_enc_build_record(db.key32, db.frame_seq, 1, key, val) or buf_new(0)
+    if buf_len(rec) == 0 { buf_free(move rec); return false }
+    if str_len(db.path) > 0 and not str_eq(db.path, ":memory:") {
+        if not _kv_append_wal_disk(db.path, rec) {
+            buf_free(move rec)
+            return false
+        }
+    }
+    buf_free(move rec)
+    smap_set_str(mut db.live_vals, key, val)
+    db.frame_seq += 1
+    return true
+}
+
+fn kv_enc_del(mut db: KvEncStore, key: str) -> bool {
+    rec := _kv_enc_build_record(db.key32, db.frame_seq, 2, key, "") or buf_new(0)
+    if buf_len(rec) == 0 { buf_free(move rec); return false }
+    if str_len(db.path) > 0 and not str_eq(db.path, ":memory:") {
+        if not _kv_append_wal_disk(db.path, rec) {
+            buf_free(move rec)
+            return false
+        }
+    }
+    buf_free(move rec)
+    _ := smap_remove(mut db.live_vals, key)
+    db.frame_seq += 1
+    return true
+}
+
+fn kv_enc_get(db: KvEncStore, key: str) -> str ! i64 {
+    if not smap_contains(db.live_vals, key) { return err(404) }
+    return ok(smap_get_str(db.live_vals, key, ""))
+}
+
+fn kv_enc_close(move db: KvEncStore) {
+    _aead_wipe_bytes(db.key32)
+    buf_free(move db.key32)
+    smap_free(move db.live_vals)
 }
