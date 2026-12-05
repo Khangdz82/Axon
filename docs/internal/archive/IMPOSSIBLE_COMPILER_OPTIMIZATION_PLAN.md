@@ -11,7 +11,7 @@
 
 ## 0. Tóm tắt KPI & Baseline thực đo (`axc v1.2.0` @ `be3058a`)
 
-Tất cả số liệu baseline dưới đây được đo trực tiếp bằng `bin/axc.exe` trên branch `compiler_performance_optimization_plan` (Windows x64, `i5-10400F 6C/12T`) và đối chiếu với [docs/BENCHMARK_REPORT.md](BENCHMARK_REPORT.md):
+Tất cả số liệu baseline dưới đây được đo trực tiếp bằng `bin/axc.exe` trên branch `compiler_performance_optimization_plan` (Windows x64, `i5-10400F 6C/12T`) và đối chiếu với [docs/BENCHMARK_REPORT.md](BENCHMARK_REPORT_V1_0.md):
 
 | Hạng mục | Baseline thực đo (`v1.2.0`) | Mục tiêu sau Phase 1–2 (Quick Wins) | Mục tiêu sau Phase 3–6 (Full `AxMIR` v2.0) |
 | :--- | ---: | ---: | ---: |

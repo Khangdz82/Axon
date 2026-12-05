@@ -29,7 +29,13 @@ try {
     }
     $DstBinName = if ($Target -eq "win-x64") { "axc.exe" } else { "axc" }
     Copy-Item -LiteralPath $SrcBin -Destination (Join-Path $TempStage "bin\$DstBinName") -Force
-    Copy-Item -Path (Join-Path $ProjectRoot "std\*.ax") -Destination (Join-Path $TempStage "std") -Force
+    if ($Target -eq "win-x64") {
+        $JitDll = Join-Path $ProjectRoot "bin\axc_jit.dll"
+        if (Test-Path -LiteralPath $JitDll) {
+            Copy-Item -LiteralPath $JitDll -Destination (Join-Path $TempStage "bin\axc_jit.dll") -Force
+        }
+    }
+    Copy-Item -Path (Join-Path $ProjectRoot "std\*") -Destination (Join-Path $TempStage "std") -Recurse -Force
 
     foreach ($extra in @("LICENSE", "README.md", "AXON_LLM_SPEC.md", "axon_mcp.json", "install.ps1", "install.sh")) {
         $p = Join-Path $ProjectRoot $extra

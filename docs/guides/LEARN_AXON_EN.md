@@ -138,7 +138,7 @@ lang := "Axon"
 tpl   := `Hello {lang}! 2 + 2 = {2 + 2}`       // Backtick template (no `f` prefix, multi-line native!)
 lit   := "literal {braces} untouched"           // Standard literal (ideal for JSON/SQL/regex)
 squot := '{"ok": true}'                         // Single-quoted (no \" escapes needed)
-raw   := r"C:\Users\Admin\project\main.ax"      // Raw string (zero backslash escaping)
+raw   := r"C:\Users\dev\project\main.ax"        // Raw string (zero backslash escaping)
 multi := """Line 1
 Line 2"""                                       // Triple-quoted multi-line (`f"""..."""` also works)
 ```
@@ -437,7 +437,7 @@ show to_json(Event(FACT6, "ready"))   // Zero-reflection compile-time JSON!
 
 # PART III — MASTERING ALL 143 STANDARD LIBRARY MODULES (`std.*`)
 
-> **Complete verified catalog of all 143/143 modules (`81,008` lines, `304` structs, `3,208` public functions):** see [**`docs/STDLIB_FULL_REFERENCE.md`**](docs/STDLIB_FULL_REFERENCE.md).
+> **Complete verified catalog of all 143/143 modules (`81,008` lines, `304` structs, `3,208` public functions):** see [**`docs/STDLIB_FULL_REFERENCE.md`**](../STDLIB_FULL_REFERENCE.md).
 
 ## Chapter 15: Core, Strings, Formatting, Regex & Time (10 Modules)
 `use std.{prelude, str, fmt, regex, encoding, binary, difflib, uuid, time, datetime}`
@@ -503,4 +503,4 @@ show to_json(Event(FACT6, "ready"))   // Zero-reflection compile-time JSON!
 3. **Week 3 (Web, Databases, Security & Native GUI):** Build an HTTP + SQLite/Postgres + JWT service (`std.{net, web, sqlite, postgres, jwt, url}`), run `std.sec_test`, and build a `< 12 MB` Photon-D2D desktop app (`examples/antigravity_ui.ax`).
 4. **Week 4 (Data Science, AI/LLM, GPU & Hardened Shipping):** Analyze data with `std.{dataframe, stats, linalg, ml}`, explore `std.{ai_gguf, cuda, ai_harness, mcp}`, benchmark with `std.bench`, and ship `-O3 --shield --emit-map` binaries across 11 targets.
 
-> **Full 143-Module / 3,208-API Alphabetical & Domain Reference:** [**`docs/STDLIB_FULL_REFERENCE.md`**](docs/STDLIB_FULL_REFERENCE.md).
+> **Full 143-Module / 3,208-API Alphabetical & Domain Reference:** [**`docs/STDLIB_FULL_REFERENCE.md`**](../STDLIB_FULL_REFERENCE.md).
