@@ -1,16 +1,16 @@
 # Axon Self-Hosted Compiler (`compiler/`)
 
-`71` pure-Axon files (`111,445` LOC, every file `<= 4,320` LOC) organized into 9 layered subsystems with [`main.ax`](main.ax) as the CLI driver.
+`74` pure-Axon files (`116,767` LOC, every file `<= 4,320` LOC) organized into 9 layered subsystems with [`main.ax`](main.ax) as the CLI driver.
 
 ## Subsystem Map
 
 | Directory | Files | LOC | Modules |
 | :--- | :---: | :---: | :--- |
-| [`main.ax`](main.ax) | 1 | 2,767 | CLI commands (`build`, `run`, `check`, `test`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & driver |
+| [`main.ax`](main.ax) | 1 | 2,834 | CLI commands (`build`, `run`, `check`, `test`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & driver |
 | [`frontend/`](frontend/) | 10 | 12,294 | `ast`, `diagnostics`, `lexer`, `parser_expr`, `parser_stmt`, `parser`, `syntax_v2`, `polyglot_lower`, `c_import`, `comptime` |
 | [`sema/`](sema/) | 9 | 13,392 | `generics`, `effects`, `effect_lower`, `types`, `expr_check`, `perceus`, `smt`, `typestate`, `pass_registry` |
-| [`middle/`](middle/) | 10 | 10,765 | `axir_opt`, `mir`, `mir_egraph`, `mir_regalloc`, `autodiff_{fwd,rev,gpu}`, `async_sm`, `multiversion`, `pgo_bolt` |
-| [`codegen/`](codegen/) | 18 | 42,722 | `x86_asm`, `runtime_core`, `runtime_ai_simd`, `intrinsics_domain`, `intrinsics_core`, `calls`, [`x86_64/`](codegen/x86_64/) (`reg_scan`, `expr`, `stmt`, `loops_simd`, `loops_opt`, `driver`), `arm64`, `arm64_peephole`, `rv64`, `mc_cfg`, `mc_peephole`, `mc_relax` |
+| [`middle/`](middle/) | 11 | 13,017 | `axir_opt`, `mir`, `mir_opt`, `mir_egraph`, `mir_regalloc`, `autodiff_{fwd,rev,gpu}`, `async_sm`, `multiversion`, `pgo_bolt` |
+| [`codegen/`](codegen/) | 20 | 45,442 | `x86_asm`, `runtime_core`, `runtime_ai_simd`, `intrinsics_domain`, `intrinsics_core`, `calls`, [`x86_64/`](codegen/x86_64/) (`reg_scan`, `expr`, `stmt`, `loops_simd`, `loops_opt`, `driver`), `mir_x86_64`, `mir_arm64`, `arm64`, `arm64_peephole`, `rv64`, `mc_cfg`, `mc_peephole`, `mc_relax` |
 | [`backend/`](backend/) | 9 | 15,881 | `gpu_abi_gate`, `gpu_tile`, `gpu_metal_wgsl`, `gpu_spirv`, `gpu_spirv_simd`, `gpu_ptx`, `wasm_runtime`, `wasm`, `wasm_selfhost` |
 | [`linker/`](linker/) | 3 | 2,624 | `pe` (Win64 PE32+/SEH/CET/COFF), `unix_bare` (ELF64 Static-PIE/Mach-O/Multiboot2), `debug_info` (DWARF5/PDB) |
 | [`jit/`](jit/) | 4 | 4,586 | `core` (W^X RAM compiler), `dll_api` (`axc_jit.dll`), `hot_swap`, `merkle_cache` |

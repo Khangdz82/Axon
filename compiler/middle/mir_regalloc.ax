@@ -7,7 +7,11 @@
 use compiler::frontend::ast
 use compiler::middle::mir
 use compiler::middle::mir_egraph
+use compiler::middle::mir_opt
 use compiler::sema::pass_registry
+
+fn mir_ra_remat() -> i64 { return -1000000 }
+fn mir_ra_dead_loc() -> i64 { return -999999 }
 
 // Physical allocation result per SSA value `vid` (`alloc_out[vid]`):
 //   `>= 0`: physical register index `0..max_regs-1`
@@ -52,7 +56,7 @@ fn bt_mir_linear_scan_regalloc(blks: IntBuf, insts: IntBuf, margs: IntBuf, max_r
             mir_ra_record_use(end_pos, b, vid)
         } else if op == mop_unop() or op == mop_cast() or op == mop_field() or op == mop_await() {
             mir_ra_record_use(end_pos, a, vid)
-        } else if op == mop_in_range() {
+        } else if op == mop_in_range() or op == mop_select() {
             mir_ra_record_use(end_pos, a, vid)
             mir_ra_record_use(end_pos, b, vid)
             mir_ra_record_use(end_pos, c, vid)
@@ -171,7 +175,542 @@ fn bt_mir_linear_scan_regalloc(blks: IntBuf, insts: IntBuf, margs: IntBuf, max_r
     return (peak_regs << 32) | (spill_cnt & 0xFFFFFFFF)
 }
 
-// Verify full Unified MIR Pipeline (`AxMIR` -> E-Graph Saturation -> SSA Linear-Scan RegAlloc) across module
+// ============================================================================
+// Production Loop-Aware + Call-Aware + Remat Linear-Scan RegAlloc v2
+// Shared identically by x86_64 (`mir_x86_64.ax`) and ARM64 (`mir_arm64.ax`)
+// ============================================================================
+
+// Iterative Reverse-Postorder (RPO) over reachable blocks starting at entry block `0`
+fn mir_compute_rpo(blks: IntBuf, blk_rpo: IntBuf, rpo_rank: IntBuf) {
+    bcnt := ibuf_len(blks) / 8
+    ibuf_truncate(blk_rpo, 0)
+    ibuf_truncate(rpo_rank, 0)
+    if bcnt <= 0 { return }
+
+    visited := ibuf_new(bcnt + 4)
+    post := ibuf_new(bcnt + 4)
+    stk_b := ibuf_new(bcnt * 2 + 8)
+    stk_s := ibuf_new(bcnt * 2 + 8)
+    mut i := 0
+    while i < bcnt {
+        ibuf_push(visited, 0)
+        ibuf_push(rpo_rank, -1)
+        i += 1
+    }
+
+    ibuf_set(visited, 0, 1)
+    ibuf_push(stk_b, 0)
+    ibuf_push(stk_s, 0)
+
+    while ibuf_len(stk_b) > 0 {
+        top_i := ibuf_len(stk_b) - 1
+        b := ibuf_get(stk_b, top_i)
+        st := ibuf_get(stk_s, top_i)
+        bo := b * 8
+        top := ibuf_get(blks, bo + 2)
+        if st == 0 {
+            ibuf_set(stk_s, top_i, 1)
+            // Visit false branch first so true/loop-body branch lands earlier in RPO!
+            if top == mterm_br() {
+                fb := ibuf_get(blks, bo + 5)
+                if fb >= 0 and fb < bcnt and ibuf_get(visited, fb) == 0 {
+                    ibuf_set(visited, fb, 1)
+                    ibuf_push(stk_b, fb)
+                    ibuf_push(stk_s, 0)
+                }
+            } else if top == mterm_jmp() {
+                tb := ibuf_get(blks, bo + 3)
+                if tb >= 0 and tb < bcnt and ibuf_get(visited, tb) == 0 {
+                    ibuf_set(visited, tb, 1)
+                    ibuf_push(stk_b, tb)
+                    ibuf_push(stk_s, 0)
+                }
+            }
+        } else if st == 1 {
+            ibuf_set(stk_s, top_i, 2)
+            if top == mterm_br() {
+                tb := ibuf_get(blks, bo + 4)
+                if tb >= 0 and tb < bcnt and ibuf_get(visited, tb) == 0 {
+                    ibuf_set(visited, tb, 1)
+                    ibuf_push(stk_b, tb)
+                    ibuf_push(stk_s, 0)
+                }
+            }
+        } else {
+            ibuf_truncate(stk_b, top_i)
+            ibuf_truncate(stk_s, top_i)
+            ibuf_push(post, b)
+        }
+    }
+
+    pcnt := ibuf_len(post)
+    mut ri := 0
+    while ri < pcnt {
+        b := ibuf_get(post, pcnt - 1 - ri)
+        ibuf_push(blk_rpo, b)
+        ibuf_set(rpo_rank, b, ri)
+        ri += 1
+    }
+
+    buf_free(move stk_s)
+    buf_free(move stk_b)
+    buf_free(move post)
+    buf_free(move visited)
+}
+
+fn mir_ra_v2_mark_use(end_pos: IntBuf, vid: i64, use_p: i64) {
+    if vid > 0 and vid < ibuf_len(end_pos) {
+        if use_p > ibuf_get(end_pos, vid) {
+            ibuf_set(end_pos, vid, use_p)
+        }
+    }
+}
+
+fn mir_ra_v2_pick_reg(reg_end: IntBuf, reg_reserved: IntBuf, start_r: i64, end_r: i64, hint_r: i64) -> i64 {
+    if hint_r >= start_r and hint_r < end_r and ibuf_get(reg_reserved, hint_r) == 0 and ibuf_get(reg_end, hint_r) < 0 {
+        return hint_r
+    }
+    mut r := start_r
+    while r < end_r {
+        if ibuf_get(reg_reserved, r) == 0 and ibuf_get(reg_end, r) < 0 {
+            return r
+        }
+        r += 1
+    }
+    return -1
+}
+
+// Target-independent Linear-Scan RegAlloc v2:
+//   - Physical regs `0 .. n_caller-1` = caller-saved (0 prologue push/pop!)
+//   - Physical regs `n_caller .. n_caller+n_callee-1` = callee-saved (live across calls!)
+//   - Hot loop-carried mutable locals promoted to dedicated regs (`local_loc[lid] >= 0`)
+//   - Constants (`mop_const_i64`/`mop_const_bool`) rematerialized (`mir_ra_remat()`, 0 regs & 0 spills)
+//   - `ra_stats` (6 words): `[used_reg_mask, total_spill_slots, has_calls, peak_regs, promoted_locals, remat_consts]`
+fn mir_regalloc_v2(
+    blks: IntBuf, insts: IntBuf, margs: IntBuf, st: IntBuf,
+    n_caller: i64, n_callee: i64, is_two_addr: i64,
+    blk_rpo: IntBuf, blk_off: IntBuf, blk_cnt: IntBuf, blk_order: IntBuf,
+    local_loc: IntBuf, alloc_out: IntBuf, ra_stats: IntBuf
+) {
+    bcnt := ibuf_len(blks) / 8
+    icnt := ibuf_len(insts) / 8
+    max_lid := ibuf_get(st, 5)
+    n_tot := n_caller + n_callee
+
+    ibuf_truncate(local_loc, 0)
+    ibuf_truncate(alloc_out, 0)
+    ibuf_truncate(ra_stats, 0)
+    mut z := 0
+    while z < 6 { ibuf_push(ra_stats, 0); z += 1 }
+    if bcnt <= 0 or icnt <= 1 { return }
+
+    mir_build_blk_inst_index(blks, insts, blk_off, blk_cnt, blk_order)
+    rpo_rank := ibuf_new(bcnt + 4)
+    mir_compute_rpo(blks, blk_rpo, rpo_rank)
+    rpo_cnt := ibuf_len(blk_rpo)
+
+    // 1. Assign linear program positions `lin_pos[vid]` in RPO block order & detect calls + loop spans
+    blk_start := ibuf_new(bcnt + 4)
+    blk_end := ibuf_new(bcnt + 4)
+    in_loop := ibuf_new(bcnt + 4)
+    mut bi := 0
+    while bi < bcnt {
+        ibuf_push(blk_start, 0)
+        ibuf_push(blk_end, 0)
+        ibuf_push(in_loop, 0)
+        bi += 1
+    }
+
+    def_pos := ibuf_new(icnt + 4)
+    end_pos := ibuf_new(icnt + 4)
+    pos_to_vid := ibuf_new(icnt + bcnt + 16)
+    calls_before := ibuf_new(icnt + bcnt + 16)
+    ibuf_push(pos_to_vid, 0)
+    ibuf_push(calls_before, 0)
+    z = 0
+    while z < icnt {
+        ibuf_push(def_pos, 0)
+        ibuf_push(end_pos, 0)
+        ibuf_push(alloc_out, -1)
+        z += 1
+    }
+
+    mut cur_p := 0
+    mut total_calls := 0
+    mut ri := 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        bo_t := b * 8
+        b_top := ibuf_get(blks, bo_t + 2)
+        b_ta := ibuf_get(blks, bo_t + 3)
+        ibuf_set(blk_start, b, cur_p + 1)
+        boff := ibuf_get(blk_off, b)
+        cnt := ibuf_get(blk_cnt, b)
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            cur_p += 1
+            ibuf_set(def_pos, v, cur_p)
+            ibuf_set(end_pos, v, cur_p)
+            ibuf_push(pos_to_vid, v)
+            // Record call count *at* `cur_p`: an arg used AT `cur_p` sees `calls_before[cur_p] == calls_before[def_pos]`
+            // while any value used AFTER `cur_p` sees `calls_before[end_pos] > calls_before[def_pos]`!
+            ibuf_push(calls_before, total_calls)
+            if ibuf_get(insts, v * 8) == mop_call() {
+                // Tail call (`last inst of block` + `mterm_ret(v)` or unit `mterm_ret(0)`) compiles to `JMP`/`B` (0 stack frame!)
+                is_tco := (k == cnt - 1) and (b_top == mterm_ret()) and (b_ta == v or (b_ta == 0 and ibuf_get(insts, v * 8 + 1) == ty_unit()))
+                if not is_tco {
+                    total_calls += 1
+                }
+            }
+            k += 1
+        }
+        // Reserve 1 terminator position per block so terminator uses & empty blocks have exact positions
+        cur_p += 1
+        ibuf_push(pos_to_vid, 0)
+        ibuf_push(calls_before, total_calls)
+        ibuf_set(blk_end, b, cur_p)
+        ri += 1
+    }
+    n_pos := cur_p
+
+    // 2. Record exact operand uses in linear RPO coordinates
+    ri = 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        boff := ibuf_get(blk_off, b)
+        cnt := ibuf_get(blk_cnt, b)
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            p := ibuf_get(def_pos, v)
+            vo := v * 8
+            op := ibuf_get(insts, vo)
+            a := ibuf_get(insts, vo + 2)
+            bv := ibuf_get(insts, vo + 3)
+            cv := ibuf_get(insts, vo + 4)
+            if op == mop_store_local() {
+                mir_ra_v2_mark_use(end_pos, bv, p)
+            } else if op == mop_binop() or op == mop_index() {
+                mir_ra_v2_mark_use(end_pos, a, p)
+                mir_ra_v2_mark_use(end_pos, bv, p)
+            } else if op == mop_unop() or op == mop_field() or op == mop_cast() or op == mop_await() or op == mop_alloc_buf() or op == mop_copy() {
+                mir_ra_v2_mark_use(end_pos, a, p)
+            } else if op == mop_in_range() or op == mop_select() {
+                mir_ra_v2_mark_use(end_pos, a, p)
+                mir_ra_v2_mark_use(end_pos, bv, p)
+                mir_ra_v2_mark_use(end_pos, cv, p)
+            } else if op == mop_call() {
+                moff := cv >> 16
+                mcnt := cv & 0xFFFF
+                mut ai := 0
+                while ai < mcnt and moff + ai < ibuf_len(margs) {
+                    mir_ra_v2_mark_use(end_pos, ibuf_get(margs, moff + ai), p)
+                    ai += 1
+                }
+            }
+            k += 1
+        }
+        bo := b * 8
+        top := ibuf_get(blks, bo + 2)
+        ta := ibuf_get(blks, bo + 3)
+        if (top == mterm_br() or top == mterm_ret()) and ta > 0 {
+            mir_ra_v2_mark_use(end_pos, ta, ibuf_get(blk_end, b))
+        }
+        ri += 1
+    }
+
+    // 3. Loop Back-Edge Live-Range Extension (fixes classic linear-scan loop eviction bug!)
+    //    For every back-edge `b_src -> b_dst` (`rpo_rank[b_dst] <= rpo_rank[b_src]`):
+    //    extend any value defined before `blk_start[b_dst]` and alive inside `[blk_start[b_dst], blk_end[b_src]]`
+    //    to at least `blk_end[b_src]`! Run 2 passes for nested loops.
+    mut lpass := 0
+    while lpass < 2 {
+        ri = 0
+        while ri < rpo_cnt {
+            b := ibuf_get(blk_rpo, ri)
+            bo := b * 8
+            top := ibuf_get(blks, bo + 2)
+            mut t1 := -1
+            mut t2 := -1
+            if top == mterm_jmp() { t1 = ibuf_get(blks, bo + 3) }
+            else if top == mterm_br() { t1 = ibuf_get(blks, bo + 4); t2 = ibuf_get(blks, bo + 5) }
+
+            mut ti := 0
+            while ti < 2 {
+                dst := if ti == 0 { t1 } else { t2 }
+                if dst >= 0 and dst < bcnt and ibuf_get(rpo_rank, dst) >= 0 and ibuf_get(rpo_rank, dst) <= ri {
+                    lstart := ibuf_get(blk_start, dst)
+                    lend := ibuf_get(blk_end, b)
+                    if lpass == 0 {
+                        mut rj := ibuf_get(rpo_rank, dst)
+                        while rj <= ri {
+                            ibuf_set(in_loop, ibuf_get(blk_rpo, rj), 1)
+                            rj += 1
+                        }
+                    }
+                    mut v := 1
+                    while v < icnt {
+                        dp := ibuf_get(def_pos, v)
+                        ep := ibuf_get(end_pos, v)
+                        if dp > 0 and dp < lstart and ep >= lstart and ep < lend {
+                            ibuf_set(end_pos, v, lend)
+                        }
+                        v += 1
+                    }
+                }
+                ti += 1
+            }
+            ri += 1
+        }
+        lpass += 1
+    }
+
+    // 4. Promote Hot Mutable Locals (loop induction vars & accumulators) into Dedicated GPRs!
+    has_calls := if total_calls > 0 { 1 } else { 0 }
+    local_freq := ibuf_new(max_lid + 4)
+    z = 0
+    while z <= max_lid {
+        ibuf_push(local_freq, 0)
+        ibuf_push(local_loc, mir_ra_dead_loc())
+        z += 1
+    }
+    ri = 0
+    while ri < rpo_cnt {
+        b := ibuf_get(blk_rpo, ri)
+        w := if ibuf_get(in_loop, b) != 0 { 10 } else { 1 }
+        boff := ibuf_get(blk_off, b)
+        cnt := ibuf_get(blk_cnt, b)
+        mut k := 0
+        while k < cnt {
+            v := ibuf_get(blk_order, boff + k)
+            vo := v * 8
+            op := ibuf_get(insts, vo)
+            if op == mop_load_local() or op == mop_store_local() {
+                lid := ibuf_get(insts, vo + 2)
+                if lid > 0 and lid < max_lid {
+                    ibuf_set(local_freq, lid, ibuf_get(local_freq, lid) + w)
+                }
+            }
+            k += 1
+        }
+        ri += 1
+    }
+
+    reg_reserved := ibuf_new(n_tot + 4)
+    reg_end := ibuf_new(n_tot + 4)
+    reg_vid := ibuf_new(n_tot + 4)
+    mut r := 0
+    while r < n_tot {
+        ibuf_push(reg_reserved, 0)
+        ibuf_push(reg_end, -1)
+        ibuf_push(reg_vid, 0)
+        r += 1
+    }
+
+    // Keep at least 3 GPRs free for SSA temporaries (and >= 2 callee-saved if has_calls)
+    mut max_promo_locals := if has_calls != 0 { n_callee - 2 } else { n_tot - 3 }
+    if max_promo_locals < 0 { max_promo_locals = 0 }
+    if max_promo_locals > 6 { max_promo_locals = 6 }
+
+    mut used_reg_mask := 0
+    mut promo_cnt := 0
+    mut next_spill := 0
+    mut p_iter := 0
+    while p_iter < max_promo_locals {
+        mut best_lid := -1
+        mut best_f := 0
+        mut li := 1
+        while li < max_lid {
+            if ibuf_get(local_loc, li) == mir_ra_dead_loc() and ibuf_get(local_freq, li) > best_f {
+                best_f = ibuf_get(local_freq, li)
+                best_lid = li
+            }
+            li += 1
+        }
+        if best_lid < 0 { break }
+        // Pick a dedicated register: callee-saved if function has calls, else caller-saved first!
+        mut pr := -1
+        if has_calls != 0 {
+            pr = mir_ra_v2_pick_reg(reg_end, reg_reserved, n_caller, n_tot, -1)
+        } else {
+            pr = mir_ra_v2_pick_reg(reg_end, reg_reserved, 0, n_caller, -1)
+            if pr < 0 { pr = mir_ra_v2_pick_reg(reg_end, reg_reserved, n_caller, n_tot, -1) }
+        }
+        if pr < 0 { break }
+        ibuf_set(reg_reserved, pr, 1)
+        ibuf_set(local_loc, best_lid, pr)
+        used_reg_mask = used_reg_mask | (1 << pr)
+        promo_cnt += 1
+        p_iter += 1
+    }
+
+    // Any remaining live mutable local gets a dedicated spill stack slot
+    mut li2 := 1
+    while li2 < max_lid {
+        if ibuf_get(local_loc, li2) == mir_ra_dead_loc() and ibuf_get(local_freq, li2) > 0 {
+            ibuf_set(local_loc, li2, -1 - next_spill)
+            next_spill += 1
+        }
+        li2 += 1
+    }
+
+    // 5. Linear-Scan SSA Register Allocation in exact RPO linear position order
+    mut peak_regs := promo_cnt
+    mut remat_cnt := 0
+    mut pos := 1
+    while pos <= n_pos {
+        v := ibuf_get(pos_to_vid, pos)
+        if v <= 0 { pos += 1; continue }
+        vo := v * 8
+        op := ibuf_get(insts, vo)
+        if op == mop_nop() or op == mop_store_local() or op == mop_drop() or op == mop_volatile_zero() {
+            pos += 1; continue
+        }
+        // Rematerialize scalar constants (`i64`, `bool`, `f64` bits -> 0 registers, 0 stack slots!)
+        if op == mop_const_i64() or op == mop_const_bool() or op == mop_const_f64() {
+            ibuf_set(alloc_out, v, mir_ra_remat())
+            remat_cnt += 1
+            pos += 1; continue
+        }
+        // Unit-returning call produces no value
+        if op == mop_call() and ibuf_get(insts, vo + 1) == ty_unit() {
+            ibuf_set(alloc_out, v, mir_ra_remat())
+            pos += 1; continue
+        }
+
+        vend := ibuf_get(end_pos, v)
+        crosses := if ibuf_get(calls_before, vend) > ibuf_get(calls_before, pos) { 1 } else { 0 }
+
+        // Expire strictly-dead intervals (`reg_end[r] < pos`) so output NEVER clobbers a live input operand!
+        mut active_cnt := promo_cnt
+        r = 0
+        while r < n_tot {
+            if ibuf_get(reg_reserved, r) == 0 {
+                re := ibuf_get(reg_end, r)
+                if re >= 0 and re < pos {
+                    ibuf_set(reg_end, r, -1)
+                    ibuf_set(reg_vid, r, 0)
+                }
+                if ibuf_get(reg_end, r) >= 0 { active_cnt += 1 }
+            }
+            r += 1
+        }
+
+        // 2-Address LHS Coalescing: if `v = lhs <op> rhs` (not div/mod/cmp) and `lhs` dies right at `pos`,
+        // reuse `lhs`'s physical register directly (zero `MOV` on x86_64)!
+        mut coal_r := -1
+        if is_two_addr != 0 and op == mop_binop() {
+            bop := ibuf_get(insts, vo + 4)
+            lhs := ibuf_get(insts, vo + 2)
+            rhs := ibuf_get(insts, vo + 3)
+            is_alu2 := (bop == op_add() or bop == op_wrap_add() or bop == op_sub() or bop == op_wrap_sub() or bop == op_mul() or bop == op_wrap_mul() or bop == op_bit_and() or bop == op_bit_or() or bop == op_bit_xor() or bop == op_shl() or bop == op_shr())
+            if is_alu2 and lhs > 0 and lhs != rhs and ibuf_get(end_pos, lhs) == pos {
+                lr := ibuf_get(alloc_out, lhs)
+                if lr >= 0 and ibuf_get(reg_reserved, lr) == 0 and ibuf_get(reg_vid, lr) == lhs {
+                    if crosses == 0 or lr >= n_caller {
+                        coal_r = lr
+                    }
+                }
+            }
+        }
+
+        mut chosen := -1
+        if coal_r >= 0 {
+            chosen = coal_r
+        } else if crosses != 0 {
+            // Live across a call -> MUST allocate callee-saved register (`n_caller .. n_tot-1`)
+            chosen = mir_ra_v2_pick_reg(reg_end, reg_reserved, n_caller, n_tot, -1)
+        } else {
+            // Call-free -> prefer caller-saved (`0 .. n_caller-1`) for 0 push/pop, fallback to callee-saved!
+            mut hint := -1
+            if op == mop_param() and is_two_addr != 0 {
+                pidx := ibuf_get(insts, vo + 2)
+                if pidx >= 2 and pidx < 2 + n_caller { hint = pidx - 2 }
+            }
+            chosen = mir_ra_v2_pick_reg(reg_end, reg_reserved, 0, n_caller, hint)
+            if chosen < 0 {
+                chosen = mir_ra_v2_pick_reg(reg_end, reg_reserved, n_caller, n_tot, -1)
+            }
+        }
+
+        if chosen >= 0 {
+            ibuf_set(reg_end, chosen, vend)
+            ibuf_set(reg_vid, chosen, v)
+            ibuf_set(alloc_out, v, chosen)
+            used_reg_mask = used_reg_mask | (1 << chosen)
+            if coal_r < 0 { active_cnt += 1 }
+            if active_cnt > peak_regs { peak_regs = active_cnt }
+        } else {
+            // Furthest-end spill eviction within compatible register class!
+            lo_r := if crosses != 0 { n_caller } else { 0 }
+            mut far_r := -1
+            mut far_end := -1
+            r = lo_r
+            while r < n_tot {
+                if ibuf_get(reg_reserved, r) == 0 {
+                    re := ibuf_get(reg_end, r)
+                    // Never evict an operand currently being read at `pos`!
+                    if re > pos and re > far_end {
+                        far_end = re
+                        far_r = r
+                    }
+                }
+                r += 1
+            }
+            if far_r >= 0 and far_end > vend {
+                evicted := ibuf_get(reg_vid, far_r)
+                ibuf_set(alloc_out, evicted, -1 - next_spill)
+                next_spill += 1
+                ibuf_set(reg_end, far_r, vend)
+                ibuf_set(reg_vid, far_r, v)
+                ibuf_set(alloc_out, v, far_r)
+                used_reg_mask = used_reg_mask | (1 << far_r)
+            } else {
+                ibuf_set(alloc_out, v, -1 - next_spill)
+                next_spill += 1
+            }
+        }
+        pos += 1
+    }
+
+    // Recompute exact final `used_reg_mask` after any spill evictions (minimum callee-saved pushes!)
+    mut exact_mask := 0
+    mut li3 := 1
+    while li3 < max_lid {
+        ll := ibuf_get(local_loc, li3)
+        if ll >= 0 and ll < n_tot { exact_mask = exact_mask | (1 << ll) }
+        li3 += 1
+    }
+    mut vi3 := 1
+    while vi3 < icnt {
+        al := ibuf_get(alloc_out, vi3)
+        if al >= 0 and al < n_tot { exact_mask = exact_mask | (1 << al) }
+        vi3 += 1
+    }
+
+    ibuf_set(ra_stats, 0, exact_mask)
+    ibuf_set(ra_stats, 1, next_spill)
+    ibuf_set(ra_stats, 2, has_calls)
+    ibuf_set(ra_stats, 3, peak_regs)
+    ibuf_set(ra_stats, 4, promo_cnt)
+    ibuf_set(ra_stats, 5, remat_cnt)
+
+    buf_free(move reg_vid)
+    buf_free(move reg_end)
+    buf_free(move reg_reserved)
+    buf_free(move local_freq)
+    buf_free(move calls_before)
+    buf_free(move pos_to_vid)
+    buf_free(move end_pos)
+    buf_free(move def_pos)
+    buf_free(move in_loop)
+    buf_free(move blk_end)
+    buf_free(move blk_start)
+    buf_free(move rpo_rank)
+}
+
+// Verify full Unified MIR Pipeline (`AxMIR` -> Mem2Reg/E-Graph/SCCP/GVN/DCE -> SSA Linear-Scan RegAlloc v2) across module
 fn bt_mir_codegen_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, force_shield: bool) -> bool {
     f_base := ibuf_get(sym, 7)
     f_cnt := ibuf_get(sym, 8)
@@ -198,7 +737,7 @@ fn bt_mir_codegen_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym
             is_shd := force_shield or (flags & (fnflag_shield() | fnflag_whitebox())) != 0
             mir_lower_fn(pool, nodes, extra, sym, fi, is_shd, blks, insts, margs, locals, st)
             if (flags & fnflag_whitebox()) == 0 {
-                tot_rew += bt_mir_egraph_optimize_fn(insts, is_shd)
+                tot_rew += mir_optimize_fn(blks, insts, margs, st, is_shd)
             }
             if mir_verify_fn(blks, insts, margs) != 0 {
                 ok_all = false
@@ -217,7 +756,7 @@ fn bt_mir_codegen_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym
     bt_ext_add(sym, btext_egraph_rewrites(), tot_rew)
     buf_free(move alloc_out); buf_free(move st); buf_free(move locals); buf_free(move margs); buf_free(move insts); buf_free(move blks)
     if ok_all {
-        println(f"[AXC MIR-CODEGEN] {fn_ok} fns | E-Graph rewrites={tot_rew} | SSA RegAlloc peak={max_peak}/10 GPRs, spills={tot_spills} — 0 errors")
+        println(f"[AXC MIR-CODEGEN] {fn_ok} fns | MIR+E-Graph rewrites={tot_rew} | SSA RegAlloc peak={max_peak}/10 GPRs, spills={tot_spills} — 0 errors")
     }
     return ok_all
 }
