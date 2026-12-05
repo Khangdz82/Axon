@@ -2449,6 +2449,90 @@ fn mcp_client_extract_tool_names(resp_json: str) -> StrVec {
     return out
 }
 
+fn _mcp_tls_fail_ctx(ctx: TlsCtx, code: i64) -> str ! i64 {
+    tls_ctx_free(ctx)
+    return err(code)
+}
+
+fn _mcp_tls_mark_err(err_box: IntBuf) -> ByteBuf {
+    ibuf_set(err_box, 0, 1)
+    return buf_new(0)
+}
+
+fn _mcp_tls_read_checked(ts: TlsStream, max_bytes: i64, err_box: IntBuf) -> ByteBuf {
+    ch := tls_read(ts, max_bytes) or return _mcp_tls_mark_err(err_box)
+    return ch
+}
+
+fn _mcp_https_post_pinned(mut c: McpClient, host: str, port: i64, path: str, hdrs: str, json_rpc_req: str) -> str ! i64 {
+    ctx := tls_ctx_client() or return err(502)
+    ts := tls_connect_pinned_public(ctx, host, port, 15000) or return _mcp_tls_fail_ctx(ctx, 403)
+    host_hdr := if port == 443 { host } else { f"{host}:{port}" }
+    mut req_b := mbuf_new(str_len(json_rpc_req) + 512)
+    mbuf_push_str(mut req_b, f"POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\n{hdrs}\r\nContent-Length: {str_len(json_rpc_req)}\r\nConnection: close\r\n\r\n")
+    mbuf_push_str(mut req_b, json_rpc_req)
+    sent := tls_write_str(ts, mbuf_finish(move req_b)) or -1
+    if sent < 0 {
+        tls_close(ts)
+        tls_ctx_free(ctx)
+        return err(502)
+    }
+    max_resp := 4194304
+    deadline_ns := clock_ns() + 15000000000
+    mut resp_b := mbuf_new(8192, max_resp + 16)
+    mut expected_total := -1
+    err_box := ibuf_new(1)
+    ibuf_push(err_box, 0)
+    mut loop_err := 0
+    while true {
+        if clock_ns() > deadline_ns { loop_err = 504; break }
+        ch := _mcp_tls_read_checked(ts, 8192, err_box)
+        if ibuf_get(err_box, 0) != 0 { buf_free(move ch); loop_err = 502; break }
+        cl := buf_len(ch)
+        if cl <= 0 { buf_free(move ch); break }
+        if mbuf_len(resp_b) + cl > max_resp { buf_free(move ch); loop_err = 413; break }
+        mbuf_push_str(mut resp_b, buf_slice_str(ch, 0, cl))
+        buf_free(move ch)
+        if expected_total < 0 {
+            cur := buf_slice_str(resp_b.b, 0, buf_len(resp_b.b))
+            hpos := http_find_header_end(cur)
+            if hpos < 0 {
+                if mbuf_len(resp_b) > 65536 { loop_err = 502; break }
+                continue
+            }
+            slen := if str_find(cur, "\r\n\r\n", 0) == hpos { 4 } else { 2 }
+            body_off := hpos + slen
+            cl_h := http_get_header(cur, "Content-Length") or ""
+            if str_len(cl_h) > 0 {
+                cl_v := parse_i64(cl_h) or -1
+                if cl_v < 0 or cl_v > max_resp - body_off { loop_err = 413; break }
+                expected_total = body_off + cl_v
+            }
+        }
+        if expected_total >= 0 and mbuf_len(resp_b) >= expected_total { break }
+    }
+    buf_free(move err_box)
+    tls_close(ts)
+    tls_ctx_free(ctx)
+    if loop_err != 0 {
+        mbuf_free(move resp_b)
+        return err(loop_err)
+    }
+    raw_resp := mbuf_finish(move resp_b)
+    if not str_starts_with(raw_resp, "HTTP/1.") { return err(502) }
+    if expected_total >= 0 and str_len(raw_resp) < expected_total { return err(502) }
+    sep := http_find_header_end(raw_resp)
+    if sep < 0 { return err(502) }
+    sp1 := str_find_byte(raw_resp, 32, 0)
+    if sp1 <= 0 or sp1 + 4 > sep { return err(502) }
+    st_code := parse_i64(str_slice(raw_resp, sp1 + 1, sp1 + 4)) or 0
+    if st_code < 200 or st_code >= 300 { return err(if st_code > 0 { st_code } else { 502 }) }
+    sid := http_get_header(raw_resp, "Mcp-Session-Id") or ""
+    if str_len(sid) > 0 and http_is_safe_header_val(sid) { c.session_id = sid }
+    sep_len := if str_find(raw_resp, "\r\n\r\n", 0) == sep { 4 } else { 2 }
+    return ok(str_slice(raw_resp, sep + sep_len, str_len(raw_resp)))
+}
+
 // Sends JSON-RPC payload over HTTP (`http://...`) or HTTPS (`https://...`) to an MCP endpoint (`allow_private = false` SSRF-safe default).
 fn mcp_client_http_post(mut c: McpClient, url_str: str, json_rpc_req: str, allow_private: bool = false) -> str ! i64 {
     u := url_parse(url_str) or return err(400)
@@ -2461,7 +2545,13 @@ fn mcp_client_http_post(mut c: McpClient, url_str: str, json_rpc_req: str, allow
         hdrs = hdrs + "\r\nMcp-Session-Id: " + c.session_id
     }
     if str_eq(u.scheme, "https") {
-        if not allow_private and not net_host_resolves_public(u.host) { return err(403) }
+        if not allow_private {
+            // Single-resolution DNS-rebinding-immune pinned TLS when OpenSSL is available (CWE-918)
+            if tls_openssl_available() {
+                return _mcp_https_post_pinned(mut c, u.host, u.port, path, hdrs, json_rpc_req)
+            }
+            if not net_host_resolves_public(u.host) { return err(403) }
+        }
         resp := https_request("POST", u.host, u.port, path, hdrs, json_rpc_req) or return err(502)
         if resp.status < 200 or resp.status >= 300 { return err(resp.status) }
         return ok(resp.body)
@@ -2530,6 +2620,8 @@ fn mcp_client_http_post(mut c: McpClient, url_str: str, json_rpc_req: str, allow
     }
     tcp_close(sock)
     raw_resp := mbuf_finish(move resp_b)
+    if not str_starts_with(raw_resp, "HTTP/1.") { return err(502) }
+    if expected_total >= 0 and str_len(raw_resp) < expected_total { return err(502) }
     sep := http_find_header_end(raw_resp)
     if sep < 0 { return err(502) }
     sp1 := str_find_byte(raw_resp, 32, 0)
@@ -2853,30 +2945,10 @@ fn mcp_stdio_call_tool(mut cl: McpStdioClient, tool_name: str, args_json: str = 
     return mcp_unwrap_tool_result(res)
 }
 
-// Validates multi-line HTTP header block against CRLF request-smuggling (`\r\n\r\n`, bare `\r`/`\n`, NUL)
+// Validates multi-line HTTP header block strictly via `tls_is_safe_http_headers`
+// (blocks CRLF smuggling, bare CR/LF, obs-fold continuations, NUL, and Host/Content-Length/Transfer-Encoding overrides: CWE-113/444)
 fn _mcp_is_safe_extra_headers(s: str) -> bool {
-    n := str_len(s)
-    if n == 0 { return true }
-    mut line_start := 0
-    mut seen_colon := false
-    mut i := 0
-    while i < n {
-        b := str_byte(s, i)
-        if b == 0 or b == 127 or (b < 32 and b != 9 and b != 10 and b != 13) { return false }
-        if b == 13 {
-            if i + 1 >= n or str_byte(s, i + 1) != 10 { return false }
-            if i == line_start or not seen_colon { return false }
-            i += 2
-            line_start = i
-            seen_colon = false
-            continue
-        }
-        if b == 10 { return false } // bare LF rejected (CWE-113)
-        if b == 58 and i > line_start { seen_colon = true }
-        i += 1
-    }
-    if line_start < n and not seen_colon { return false }
-    return true
+    return tls_is_safe_http_headers(s)
 }
 
 // Streamable HTTP / SSE MCP JSON-RPC call (`allow_private` explicit opt-in for localhost servers)

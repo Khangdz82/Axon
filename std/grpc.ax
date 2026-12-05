@@ -57,6 +57,7 @@ fn pb_read_varint(b: ByteBuf, pos_box: IntBuf) -> i64 {
     while pos < n and shift < 64 {
         by := ptr_read_u8(bp, pos)
         pos += 1
+        if shift == 63 and by > 1 { break }
         res = res | ((by & 0x7F) << shift)
         if (by & 0x80) == 0 { break }
         shift += 7
@@ -645,7 +646,8 @@ fn grpc_connect_public(host: str, port: i64) -> GrpcChannel ! i64 {
 }
 
 fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) -> GrpcResponse ! i64 {
-    if buf_len(req_pb) > 4194304 { return err(-514) }
+    // Cap protobuf payload at 4 MB - 5B gRPC header so framed DATA frame fits within 4 MB receiver limit
+    if buf_len(req_pb) > 4194299 { return err(-514) }
     if not grpc_is_safe_method_path(service_method) { return err(-515) }
     sid := ch.next_stream_id
     ch.next_stream_id += 2
@@ -669,11 +671,22 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
     mut resp_raw := buf_new(resp_cap)
     mut st_code := 0
     mut st_msg := ""
+    mut recv_err := 0
+    mut got_eos := false
     mut guard := 0
     while guard < 128 {
         guard += 1
         fr := h2_recv_frame(ch.sock) or H2Frame(ftype = -1, flags = 0, stream_id = 0, payload = buf_new(0))
-        if fr.ftype < 0 { buf_free(move fr.payload); break }
+        if fr.ftype < 0 {
+            recv_err = -516
+            buf_free(move fr.payload)
+            break
+        }
+        if fr.ftype == h2_frame_goaway() or (fr.ftype == h2_frame_rst_stream() and fr.stream_id == sid) {
+            recv_err = -516
+            buf_free(move fr.payload)
+            break
+        }
         if fr.ftype == h2_frame_settings() and (fr.flags & h2_flag_ack()) == 0 {
             em := buf_new(0)
             ack := h2_encode_frame(h2_frame_settings(), h2_flag_ack(), 0, em)
@@ -686,13 +699,18 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
             gmsg_h := hpack_find_header(fr.payload, "grpc-message")
             if str_len(gmsg_h) > 0 { st_msg = "" + gmsg_h }
             if (fr.flags & h2_flag_end_stream()) != 0 {
+                got_eos = true
                 buf_free(move fr.payload)
                 break
             }
         } else if fr.ftype == h2_frame_data() and fr.stream_id == sid {
             pl := buf_len(fr.payload)
             cur_l := buf_len(resp_raw)
-            if cur_l + pl > max_grpc_msg { buf_free(move fr.payload); break }
+            if cur_l + pl > max_grpc_msg {
+                recv_err = -514
+                buf_free(move fr.payload)
+                break
+            }
             if cur_l + pl > resp_cap {
                 mut nc := resp_cap * 2
                 while nc < cur_l + pl { nc = nc * 2 }
@@ -705,24 +723,38 @@ fn grpc_unary_call(mut ch: GrpcChannel, service_method: str, req_pb: ByteBuf) ->
             }
             unsafe { _grpc_append_buf(resp_raw, fr.payload, 0, pl) }
             if (fr.flags & h2_flag_end_stream()) != 0 {
+                got_eos = true
                 buf_free(move fr.payload)
                 break
             }
         }
         buf_free(move fr.payload)
     }
+    if recv_err != 0 {
+        buf_free(move resp_raw)
+        return err(recv_err)
+    }
+    if not got_eos {
+        buf_free(move resp_raw)
+        return err(-516)
+    }
+    // Validate non-empty gRPC frame before decoding; free pb_out on every error path (CWE-20 / CWE-401)
     mut pb_out := buf_new(0)
     if buf_len(resp_raw) > 0 {
-        dec_ok := grpc_frame_decode(resp_raw) or buf_new(0)
-        // Reject corrupted/truncated/compressed non-empty gRPC response instead of silently swallowing error (CWE-20)
-        if buf_len(resp_raw) >= 5 and (buf_get(resp_raw, 0) != 0 or ((buf_get(resp_raw, 1) << 24) | (buf_get(resp_raw, 2) << 16) | (buf_get(resp_raw, 3) << 8) | buf_get(resp_raw, 4)) != buf_len(resp_raw) - 5) {
-            buf_free(move dec_ok); buf_free(move resp_raw)
-            return err(-501)
-        }
         if buf_len(resp_raw) < 5 {
-            buf_free(move dec_ok); buf_free(move resp_raw)
+            buf_free(move resp_raw); buf_free(move pb_out)
             return err(-500)
         }
+        if buf_get(resp_raw, 0) != 0 {
+            buf_free(move resp_raw); buf_free(move pb_out)
+            return err(-502)
+        }
+        r_mlen := (buf_get(resp_raw, 1) << 24) | (buf_get(resp_raw, 2) << 16) | (buf_get(resp_raw, 3) << 8) | buf_get(resp_raw, 4)
+        if r_mlen != buf_len(resp_raw) - 5 {
+            buf_free(move resp_raw); buf_free(move pb_out)
+            return err(-501)
+        }
+        dec_ok := grpc_frame_decode(resp_raw) or buf_new(0)
         buf_free(move pb_out)
         pb_out = dec_ok
     }
@@ -763,11 +795,22 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
     max_req_msg := 4194304 // 4 MB gRPC request cap
     mut req_cap := 4096
     mut req_raw := buf_new(req_cap)
+    mut recv_err := 0
+    mut got_eos := false
     mut guard := 0
     while guard < 128 {
         guard += 1
         fr := h2_recv_frame(sock) or H2Frame(ftype = -1, flags = 0, stream_id = 0, payload = buf_new(0))
-        if fr.ftype < 0 { buf_free(move fr.payload); break }
+        if fr.ftype < 0 {
+            recv_err = -522
+            buf_free(move fr.payload)
+            break
+        }
+        if fr.ftype == h2_frame_goaway() or (fr.ftype == h2_frame_rst_stream() and (not got_headers or fr.stream_id == req_sid)) {
+            recv_err = -522
+            buf_free(move fr.payload)
+            break
+        }
         if fr.ftype == h2_frame_settings() and (fr.flags & h2_flag_ack()) == 0 {
             em2 := buf_new(0)
             ack := h2_encode_frame(h2_frame_settings(), h2_flag_ack(), 0, em2)
@@ -776,7 +819,11 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
             buf_free(move ack)
         } else if fr.ftype == h2_frame_headers() {
             // Client-initiated streams are odd & non-zero (RFC 9113 §5.1.1); only the first stream is served
-            if fr.stream_id == 0 or (fr.stream_id & 1) == 0 { buf_free(move fr.payload); break }
+            if fr.stream_id == 0 or (fr.stream_id & 1) == 0 {
+                recv_err = -523
+                buf_free(move fr.payload)
+                break
+            }
             if not got_headers {
                 got_headers = true
                 req_sid = fr.stream_id
@@ -786,11 +833,19 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
                 buf_free(move fr.payload)
                 continue
             }
-            if (fr.flags & h2_flag_end_stream()) != 0 { buf_free(move fr.payload); break }
+            if (fr.flags & h2_flag_end_stream()) != 0 {
+                got_eos = true
+                buf_free(move fr.payload)
+                break
+            }
         } else if fr.ftype == h2_frame_data() and got_headers and fr.stream_id == req_sid {
             pl := buf_len(fr.payload)
             cur_l := buf_len(req_raw)
-            if cur_l + pl > max_req_msg { buf_free(move fr.payload); break }
+            if cur_l + pl > max_req_msg {
+                recv_err = -514
+                buf_free(move fr.payload)
+                break
+            }
             if cur_l + pl > req_cap {
                 mut nc := req_cap * 2
                 while nc < cur_l + pl { nc = nc * 2 }
@@ -802,9 +857,21 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
                 req_cap = nc
             }
             unsafe { _grpc_append_buf(req_raw, fr.payload, 0, pl) }
-            if (fr.flags & h2_flag_end_stream()) != 0 { buf_free(move fr.payload); break }
+            if (fr.flags & h2_flag_end_stream()) != 0 {
+                got_eos = true
+                buf_free(move fr.payload)
+                break
+            }
         }
         buf_free(move fr.payload)
+    }
+    if recv_err != 0 {
+        buf_free(move req_raw); tcp_close(sock)
+        return err(recv_err)
+    }
+    if not got_headers or not got_eos {
+        buf_free(move req_raw); tcp_close(sock)
+        return err(-522)
     }
     // Fail closed if non-empty incoming gRPC frame is truncated, compressed, or has trailing bytes (CWE-20)
     mut pb_in := buf_new(0)
@@ -836,8 +903,8 @@ fn grpc_server_accept_unary(srv: GrpcServer) -> GrpcIncoming ! i64 {
 }
 
 fn grpc_server_reply(inc: GrpcIncoming, resp_pb: ByteBuf, grpc_status: i64 = 0, grpc_msg: str = "") -> bool {
-    // CWE-190: an H2 frame length is 24-bit; larger payloads would wrap and desynchronise the stream
-    if buf_len(resp_pb) > 4194304 {
+    // CWE-190: cap protobuf payload at 4 MB - 5B gRPC header so framed DATA frame fits receiver cap
+    if buf_len(resp_pb) > 4194299 {
         eb := buf_new(0)
         _ := grpc_server_reply(inc, eb, 8, "response too large")
         buf_free(move eb)

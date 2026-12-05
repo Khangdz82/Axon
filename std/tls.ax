@@ -185,8 +185,8 @@ fn tls_ctx_set_alpn_h2(ctx: TlsCtx) -> bool {
 }
 
 fn tls_wrap_client(ctx: TlsCtx, sock: TcpStream, sni_host: str) -> TlsStream ! i64 {
-    // Fail closed (CWE-297 / CWE-113): require non-empty printable ASCII hostname without NUL, CR/LF, whitespace, or slashes
-    if not tls_is_safe_http_token(sni_host) or str_len(sni_host) > 255 or str_find_byte(sni_host, 47, 0) >= 0 or str_find_byte(sni_host, 92, 0) >= 0 {
+    // Fail closed (CWE-297 / CWE-113): require strict hostname/IP literal without `/ \ @ ? #` or unbracketed `:port`
+    if not tls_is_safe_host(sni_host) {
         return err(-114)
     }
     ssl := ffi_call1(ctx.api.fn_ssl_new, ctx.handle)
@@ -312,6 +312,58 @@ fn tls_is_safe_http_token(s: str) -> bool {
     return n > 0
 }
 
+fn _tls_is_ipv6_body(s: str, st: i64, en: i64) -> bool {
+    if en - st < 2 or en - st > 45 { return false }
+    mut colons := 0
+    mut i := st
+    while i < en {
+        b := str_byte(s, i)
+        is_hex := (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+        if b == 58 {
+            colons += 1
+            if i + 2 < en and str_byte(s, i + 1) == 58 and str_byte(s, i + 2) == 58 { return false }
+        } else if not is_hex and b != 46 {
+            return false
+        }
+        i += 1
+    }
+    return colons >= 2
+}
+
+// Strict hostname / SNI validator: forbids `/`, `\`, `@`, `?`, `#`, whitespace, control chars, NUL,
+// and unbracketed `:` unless a valid IPv6 literal (blocks CWE-297 / CWE-113 / authority smuggling).
+fn tls_is_safe_host(host: str) -> bool {
+    n := str_len(host)
+    if n == 0 or n > 255 { return false }
+    if str_byte(host, 0) == 91 {
+        if str_byte(host, n - 1) != 93 { return false }
+        return _tls_is_ipv6_body(host, 1, n - 1)
+    }
+    mut has_colon := false
+    mut i := 0
+    while i < n {
+        b := str_byte(host, i)
+        if b <= 32 or b >= 127 { return false }
+        if b == 47 or b == 92 or b == 64 or b == 63 or b == 35 or b == 91 or b == 93 { return false }
+        if b == 58 { has_colon = true }
+        i += 1
+    }
+    if has_colon {
+        return _tls_is_ipv6_body(host, 0, n)
+    }
+    return true
+}
+
+fn _tls_mark_read_err(err_flag: IntBuf) -> ByteBuf {
+    ibuf_set(err_flag, 0, 1)
+    return buf_new(0)
+}
+
+fn _tls_read_chunk_checked(s: TlsStream, max_bytes: i64, err_flag: IntBuf) -> ByteBuf {
+    ch := tls_read(s, max_bytes) or return _tls_mark_read_err(err_flag)
+    return ch
+}
+
 // Allows single or CRLF-separated RFC 9110 `Name: Value` headers while blocking bare CR/LF, `\r\n\r\n` smuggling,
 // framing/routing override headers (`Host`, `Content-Length`, `Transfer-Encoding`), malformed lines, and NUL (CWE-113 / CWE-444)
 fn tls_is_safe_http_headers(h: str) -> bool {
@@ -359,7 +411,7 @@ fn tls_is_safe_http_headers(h: str) -> bool {
 
 fn https_request(method: str, host: str, port: i64, path: str, headers: str = "", body: str = "") -> HttpsResponse ! i64 {
     if port < 1 or port > 65535 { return err(-128) }
-    if not tls_is_safe_http_token(method) or not tls_is_safe_http_token(host) or not tls_is_safe_http_token(path) {
+    if not tls_is_safe_http_token(method) or not tls_is_safe_host(host) or not tls_is_safe_http_token(path) or str_byte(path, 0) != 47 {
         return err(-129)
     }
     if str_len(headers) > 0 and not tls_is_safe_http_headers(headers) {
@@ -455,6 +507,7 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
         mut out_cap := 65536
         mut out_buf := out
         mut resp_too_large := false
+        mut win_read_err := false
         if ok_r {
             st_box := ffi_alloc(8)
             sz_box := ffi_alloc(8)
@@ -470,15 +523,17 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
             avl_box := ffi_alloc(8)
             rd_box := ffi_alloc(8)
             chunk := ffi_alloc(8192)
-            if avl_box != 0 and rd_box != 0 and chunk != 0 {
+            if avl_box == 0 or rd_box == 0 or chunk == 0 {
+                win_read_err = true
+            } else {
                 while true {
                     ffi_write_u32_le(avl_box, 0, 0)
-                    if (ffi_call2(f_qavl, h_rq, avl_box) & 0xFFFFFFFF) == 0 { break }
+                    if (ffi_call2(f_qavl, h_rq, avl_box) & 0xFFFFFFFF) == 0 { win_read_err = true; break }
                     mut avail := ffi_read_u32_le(avl_box, 0)
                     if avail <= 0 { break }
                     if avail > 8192 { avail = 8192 }
                     ffi_write_u32_le(rd_box, 0, 0)
-                    if (ffi_call4(f_read, h_rq, chunk, avail, rd_box) & 0xFFFFFFFF) == 0 { break }
+                    if (ffi_call4(f_read, h_rq, chunk, avail, rd_box) & 0xFFFFFFFF) == 0 { win_read_err = true; break }
                     got := ffi_read_u32_le(rd_box, 0)
                     if got <= 0 { break }
                     cur_len := buf_len(out_buf)
@@ -513,7 +568,7 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
         _ := ffi_call1(f_cls, h_ses)
         ffi_free(w_agent); ffi_free(w_host); ffi_free(w_meth); ffi_free(w_path)
         ffi_free(w_hdrs); ffi_free(bptr)
-        if not ok_r {
+        if not ok_r or win_read_err {
             buf_free(move out_buf)
             return err(-132)
         }
@@ -529,7 +584,8 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
     sock := tcp_connect(host, port) or return _tls_https_fail_ctx(ctx, -131)
     _ := tcp_set_timeout_ms(sock, 30000)
     ts := tls_wrap_client(ctx, sock, host) or return _tls_https_fail_sock(ctx, sock, -133)
-    host_hdr := if port == 443 { host } else { f"{host}:{port}" }
+    host_for_hdr := if str_byte(host, 0) != 91 and str_find_byte(host, 58, 0) >= 0 { f"[{host}]" } else { host }
+    host_hdr := if port == 443 { host_for_hdr } else { f"{host_for_hdr}:{port}" }
     req := buf_new(str_len(method) + str_len(host_hdr) + str_len(path) + str_len(headers) + str_len(body) + 256)
     buf_push_str(req, f"{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n")
     if str_len(headers) > 0 { buf_push_str(req, headers); buf_push_str(req, "\r\n") }
@@ -547,8 +603,11 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
     mut ssl_cap := 65536
     mut raw_resp := buf_new(ssl_cap)
     mut ssl_too_large := false
+    ssl_err_box := ibuf_new(1)
+    ibuf_push(ssl_err_box, 0)
     while true {
-        ch := tls_read(ts, 4096) or buf_new(0)
+        ch := _tls_read_chunk_checked(ts, 4096, ssl_err_box)
+        if ibuf_get(ssl_err_box, 0) != 0 { buf_free(move ch); break }
         cl := buf_len(ch)
         if cl <= 0 { buf_free(move ch); break }
         cur_l := buf_len(raw_resp)
@@ -574,8 +633,14 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
         }
         buf_free(move ch)
     }
+    ssl_read_err := ibuf_get(ssl_err_box, 0) != 0
+    buf_free(move ssl_err_box)
     tls_close(ts)
     tls_ctx_free(ctx)
+    if ssl_read_err {
+        buf_free(move raw_resp)
+        return err(-134)
+    }
     if ssl_too_large {
         buf_free(move raw_resp)
         return err(-135)
