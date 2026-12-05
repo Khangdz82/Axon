@@ -1,0 +1,1576 @@
+// Axon Breakthrough BT-10b: SLSA-4 Cryptographic Capability Attestation (`compiler/security/attest.ax`)
+// 100% Pure Axon, Zero External Crypto Libraries, Zero GC, WASM32/ARM64/x86-64 Portable, `--shield` Safe.
+// Implements:
+//   1. FIPS 180-4 SHA-256 (artifact digesting)
+//   2. FIPS 180-4 SHA-512 (Ed25519 hash core)
+//   3. Genuine RFC 8032 Ed25519 digital signatures over Curve25519 (16-limb radix-2^16 field arithmetic,
+//      extended twisted Edwards coordinates, constant-time scalar multiplication, canonical S < L check,
+//      and constant-time 32-byte tag verification)
+//   4. Static minimal capability extraction (`fs=1`, `net=2`, `exec=4`, `ffi_unsafe=8`, `gpu=16`)
+//   5. Compile-time attestation policy checks (`AXON_ATTEST_MAX_CAPS` -> E0726, `AXON_ATTEST_SIG` -> E0727)
+//   6. CLI `--attest` manifest emission (`.axatt`) and fail-closed `axc verify-attest` verifier
+
+use compiler::frontend::ast
+use compiler::sema::pass_registry
+use compiler::frontend::syntax_v2
+
+// ============================================================================
+// PART 1: Constant-Time Comparison & Hex Utilities
+// ============================================================================
+
+fn bt_ct_eq_u8_buf(a: ByteBuf, aoff: i64, b: ByteBuf, boff: i64, n: i64) -> bool {
+    if n < 0 or aoff < 0 or boff < 0 or aoff + n > buf_len(a) or boff + n > buf_len(b) {
+        return false
+    }
+    mut diff := 0
+    mut i := 0
+    while i < n {
+        diff = diff | (buf_get(a, aoff + i) ^ buf_get(b, boff + i))
+        i += 1
+    }
+    folded := diff | (0 -% diff)
+    return ushr64(folded, 63) == 0
+}
+
+fn bt_ct_eq_str(a: str, b: str) -> bool {
+    la := str_len(a)
+    lb := str_len(b)
+    mut diff := la ^ lb
+    mut n := la
+    if lb > n { n = lb }
+    mut i := 0
+    while i < n {
+        ba := if i < la { str_byte(a, i) } else { 0 }
+        bb := if i < lb { str_byte(b, i) } else { 0 }
+        diff = diff | (ba ^ bb)
+        i += 1
+    }
+    folded := diff | (0 -% diff)
+    return ushr64(folded, 63) == 0
+}
+
+fn bt_att_hex_nibble(v: i64) -> i64 {
+    x := v & 15
+    if x < 10 { return 48 + x }
+    return 87 + x
+}
+
+fn bt_wipe_buf(b: ByteBuf) {
+    n := buf_len(b)
+    mut i := 0
+    while i < n { buf_set(b, i, 0); i += 1 }
+}
+
+fn bt_wipe_ibuf(b: IntBuf) {
+    n := ibuf_len(b)
+    mut i := 0
+    while i < n { ibuf_set(b, i, 0); i += 1 }
+}
+
+fn bt_att_hex_val(ch: i64) -> i64 {
+    // Branchless ASCII hex decoding (CWE-208 constant-time safe for secret key material)
+    d0 := ch -% 48
+    is_d := ushr64((d0 -% 10) & (d0 ^ -1), 63) & 1
+    l0 := ch -% 97
+    is_l := ushr64((l0 -% 6) & (l0 ^ -1), 63) & 1
+    u0 := ch -% 65
+    is_u := ushr64((u0 -% 6) & (u0 ^ -1), 63) & 1
+    valid := is_d | is_l | is_u
+    val := (is_d *% d0) +% (is_l *% (l0 +% 10)) +% (is_u *% (u0 +% 10))
+    return (valid *% val) +% ((1 -% valid) *% -1)
+}
+
+fn bt_att_bytes_to_hex_str(b: ByteBuf, off: i64, n: i64) -> str {
+    if n <= 0 or off < 0 or off + n > buf_len(b) { return "" }
+    out := buf_new(n * 2 + 4)
+    mut i := 0
+    while i < n {
+        v := buf_get(b, off + i)
+        buf_push(out, bt_att_hex_nibble(ushr64(v, 4)))
+        buf_push(out, bt_att_hex_nibble(v))
+        i += 1
+    }
+    res := "" + buf_slice_str(out, 0, n * 2)
+    buf_free(move out)
+    return res
+}
+
+fn bt_att_hex_to_bytes(hex: str, out: ByteBuf) -> bool {
+    n := str_len(hex)
+    if (n & 1) != 0 { return false }
+    mut i := 0
+    while i < n {
+        hi := bt_att_hex_val(str_byte(hex, i))
+        lo := bt_att_hex_val(str_byte(hex, i + 1))
+        if hi < 0 or lo < 0 { return false }
+        buf_push(out, (hi << 4) | lo)
+        i += 2
+    }
+    return true
+}
+
+// ============================================================================
+// PART 2: Portable FIPS 180-4 SHA-256
+// ============================================================================
+
+fn bt_rotr32(x: i64, n: i64) -> i64 {
+    v := x & 0xFFFFFFFF
+    return (ushr64(v, n) | (v << (32 - n))) & 0xFFFFFFFF
+}
+
+fn bt_sha256_init_k() -> IntBuf {
+    k := ibuf_new(64)
+    ibuf_push(k, 0x428a2f98); ibuf_push(k, 0x71374491); ibuf_push(k, 0xb5c0fbcf); ibuf_push(k, 0xe9b5dba5)
+    ibuf_push(k, 0x3956c25b); ibuf_push(k, 0x59f111f1); ibuf_push(k, 0x923f82a4); ibuf_push(k, 0xab1c5ed5)
+    ibuf_push(k, 0xd807aa98); ibuf_push(k, 0x12835b01); ibuf_push(k, 0x243185be); ibuf_push(k, 0x550c7dc3)
+    ibuf_push(k, 0x72be5d74); ibuf_push(k, 0x80deb1fe); ibuf_push(k, 0x9bdc06a7); ibuf_push(k, 0xc19bf174)
+    ibuf_push(k, 0xe49b69c1); ibuf_push(k, 0xefbe4786); ibuf_push(k, 0x0fc19dc6); ibuf_push(k, 0x240ca1cc)
+    ibuf_push(k, 0x2de92c6f); ibuf_push(k, 0x4a7484aa); ibuf_push(k, 0x5cb0a9dc); ibuf_push(k, 0x76f988da)
+    ibuf_push(k, 0x983e5152); ibuf_push(k, 0xa831c66d); ibuf_push(k, 0xb00327c8); ibuf_push(k, 0xbf597fc7)
+    ibuf_push(k, 0xc6e00bf3); ibuf_push(k, 0xd5a79147); ibuf_push(k, 0x06ca6351); ibuf_push(k, 0x14292967)
+    ibuf_push(k, 0x27b70a85); ibuf_push(k, 0x2e1b2138); ibuf_push(k, 0x4d2c6dfc); ibuf_push(k, 0x53380d13)
+    ibuf_push(k, 0x650a7354); ibuf_push(k, 0x766a0abb); ibuf_push(k, 0x81c2c92e); ibuf_push(k, 0x92722c85)
+    ibuf_push(k, 0xa2bfe8a1); ibuf_push(k, 0xa81a664b); ibuf_push(k, 0xc24b8b70); ibuf_push(k, 0xc76c51a3)
+    ibuf_push(k, 0xd192e819); ibuf_push(k, 0xd6990624); ibuf_push(k, 0xf40e3585); ibuf_push(k, 0x106aa070)
+    ibuf_push(k, 0x19a4c116); ibuf_push(k, 0x1e376c08); ibuf_push(k, 0x2748774c); ibuf_push(k, 0x34b0bcb5)
+    ibuf_push(k, 0x391c0cb3); ibuf_push(k, 0x4ed8aa4a); ibuf_push(k, 0x5b9cca4f); ibuf_push(k, 0x682e6ff3)
+    ibuf_push(k, 0x748f82ee); ibuf_push(k, 0x78a5636f); ibuf_push(k, 0x84c87814); ibuf_push(k, 0x8cc70208)
+    ibuf_push(k, 0x90befffa); ibuf_push(k, 0xa4506ceb); ibuf_push(k, 0xbef9a3f7); ibuf_push(k, 0xc67178f2)
+    return k
+}
+
+fn bt_sha256_compress(h: IntBuf, k: IntBuf, w: IntBuf, blk: ByteBuf, off: i64) {
+    mut i := 0
+    while i < 16 {
+        o := off + i * 4
+        word := (buf_get(blk, o) << 24) | (buf_get(blk, o + 1) << 16) | (buf_get(blk, o + 2) << 8) | buf_get(blk, o + 3)
+        ibuf_set(w, i, word & 0xFFFFFFFF)
+        i += 1
+    }
+    while i < 64 {
+        w15 := ibuf_get(w, i - 15)
+        w2 := ibuf_get(w, i - 2)
+        s0 := bt_rotr32(w15, 7) ^ bt_rotr32(w15, 18) ^ ushr64(w15, 3)
+        s1 := bt_rotr32(w2, 17) ^ bt_rotr32(w2, 19) ^ ushr64(w2, 10)
+        ibuf_set(w, i, (ibuf_get(w, i - 16) +% s0 +% ibuf_get(w, i - 7) +% s1) & 0xFFFFFFFF)
+        i += 1
+    }
+    mut a := ibuf_get(h, 0); mut b := ibuf_get(h, 1); mut c := ibuf_get(h, 2); mut d := ibuf_get(h, 3)
+    mut e := ibuf_get(h, 4); mut f := ibuf_get(h, 5); mut g := ibuf_get(h, 6); mut hv := ibuf_get(h, 7)
+    mut r := 0
+    while r < 64 {
+        s1 := bt_rotr32(e, 6) ^ bt_rotr32(e, 11) ^ bt_rotr32(e, 25)
+        ch := (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+        t1 := (hv +% s1 +% ch +% ibuf_get(k, r) +% ibuf_get(w, r)) & 0xFFFFFFFF
+        s0 := bt_rotr32(a, 2) ^ bt_rotr32(a, 13) ^ bt_rotr32(a, 22)
+        maj := (a & b) ^ (a & c) ^ (b & c)
+        t2 := (s0 +% maj) & 0xFFFFFFFF
+        hv = g; g = f; f = e; e = (d +% t1) & 0xFFFFFFFF
+        d = c; c = b; b = a; a = (t1 +% t2) & 0xFFFFFFFF
+        r += 1
+    }
+    ibuf_set(h, 0, (ibuf_get(h, 0) +% a) & 0xFFFFFFFF)
+    ibuf_set(h, 1, (ibuf_get(h, 1) +% b) & 0xFFFFFFFF)
+    ibuf_set(h, 2, (ibuf_get(h, 2) +% c) & 0xFFFFFFFF)
+    ibuf_set(h, 3, (ibuf_get(h, 3) +% d) & 0xFFFFFFFF)
+    ibuf_set(h, 4, (ibuf_get(h, 4) +% e) & 0xFFFFFFFF)
+    ibuf_set(h, 5, (ibuf_get(h, 5) +% f) & 0xFFFFFFFF)
+    ibuf_set(h, 6, (ibuf_get(h, 6) +% g) & 0xFFFFFFFF)
+    ibuf_set(h, 7, (ibuf_get(h, 7) +% hv) & 0xFFFFFFFF)
+}
+
+fn bt_sha256_bytes_raw(data: ByteBuf, out32: ByteBuf) {
+    n := buf_len(data)
+    h := ibuf_new(8)
+    ibuf_push(h, 0x6a09e667); ibuf_push(h, 0xbb67ae85); ibuf_push(h, 0x3c6ef372); ibuf_push(h, 0xa54ff53a)
+    ibuf_push(h, 0x510e527f); ibuf_push(h, 0x9b05688c); ibuf_push(h, 0x1f83d9ab); ibuf_push(h, 0x5be0cd19)
+    k := bt_sha256_init_k()
+    w := ibuf_new(64)
+    mut zi := 0
+    while zi < 64 { ibuf_push(w, 0); zi += 1 }
+
+    mut off := 0
+    while off + 64 <= n {
+        bt_sha256_compress(h, k, w, data, off)
+        off += 64
+    }
+    rem := n - off
+    pad := buf_new(128)
+    mut ri := 0
+    while ri < rem { buf_push(pad, buf_get(data, off + ri)); ri += 1 }
+    buf_push(pad, 0x80)
+    pad_len := if rem >= 56 { 128 } else { 64 }
+    while buf_len(pad) < pad_len - 8 { buf_push(pad, 0) }
+    bits := n *% 8
+    buf_push(pad, ushr64(bits, 56) & 255); buf_push(pad, ushr64(bits, 48) & 255)
+    buf_push(pad, ushr64(bits, 40) & 255); buf_push(pad, ushr64(bits, 32) & 255)
+    buf_push(pad, ushr64(bits, 24) & 255); buf_push(pad, ushr64(bits, 16) & 255)
+    buf_push(pad, ushr64(bits, 8) & 255);  buf_push(pad, bits & 255)
+    bt_sha256_compress(h, k, w, pad, 0)
+    if pad_len == 128 { bt_sha256_compress(h, k, w, pad, 64) }
+
+    mut hi := 0
+    while hi < 8 {
+        hv := ibuf_get(h, hi)
+        buf_push(out32, ushr64(hv, 24) & 255)
+        buf_push(out32, ushr64(hv, 16) & 255)
+        buf_push(out32, ushr64(hv, 8) & 255)
+        buf_push(out32, hv & 255)
+        hi += 1
+    }
+    buf_free(move pad); buf_free(move w); buf_free(move k); buf_free(move h)
+}
+
+fn bt_sha256_bytes_hex(data: ByteBuf) -> str {
+    dig := buf_new(32)
+    bt_sha256_bytes_raw(data, dig)
+    hex := bt_att_bytes_to_hex_str(dig, 0, 32)
+    buf_free(move dig)
+    return hex
+}
+
+// ============================================================================
+// PART 3: Portable FIPS 180-4 SHA-512 (Ed25519 Core)
+// ============================================================================
+
+fn bt_rotr64(x: i64, n: i64) -> i64 {
+    return ushr64(x, n) | (x << (64 - n))
+}
+
+fn bt_sha512_init_k() -> IntBuf {
+    k := ibuf_new(80)
+    ibuf_push(k, 0x428a2f98d728ae22); ibuf_push(k, 0x7137449123ef65cd)
+    ibuf_push(k, 0xb5c0fbcfec4d3b2f); ibuf_push(k, 0xe9b5dba58189dbbc)
+    ibuf_push(k, 0x3956c25bf348b538); ibuf_push(k, 0x59f111f1b605d019)
+    ibuf_push(k, 0x923f82a4af194f9b); ibuf_push(k, 0xab1c5ed5da6d8118)
+    ibuf_push(k, 0xd807aa98a3030242); ibuf_push(k, 0x12835b0145706fbe)
+    ibuf_push(k, 0x243185be4ee4b28c); ibuf_push(k, 0x550c7dc3d5ffb4e2)
+    ibuf_push(k, 0x72be5d74f27b896f); ibuf_push(k, 0x80deb1fe3b1696b1)
+    ibuf_push(k, 0x9bdc06a725c71235); ibuf_push(k, 0xc19bf174cf692694)
+    ibuf_push(k, 0xe49b69c19ef14ad2); ibuf_push(k, 0xefbe4786384f25e3)
+    ibuf_push(k, 0x0fc19dc68b8cd5b5); ibuf_push(k, 0x240ca1cc77ac9c65)
+    ibuf_push(k, 0x2de92c6f592b0275); ibuf_push(k, 0x4a7484aa6ea6e483)
+    ibuf_push(k, 0x5cb0a9dcbd41fbd4); ibuf_push(k, 0x76f988da831153b5)
+    ibuf_push(k, 0x983e5152ee66dfab); ibuf_push(k, 0xa831c66d2db43210)
+    ibuf_push(k, 0xb00327c898fb213f); ibuf_push(k, 0xbf597fc7beef0ee4)
+    ibuf_push(k, 0xc6e00bf33da88fc2); ibuf_push(k, 0xd5a79147930aa725)
+    ibuf_push(k, 0x06ca6351e003826f); ibuf_push(k, 0x142929670a0e6e70)
+    ibuf_push(k, 0x27b70a8546d22ffc); ibuf_push(k, 0x2e1b21385c26c926)
+    ibuf_push(k, 0x4d2c6dfc5ac42aed); ibuf_push(k, 0x53380d139d95b3df)
+    ibuf_push(k, 0x650a73548baf63de); ibuf_push(k, 0x766a0abb3c77b2a8)
+    ibuf_push(k, 0x81c2c92e47edaee6); ibuf_push(k, 0x92722c851482353b)
+    ibuf_push(k, 0xa2bfe8a14cf10364); ibuf_push(k, 0xa81a664bbc423001)
+    ibuf_push(k, 0xc24b8b70d0f89791); ibuf_push(k, 0xc76c51a30654be30)
+    ibuf_push(k, 0xd192e819d6ef5218); ibuf_push(k, 0xd69906245565a910)
+    ibuf_push(k, 0xf40e35855771202a); ibuf_push(k, 0x106aa07032bbd1b8)
+    ibuf_push(k, 0x19a4c116b8d2d0c8); ibuf_push(k, 0x1e376c085141ab53)
+    ibuf_push(k, 0x2748774cdf8eeb99); ibuf_push(k, 0x34b0bcb5e19b48a8)
+    ibuf_push(k, 0x391c0cb3c5c95a63); ibuf_push(k, 0x4ed8aa4ae3418acb)
+    ibuf_push(k, 0x5b9cca4f7763e373); ibuf_push(k, 0x682e6ff3d6b2b8a3)
+    ibuf_push(k, 0x748f82ee5defb2fc); ibuf_push(k, 0x78a5636f43172f60)
+    ibuf_push(k, 0x84c87814a1f0ab72); ibuf_push(k, 0x8cc702081a6439ec)
+    ibuf_push(k, 0x90befffa23631e28); ibuf_push(k, 0xa4506cebde82bde9)
+    ibuf_push(k, 0xbef9a3f7b2c67915); ibuf_push(k, 0xc67178f2e372532b)
+    ibuf_push(k, 0xca273eceea26619c); ibuf_push(k, 0xd186b8c721c0c207)
+    ibuf_push(k, 0xeada7dd6cde0eb1e); ibuf_push(k, 0xf57d4f7fee6ed178)
+    ibuf_push(k, 0x06f067aa72176fba); ibuf_push(k, 0x0a637dc5a2c898a6)
+    ibuf_push(k, 0x113f9804bef90dae); ibuf_push(k, 0x1b710b35131c471b)
+    ibuf_push(k, 0x28db77f523047d84); ibuf_push(k, 0x32caab7b40c72493)
+    ibuf_push(k, 0x3c9ebe0a15c9bebc); ibuf_push(k, 0x431d67c49c100d4c)
+    ibuf_push(k, 0x4cc5d4becb3e42b6); ibuf_push(k, 0x597f299cfc657e2a)
+    ibuf_push(k, 0x5fcb6fab3ad6faec); ibuf_push(k, 0x6c44198c4a475817)
+    return k
+}
+
+fn bt_sha512_compress(h: IntBuf, k: IntBuf, w: IntBuf, blk: ByteBuf, off: i64) {
+    mut i := 0
+    while i < 16 {
+        o := off + i * 8
+        word := (buf_get(blk, o) << 56) | (buf_get(blk, o + 1) << 48)
+              | (buf_get(blk, o + 2) << 40) | (buf_get(blk, o + 3) << 32)
+              | (buf_get(blk, o + 4) << 24) | (buf_get(blk, o + 5) << 16)
+              | (buf_get(blk, o + 6) << 8)  | buf_get(blk, o + 7)
+        ibuf_set(w, i, word)
+        i += 1
+    }
+    while i < 80 {
+        w15 := ibuf_get(w, i - 15)
+        w2 := ibuf_get(w, i - 2)
+        s0 := bt_rotr64(w15, 1) ^ bt_rotr64(w15, 8) ^ ushr64(w15, 7)
+        s1 := bt_rotr64(w2, 19) ^ bt_rotr64(w2, 61) ^ ushr64(w2, 6)
+        ibuf_set(w, i, ibuf_get(w, i - 16) +% s0 +% ibuf_get(w, i - 7) +% s1)
+        i += 1
+    }
+    mut a := ibuf_get(h, 0); mut b := ibuf_get(h, 1); mut c := ibuf_get(h, 2); mut d := ibuf_get(h, 3)
+    mut e := ibuf_get(h, 4); mut f := ibuf_get(h, 5); mut g := ibuf_get(h, 6); mut hv := ibuf_get(h, 7)
+    mut r := 0
+    while r < 80 {
+        s1 := bt_rotr64(e, 14) ^ bt_rotr64(e, 18) ^ bt_rotr64(e, 41)
+        ch := (e & f) ^ ((e ^ -1) & g)
+        t1 := hv +% s1 +% ch +% ibuf_get(k, r) +% ibuf_get(w, r)
+        s0 := bt_rotr64(a, 28) ^ bt_rotr64(a, 34) ^ bt_rotr64(a, 39)
+        maj := (a & b) ^ (a & c) ^ (b & c)
+        t2 := s0 +% maj
+        hv = g; g = f; f = e; e = d +% t1
+        d = c; c = b; b = a; a = t1 +% t2
+        r += 1
+    }
+    ibuf_set(h, 0, ibuf_get(h, 0) +% a); ibuf_set(h, 1, ibuf_get(h, 1) +% b)
+    ibuf_set(h, 2, ibuf_get(h, 2) +% c); ibuf_set(h, 3, ibuf_get(h, 3) +% d)
+    ibuf_set(h, 4, ibuf_get(h, 4) +% e); ibuf_set(h, 5, ibuf_get(h, 5) +% f)
+    ibuf_set(h, 6, ibuf_get(h, 6) +% g); ibuf_set(h, 7, ibuf_get(h, 7) +% hv)
+}
+
+fn bt_sha512_bytes(data: ByteBuf, out64: ByteBuf) {
+    n := buf_len(data)
+    h := ibuf_new(8)
+    ibuf_push(h, 0x6a09e667f3bcc908); ibuf_push(h, 0xbb67ae8584caa73b)
+    ibuf_push(h, 0x3c6ef372fe94f82b); ibuf_push(h, 0xa54ff53a5f1d36f1)
+    ibuf_push(h, 0x510e527fade682d1); ibuf_push(h, 0x9b05688c2b3e6c1f)
+    ibuf_push(h, 0x1f83d9abfb41bd6b); ibuf_push(h, 0x5be0cd19137e2179)
+    k := bt_sha512_init_k()
+    w := ibuf_new(80)
+    mut zi := 0
+    while zi < 80 { ibuf_push(w, 0); zi += 1 }
+
+    mut off := 0
+    while off + 128 <= n {
+        bt_sha512_compress(h, k, w, data, off)
+        off += 128
+    }
+    rem := n - off
+    pad := buf_new(256)
+    mut ri := 0
+    while ri < rem { buf_push(pad, buf_get(data, off + ri)); ri += 1 }
+    buf_push(pad, 0x80)
+    pad_len := if rem >= 112 { 256 } else { 128 }
+    while buf_len(pad) < pad_len - 16 { buf_push(pad, 0) }
+    // High 64 bits of 128-bit bit-length = 0 (n < 2^60)
+    mut hi0 := 0
+    while hi0 < 8 { buf_push(pad, 0); hi0 += 1 }
+    bits := n *% 8
+    buf_push(pad, ushr64(bits, 56) & 255); buf_push(pad, ushr64(bits, 48) & 255)
+    buf_push(pad, ushr64(bits, 40) & 255); buf_push(pad, ushr64(bits, 32) & 255)
+    buf_push(pad, ushr64(bits, 24) & 255); buf_push(pad, ushr64(bits, 16) & 255)
+    buf_push(pad, ushr64(bits, 8) & 255);  buf_push(pad, bits & 255)
+    bt_sha512_compress(h, k, w, pad, 0)
+    if pad_len == 256 { bt_sha512_compress(h, k, w, pad, 128) }
+
+    mut hi := 0
+    while hi < 8 {
+        hv := ibuf_get(h, hi)
+        buf_push(out64, ushr64(hv, 56) & 255); buf_push(out64, ushr64(hv, 48) & 255)
+        buf_push(out64, ushr64(hv, 40) & 255); buf_push(out64, ushr64(hv, 32) & 255)
+        buf_push(out64, ushr64(hv, 24) & 255); buf_push(out64, ushr64(hv, 16) & 255)
+        buf_push(out64, ushr64(hv, 8) & 255);  buf_push(out64, hv & 255)
+        hi += 1
+    }
+    buf_free(move pad); buf_free(move w); buf_free(move k); buf_free(move h)
+}
+
+// ============================================================================
+// PART 4: Genuine RFC 8032 Ed25519 (16-Limb Radix-2^16 Field & Edwards Group)
+// ============================================================================
+
+fn gf_zero() -> IntBuf {
+    g := ibuf_new(16)
+    mut i := 0
+    while i < 16 { ibuf_push(g, 0); i += 1 }
+    return g
+}
+
+fn gf_set_const(dst: IntBuf, off: i64, c0: i64, c1: i64, c2: i64, c3: i64, c4: i64, c5: i64, c6: i64, c7: i64, c8: i64, c9: i64, c10: i64, c11: i64, c12: i64, c13: i64, c14: i64, c15: i64) {
+    ibuf_set(dst, off + 0, c0);   ibuf_set(dst, off + 1, c1);   ibuf_set(dst, off + 2, c2);   ibuf_set(dst, off + 3, c3)
+    ibuf_set(dst, off + 4, c4);   ibuf_set(dst, off + 5, c5);   ibuf_set(dst, off + 6, c6);   ibuf_set(dst, off + 7, c7)
+    ibuf_set(dst, off + 8, c8);   ibuf_set(dst, off + 9, c9);   ibuf_set(dst, off + 10, c10); ibuf_set(dst, off + 11, c11)
+    ibuf_set(dst, off + 12, c12); ibuf_set(dst, off + 13, c13); ibuf_set(dst, off + 14, c14); ibuf_set(dst, off + 15, c15)
+}
+
+fn gf_copy(dst: IntBuf, doff: i64, src: IntBuf, soff: i64) {
+    mut i := 0
+    while i < 16 { ibuf_set(dst, doff + i, ibuf_get(src, soff + i)); i += 1 }
+}
+
+fn gf_car(o: IntBuf, off: i64) {
+    mut i := 0
+    while i < 16 {
+        v := ibuf_get(o, off + i)
+        c := v >> 16
+        ibuf_set(o, off + i, v -% (c << 16))
+        if i < 15 {
+            ibuf_set(o, off + i + 1, ibuf_get(o, off + i + 1) +% c)
+        } else {
+            ibuf_set(o, off, ibuf_get(o, off) +% (c *% 38))
+        }
+        i += 1
+    }
+}
+
+fn gf_add(o: IntBuf, oo: i64, a: IntBuf, ao: i64, b: IntBuf, bo: i64) {
+    mut i := 0
+    while i < 16 {
+        ibuf_set(o, oo + i, ibuf_get(a, ao + i) +% ibuf_get(b, bo + i))
+        i += 1
+    }
+}
+
+fn gf_sub(o: IntBuf, oo: i64, a: IntBuf, ao: i64, b: IntBuf, bo: i64) {
+    mut i := 0
+    while i < 16 {
+        ibuf_set(o, oo + i, ibuf_get(a, ao + i) -% ibuf_get(b, bo + i))
+        i += 1
+    }
+}
+
+fn gf_mul(o: IntBuf, oo: i64, a: IntBuf, ao: i64, b: IntBuf, bo: i64) {
+    t := ibuf_new(32)
+    mut zi := 0
+    while zi < 32 { ibuf_push(t, 0); zi += 1 }
+    mut i := 0
+    while i < 16 {
+        ai := ibuf_get(a, ao + i)
+        mut j := 0
+        while j < 16 {
+            ibuf_set(t, i + j, ibuf_get(t, i + j) +% (ai *% ibuf_get(b, bo + j)))
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 15 {
+        ibuf_set(t, i, ibuf_get(t, i) +% (38 *% ibuf_get(t, i + 16)))
+        i += 1
+    }
+    i = 0
+    while i < 16 {
+        ibuf_set(o, oo + i, ibuf_get(t, i))
+        i += 1
+    }
+    buf_free(move t)
+    gf_car(o, oo)
+    gf_car(o, oo)
+}
+
+fn gf_sq(o: IntBuf, oo: i64, a: IntBuf, ao: i64) {
+    gf_mul(o, oo, a, ao, a, ao)
+}
+
+fn gf_sel(p: IntBuf, po: i64, q: IntBuf, qo: i64, b: i64) {
+    mask := 0 -% (b & 1)
+    mut i := 0
+    while i < 16 {
+        pv := ibuf_get(p, po + i)
+        qv := ibuf_get(q, qo + i)
+        t := mask & (pv ^ qv)
+        ibuf_set(p, po + i, pv ^ t)
+        ibuf_set(q, qo + i, qv ^ t)
+        i += 1
+    }
+}
+
+// Canonical pack mod p = 2^255 - 19 into 32 little-endian bytes
+fn gf_pack(out32: ByteBuf, ooff: i64, n: IntBuf, noff: i64) {
+    t := gf_zero()
+    m := gf_zero()
+    gf_copy(t, 0, n, noff)
+    gf_car(t, 0); gf_car(t, 0); gf_car(t, 0)
+    mut pass_i := 0
+    while pass_i < 2 {
+        ibuf_set(m, 0, ibuf_get(t, 0) -% 0xFFED)
+        mut i := 1
+        while i < 15 {
+            prev := ibuf_get(m, i - 1)
+            ibuf_set(m, i, ibuf_get(t, i) -% 0xFFFF -% ((prev >> 16) & 1))
+            ibuf_set(m, i - 1, prev & 0xFFFF)
+            i += 1
+        }
+        p14 := ibuf_get(m, 14)
+        ibuf_set(m, 15, ibuf_get(t, 15) -% 0x7FFF -% ((p14 >> 16) & 1))
+        ibuf_set(m, 14, p14 & 0xFFFF)
+        b := (ibuf_get(m, 15) >> 16) & 1
+        gf_sel(t, 0, m, 0, 1 - b)
+        pass_i += 1
+    }
+    mut i := 0
+    while i < 16 {
+        v := ibuf_get(t, i)
+        buf_set(out32, ooff + i * 2, v & 255)
+        buf_set(out32, ooff + i * 2 + 1, ushr64(v, 8) & 255)
+        i += 1
+    }
+    buf_free(move m); buf_free(move t)
+}
+
+// Unpack 32 LE bytes into gf (clears bit 255) and return true iff canonical (< 2^255 - 19)
+fn gf_unpack_canonical(o: IntBuf, oo: i64, inp: ByteBuf, ioff: i64) -> bool {
+    mut i := 0
+    while i < 16 {
+        v := buf_get(inp, ioff + i * 2) | (buf_get(inp, ioff + i * 2 + 1) << 8)
+        ibuf_set(o, oo + i, v)
+        i += 1
+    }
+    ibuf_set(o, oo + 15, ibuf_get(o, oo + 15) & 0x7FFF)
+    // Check canonicality: reject if y >= 2^255 - 19
+    if ibuf_get(o, oo + 15) == 0x7FFF {
+        mut all_ff := true
+        mut k := 1
+        while k < 15 {
+            if ibuf_get(o, oo + k) != 0xFFFF { all_ff = false }
+            k += 1
+        }
+        if all_ff and ibuf_get(o, oo) >= 0xFFED { return false }
+    }
+    return true
+}
+
+fn gf_inv(o: IntBuf, oo: i64, inp: IntBuf, ioff: i64) {
+    c := gf_zero()
+    gf_copy(c, 0, inp, ioff)
+    mut a := 253
+    while a >= 0 {
+        gf_sq(c, 0, c, 0)
+        if a != 2 and a != 4 {
+            gf_mul(c, 0, c, 0, inp, ioff)
+        }
+        a -= 1
+    }
+    gf_copy(o, oo, c, 0)
+    buf_free(move c)
+}
+
+fn gf_pow2523(o: IntBuf, oo: i64, inp: IntBuf, ioff: i64) {
+    c := gf_zero()
+    gf_copy(c, 0, inp, ioff)
+    mut a := 250
+    while a >= 0 {
+        gf_sq(c, 0, c, 0)
+        if a != 1 {
+            gf_mul(c, 0, c, 0, inp, ioff)
+        }
+        a -= 1
+    }
+    gf_copy(o, oo, c, 0)
+    buf_free(move c)
+}
+
+fn gf_neq(a: IntBuf, ao: i64, b: IntBuf, bo: i64) -> bool {
+    ba := buf_new(32); bb := buf_new(32)
+    mut zi := 0
+    while zi < 32 { buf_push(ba, 0); buf_push(bb, 0); zi += 1 }
+    gf_pack(ba, 0, a, ao)
+    gf_pack(bb, 0, b, bo)
+    eq := bt_ct_eq_u8_buf(ba, 0, bb, 0, 32)
+    buf_free(move bb); buf_free(move ba)
+    return not eq
+}
+
+fn gf_par(a: IntBuf, ao: i64) -> i64 {
+    d := buf_new(32)
+    mut zi := 0
+    while zi < 32 { buf_push(d, 0); zi += 1 }
+    gf_pack(d, 0, a, ao)
+    bit := buf_get(d, 0) & 1
+    buf_free(move d)
+    return bit
+}
+
+// Extended twisted Edwards point: 64 words = [X(0..15), Y(16..31), Z(32..47), T(48..63)]
+fn ed_pt_new() -> IntBuf {
+    p := ibuf_new(64)
+    mut i := 0
+    while i < 64 { ibuf_push(p, 0); i += 1 }
+    return p
+}
+
+fn ed_pt_set_identity(p: IntBuf) {
+    mut i := 0
+    while i < 64 { ibuf_set(p, i, 0); i += 1 }
+    ibuf_set(p, 16, 1) // Y = 1
+    ibuf_set(p, 32, 1) // Z = 1
+}
+
+fn ed_pt_set_base(p: IntBuf) {
+    ed_pt_set_identity(p)
+    gf_set_const(p, 0,  0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169)
+    gf_set_const(p, 16, 0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666)
+    gf_mul(p, 48, p, 0, p, 16)
+}
+
+fn ed_cswap(p: IntBuf, q: IntBuf, b: i64) {
+    gf_sel(p, 0, q, 0, b)
+    gf_sel(p, 16, q, 16, b)
+    gf_sel(p, 32, q, 32, b)
+    gf_sel(p, 48, q, 48, b)
+}
+
+// Unified complete twisted Edwards addition (`p = p + q`, works for doubling too)
+fn ed_add(p: IntBuf, q: IntBuf) {
+    tmp := ibuf_new(16 * 9)
+    mut zi := 0
+    while zi < 144 { ibuf_push(tmp, 0); zi += 1 }
+    // Slots: a=0, b=16, c=32, d=48, e=64, f=80, g=96, h=112, t=128
+    gf_sub(tmp, 0, p, 16, p, 0)     // a = Y1 - X1
+    gf_sub(tmp, 128, q, 16, q, 0)   // t = Y2 - X2
+    gf_mul(tmp, 0, tmp, 0, tmp, 128) // a = (Y1-X1)(Y2-X2)
+    gf_add(tmp, 16, p, 0, p, 16)    // b = Y1 + X1
+    gf_add(tmp, 128, q, 0, q, 16)   // t = Y2 + X2
+    gf_mul(tmp, 16, tmp, 16, tmp, 128) // b = (Y1+X1)(Y2+X2)
+    gf_mul(tmp, 32, p, 48, q, 48)   // c = T1 * T2
+    // D2 = 2*d mod p
+    gf_set_const(tmp, 128, 0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406)
+    gf_mul(tmp, 32, tmp, 32, tmp, 128) // c = 2d * T1 * T2
+    gf_mul(tmp, 48, p, 32, q, 32)   // d = Z1 * Z2
+    gf_add(tmp, 48, tmp, 48, tmp, 48) // d = 2 * Z1 * Z2
+    gf_sub(tmp, 64, tmp, 16, tmp, 0)  // e = b - a
+    gf_sub(tmp, 80, tmp, 48, tmp, 32) // f = d - c
+    gf_add(tmp, 96, tmp, 48, tmp, 32) // g = d + c
+    gf_add(tmp, 112, tmp, 16, tmp, 0) // h = b + a
+    gf_mul(p, 0, tmp, 64, tmp, 80)    // X3 = e * f
+    gf_mul(p, 16, tmp, 96, tmp, 112)  // Y3 = g * h
+    gf_mul(p, 48, tmp, 64, tmp, 112)  // T3 = e * h
+    gf_mul(p, 32, tmp, 80, tmp, 96)   // Z3 = f * g
+    buf_free(move tmp)
+}
+
+// Constant-time scalar multiplication `out = s * base_pt` (`s` is 32 LE bytes)
+fn ed_scalarmult(out_p: IntBuf, base_pt: IntBuf, s: ByteBuf, soff: i64) {
+    q := ed_pt_new()
+    mut ci := 0
+    while ci < 64 { ibuf_set(q, ci, ibuf_get(base_pt, ci)); ci += 1 }
+    ed_pt_set_identity(out_p)
+    mut i := 255
+    while i >= 0 {
+        b := ushr64(buf_get(s, soff + (i >> 3)), i & 7) & 1
+        ed_cswap(out_p, q, b)
+        ed_add(q, out_p)
+        ed_add(out_p, out_p)
+        ed_cswap(out_p, q, b)
+        i -= 1
+    }
+    buf_free(move q)
+}
+
+fn ed_scalarbase(out_p: IntBuf, s: ByteBuf, soff: i64) {
+    bp := ed_pt_new()
+    ed_pt_set_base(bp)
+    ed_scalarmult(out_p, bp, s, soff)
+    buf_free(move bp)
+}
+
+fn ed_pack(out32: ByteBuf, ooff: i64, p: IntBuf) {
+    zi := gf_zero(); tx := gf_zero(); ty := gf_zero()
+    gf_inv(zi, 0, p, 32)
+    gf_mul(tx, 0, p, 0, zi, 0)
+    gf_mul(ty, 0, p, 16, zi, 0)
+    gf_pack(out32, ooff, ty, 0)
+    top := buf_get(out32, ooff + 31) ^ (gf_par(tx, 0) << 7)
+    buf_set(out32, ooff + 31, top)
+    buf_free(move ty); buf_free(move tx); buf_free(move zi)
+}
+
+// Reject the 8 Curve25519 small-order (torsion) points (including identity O = (0, 1)) via `8*P == O` (CWE-347)
+fn ed_is_small_order(p: IntBuf) -> bool {
+    t := ed_pt_new()
+    mut i := 0
+    while i < 64 { ibuf_set(t, i, ibuf_get(p, i)); i += 1 }
+    ed_add(t, t)
+    ed_add(t, t)
+    ed_add(t, t)
+    z := gf_zero()
+    // Projective identity has X == 0 and Y == Z
+    is_id := (not gf_neq(t, 0, z, 0)) and (not gf_neq(t, 16, t, 32))
+    buf_free(move z); buf_free(move t)
+    return is_id
+}
+
+// Decompress public key `pk32` into negated point `-A` for verification (`S*B + h*(-A) == R`)
+fn ed_unpackneg(r: IntBuf, pk32: ByteBuf, pkoff: i64) -> bool {
+    ed_pt_set_identity(r)
+    if not gf_unpack_canonical(r, 16, pk32, pkoff) { return false }
+    tmp := ibuf_new(16 * 10)
+    mut zi := 0
+    while zi < 160 { ibuf_push(tmp, 0); zi += 1 }
+    // Slots: num=0, den=16, den2=32, den4=48, den6=64, t=80, chk=96, d=112, one=128, im=144
+    gf_set_const(tmp, 112, 0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203)
+    ibuf_set(tmp, 128, 1)
+    gf_set_const(tmp, 144, 0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83)
+
+    gf_sq(tmp, 0, r, 16)             // num = y^2
+    gf_mul(tmp, 16, tmp, 0, tmp, 112) // den = d * y^2
+    gf_sub(tmp, 0, tmp, 0, tmp, 128) // num = y^2 - 1
+    gf_add(tmp, 16, tmp, 16, tmp, 128) // den = d * y^2 + 1
+
+    gf_sq(tmp, 32, tmp, 16)          // den2 = den^2
+    gf_sq(tmp, 48, tmp, 32)          // den4 = den^4
+    gf_mul(tmp, 64, tmp, 48, tmp, 32) // den6 = den^6
+    gf_mul(tmp, 80, tmp, 64, tmp, 0) // t = den6 * num
+    gf_mul(tmp, 80, tmp, 80, tmp, 16) // t = den7 * num
+    gf_pow2523(tmp, 80, tmp, 80)     // t = (num * den7)^((p-5)/8)
+    gf_mul(tmp, 80, tmp, 80, tmp, 0) // t *= num
+    gf_mul(tmp, 80, tmp, 80, tmp, 32) // t *= den2
+    gf_mul(r, 0, tmp, 80, tmp, 16)   // X = t * den
+
+    gf_sq(tmp, 96, r, 0)             // chk = X^2
+    gf_mul(tmp, 96, tmp, 96, tmp, 16) // chk = den * X^2
+    if gf_neq(tmp, 96, tmp, 0) {
+        gf_mul(r, 0, r, 0, tmp, 144) // X *= sqrt(-1)
+    }
+    gf_sq(tmp, 96, r, 0)
+    gf_mul(tmp, 96, tmp, 96, tmp, 16)
+    if gf_neq(tmp, 96, tmp, 0) {
+        buf_free(move tmp)
+        return false
+    }
+
+    sign_bit := ushr64(buf_get(pk32, pkoff + 31), 7) & 1
+    // Reject non-canonical X == 0 with sign_bit == 1
+    zero_gf := gf_zero()
+    x_is_zero := not gf_neq(r, 0, zero_gf, 0)
+    if x_is_zero and sign_bit == 1 {
+        buf_free(move zero_gf); buf_free(move tmp)
+        return false
+    }
+    if gf_par(r, 0) == sign_bit {
+        gf_sub(r, 0, zero_gf, 0, r, 0)
+    }
+    gf_mul(r, 48, r, 0, r, 16) // T = X * Y
+    buf_free(move zero_gf); buf_free(move tmp)
+    if ed_is_small_order(r) { return false }
+    return true
+}
+
+fn ed_l_byte(idx: i64) -> i64 {
+    if idx == 0  { return 0xed }; if idx == 1  { return 0xd3 }; if idx == 2  { return 0xf5 }; if idx == 3  { return 0x5c }
+    if idx == 4  { return 0x1a }; if idx == 5  { return 0x63 }; if idx == 6  { return 0x12 }; if idx == 7  { return 0x58 }
+    if idx == 8  { return 0xd6 }; if idx == 9  { return 0x9c }; if idx == 10 { return 0xf7 }; if idx == 11 { return 0xa2 }
+    if idx == 12 { return 0xde }; if idx == 13 { return 0xf9 }; if idx == 14 { return 0xde }; if idx == 15 { return 0x14 }
+    if idx == 31 { return 0x10 }
+    return 0
+}
+
+// Constant-time strict `s < L` check via borrow propagation (RFC 8032 malleability protection)
+fn ed_scalar_lt_l(s: ByteBuf, soff: i64) -> bool {
+    mut borrow := 0
+    mut i := 0
+    while i < 32 {
+        diff := buf_get(s, soff + i) -% ed_l_byte(i) -% borrow
+        borrow = ushr64(diff, 63) & 1
+        i += 1
+    }
+    return borrow == 1
+}
+
+// Reduce 64-word `x` modulo group order `L` into 32 LE bytes `r` (TweetNaCl exact algorithm)
+fn ed_mod_l(r: ByteBuf, roff: i64, x: IntBuf) {
+    mut i := 63
+    while i >= 32 {
+        mut carry := 0
+        mut j := i - 32
+        k := i - 12
+        while j < k {
+            xv := ibuf_get(x, j) +% carry -% (16 *% ibuf_get(x, i) *% ed_l_byte(j - (i - 32)))
+            carry = (xv +% 128) >> 8
+            ibuf_set(x, j, xv -% (carry << 8))
+            j += 1
+        }
+        ibuf_set(x, j, ibuf_get(x, j) +% carry)
+        ibuf_set(x, i, 0)
+        i -= 1
+    }
+    mut carry2 := 0
+    q31 := ibuf_get(x, 31) >> 4
+    mut j2 := 0
+    while j2 < 32 {
+        xv := ibuf_get(x, j2) +% carry2 -% (q31 *% ed_l_byte(j2))
+        carry2 = xv >> 8
+        ibuf_set(x, j2, xv & 255)
+        j2 += 1
+    }
+    j2 = 0
+    while j2 < 32 {
+        ibuf_set(x, j2, ibuf_get(x, j2) -% (carry2 *% ed_l_byte(j2)))
+        j2 += 1
+    }
+    j2 = 0
+    while j2 < 32 {
+        v := ibuf_get(x, j2)
+        ibuf_set(x, j2 + 1, ibuf_get(x, j2 + 1) +% (v >> 8))
+        buf_set(r, roff + j2, v & 255)
+        j2 += 1
+    }
+}
+
+fn ed_reduce64(h64: ByteBuf) {
+    x := ibuf_new(64)
+    mut i := 0
+    while i < 64 { ibuf_push(x, buf_get(h64, i)); i += 1 }
+    ed_mod_l(h64, 0, x)
+    buf_free(move x)
+}
+
+// Derive 32-byte Ed25519 public key from 32-byte secret seed
+fn bt_ed25519_pubkey(seed32: ByteBuf, pk_out32: ByteBuf) -> bool {
+    if buf_len(seed32) != 32 { return false }
+    az := buf_new(64)
+    bt_sha512_bytes(seed32, az)
+    buf_set(az, 0, buf_get(az, 0) & 248)
+    buf_set(az, 31, (buf_get(az, 31) & 127) | 64)
+    p := ed_pt_new()
+    ed_scalarbase(p, az, 0)
+    while buf_len(pk_out32) < 32 { buf_push(pk_out32, 0) }
+    ed_pack(pk_out32, 0, p)
+    bt_wipe_buf(az)
+    buf_free(move p); buf_free(move az)
+    return true
+}
+
+// RFC 8032 deterministic Ed25519 signature (`sig_out64 = R(32) || S(32)`)
+fn bt_ed25519_sign(seed32: ByteBuf, msg: ByteBuf, sig_out64: ByteBuf, pk_out32: ByteBuf) -> bool {
+    if buf_len(seed32) != 32 { return false }
+    az := buf_new(64)
+    bt_sha512_bytes(seed32, az)
+    buf_set(az, 0, buf_get(az, 0) & 248)
+    buf_set(az, 31, (buf_get(az, 31) & 127) | 64)
+
+    p := ed_pt_new()
+    ed_scalarbase(p, az, 0)
+    while buf_len(pk_out32) < 32 { buf_push(pk_out32, 0) }
+    ed_pack(pk_out32, 0, p)
+
+    mlen := buf_len(msg)
+    // r = SHA512(az[32..64] || msg) mod L
+    rbuf := buf_new(32 + mlen + 4)
+    mut i := 32
+    while i < 64 { buf_push(rbuf, buf_get(az, i)); i += 1 }
+    i = 0
+    while i < mlen { buf_push(rbuf, buf_get(msg, i)); i += 1 }
+    rhash := buf_new(64)
+    bt_sha512_bytes(rbuf, rhash)
+    buf_free(move rbuf)
+    ed_reduce64(rhash)
+
+    ed_scalarbase(p, rhash, 0)
+    while buf_len(sig_out64) < 64 { buf_push(sig_out64, 0) }
+    ed_pack(sig_out64, 0, p)
+
+    // h = SHA512(R || pk || msg) mod L
+    hbuf := buf_new(64 + mlen + 4)
+    i = 0
+    while i < 32 { buf_push(hbuf, buf_get(sig_out64, i)); i += 1 }
+    i = 0
+    while i < 32 { buf_push(hbuf, buf_get(pk_out32, i)); i += 1 }
+    i = 0
+    while i < mlen { buf_push(hbuf, buf_get(msg, i)); i += 1 }
+    hhash := buf_new(64)
+    bt_sha512_bytes(hbuf, hhash)
+    buf_free(move hbuf)
+    ed_reduce64(hhash)
+
+    // S = (r + h * a) mod L
+    x := ibuf_new(64)
+    i = 0
+    while i < 32 { ibuf_push(x, buf_get(rhash, i)); i += 1 }
+    while i < 64 { ibuf_push(x, 0); i += 1 }
+    i = 0
+    while i < 32 {
+        hi := buf_get(hhash, i)
+        mut j := 0
+        while j < 32 {
+            ibuf_set(x, i + j, ibuf_get(x, i + j) +% (hi *% buf_get(az, j)))
+            j += 1
+        }
+        i += 1
+    }
+    ed_mod_l(sig_out64, 32, x)
+
+    bt_wipe_ibuf(x); bt_wipe_buf(rhash); bt_wipe_buf(az)
+    buf_free(move x); buf_free(move hhash); buf_free(move rhash)
+    buf_free(move p); buf_free(move az)
+    return true
+}
+
+// RFC 8032 strict Ed25519 signature verification (constant-time tag check + S < L + torsion rejection on A and R)
+fn bt_ed25519_verify(pk32: ByteBuf, msg: ByteBuf, sig64: ByteBuf) -> bool {
+    if buf_len(pk32) != 32 or buf_len(sig64) != 64 { return false }
+    if not ed_scalar_lt_l(sig64, 32) { return false }
+
+    // Reject invalid or small-order R component in signature
+    r_chk := ed_pt_new()
+    r_ok := ed_unpackneg(r_chk, sig64, 0)
+    buf_free(move r_chk)
+    if not r_ok { return false }
+
+    p := ed_pt_new()
+    if not ed_unpackneg(p, pk32, 0) {
+        buf_free(move p)
+        return false
+    }
+
+    mlen := buf_len(msg)
+    hbuf := buf_new(64 + mlen + 4)
+    mut i := 0
+    while i < 32 { buf_push(hbuf, buf_get(sig64, i)); i += 1 }
+    i = 0
+    while i < 32 { buf_push(hbuf, buf_get(pk32, i)); i += 1 }
+    i = 0
+    while i < mlen { buf_push(hbuf, buf_get(msg, i)); i += 1 }
+    hhash := buf_new(64)
+    bt_sha512_bytes(hbuf, hhash)
+    buf_free(move hbuf)
+    ed_reduce64(hhash)
+
+    q := ed_pt_new()
+    ed_scalarmult(p, p, hhash, 0)
+    ed_scalarbase(q, sig64, 32)
+    ed_add(p, q)
+
+    t32 := buf_new(32)
+    i = 0
+    while i < 32 { buf_push(t32, 0); i += 1 }
+    ed_pack(t32, 0, p)
+    ok := bt_ct_eq_u8_buf(t32, 0, sig64, 0, 32)
+
+    buf_free(move t32); buf_free(move q); buf_free(move hhash); buf_free(move p)
+    return ok
+}
+
+fn bt_ed25519_verify_hex(pk_hex: str, payload: str, sig_hex: str) -> bool {
+    if str_len(pk_hex) != 64 or str_len(sig_hex) != 128 { return false }
+    pk := buf_new(32); sig := buf_new(64); msg := buf_new(str_len(payload) + 4)
+    ok_hex := bt_att_hex_to_bytes(pk_hex, pk) and bt_att_hex_to_bytes(sig_hex, sig)
+    if not ok_hex {
+        buf_free(move msg); buf_free(move sig); buf_free(move pk)
+        return false
+    }
+    buf_push_str(msg, payload)
+    ok := bt_ed25519_verify(pk, msg, sig)
+    buf_free(move msg); buf_free(move sig); buf_free(move pk)
+    return ok
+}
+
+// ============================================================================
+// PART 5: Static Capability Extraction & Compile-Time Policy Gate (E0726/E0727)
+// ============================================================================
+
+// Capability bitmask:
+//   1  = fs
+//   2  = net
+//   4  = exec
+//   8  = ffi_unsafe
+//   16 = gpu
+fn bt_att_cap_for_call(pool: ByteBuf, soff: i64, slen: i64) -> i64 {
+    if slen >= 9 and (pool_str_eq_lit(pool, soff, 9, "pool_str_") or pool_str_eq_lit(pool, soff, 9, "pool_fnv_")) {
+        return 0
+    }
+    if slen >= 12 and pool_str_eq_lit(pool, soff, 12, "pool_intern_") {
+        return 0
+    }
+    return v2_required_cap_for_call(pool, soff, slen)
+}
+
+fn bt_att_scan_node_caps(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, nid: i64, depth: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    // Fail closed (all caps = 31) on adversarial nesting depth > 128!
+    if depth > 128 { return 31 }
+    k := ast_kind(nodes, nid)
+    nd := depth + 1
+    mut caps := 0
+    if k == nk_unsafe_block() {
+        return 8 | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+    }
+    if k == nk_call() {
+        caps = caps | bt_att_cap_for_call(pool, ast_get(nodes, nid, 1), ast_get(nodes, nid, 2))
+        aoff := ast_get(nodes, nid, 3); acnt := ast_get(nodes, nid, 4)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            caps = caps | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, ca, 4), nd)
+            i += 1
+        }
+        return caps
+    }
+    if k == nk_method_call() {
+        caps = caps | bt_att_cap_for_call(pool, ast_get(nodes, nid, 2), ast_get(nodes, nid, 3))
+        caps = caps | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+        aoff := ast_get(nodes, nid, 4); acnt := ast_get(nodes, nid, 5)
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            caps = caps | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, ca, 4), nd)
+            i += 1
+        }
+        return caps
+    }
+    if k == nk_block() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            caps = caps | bt_att_scan_node_caps(pool, nodes, extra, ibuf_get(extra, off + i), nd)
+            i += 1
+        }
+        return caps | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+    }
+    if k == nk_var_decl() { return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 5), nd) }
+    if k == nk_tuple_destruct() { return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd) }
+    if k == nk_shared_decl() { return 8 | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 4), nd) }
+    if k == nk_assign() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 2), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+    }
+    if k == nk_if() or k == nk_if_expr() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 2), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+    }
+    if k == nk_while() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 2), nd)
+    }
+    if k == nk_for_range() or k == nk_par_for_range() {
+        p_bit := if k == nk_par_for_range() { 8 } else { 0 }
+        return p_bit
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 4), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 5), nd)
+    }
+    if k == nk_for_each() or k == nk_par_for_each() {
+        p_bit := if k == nk_par_for_each() { 8 } else { 0 }
+        return p_bit
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 4), nd)
+    }
+    if k == nk_table_alloc() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+    }
+    if k == nk_return() or k == nk_expr_stmt() or k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_defer() or k == nk_await() or k == nk_comptime_expr() or k == nk_comptime_block() or k == nk_resume_expr() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+    }
+    if k == nk_spawn() {
+        return 8 | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+    }
+    if k == nk_unary() { return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 2), nd) }
+    if k == nk_binary() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 2), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+    }
+    if k == nk_or_return() or k == nk_index() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 2), nd)
+    }
+    if k == nk_in_range() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 2), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 4), nd)
+    }
+    if k == nk_tuple() or k == nk_fstr() or k == nk_list_lit() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            caps = caps | bt_att_scan_node_caps(pool, nodes, extra, ibuf_get(extra, off + i), nd)
+            i += 1
+        }
+        return caps
+    }
+    if k == nk_list_comp() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 4), nd)
+             | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 5), nd)
+    }
+    if k == nk_lambda() {
+        return bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 3), nd)
+    }
+    if k == nk_match() {
+        caps = bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+        aoff := ast_get(nodes, nid, 2); acnt := ast_get(nodes, nid, 3)
+        mut i := 0
+        while i < acnt {
+            arm := ibuf_get(extra, aoff + i)
+            caps = caps | bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, arm, 5), nd)
+            i += 1
+        }
+        return caps
+    }
+    if k == nk_handle_expr() {
+        caps = bt_att_scan_node_caps(pool, nodes, extra, ast_get(nodes, nid, 1), nd)
+        aoff := ast_get(nodes, nid, 2); acnt := ast_get(nodes, nid, 3)
+        mut i := 0
+        while i < acnt {
+            caps = caps | bt_att_scan_node_caps(pool, nodes, extra, ibuf_get(extra, aoff + i * 6 + 5), nd)
+            i += 1
+        }
+        return caps
+    }
+    if k == nk_int() or k == nk_float() or k == nk_dec() or k == nk_bool() or k == nk_str() or k == nk_secret_str() or k == nk_ident() or k == nk_move_ident() or k == nk_enum_lit() or k == nk_break() or k == nk_continue() {
+        return 0
+    }
+    // Fail closed on any future/unrecognized AST expression or statement node
+    return 31
+}
+
+fn bt_attest_extract_caps(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf) -> i64 {
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    mut caps := 0
+    mut fi := 0
+    while fi < f_cnt {
+        fo := f_base + fi * 10
+        flags := ibuf_get(sym, fo + 9)
+        if (flags & (fnflag_unsafe() | fnflag_extern())) != 0 { caps = caps | 8 }
+        if (flags & (fnflag_gpu() | fnflag_shader())) != 0 { caps = caps | 16 }
+        fnid := ibuf_get(sym, fo + 2)
+        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        if body > 0 {
+            caps = caps | bt_att_scan_node_caps(pool, nodes, extra, body, 0)
+        }
+        fi += 1
+    }
+    bt_ext_set(sym, btext_attest_caps(), caps)
+    return caps
+}
+
+fn bt_att_find_comptime_lit(pool: ByteBuf, sym: IntBuf, name: str) -> i64 {
+    cbase := ibuf_get(sym, 20)
+    ccnt := ibuf_get(sym, 21)
+    if cbase <= 0 or ccnt <= 0 { return -1 }
+    nlen := str_len(name)
+    mut i := 0
+    while i < ccnt {
+        off := cbase + i * 6
+        if ibuf_get(sym, off + 1) == nlen and pool_str_eq_lit(pool, ibuf_get(sym, off), nlen, name) {
+            return off
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Compile-time SLSA-4 capability & cryptographic signature policy gate
+fn bt_attest_verify_module(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf) -> bool {
+    actual_caps := bt_attest_extract_caps(pool, nodes, extra, sym)
+
+    // 1. Enforce `comptime AXON_ATTEST_MAX_CAPS = <mask>` if declared in module -> E0726 (fail closed on non-int!)
+    mc_off := bt_att_find_comptime_lit(pool, sym, "AXON_ATTEST_MAX_CAPS")
+    if mc_off >= 0 {
+        if ibuf_get(sym, mc_off + 2) != ty_int() {
+            bt_record_err(sym, 0, 726)
+            return false
+        }
+        max_caps := ibuf_get(sym, mc_off + 3)
+        if max_caps < 0 or (actual_caps & (-1 ^ max_caps)) != 0 {
+            bt_record_err(sym, 0, 726)
+            return false
+        }
+    }
+
+    // 2. Enforce compile-time Ed25519 signature pin if `AXON_ATTEST_PUBKEY` + `AXON_ATTEST_PAYLOAD` + `AXON_ATTEST_SIG` declared -> E0727
+    pk_off := bt_att_find_comptime_lit(pool, sym, "AXON_ATTEST_PUBKEY")
+    pl_off := bt_att_find_comptime_lit(pool, sym, "AXON_ATTEST_PAYLOAD")
+    sg_off := bt_att_find_comptime_lit(pool, sym, "AXON_ATTEST_SIG")
+    if pk_off >= 0 or sg_off >= 0 {
+        if pk_off < 0 or pl_off < 0 or sg_off < 0 {
+            bt_record_err(sym, 0, 727)
+            return false
+        }
+        if ibuf_get(sym, pk_off + 2) != ty_str() or ibuf_get(sym, pl_off + 2) != ty_str() or ibuf_get(sym, sg_off + 2) != ty_str() {
+            bt_record_err(sym, 0, 727)
+            return false
+        }
+        pk_s := buf_slice_str(pool, ibuf_get(sym, pk_off + 3), ibuf_get(sym, pk_off + 3) + ibuf_get(sym, pk_off + 4))
+        pl_s := buf_slice_str(pool, ibuf_get(sym, pl_off + 3), ibuf_get(sym, pl_off + 3) + ibuf_get(sym, pl_off + 4))
+        sg_s := buf_slice_str(pool, ibuf_get(sym, sg_off + 3), ibuf_get(sym, sg_off + 3) + ibuf_get(sym, sg_off + 4))
+        if not bt_ed25519_verify_hex(pk_s, pl_s, sg_s) {
+            bt_record_err(sym, 0, 727)
+            return false
+        }
+    }
+    return true
+}
+
+// ============================================================================
+// PART 6: SLSA-4 `.axatt` Manifest Emission & Fail-Closed CLI Verifier
+// ============================================================================
+
+fn bt_att_format_caps_csv(caps: i64, out: ByteBuf) {
+    mut first := true
+    if (caps & 1) != 0  { buf_push_str(out, "fs"); first = false }
+    if (caps & 2) != 0  { if not first { buf_push(out, 44) }; buf_push_str(out, "net"); first = false }
+    if (caps & 4) != 0  { if not first { buf_push(out, 44) }; buf_push_str(out, "exec"); first = false }
+    if (caps & 8) != 0  { if not first { buf_push(out, 44) }; buf_push_str(out, "ffi_unsafe"); first = false }
+    if (caps & 16) != 0 { if not first { buf_push(out, 44) }; buf_push_str(out, "gpu"); first = false }
+    if first { buf_push_str(out, "none") }
+}
+
+fn bt_att_build_canonical_payload(out: ByteBuf, sha256_hex: str, target_name: str, opt_level: i64, shield: i64, caps_mask: i64, no_alloc_cnt: i64, smt_proofs: i64) {
+    buf_push_str(out, "schema=axon-slsa4-v1|sha256=")
+    buf_push_str(out, sha256_hex)
+    buf_push_str(out, "|target=")
+    buf_push_str(out, target_name)
+    buf_push_str(out, f"|opt={opt_level}|shield={shield}|caps_mask={caps_mask}|caps=")
+    bt_att_format_caps_csv(caps_mask, out)
+    buf_push_str(out, f"|taint_clean=1|no_alloc={no_alloc_cnt}|smt_proofs={smt_proofs}")
+}
+
+fn bt_att_is_safe_target_name(s: str) -> bool {
+    n := str_len(s)
+    if n <= 0 or n > 160 { return false }
+    mut i := 0
+    while i < n {
+        ch := str_byte(s, i)
+        // Forbid payload delimiter `|`, `=`, quote `"`, backslash `\`, and control chars
+        if ch < 32 or ch > 126 or ch == 124 or ch == 61 or ch == 34 or ch == 92 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn bt_att_read_hex_file(path: str, expected_len: i64) -> str {
+    raw := fs_read_file(path) or buf_new(0)
+    n := buf_len(raw)
+    if n < expected_len {
+        bt_wipe_buf(raw); buf_free(move raw)
+        return ""
+    }
+    mut s := 0
+    mut e := n
+    while s < e and (buf_get(raw, s) == 32 or buf_get(raw, s) == 9 or buf_get(raw, s) == 10 or buf_get(raw, s) == 13) { s += 1 }
+    while e > s and (buf_get(raw, e - 1) == 32 or buf_get(raw, e - 1) == 9 or buf_get(raw, e - 1) == 10 or buf_get(raw, e - 1) == 13) { e -= 1 }
+    if e - s != expected_len {
+        bt_wipe_buf(raw); buf_free(move raw)
+        return ""
+    }
+    res := "" + buf_slice_str(raw, s, e)
+    bt_wipe_buf(raw); buf_free(move raw)
+    return res
+}
+
+fn bt_attest_emit_manifest(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, bin_bytes: ByteBuf, att_path: str, target_name: str, opt_level: i64, force_shield: bool, seed_hex: str) -> bool {
+    if not bt_att_is_safe_target_name(target_name) { return false }
+    // Never use a hardcoded default private key (CWE-321/CWE-798): require explicit 64-hex Ed25519 seed!
+    if str_len(seed_hex) != 64 {
+        println("Error: `--attest` requires a 32-byte Ed25519 signing seed via `--attest-key-file <path>` (or `--attest-key <64-hex>`)")
+        return false
+    }
+    caps := bt_attest_extract_caps(pool, nodes, extra, sym)
+    f_base := ibuf_get(sym, 7)
+    f_cnt := ibuf_get(sym, 8)
+    mut no_alloc_cnt := 0
+    mut fi := 0
+    while fi < f_cnt {
+        if (ibuf_get(sym, f_base + fi * 10 + 9) & fnflag_no_alloc()) != 0 { no_alloc_cnt += 1 }
+        fi += 1
+    }
+    smt_proofs := bt_ext_get(sym, btext_smt_proven_cnt())
+    shield_i := if force_shield { 1 } else { 0 }
+
+    bin_sha := bt_sha256_bytes_hex(bin_bytes)
+
+    payload_buf := buf_new(str_len(target_name) + 512)
+    bt_att_build_canonical_payload(payload_buf, bin_sha, target_name, opt_level, shield_i, caps, no_alloc_cnt, smt_proofs)
+
+    seed := buf_new(32)
+    if not bt_att_hex_to_bytes(seed_hex, seed) {
+        bt_wipe_buf(seed); buf_free(move seed); buf_free(move payload_buf)
+        return false
+    }
+
+    sig64 := buf_new(64)
+    pk32 := buf_new(32)
+    ok_sig := bt_ed25519_sign(seed, payload_buf, sig64, pk32)
+    bt_wipe_buf(seed)
+    buf_free(move seed)
+    if not ok_sig {
+        buf_free(move pk32); buf_free(move sig64); buf_free(move payload_buf)
+        return false
+    }
+    pk_hex := bt_att_bytes_to_hex_str(pk32, 0, 32)
+    sig_hex := bt_att_bytes_to_hex_str(sig64, 0, 64)
+    buf_free(move pk32); buf_free(move sig64)
+
+    caps_csv_b := buf_new(64)
+    bt_att_format_caps_csv(caps, caps_csv_b)
+    // Copy to owned string before freeing `caps_csv_b` (avoids UAF on x86-64 zero-copy slice)
+    caps_csv := "" + buf_slice_str(caps_csv_b, 0, buf_len(caps_csv_b))
+    buf_free(move caps_csv_b)
+
+    doc := buf_new(str_len(target_name) * 2 + 2048)
+    buf_push_str(doc, "{\n")
+    buf_push_str(doc, "  \"schema\": \"axon-slsa4-v1\",\n")
+    buf_push_str(doc, f"  \"sha256\": \"{bin_sha}\",\n")
+    buf_push_str(doc, f"  \"target\": \"{target_name}\",\n")
+    buf_push_str(doc, f"  \"opt_level\": {opt_level},\n")
+    buf_push_str(doc, f"  \"shield\": {shield_i},\n")
+    buf_push_str(doc, f"  \"caps_mask\": {caps},\n")
+    buf_push_str(doc, f"  \"caps\": \"{caps_csv}\",\n")
+    buf_push_str(doc, "  \"taint_clean\": 1,\n")
+    buf_push_str(doc, f"  \"no_alloc_fns\": {no_alloc_cnt},\n")
+    buf_push_str(doc, f"  \"smt_proofs\": {smt_proofs},\n")
+    buf_push_str(doc, "  \"payload\": \"")
+    buf_push_str(doc, buf_slice_str(payload_buf, 0, buf_len(payload_buf)))
+    buf_push_str(doc, "\",\n")
+    buf_push_str(doc, "  \"algorithm\": \"Ed25519\",\n")
+    buf_push_str(doc, f"  \"pubkey\": \"{pk_hex}\",\n")
+    buf_push_str(doc, f"  \"signature\": \"{sig_hex}\"\n")
+    buf_push_str(doc, "}\n")
+
+    w := fs_write_file(att_path, doc) or -1
+    buf_free(move doc); buf_free(move payload_buf)
+    if w > 0 {
+        println(f"[AXC ATTEST] Emitted SLSA-4 Ed25519 manifest `{att_path}` (sha256={str_slice(bin_sha, 0, 16)}..., pubkey={pk_hex}, caps={caps_csv}, mask={caps})")
+        return true
+    }
+    return false
+}
+
+// Strict single-pass RFC 8259 flat-object JSON parser for `.axatt` manifests:
+// Rejects duplicate keys, unknown keys, missing colons/commas, escapes, trailing garbage, and >18-digit ints!
+fn bt_att_skip_ws(doc: ByteBuf, p_in: i64) -> i64 {
+    dn := buf_len(doc)
+    mut p := p_in
+    while p < dn {
+        c := buf_get(doc, p)
+        if c != 32 and c != 9 and c != 10 and c != 13 { break }
+        p += 1
+    }
+    return p
+}
+
+fn bt_att_parse_str_token(doc: ByteBuf, pos_box: IntBuf, out_span: IntBuf) -> bool {
+    dn := buf_len(doc)
+    mut p := bt_att_skip_ws(doc, ibuf_get(pos_box, 0))
+    if p >= dn or buf_get(doc, p) != 34 { return false }
+    p += 1
+    st := p
+    while p < dn and buf_get(doc, p) != 34 {
+        c := buf_get(doc, p)
+        if c < 32 or c == 92 { return false }
+        p += 1
+    }
+    if p >= dn { return false }
+    ibuf_set(out_span, 0, st)
+    ibuf_set(out_span, 1, p)
+    ibuf_set(pos_box, 0, p + 1)
+    return true
+}
+
+fn bt_att_parse_uint_token(doc: ByteBuf, pos_box: IntBuf, out_val: IntBuf) -> bool {
+    dn := buf_len(doc)
+    mut p := bt_att_skip_ws(doc, ibuf_get(pos_box, 0))
+    if p >= dn { return false }
+    mut digits := 0
+    mut v := 0
+    while p < dn {
+        ch := buf_get(doc, p)
+        if ch < 48 or ch > 57 { break }
+        if digits >= 18 { return false } // prevent signed 64-bit overflow under --shield
+        v = v * 10 + (ch - 48)
+        digits += 1
+        p += 1
+    }
+    if digits == 0 { return false }
+    ibuf_set(out_val, 0, v)
+    ibuf_set(pos_box, 0, p)
+    return true
+}
+
+// Fail-closed verifier: requires trusted `expected_pk_hex` (64-hex pin).
+// Returns 0 = OK, 726 = capability escalation/policy violation, 727 = signature/digest/trust/format invalid.
+fn bt_attest_verify_files(bin_path: str, att_path: str, max_caps_policy: i64, expected_pk_hex: str) -> i64 {
+    if str_len(expected_pk_hex) != 64 { return 727 }
+    bin_data := fs_read_file(bin_path) or buf_new(0)
+    if buf_len(bin_data) == 0 {
+        buf_free(move bin_data)
+        return 727
+    }
+    att_doc := fs_read_file(att_path) or buf_new(0)
+    dn := buf_len(att_doc)
+    if dn == 0 or dn > 65536 {
+        buf_free(move att_doc); buf_free(move bin_data)
+        return 727
+    }
+
+    pos_box := ibuf_new(2); ibuf_push(pos_box, 0)
+    sp_box := ibuf_new(2); ibuf_push(sp_box, 0); ibuf_push(sp_box, 0)
+    val_box := ibuf_new(2); ibuf_push(val_box, 0)
+
+    mut p := bt_att_skip_ws(att_doc, 0)
+    if p >= dn or buf_get(att_doc, p) != 123 { // '{'
+        buf_free(move val_box); buf_free(move sp_box); buf_free(move pos_box)
+        buf_free(move att_doc); buf_free(move bin_data)
+        return 727
+    }
+    ibuf_set(pos_box, 0, p + 1)
+
+    mut seen_mask := 0
+    mut schema_s := ""
+    mut sha_claimed := ""
+    mut target_name := ""
+    mut caps_str := ""
+    mut payload_s := ""
+    mut algo_s := ""
+    mut pk_hex := ""
+    mut sig_hex := ""
+    mut opt_lvl := -1
+    mut shield_i := -1
+    mut caps_mask := -1
+    mut taint_clean_i := -1
+    mut no_alloc_i := -1
+    mut smt_i := -1
+    mut parse_ok := true
+
+    while parse_ok {
+        p = bt_att_skip_ws(att_doc, ibuf_get(pos_box, 0))
+        if p >= dn { parse_ok = false; break }
+        if buf_get(att_doc, p) == 125 { // '}'
+            ibuf_set(pos_box, 0, p + 1)
+            break
+        }
+        if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+        key := buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        p = bt_att_skip_ws(att_doc, ibuf_get(pos_box, 0))
+        if p >= dn or buf_get(att_doc, p) != 58 { parse_ok = false; break } // ':'
+        ibuf_set(pos_box, 0, p + 1)
+
+        mut kbit := 0
+        if key == "schema" {
+            kbit = 1
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            schema_s = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else if key == "sha256" {
+            kbit = 2
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            sha_claimed = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else if key == "target" {
+            kbit = 4
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            target_name = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else if key == "opt_level" {
+            kbit = 8
+            if not bt_att_parse_uint_token(att_doc, pos_box, val_box) { parse_ok = false; break }
+            opt_lvl = ibuf_get(val_box, 0)
+        } else if key == "shield" {
+            kbit = 16
+            if not bt_att_parse_uint_token(att_doc, pos_box, val_box) { parse_ok = false; break }
+            shield_i = ibuf_get(val_box, 0)
+        } else if key == "caps_mask" {
+            kbit = 32
+            if not bt_att_parse_uint_token(att_doc, pos_box, val_box) { parse_ok = false; break }
+            caps_mask = ibuf_get(val_box, 0)
+        } else if key == "caps" {
+            kbit = 64
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            caps_str = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else if key == "taint_clean" {
+            kbit = 128
+            if not bt_att_parse_uint_token(att_doc, pos_box, val_box) { parse_ok = false; break }
+            taint_clean_i = ibuf_get(val_box, 0)
+        } else if key == "no_alloc_fns" {
+            kbit = 256
+            if not bt_att_parse_uint_token(att_doc, pos_box, val_box) { parse_ok = false; break }
+            no_alloc_i = ibuf_get(val_box, 0)
+        } else if key == "smt_proofs" {
+            kbit = 512
+            if not bt_att_parse_uint_token(att_doc, pos_box, val_box) { parse_ok = false; break }
+            smt_i = ibuf_get(val_box, 0)
+        } else if key == "payload" {
+            kbit = 1024
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            payload_s = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else if key == "algorithm" {
+            kbit = 2048
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            algo_s = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else if key == "pubkey" {
+            kbit = 4096
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            pk_hex = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else if key == "signature" {
+            kbit = 8192
+            if not bt_att_parse_str_token(att_doc, pos_box, sp_box) { parse_ok = false; break }
+            sig_hex = "" + buf_slice_str(att_doc, ibuf_get(sp_box, 0), ibuf_get(sp_box, 1))
+        } else {
+            // Reject unknown / smuggled fields
+            parse_ok = false
+            break
+        }
+        // Reject duplicate keys (CWE-436 parser differential protection!)
+        if (seen_mask & kbit) != 0 { parse_ok = false; break }
+        seen_mask = seen_mask | kbit
+
+        p = bt_att_skip_ws(att_doc, ibuf_get(pos_box, 0))
+        if p >= dn { parse_ok = false; break }
+        ch_sep := buf_get(att_doc, p)
+        if ch_sep == 44 { // ','
+            ibuf_set(pos_box, 0, p + 1)
+            // Reject trailing comma before '}'
+            p2 := bt_att_skip_ws(att_doc, p + 1)
+            if p2 >= dn or buf_get(att_doc, p2) == 125 { parse_ok = false; break }
+        } else if ch_sep == 125 { // '}'
+            ibuf_set(pos_box, 0, p + 1)
+            break
+        } else {
+            parse_ok = false
+            break
+        }
+    }
+
+    // Reject trailing non-whitespace garbage after '}'
+    if parse_ok {
+        p_end := bt_att_skip_ws(att_doc, ibuf_get(pos_box, 0))
+        if p_end != dn { parse_ok = false }
+    }
+    buf_free(move val_box); buf_free(move sp_box); buf_free(move pos_box)
+    buf_free(move att_doc)
+
+    // All 14 fields (bits 0..13 = 16383) MUST be present exactly once
+    if not parse_ok or seen_mask != 16383 {
+        buf_free(move bin_data)
+        return 727
+    }
+    if schema_s != "axon-slsa4-v1" or algo_s != "Ed25519" or taint_clean_i != 1 or not bt_att_is_safe_target_name(target_name) {
+        buf_free(move bin_data)
+        return 727
+    }
+    if str_len(sha_claimed) != 64 or str_len(pk_hex) != 64 or str_len(sig_hex) != 128 {
+        buf_free(move bin_data)
+        return 727
+    }
+
+    // 0. Verify manifest pubkey matches trusted caller-pinned pubkey in constant time (-> E0727)
+    if not bt_ct_eq_str(pk_hex, expected_pk_hex) {
+        buf_free(move bin_data)
+        return 727
+    }
+
+    // 1. Verify caps CSV consistency with caps_mask (fail-closed -> E0726)
+    exp_csv_b := buf_new(64)
+    bt_att_format_caps_csv(caps_mask, exp_csv_b)
+    exp_csv := "" + buf_slice_str(exp_csv_b, 0, buf_len(exp_csv_b))
+    buf_free(move exp_csv_b)
+    if not bt_ct_eq_str(caps_str, exp_csv) {
+        buf_free(move bin_data)
+        return 726
+    }
+
+    // 2. Reconstruct canonical signed payload from parsed fields, match manifest "payload", and verify Ed25519 signature (-> E0727)
+    canon := buf_new(str_len(target_name) + 512)
+    bt_att_build_canonical_payload(canon, sha_claimed, target_name, opt_lvl, shield_i, caps_mask, no_alloc_i, smt_i)
+    canon_str := "" + buf_slice_str(canon, 0, buf_len(canon))
+    buf_free(move canon)
+    if not bt_ct_eq_str(payload_s, canon_str) or not bt_ed25519_verify_hex(expected_pk_hex, canon_str, sig_hex) {
+        buf_free(move bin_data)
+        return 727
+    }
+
+    // 3. Verify actual binary SHA-256 matches signed digest in constant time (-> E0727)
+    actual_sha := bt_sha256_bytes_hex(bin_data)
+    buf_free(move bin_data)
+    if not bt_ct_eq_str(actual_sha, sha_claimed) {
+        return 727
+    }
+
+    // 4. Verify capability ceiling policy if caller specified `--max-caps <mask>` (-> E0726)
+    if max_caps_policy >= 0 and (caps_mask & (-1 ^ max_caps_policy)) != 0 {
+        return 726
+    }
+    return 0
+}

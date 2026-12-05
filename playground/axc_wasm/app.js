@@ -122,7 +122,7 @@ function spawnWorker() {
         versionBadge.textContent = "axc.wasm not built";
         statusText.textContent = "missing axc.wasm";
         statusText.className = "status-err";
-        output.textContent = `Build axc.wasm first:\naxc build compiler_ax/bt_wasm_selfhost.ax --target wasm32-web --emit-js -o playground/axc_wasm/axc.wasm\n\nDetails: ${msg.text || ""}`;
+        output.textContent = `Build axc.wasm first:\naxc build compiler/backend/wasm_selfhost.ax --target wasm32-web --emit-js -o playground/axc_wasm/axc.wasm\n\nDetails: ${msg.text || ""}`;
       }
       setBusy(false);
       return;

@@ -1,0 +1,1408 @@
+// Axon v7.0 Self-Hosted Compiler - Standalone Win64 PE32+ Direct Linker & Static COFF `.obj`/`.lib` Linker
+// (`compiler/linker/pe.ax`) - 100% Pure Axon, Zero `link.exe`/`lld`.
+// Emits deterministic, W^X, High-Entropy ASLR, NX/DEP, `.pdata`/`.xdata` SEH-compliant PE32+ `.exe` & `.dll`/`.pyd`
+// binaries with Multi-DLL `.idata`, `.edata` Exports, `.data` RW globals, static COFF `.obj`/`.lib` merging,
+// and polymorphic split-share `@shield` `.text` integrity tags.
+
+use compiler::frontend::ast
+
+// IAT slot indices in `KERNEL32.dll` (`0..19`)
+fn iat_get_std_handle() -> i64     { return 0 }
+fn iat_write_file() -> i64         { return 1 }
+fn iat_exit_process() -> i64       { return 2 }
+fn iat_qpc() -> i64                { return 3 }
+fn iat_qpf() -> i64                { return 4 }
+fn iat_virtual_alloc() -> i64      { return 5 }
+fn iat_virtual_free() -> i64       { return 6 }
+fn iat_create_file_a() -> i64      { return 7 }
+fn iat_read_file() -> i64          { return 8 }
+fn iat_close_handle() -> i64       { return 9 }
+fn iat_get_file_size_ex() -> i64   { return 10 }
+fn iat_get_command_line_a() -> i64 { return 11 }
+fn iat_create_thread() -> i64      { return 12 }
+fn iat_wait_multiple() -> i64      { return 13 }
+fn iat_get_system_info() -> i64    { return 14 }
+fn iat_create_iocp() -> i64        { return 15 }
+fn iat_post_iocp() -> i64          { return 16 }
+fn iat_get_iocp() -> i64           { return 17 }
+fn iat_sleep() -> i64              { return 18 }
+fn iat_is_debugger() -> i64        { return 19 }
+fn iat_create_process_a() -> i64   { return 20 }
+fn iat_wait_single() -> i64        { return 21 }
+fn iat_get_exit_code() -> i64      { return 22 }
+fn iat_get_process_heap() -> i64   { return 23 }
+fn iat_heap_alloc() -> i64         { return 24 }
+fn iat_heap_free() -> i64          { return 25 }
+fn iat_load_library_a() -> i64     { return 26 }
+fn iat_get_proc_address() -> i64   { return 27 }
+fn iat_free_library() -> i64       { return 28 }
+fn iat_create_event_a() -> i64     { return 29 }
+fn iat_set_event() -> i64          { return 30 }
+fn iat_total_count() -> i64        { return 31 }
+fn pe_text_rva() -> i64            { return 0x1000 }
+
+// `pe_info` Metadata Layout:
+//   [0]  = rdata_rva
+//   [1]  = unwind_info_rva
+//   [2]  = shield_hash_rva
+//   [3]  = shield_hash_off
+//   [4]  = user_rdata_start_rva
+//   [5]  = data_rva
+//   [6]  = idt_rva
+//   [7]  = idt_size
+//   [8]  = iat_rva
+//   [9]  = iat_size
+//   [10] = edata_rva
+//   [11] = edata_size
+//   [12] = poly_seed
+//   [16 + slot] = IAT RVA for `slot` (`0..19` = KERNEL32, `20 + k` = external `@extern("dll")` imports)
+fn pe_info_iat_rva(info: IntBuf, slot: i64) -> i64 {
+    return ibuf_get(info, 16 + slot)
+}
+
+fn emit_zeros(buf: ByteBuf, count: i64) {
+    mut i := 0
+    while i < count {
+        buf_push(buf, 0)
+        i += 1
+    }
+}
+
+fn append_hint_name(buf: ByteBuf, rdata_rva: i64, fname: str) -> i64 {
+    if (buf_len(buf) & 1) != 0 {
+        buf_push(buf, 0)
+    }
+    hn_rva := rdata_rva + buf_len(buf)
+    buf_push_u16(buf, 0)
+    buf_push_str(buf, fname)
+    buf_push(buf, 0)
+    return hn_rva
+}
+
+fn append_hint_name_pool(pool: ByteBuf, buf: ByteBuf, rdata_rva: i64, fsoff: i64, fslen: i64) -> i64 {
+    if (buf_len(buf) & 1) != 0 {
+        buf_push(buf, 0)
+    }
+    hn_rva := rdata_rva + buf_len(buf)
+    buf_push_u16(buf, 0)
+    mut i := 0
+    while i < fslen {
+        buf_push(buf, buf_get(pool, fsoff + i))
+        i += 1
+    }
+    buf_push(buf, 0)
+    return hn_rva
+}
+
+fn pool_ascii_eq_ci(pool: ByteBuf, off1: i64, len1: i64, off2: i64, len2: i64) -> bool {
+    if len1 != len2 {
+        return false
+    }
+    mut i := 0
+    while i < len1 {
+        mut c1 := buf_get(pool, off1 + i)
+        mut c2 := buf_get(pool, off2 + i)
+        if c1 >= 65 and c1 <= 90 { c1 += 32 }
+        if c2 >= 65 and c2 <= 90 { c2 += 32 }
+        if c1 != c2 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn pool_lex_cmp(pool: ByteBuf, off1: i64, len1: i64, off2: i64, len2: i64) -> i64 {
+    mut min_l := len1
+    if len2 < min_l { min_l = len2 }
+    mut i := 0
+    while i < min_l {
+        b1 := buf_get(pool, off1 + i)
+        b2 := buf_get(pool, off2 + i)
+        if b1 != b2 {
+            return b1 - b2
+        }
+        i += 1
+    }
+    return len1 - len2
+}
+
+fn k32_slot_name(slot: i64) -> str {
+    if slot == 0 { return "GetStdHandle" }
+    if slot == 1 { return "WriteFile" }
+    if slot == 2 { return "ExitProcess" }
+    if slot == 3 { return "QueryPerformanceCounter" }
+    if slot == 4 { return "QueryPerformanceFrequency" }
+    if slot == 5 { return "VirtualAlloc" }
+    if slot == 6 { return "VirtualFree" }
+    if slot == 7 { return "CreateFileA" }
+    if slot == 8 { return "ReadFile" }
+    if slot == 9 { return "CloseHandle" }
+    if slot == 10 { return "GetFileSizeEx" }
+    if slot == 11 { return "GetCommandLineA" }
+    if slot == 12 { return "CreateThread" }
+    if slot == 13 { return "WaitForMultipleObjects" }
+    if slot == 14 { return "GetSystemInfo" }
+    if slot == 15 { return "CreateIoCompletionPort" }
+    if slot == 16 { return "PostQueuedCompletionStatus" }
+    if slot == 17 { return "GetQueuedCompletionStatus" }
+    if slot == 18 { return "Sleep" }
+    if slot == 19 { return "IsDebuggerPresent" }
+    if slot == 20 { return "CreateProcessA" }
+    if slot == 21 { return "WaitForSingleObject" }
+    if slot == 22 { return "GetExitCodeProcess" }
+    if slot == 23 { return "GetProcessHeap" }
+    if slot == 24 { return "HeapAlloc" }
+    if slot == 25 { return "HeapFree" }
+    if slot == 26 { return "LoadLibraryA" }
+    if slot == 27 { return "GetProcAddress" }
+    if slot == 28 { return "FreeLibrary" }
+    if slot == 29 { return "CreateEventA" }
+    return "SetEvent"
+}
+
+// Builds `.rdata` Multi-DLL `.idata` (pruned on-demand via `fixups`) + optional `.edata` + `.xdata` + 16-byte `@shield` MAC prefix!
+// `ext_imports`: 4 words per external fn `[dll_soff, dll_slen, fn_soff, fn_slen]` (receives IAT slots `31 + k`).
+// `exports`: 3 words per exported fn `[name_soff, name_slen, code_off]`.
+fn prepare_pe_rdata_v7(pool: ByteBuf, rdata_rva: i64, fixups: IntBuf, ext_imports: IntBuf, exports: IntBuf, prefix: ByteBuf, info: IntBuf) {
+    mut z := 0
+    while z < 16 {
+        ibuf_push(info, 0)
+        z += 1
+    }
+
+    k32_cnt := iat_total_count()
+    ext_cnt := ibuf_len(ext_imports) / 4
+
+    // Scan `fixups` (`fx_iat == 1`) so unreferenced `KERNEL32.dll` imports are omitted from `.rdata`!
+    used_k32 := ibuf_new(k32_cnt + 4)
+    mut ui := 0
+    while ui < k32_cnt {
+        ibuf_push(used_k32, 0)
+        ui += 1
+    }
+    fxc := ibuf_len(fixups) / 4
+    mut fxi := 0
+    while fxi < fxc {
+        fb := fxi * 4
+        if ibuf_get(fixups, fb + 2) == 1 {
+            slt := ibuf_get(fixups, fb + 3)
+            if slt >= 0 and slt < k32_cnt {
+                ibuf_set(used_k32, slt, 1)
+            }
+        }
+        fxi += 1
+    }
+    mut active_k32_cnt := 0
+    ui = 0
+    while ui < k32_cnt {
+        if ibuf_get(used_k32, ui) == 1 { active_k32_cnt += 1 }
+        ui += 1
+    }
+    if active_k32_cnt == 0 {
+        ibuf_set(used_k32, iat_exit_process(), 1)
+        active_k32_cnt = 1
+    }
+
+    // Group `ext_imports` by case-insensitive DLL name -> `dll_groups` (`[dll_soff, dll_slen, fn_count]`)
+    dll_groups := ibuf_new(ext_cnt * 3 + 16)
+    ext_group_id := ibuf_new(ext_cnt + 4)
+    mut ei := 0
+    while ei < ext_cnt {
+        eb := ei * 4
+        dsoff := ibuf_get(ext_imports, eb)
+        dslen := ibuf_get(ext_imports, eb + 1)
+        mut found_g := -1
+        mut gi := 0
+        while gi < ibuf_len(dll_groups) / 3 {
+            gb := gi * 3
+            if pool_ascii_eq_ci(pool, ibuf_get(dll_groups, gb), ibuf_get(dll_groups, gb + 1), dsoff, dslen) {
+                found_g = gi
+                ibuf_set(dll_groups, gb + 2, ibuf_get(dll_groups, gb + 2) + 1)
+                break
+            }
+            gi += 1
+        }
+        if found_g < 0 {
+            found_g = ibuf_len(dll_groups) / 3
+            ibuf_push(dll_groups, dsoff)
+            ibuf_push(dll_groups, dslen)
+            ibuf_push(dll_groups, 1)
+        }
+        ibuf_push(ext_group_id, found_g)
+        ei += 1
+    }
+
+    num_ext_dlls := ibuf_len(dll_groups) / 3
+    total_dlls := 1 + num_ext_dlls
+    // Total qwords across all IAT slices (each DLL has `fn_count + 1` qwords for null terminator)
+    total_iat_qwords := (active_k32_cnt + 1) + ext_cnt + num_ext_dlls
+    iat_base_off := 0
+    ilt_base_off := total_iat_qwords * 8
+    emit_zeros(prefix, total_iat_qwords * 16)
+
+    idt_off := buf_len(prefix)
+    idt_bytes := (total_dlls + 1) * 20
+    emit_zeros(prefix, idt_bytes)
+
+    // Pre-reserve `info[16 .. 16 + k32_cnt + ext_cnt]`
+    mut si := 0
+    while si < k32_cnt + ext_cnt {
+        ibuf_push(info, 0)
+        si += 1
+    }
+
+    // 1. Emit `KERNEL32.dll` Descriptor (`IDT[0]`) + referenced Hint/Names only
+    k32_name_rva := rdata_rva + buf_len(prefix)
+    buf_push_str(prefix, "KERNEL32.dll")
+    buf_push(prefix, 0)
+
+    mut k_out := 0
+    mut idx := 0
+    while idx < k32_cnt {
+        if ibuf_get(used_k32, idx) == 1 {
+            trva := append_hint_name(prefix, rdata_rva, k32_slot_name(idx))
+            buf_put_u64(prefix, iat_base_off + k_out * 8, trva)
+            buf_put_u64(prefix, ilt_base_off + k_out * 8, trva)
+            ibuf_set(info, 16 + idx, rdata_rva + iat_base_off + k_out * 8)
+            k_out += 1
+        }
+        idx += 1
+    }
+    buf_free(move used_k32)
+
+    buf_put_u32(prefix, idt_off + 0, rdata_rva + ilt_base_off)
+    buf_put_u32(prefix, idt_off + 12, k32_name_rva)
+    buf_put_u32(prefix, idt_off + 16, rdata_rva + iat_base_off)
+
+    // 2. Emit External DLL Descriptors (`IDT[1 .. num_ext_dlls]`)
+    mut cur_qword := active_k32_cnt + 1
+    mut gi := 0
+    while gi < num_ext_dlls {
+        gb := gi * 3
+        dsoff := ibuf_get(dll_groups, gb)
+        dslen := ibuf_get(dll_groups, gb + 1)
+        g_iat_off := iat_base_off + cur_qword * 8
+        g_ilt_off := ilt_base_off + cur_qword * 8
+
+        dname_rva := rdata_rva + buf_len(prefix)
+        mut bi := 0
+        while bi < dslen {
+            buf_push(prefix, buf_get(pool, dsoff + bi))
+            bi += 1
+        }
+        buf_push(prefix, 0)
+
+        mut local_slot := 0
+        ei = 0
+        while ei < ext_cnt {
+            if ibuf_get(ext_group_id, ei) == gi {
+                eb := ei * 4
+                hn_rva := append_hint_name_pool(pool, prefix, rdata_rva, ibuf_get(ext_imports, eb + 2), ibuf_get(ext_imports, eb + 3))
+                q_off := (cur_qword + local_slot) * 8
+                buf_put_u64(prefix, iat_base_off + q_off, hn_rva)
+                buf_put_u64(prefix, ilt_base_off + q_off, hn_rva)
+                ibuf_set(info, 16 + k32_cnt + ei, rdata_rva + iat_base_off + q_off)
+                local_slot += 1
+            }
+            ei += 1
+        }
+
+        desc_off := idt_off + (1 + gi) * 20
+        buf_put_u32(prefix, desc_off + 0, rdata_rva + g_ilt_off)
+        buf_put_u32(prefix, desc_off + 12, dname_rva)
+        buf_put_u32(prefix, desc_off + 16, rdata_rva + g_iat_off)
+
+        cur_qword += local_slot + 1
+        gi += 1
+    }
+    buf_free(move ext_group_id)
+    buf_free(move dll_groups)
+
+    // 3. Optional `.edata` Export Directory Table (`--shared` `.dll` / `.pyd` & `@py_export`!)
+    exp_cnt := ibuf_len(exports) / 3
+    mut edata_rva := 0
+    mut edata_size := 0
+    if exp_cnt > 0 {
+        while (buf_len(prefix) & 3) != 0 {
+            buf_push(prefix, 0)
+        }
+        // Sort `exports` copy lexicographically by symbol name for `GetProcAddress` binary search
+        sorted := ibuf_new(exp_cnt * 3 + 4)
+        mut xi := 0
+        while xi < exp_cnt * 3 {
+            ibuf_push(sorted, ibuf_get(exports, xi))
+            xi += 1
+        }
+        mut i := 0
+        while i < exp_cnt {
+            mut j := i + 1
+            while j < exp_cnt {
+                bi := i * 3
+                bj := j * 3
+                if pool_lex_cmp(pool, ibuf_get(sorted, bi), ibuf_get(sorted, bi + 1), ibuf_get(sorted, bj), ibuf_get(sorted, bj + 1)) > 0 {
+                    t0 := ibuf_get(sorted, bi)
+                    t1 := ibuf_get(sorted, bi + 1)
+                    t2 := ibuf_get(sorted, bi + 2)
+                    ibuf_set(sorted, bi, ibuf_get(sorted, bj))
+                    ibuf_set(sorted, bi + 1, ibuf_get(sorted, bj + 1))
+                    ibuf_set(sorted, bi + 2, ibuf_get(sorted, bj + 2))
+                    ibuf_set(sorted, bj, t0)
+                    ibuf_set(sorted, bj + 1, t1)
+                    ibuf_set(sorted, bj + 2, t2)
+                }
+                j += 1
+            }
+            i += 1
+        }
+
+        edata_start := buf_len(prefix)
+        edata_rva = rdata_rva + edata_start
+        // Reserve 40-byte `IMAGE_EXPORT_DIRECTORY`
+        emit_zeros(prefix, 40)
+
+        addr_fns_rva := rdata_rva + buf_len(prefix)
+        i = 0
+        while i < exp_cnt {
+            buf_push_u32(prefix, pe_text_rva() + ibuf_get(sorted, i * 3 + 2))
+            i += 1
+        }
+
+        addr_names_off := buf_len(prefix)
+        addr_names_rva := rdata_rva + addr_names_off
+        emit_zeros(prefix, exp_cnt * 4)
+
+        addr_ords_rva := rdata_rva + buf_len(prefix)
+        i = 0
+        while i < exp_cnt {
+            buf_push_u16(prefix, i)
+            i += 1
+        }
+
+        mod_name_rva := rdata_rva + buf_len(prefix)
+        buf_push_str(prefix, "axon_module.dll")
+        buf_push(prefix, 0)
+
+        i = 0
+        while i < exp_cnt {
+            nm_rva := rdata_rva + buf_len(prefix)
+            buf_put_u32(prefix, addr_names_off + i * 4, nm_rva)
+            nsoff := ibuf_get(sorted, i * 3)
+            nslen := ibuf_get(sorted, i * 3 + 1)
+            mut k := 0
+            while k < nslen {
+                buf_push(prefix, buf_get(pool, nsoff + k))
+                k += 1
+            }
+            buf_push(prefix, 0)
+            i += 1
+        }
+
+        buf_put_u32(prefix, edata_start + 12, mod_name_rva)
+        buf_put_u32(prefix, edata_start + 16, 1) // Base ordinal = 1
+        buf_put_u32(prefix, edata_start + 20, exp_cnt)
+        buf_put_u32(prefix, edata_start + 24, exp_cnt)
+        buf_put_u32(prefix, edata_start + 28, addr_fns_rva)
+        buf_put_u32(prefix, edata_start + 32, addr_names_rva)
+        buf_put_u32(prefix, edata_start + 36, addr_ords_rva)
+        edata_size = buf_len(prefix) - edata_start
+        buf_free(move sorted)
+    }
+
+    // 4. `.xdata` Win64 SEH `UNWIND_INFO` (`ENDBR64; PUSH RBP; MOV RBP, RSP`)
+    while (buf_len(prefix) & 3) != 0 {
+        buf_push(prefix, 0)
+    }
+    unwind_info_rva := rdata_rva + buf_len(prefix)
+    buf_push(prefix, 0x01)
+    buf_push(prefix, 0x08)
+    buf_push(prefix, 0x01)
+    buf_push(prefix, 0x05)
+    buf_push(prefix, 0x05)
+    buf_push(prefix, 0x50)
+    buf_push(prefix, 0x00)
+    buf_push(prefix, 0x00)
+
+    // 5. Reserve 16-byte split-share `(share0, share1)` slot for polymorphic `@shield` MAC
+    while (buf_len(prefix) & 15) != 0 {
+        buf_push(prefix, 0)
+    }
+    shield_hash_off := buf_len(prefix)
+    shield_hash_rva := rdata_rva + shield_hash_off
+    buf_push_u64(prefix, 0)
+    buf_push_u64(prefix, 0)
+
+    // Wave 2 Phase 5: Align `user_rdata_rva` to 32 bytes so every 32B AVX2 constant in `cg.rdata` has 0 cache-line splits!
+    while (buf_len(prefix) & 31) != 0 {
+        buf_push(prefix, 0)
+    }
+    user_rdata_rva := rdata_rva + buf_len(prefix)
+    ibuf_set(info, 0, rdata_rva)
+    ibuf_set(info, 1, unwind_info_rva)
+    ibuf_set(info, 2, shield_hash_rva)
+    ibuf_set(info, 3, shield_hash_off)
+    ibuf_set(info, 4, user_rdata_rva)
+    ibuf_set(info, 6, rdata_rva + idt_off)
+    ibuf_set(info, 7, idt_bytes)
+    ibuf_set(info, 8, rdata_rva + iat_base_off)
+    ibuf_set(info, 9, total_iat_qwords * 8)
+    ibuf_set(info, 10, edata_rva)
+    ibuf_set(info, 11, edata_size)
+}
+
+fn poly_rotl64(x: i64, k: i64) -> i64 {
+    s := k & 63
+    if s == 0 {
+        return x
+    }
+    return (x << s) | ushr64(x, 64 - s)
+}
+
+fn compute_poly_shield_mac(buf: ByteBuf, nbytes: i64, poly_seed: i64) -> i64 {
+    mut limit := nbytes
+    if limit > buf_len(buf) {
+        limit = buf_len(buf)
+    }
+    mut h := poly_seed ^ 0xcbf29ce484222325
+    mut i := 0
+    while i < limit {
+        b := buf_get(buf, i)
+        h = (poly_rotl64(h ^ b, 13) *% 0x9E3779B97F4A7C15) +% poly_seed
+        i += 1
+    }
+    return h
+}
+
+fn emit_section_header(out: ByteBuf, name_str: str, vsize: i64, vrva: i64, raw_size: i64, raw_ptr: i64, chars: i64) {
+    nlen := str_len(name_str)
+    mut i := 0
+    while i < 8 {
+        if i < nlen {
+            buf_push(out, str_byte(name_str, i))
+        } else {
+            buf_push(out, 0)
+        }
+        i += 1
+    }
+    buf_push_u32(out, vsize)
+    buf_push_u32(out, vrva)
+    buf_push_u32(out, raw_size)
+    buf_push_u32(out, raw_ptr)
+    buf_push_u32(out, 0)
+    buf_push_u32(out, 0)
+    buf_push_u16(out, 0)
+    buf_push_u16(out, 0)
+    buf_push_u32(out, chars)
+}
+
+fn append_padded_section(out: ByteBuf, sec_data: ByteBuf, target_raw_size: i64) {
+    slen := buf_len(sec_data)
+    if slen > 0 {
+        buf_push_str(out, buf_slice_str(sec_data, 0, slen))
+    }
+    if target_raw_size > slen {
+        emit_zeros(out, target_raw_size - slen)
+    }
+}
+
+fn pe_rd_u32_le(b: ByteBuf, off: i64) -> i64 {
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8) | (buf_get(b, off + 2) << 16) | (buf_get(b, off + 3) << 24)
+}
+
+fn pe_is_win64_nonvol_gpr(r: i64) -> bool {
+    return r == 3 or r == 6 or r == 7 or (r >= 12 and r <= 15)
+}
+
+// Interns an exact Microsoft x64 `UNWIND_INFO` blob into `rdata_full` (deduplicated via `u_pool` = `[off, len, rva]*`).
+fn pe_intern_unwind_blob(rdata_full: ByteBuf, rdata_rva: i64, u_pool: IntBuf, ubuf: ByteBuf) -> i64 {
+    ulen := buf_len(ubuf)
+    pcnt := ibuf_len(u_pool) / 3
+    mut pi := 0
+    while pi < pcnt {
+        pb := pi * 3
+        if ibuf_get(u_pool, pb + 1) == ulen {
+            poff := ibuf_get(u_pool, pb)
+            mut eq := true
+            mut k := 0
+            while k < ulen {
+                if buf_get(rdata_full, poff + k) != buf_get(ubuf, k) {
+                    eq = false
+                    break
+                }
+                k += 1
+            }
+            if eq { return ibuf_get(u_pool, pb + 2) }
+        }
+        pi += 1
+    }
+    while (buf_len(rdata_full) & 3) != 0 {
+        buf_push(rdata_full, 0)
+    }
+    off := buf_len(rdata_full)
+    rva := rdata_rva + off
+    buf_push_str(rdata_full, buf_slice_str(ubuf, 0, ulen))
+    ibuf_push(u_pool, off)
+    ibuf_push(u_pool, ulen)
+    ibuf_push(u_pool, rva)
+    return rva
+}
+
+// Decodes actual emitted x86-64 prologue bytes `[rf_start .. e_off)` into exact Microsoft Win64 `UNWIND_INFO` codes (Fix S1!).
+// Ops recorded in `ops` (3 words each: `[code_off, op_kind_info, extra_word]`), then serialized in descending `code_off` order.
+fn pe_build_unwind_for_prolog(rdata_full: ByteBuf, rdata_rva: i64, u_pool: IntBuf, text_code: ByteBuf, rf_start: i64, e_off: i64, ops: IntBuf, ubuf: ByteBuf) -> i64 {
+    ibuf_truncate(ops, 0)
+    buf_truncate(ubuf, 0)
+    tlen := buf_len(text_code)
+    mut lim := e_off
+    if lim > tlen { lim = tlen }
+    mut p := rf_start
+    // Skip leading `ENDBR64` (`F3 0F 1E FA`)
+    if p + 4 <= lim and buf_get(text_code, p) == 0xF3 and buf_get(text_code, p + 1) == 0x0F and buf_get(text_code, p + 2) == 0x1E and buf_get(text_code, p + 3) == 0xFA {
+        p += 4
+    }
+    // Skip `h_sec_trap` non-stack-modifying capture prelude (`MOV R13, [RSP]; MOV R14, RBP` = `4C 8B 2C 24 49 89 EE`)
+    if p + 7 <= lim and buf_get(text_code, p) == 0x4C and buf_get(text_code, p + 1) == 0x8B and buf_get(text_code, p + 2) == 0x2C and buf_get(text_code, p + 3) == 0x24 and buf_get(text_code, p + 4) == 0x49 and buf_get(text_code, p + 5) == 0x89 and buf_get(text_code, p + 6) == 0xEE {
+        p += 7
+    }
+
+    mut has_fp := false
+    mut alloc_bytes := 0
+    mut prolog_end := p
+    while p < lim and (p - rf_start) <= 220 {
+        b0 := buf_get(text_code, p)
+        // Skip `AND RSP, -16` (`48 83 E4 F0`) frame alignment after `MOV RBP, RSP`
+        if b0 == 0x48 and has_fp and p + 4 <= lim and buf_get(text_code, p + 1) == 0x83 and buf_get(text_code, p + 2) == 0xE4 and buf_get(text_code, p + 3) == 0xF0 {
+            p += 4
+            prolog_end = p
+            continue
+        }
+        // PUSH RBP / RBX / RSI / RDI (`55`, `53`, `56`, `57`)
+        if b0 == 0x55 or b0 == 0x53 or b0 == 0x56 or b0 == 0x57 {
+            mut reg := 5
+            if b0 == 0x53 { reg = 3 }
+            else if b0 == 0x56 { reg = 6 }
+            else if b0 == 0x57 { reg = 7 }
+            p += 1
+            ibuf_push(ops, p - rf_start)
+            ibuf_push(ops, (reg << 4) | 0) // UWOP_PUSH_NONVOL
+            ibuf_push(ops, -1)
+            prolog_end = p
+            continue
+        }
+        // PUSH R12..R15 (`41 54..57`)
+        if b0 == 0x41 and p + 2 <= lim {
+            b1 := buf_get(text_code, p + 1)
+            if b1 >= 0x54 and b1 <= 0x57 {
+                reg := 12 + (b1 - 0x54)
+                p += 2
+                ibuf_push(ops, p - rf_start)
+                ibuf_push(ops, (reg << 4) | 0) // UWOP_PUSH_NONVOL
+                ibuf_push(ops, -1)
+                prolog_end = p
+                continue
+            }
+        }
+        // MOV RBP, RSP (`48 89 E5`)
+        if b0 == 0x48 and p + 3 <= lim and buf_get(text_code, p + 1) == 0x89 and buf_get(text_code, p + 2) == 0xE5 {
+            p += 3
+            has_fp = true
+            ibuf_push(ops, p - rf_start)
+            ibuf_push(ops, 0x03) // UWOP_SET_FPREG
+            ibuf_push(ops, -1)
+            prolog_end = p
+            continue
+        }
+        // SUB RSP, imm8 (`48 83 EC imm8`)
+        if b0 == 0x48 and p + 4 <= lim and buf_get(text_code, p + 1) == 0x83 and buf_get(text_code, p + 2) == 0xEC {
+            imm := buf_get(text_code, p + 3)
+            if imm > 0 and imm <= 128 and (imm & 7) == 0 {
+                p += 4
+                alloc_bytes += imm
+                ibuf_push(ops, p - rf_start)
+                ibuf_push(ops, (((imm / 8) - 1) << 4) | 2) // UWOP_ALLOC_SMALL
+                ibuf_push(ops, -1)
+                prolog_end = p
+                continue
+            }
+            break
+        }
+        // SUB RSP, imm32 (`48 81 EC imm32`) [+ optional 6B NOP `66 0F 1F 44 00 00`]
+        if b0 == 0x48 and p + 7 <= lim and buf_get(text_code, p + 1) == 0x81 and buf_get(text_code, p + 2) == 0xEC {
+            imm := pe_rd_u32_le(text_code, p + 3)
+            if imm > 0 and (imm & 7) == 0 {
+                p += 7
+                alloc_bytes += imm
+                code_off := p - rf_start
+                if imm <= 128 {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, (((imm / 8) - 1) << 4) | 2) // UWOP_ALLOC_SMALL
+                    ibuf_push(ops, -1)
+                } else if imm <= 524280 {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x01) // UWOP_ALLOC_LARGE (info=0: 1 extra u16 = imm/8)
+                    ibuf_push(ops, imm / 8)
+                } else {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x11) // UWOP_ALLOC_LARGE (info=1: 2 extra u16 = imm)
+                    ibuf_push(ops, imm)
+                }
+                if p + 6 <= lim and buf_get(text_code, p) == 0x66 and buf_get(text_code, p + 1) == 0x0F and buf_get(text_code, p + 2) == 0x1F and buf_get(text_code, p + 3) == 0x44 and buf_get(text_code, p + 4) == 0x00 and buf_get(text_code, p + 5) == 0x00 {
+                    p += 6
+                }
+                prolog_end = p
+                continue
+            }
+            break
+        }
+        // MOV EAX, imm32; CALL __chkstk; SUB RSP, RAX (`B8 imm32 E8 rel32 48 29 C4`)
+        if b0 == 0xB8 and p + 13 <= lim and buf_get(text_code, p + 5) == 0xE8 and buf_get(text_code, p + 10) == 0x48 and buf_get(text_code, p + 11) == 0x29 and buf_get(text_code, p + 12) == 0xC4 {
+            imm := pe_rd_u32_le(text_code, p + 1)
+            if imm > 0 and (imm & 7) == 0 {
+                p += 13
+                alloc_bytes += imm
+                code_off := p - rf_start
+                if imm <= 524280 {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x01)
+                    ibuf_push(ops, imm / 8)
+                } else {
+                    ibuf_push(ops, code_off)
+                    ibuf_push(ops, 0x11)
+                    ibuf_push(ops, imm)
+                }
+                prolog_end = p
+                continue
+            }
+            break
+        }
+        // MOV [RBP + disp8/disp32], nonvol_gpr (`48|4C 89 45|85 ...`)
+        if (b0 == 0x48 or b0 == 0x4C) and has_fp and alloc_bytes > 0 and p + 4 <= lim and buf_get(text_code, p + 1) == 0x89 {
+            m := buf_get(text_code, p + 2)
+            rm_mod := m & 0xC7
+            hw := (m >> 3) & 7
+            reg := hw + (if b0 == 0x4C { 8 } else { 0 })
+            if pe_is_win64_nonvol_gpr(reg) and (rm_mod == 0x45 or rm_mod == 0x85) {
+                mut disp := 0
+                mut insn_len := 0
+                if rm_mod == 0x45 {
+                    raw8 := buf_get(text_code, p + 3)
+                    disp = if raw8 >= 128 { raw8 - 256 } else { raw8 }
+                    insn_len = 4
+                } else if p + 7 <= lim {
+                    raw32 := pe_rd_u32_le(text_code, p + 3)
+                    disp = if raw32 >= 2147483648 { raw32 - 4294967296 } else { raw32 }
+                    insn_len = 7
+                }
+                if insn_len > 0 and disp < 0 {
+                    rsp_off := alloc_bytes + disp
+                    if rsp_off >= 0 and rsp_off <= 524280 and (rsp_off & 7) == 0 {
+                        p += insn_len
+                        ibuf_push(ops, p - rf_start)
+                        ibuf_push(ops, (reg << 4) | 4) // UWOP_SAVE_NONVOL
+                        ibuf_push(ops, rsp_off / 8)
+                        prolog_end = p
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        // MOVUPS [RBP + disp8/disp32], xmm6..13 (`[44] 0F 11 45|85 ...`)
+        if has_fp and alloc_bytes > 0 and ((b0 == 0x0F and p + 4 <= lim and buf_get(text_code, p + 1) == 0x11) or (b0 == 0x44 and p + 5 <= lim and buf_get(text_code, p + 1) == 0x0F and buf_get(text_code, p + 2) == 0x11)) {
+            has44 := b0 == 0x44
+            off_m := if has44 { 3 } else { 2 }
+            m := buf_get(text_code, p + off_m)
+            rm_mod := m & 0xC7
+            hw := (m >> 3) & 7
+            xreg := hw + (if has44 { 8 } else { 0 })
+            if xreg >= 6 and (rm_mod == 0x45 or rm_mod == 0x85) {
+                mut disp := 0
+                mut insn_len := 0
+                if rm_mod == 0x45 {
+                    raw8 := buf_get(text_code, p + off_m + 1)
+                    disp = if raw8 >= 128 { raw8 - 256 } else { raw8 }
+                    insn_len = off_m + 2
+                } else if p + off_m + 5 <= lim {
+                    raw32 := pe_rd_u32_le(text_code, p + off_m + 1)
+                    disp = if raw32 >= 2147483648 { raw32 - 4294967296 } else { raw32 }
+                    insn_len = off_m + 5
+                }
+                if insn_len > 0 and disp < 0 {
+                    rsp_off := alloc_bytes + disp
+                    if rsp_off >= 0 and rsp_off <= 1048560 and (rsp_off & 15) == 0 {
+                        p += insn_len
+                        ibuf_push(ops, p - rf_start)
+                        ibuf_push(ops, (xreg << 4) | 8) // UWOP_SAVE_XMM128
+                        ibuf_push(ops, rsp_off / 16)
+                        prolog_end = p
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        break
+    }
+
+    // Count total 16-bit UNWIND_CODE slots
+    ocnt := ibuf_len(ops) / 3
+    mut slot_cnt := 0
+    mut oi := 0
+    while oi < ocnt {
+        op_b := ibuf_get(ops, oi * 3 + 1)
+        kind := op_b & 15
+        info_n := (op_b >> 4) & 15
+        if kind == 1 and info_n == 1 { slot_cnt += 3 }
+        else if kind == 1 or kind == 4 or kind == 8 { slot_cnt += 2 }
+        else { slot_cnt += 1 }
+        oi += 1
+    }
+
+    mut prolog_sz := prolog_end - rf_start
+    if ocnt == 0 { prolog_sz = 0 }
+    if prolog_sz > 255 { prolog_sz = 255 }
+
+    buf_push(ubuf, 0x01)                         // Version=1, Flags=0
+    buf_push(ubuf, prolog_sz)                    // SizeOfProlog
+    buf_push(ubuf, slot_cnt)                     // CountOfCodes
+    buf_push(ubuf, if has_fp { 0x05 } else { 0 }) // FrameRegister=RBP(5), FrameOffset=0
+
+    // Emit UNWIND_CODE array in reverse order (strictly descending CodeOffset per Win64 ABI!)
+    oi = ocnt - 1
+    while oi >= 0 {
+        ob := oi * 3
+        coff := ibuf_get(ops, ob)
+        op_b := ibuf_get(ops, ob + 1)
+        extra_v := ibuf_get(ops, ob + 2)
+        kind := op_b & 15
+        info_n := (op_b >> 4) & 15
+        buf_push(ubuf, coff & 255)
+        buf_push(ubuf, op_b & 255)
+        if kind == 1 and info_n == 1 {
+            buf_push_u16(ubuf, extra_v & 0xFFFF)
+            buf_push_u16(ubuf, (extra_v >> 16) & 0xFFFF)
+        } else if kind == 1 or kind == 4 or kind == 8 {
+            buf_push_u16(ubuf, extra_v & 0xFFFF)
+        }
+        oi -= 1
+    }
+    if (slot_cnt & 1) != 0 {
+        buf_push_u16(ubuf, 0)
+    }
+    return pe_intern_unwind_blob(rdata_full, rdata_rva, u_pool, ubuf)
+}
+
+fn pe_nonzero_len(buf: ByteBuf) -> i64 {
+    mut n := buf_len(buf)
+    while n > 0 {
+        if buf_get(buf, n - 1) != 0 { return n }
+        n -= 1
+    }
+    return 0
+}
+
+// Appends exact per-signature deduplicated `.xdata` UNWIND_INFOs, Win64 SEH `.pdata` (`RUNTIME_FUNCTION` table),
+// and High-Entropy ASLR `BaseReloc` block directly into `.rdata` (Fix S1!).
+fn append_pe_pdata_and_reloc(rdata_full: ByteBuf, rdata_rva: i64, fn_ranges: IntBuf, text_code: ByteBuf, info: IntBuf) {
+    text_len := buf_len(text_code)
+    rcnt := ibuf_len(fn_ranges) / 2
+    u_pool := ibuf_new(rcnt * 6 + 64)
+    ops := ibuf_new(256)
+    ubuf := buf_new(256)
+    // Pre-build deduplicated `.xdata` UNWIND_INFOs and collect `[begin_rva, end_rva, unwind_rva]` triples
+    rf_triples := ibuf_new(rcnt * 6 + 16)
+
+    if rcnt == 0 {
+        urva := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, 0, text_len, ops, ubuf)
+        ibuf_push(rf_triples, pe_text_rva())
+        ibuf_push(rf_triples, pe_text_rva() + text_len)
+        ibuf_push(rf_triples, urva)
+    } else {
+        mut ri := 0
+        while ri < rcnt {
+            s_off := ibuf_get(fn_ranges, ri * 2)
+            e_off := ibuf_get(fn_ranges, ri * 2 + 1)
+            if e_off > s_off {
+                // Detect shrink-wrapped early leaf path before a delayed framed prologue (`PUSH RBP; MOV RBP, RSP` or `PUSH nonvol ...; SUB RSP`)
+                mut split_mid := -1
+                mut p0 := s_off
+                if p0 + 4 <= e_off and buf_get(text_code, p0) == 0xF3 and buf_get(text_code, p0 + 1) == 0x0F and buf_get(text_code, p0 + 2) == 0x1E and buf_get(text_code, p0 + 3) == 0xFA {
+                    p0 += 4
+                }
+                if p0 + 10 <= e_off and (buf_get(text_code, p0) & 0xF0) == 0x40 and buf_get(text_code, p0 + 1) == 0x39 and buf_get(text_code, p0 + 5) == 0xC3 {
+                    b6 := buf_get(text_code, p0 + 6)
+                    if b6 == 0x55 or b6 == 0x53 or b6 == 0x56 or b6 == 0x57 or b6 == 0x41 {
+                        split_mid = p0 + 6
+                    }
+                } else if p0 + 24 < e_off and buf_get(text_code, p0) != 0x55 and buf_get(text_code, p0) != 0x53 and buf_get(text_code, p0) != 0x56 and buf_get(text_code, p0) != 0x57 and not (buf_get(text_code, p0) == 0x48 and (buf_get(text_code, p0 + 1) == 0x83 or buf_get(text_code, p0 + 1) == 0x81) and buf_get(text_code, p0 + 2) == 0xEC) {
+                    // Check for runtime helper shrink-wrap (`... RET; ...; PUSH RBX; PUSH R12; SUB RSP, imm8`)
+                    mut sk := p0 + 1
+                    mut sk_lim := p0 + 28
+                    if sk_lim + 6 > e_off { sk_lim = e_off - 6 }
+                    while sk <= sk_lim {
+                        b_s := buf_get(text_code, sk)
+                        if b_s == 0x53 and buf_get(text_code, sk + 1) == 0x41 and buf_get(text_code, sk + 2) >= 0x54 and buf_get(text_code, sk + 2) <= 0x57 and buf_get(text_code, sk + 3) == 0x48 and buf_get(text_code, sk + 4) == 0x83 and buf_get(text_code, sk + 5) == 0xEC {
+                            split_mid = sk
+                            break
+                        }
+                        sk += 1
+                    }
+                }
+                if split_mid > s_off {
+                    u_leaf := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, s_off, split_mid, ops, ubuf)
+                    ibuf_push(rf_triples, pe_text_rva() + s_off)
+                    ibuf_push(rf_triples, pe_text_rva() + split_mid)
+                    ibuf_push(rf_triples, u_leaf)
+                    u_frm := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, split_mid, e_off, ops, ubuf)
+                    ibuf_push(rf_triples, pe_text_rva() + split_mid)
+                    ibuf_push(rf_triples, pe_text_rva() + e_off)
+                    ibuf_push(rf_triples, u_frm)
+                } else {
+                    urva := pe_build_unwind_for_prolog(rdata_full, rdata_rva, u_pool, text_code, s_off, e_off, ops, ubuf)
+                    ibuf_push(rf_triples, pe_text_rva() + s_off)
+                    ibuf_push(rf_triples, pe_text_rva() + e_off)
+                    ibuf_push(rf_triples, urva)
+                }
+            }
+            ri += 1
+        }
+    }
+
+    while (buf_len(rdata_full) & 3) != 0 {
+        buf_push(rdata_full, 0)
+    }
+    pdata_start := buf_len(rdata_full)
+    pdata_rva := rdata_rva + pdata_start
+    tcnt := ibuf_len(rf_triples) / 3
+    mut ti := 0
+    while ti < tcnt {
+        tb := ti * 3
+        buf_push_u32(rdata_full, ibuf_get(rf_triples, tb))
+        buf_push_u32(rdata_full, ibuf_get(rf_triples, tb + 1))
+        buf_push_u32(rdata_full, ibuf_get(rf_triples, tb + 2))
+        ti += 1
+    }
+    pdata_vsize := buf_len(rdata_full) - pdata_start
+
+    buf_free(move rf_triples)
+    buf_free(move ubuf)
+    buf_free(move ops)
+    buf_free(move u_pool)
+
+    while (buf_len(rdata_full) & 3) != 0 {
+        buf_push(rdata_full, 0)
+    }
+    reloc_rva := rdata_rva + buf_len(rdata_full)
+    buf_push_u32(rdata_full, pe_text_rva())
+    buf_push_u32(rdata_full, 12)
+    buf_push_u32(rdata_full, 0)
+
+    // Reserve 32-byte Intel CET Extended DLL Characteristics Debug Directory (`Type=20`, `EX_CET_COMPAT=1`) inside `.rdata`!
+    cet_dbg_off := buf_len(rdata_full)
+    cet_val_off := cet_dbg_off + 28
+    // IMAGE_DEBUG_DIRECTORY (28B): PointerToRawData (+24) patched in `build_pe32_binary_v7` once `rdata_raw_ptr` is known
+    buf_push_u32(rdata_full, 0)                     // Characteristics
+    buf_push_u32(rdata_full, 0)                     // TimeDateStamp (deterministic)
+    buf_push_u16(rdata_full, 0)                     // MajorVersion
+    buf_push_u16(rdata_full, 0)                     // MinorVersion
+    buf_push_u32(rdata_full, 20)                    // IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+    buf_push_u32(rdata_full, 4)                     // SizeOfData
+    buf_push_u32(rdata_full, rdata_rva + cet_val_off) // AddressOfRawData (RVA)
+    buf_push_u32(rdata_full, 0)                     // PointerToRawData (patched in build_pe32_binary_v7)
+    buf_push_u32(rdata_full, 0x00000001)            // IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT
+
+    ibuf_set(info, 13, pdata_rva)
+    ibuf_set(info, 14, pdata_vsize)
+    ibuf_set(info, 15, reloc_rva)
+    // Append CET debug directory offsets at tail of `info` so IAT slot table at `info[16..]` stays 100% untouched!
+    ibuf_push(info, cet_dbg_off)
+    ibuf_push(info, cet_val_off)
+}
+
+// Standard Win32 PE32+ CheckSum (16-bit carry-folded sum + file length)
+fn compute_pe_checksum(pe_out: ByteBuf, checksum_off: i64) -> i64 {
+    n := buf_len(pe_out)
+    mut acc := 0
+    mut i := 0
+    while i < n {
+        if i == checksum_off or i == checksum_off + 2 {
+            i += 2
+            continue
+        }
+        lo := buf_get(pe_out, i) & 255
+        hi := if i + 1 < n { buf_get(pe_out, i + 1) & 255 } else { 0 }
+        acc += lo | (hi << 8)
+        acc = (acc & 0xFFFF) + (acc >> 16)
+        i += 2
+    }
+    acc = (acc & 0xFFFF) + (acc >> 16)
+    return (acc + n) & 0xFFFFFFFF
+}
+
+// Emits compact 3-section Win64 PE32+ `.exe` (`is_dll == false`) or `.dll`/`.pyd` (`is_dll == true`)!
+fn build_pe32_binary_v7(text_code: ByteBuf, shield_len: i64, rdata_full: ByteBuf, data_sec: ByteBuf, info: IntBuf, _fn_ranges: IntBuf, is_dll: bool, pe_out: ByteBuf, is_gui: bool = false) {
+    poly_seed := ibuf_get(info, 12)
+    mac := compute_poly_shield_mac(text_code, shield_len, poly_seed)
+    mask := (poly_seed *% 0xBF58476D1CE4E5B9) ^ 0x55AA55AA33CC33CC
+    sh_off := ibuf_get(info, 3)
+    buf_put_u64(rdata_full, sh_off, mac ^ mask)
+    buf_put_u64(rdata_full, sh_off + 8, mask)
+
+    pdata_rva := ibuf_get(info, 13)
+    pdata_vsize := ibuf_get(info, 14)
+    reloc_rva := ibuf_get(info, 15)
+    reloc_vsize := 12
+
+    file_align := 0x200
+    sect_align := 0x1000
+    headers_size := 0x200 // Compact 512B PE32+ header (`64 + 4 + 20 + 240 + 3*40 = 448 <= 512`)!
+
+    text_vsize := buf_len(text_code)
+    mut text_v_nz := text_vsize
+    if text_v_nz < 1 { text_v_nz = 1 }
+    text_raw_size := align_up(text_v_nz, file_align)
+    text_raw_ptr := headers_size
+
+    rdata_rva := ibuf_get(info, 0)
+    rdata_vsize := buf_len(rdata_full)
+    rdata_raw_size := align_up(rdata_vsize, file_align)
+    rdata_raw_ptr := text_raw_ptr + text_raw_size
+    info_n := ibuf_len(info)
+    cet_dbg_off := if info_n >= 18 { ibuf_get(info, info_n - 2) } else { 0 }
+    cet_val_off := if info_n >= 18 { ibuf_get(info, info_n - 1) } else { 0 }
+    mut dbg_dir_rva := 0
+    mut dbg_dir_size := 0
+    if cet_dbg_off > 0 and cet_val_off + 4 <= rdata_vsize {
+        buf_put_u32(rdata_full, cet_dbg_off + 24, rdata_raw_ptr + cet_val_off)
+        dbg_dir_rva = rdata_rva + cet_dbg_off
+        dbg_dir_size = 28
+    }
+
+    data_rva := ibuf_get(info, 5)
+    mut data_vsize := 0x1000
+    if buf_len(data_sec) > data_vsize {
+        data_vsize = buf_len(data_sec)
+    }
+    nz_data := pe_nonzero_len(data_sec)
+    mut data_raw_size := 0
+    mut data_raw_ptr := 0
+    mut data_chars := 0xC0000080 // MEM_READ | MEM_WRITE | CNT_UNINITIALIZED_DATA (zero disk bytes!)
+    mut uninit_size := align_up(data_vsize, file_align)
+    if nz_data > 0 {
+        data_raw_size = align_up(nz_data, file_align)
+        data_raw_ptr = rdata_raw_ptr + rdata_raw_size
+        data_chars = 0xC0000040
+        uninit_size = 0
+    }
+
+    size_of_image := data_rva + align_up(data_vsize, sect_align)
+
+    // DOS Header (`e_lfanew = 0x40`)
+    buf_push(pe_out, 77)
+    buf_push(pe_out, 90)
+    emit_zeros(pe_out, 0x3A)
+    buf_push_u32(pe_out, 0x40)
+
+    // PE Signature + COFF File Header (3 W^X sections: `.text` RX, `.rdata` RO, `.data`/`.bss` RW NX)
+    buf_push(pe_out, 80)
+    buf_push(pe_out, 69)
+    buf_push(pe_out, 0)
+    buf_push(pe_out, 0)
+    buf_push_u16(pe_out, 0x8664)
+    buf_push_u16(pe_out, 3)
+    buf_push_u32(pe_out, 0x67350000)
+    buf_push_u32(pe_out, 0)
+    buf_push_u32(pe_out, 0)
+    buf_push_u16(pe_out, 240)
+    if is_dll {
+        buf_push_u16(pe_out, 0x2022)
+    } else {
+        buf_push_u16(pe_out, 0x0022)
+    }
+
+    // PE32+ Optional Header
+    buf_push_u16(pe_out, 0x020B)
+    buf_push(pe_out, 7)
+    buf_push(pe_out, 0)
+    buf_push_u32(pe_out, text_raw_size)
+    buf_push_u32(pe_out, rdata_raw_size + data_raw_size)
+    buf_push_u32(pe_out, uninit_size)
+    buf_push_u32(pe_out, pe_text_rva())
+    buf_push_u32(pe_out, pe_text_rva())
+    if is_dll {
+        buf_push_u64(pe_out, 0x180000000)
+    } else {
+        buf_push_u64(pe_out, 0x140000000)
+    }
+    buf_push_u32(pe_out, sect_align)
+    buf_push_u32(pe_out, file_align)
+    buf_push_u16(pe_out, 6)
+    buf_push_u16(pe_out, 0)
+    buf_push_u16(pe_out, 0)
+    buf_push_u16(pe_out, 0)
+    buf_push_u16(pe_out, 6)
+    buf_push_u16(pe_out, 0)
+    buf_push_u32(pe_out, 0)
+    buf_push_u32(pe_out, size_of_image)
+    buf_push_u32(pe_out, headers_size)
+    checksum_pos := buf_len(pe_out)
+    buf_push_u32(pe_out, 0)
+    if is_gui and not is_dll {
+        buf_push_u16(pe_out, 2) // IMAGE_SUBSYSTEM_WINDOWS_GUI (zero CMD window!)
+    } else {
+        buf_push_u16(pe_out, 3) // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    }
+    buf_push_u16(pe_out, 0x8560) // High-Entropy ASLR + DYNAMIC_BASE + NX_COMPAT + NO_SEH + TS_AWARE
+    buf_push_u64(pe_out, 0x00400000)
+    buf_push_u64(pe_out, 0x00040000)
+    buf_push_u64(pe_out, 0x00100000)
+    buf_push_u64(pe_out, 0x00001000)
+    buf_push_u32(pe_out, 0)
+    buf_push_u32(pe_out, 16)
+
+    // Data Directories [0..15]
+    // [0] Export Table
+    buf_push_u32(pe_out, ibuf_get(info, 10))
+    buf_push_u32(pe_out, ibuf_get(info, 11))
+    // [1] Import Table
+    buf_push_u32(pe_out, ibuf_get(info, 6))
+    buf_push_u32(pe_out, ibuf_get(info, 7))
+    // [2] Resource
+    buf_push_u64(pe_out, 0)
+    // [3] Exception (`.pdata` inside `.rdata`)
+    buf_push_u32(pe_out, pdata_rva)
+    buf_push_u32(pe_out, pdata_vsize)
+    // [4] Certificate
+    buf_push_u64(pe_out, 0)
+    // [5] Base Relocation (inside `.rdata`)
+    buf_push_u32(pe_out, reloc_rva)
+    buf_push_u32(pe_out, reloc_vsize)
+    // [6] Debug Directory (`IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS` -> Intel CET Shadow Stack!)
+    buf_push_u32(pe_out, dbg_dir_rva)
+    buf_push_u32(pe_out, dbg_dir_size)
+    // [7..11]
+    emit_zeros(pe_out, 5 * 8)
+    // [12] IAT
+    buf_push_u32(pe_out, ibuf_get(info, 8))
+    buf_push_u32(pe_out, ibuf_get(info, 9))
+    // [13..15]
+    emit_zeros(pe_out, 3 * 8)
+
+    // Strict W^X Section Headers (`.text` RX, `.rdata` RO, `.data` RW NX)
+    emit_section_header(pe_out, ".text",  text_vsize,  pe_text_rva(), text_raw_size,  text_raw_ptr,  0x60000020)
+    emit_section_header(pe_out, ".rdata", rdata_vsize, rdata_rva,     rdata_raw_size, rdata_raw_ptr, 0x40000040)
+    emit_section_header(pe_out, ".data",  data_vsize,  data_rva,      data_raw_size,  data_raw_ptr,  data_chars)
+
+    if buf_len(pe_out) < headers_size {
+        emit_zeros(pe_out, headers_size - buf_len(pe_out))
+    }
+
+    append_padded_section(pe_out, text_code, text_raw_size)
+    append_padded_section(pe_out, rdata_full, rdata_raw_size)
+    if data_raw_size > 0 {
+        mut di := 0
+        while di < nz_data {
+            buf_push(pe_out, buf_get(data_sec, di))
+            di += 1
+        }
+        if data_raw_size > nz_data {
+            emit_zeros(pe_out, data_raw_size - nz_data)
+        }
+    }
+    pe_csum := compute_pe_checksum(pe_out, checksum_pos)
+    buf_put_u32(pe_out, checksum_pos, pe_csum)
+}
+
+// --- Direct Win64 COFF `.obj` and `!<arch>\n` `.lib` Static Linker (`--link-lib`) ---
+fn coff_read_u16(b: ByteBuf, off: i64) -> i64 {
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8)
+}
+
+fn coff_read_i16(b: ByteBuf, off: i64) -> i64 {
+    v := coff_read_u16(b, off)
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+fn coff_read_u32(b: ByteBuf, off: i64) -> i64 {
+    return buf_get(b, off) | (buf_get(b, off + 1) << 8) | (buf_get(b, off + 2) << 16) | (buf_get(b, off + 3) << 24)
+}
+
+// Merges a single Win64 COFF `.obj` slice `[obj_off .. obj_end]` into `code`, `rdata`, `fixups`, and `coff_syms`!
+// `coff_syms`: 4 words per symbol `[name_soff, name_slen, sec_kind (1=code, 2=rdata), merged_off]`.
+fn coff_merge_single_obj(pool: ByteBuf, raw: ByteBuf, obj_off: i64, obj_end: i64, code: ByteBuf, rdata: ByteBuf, fixups: IntBuf, coff_syms: IntBuf) -> bool {
+    if obj_off + 20 > obj_end {
+        return false
+    }
+    mach := coff_read_u16(raw, obj_off)
+    nsec := coff_read_u16(raw, obj_off + 2)
+    // Skip short import library headers (`0x0000, 0xFFFF`) or non-x64 objects
+    if mach != 0x8664 or nsec == 0xFFFF or nsec == 0 {
+        return false
+    }
+    sym_ptr := coff_read_u32(raw, obj_off + 8)
+    nsyms := coff_read_u32(raw, obj_off + 12)
+    opt_sz := coff_read_u16(raw, obj_off + 16)
+    sec_hdr_base := obj_off + 20 + opt_sz
+    if sec_hdr_base + nsec * 40 > obj_end {
+        return false
+    }
+
+    // `sec_map`: 3 words per 1-based section `[sec_kind (0=skip, 1=code, 2=rdata), base_off, copied_sz]`
+    sec_map := ibuf_new((nsec + 2) * 3)
+    ibuf_push(sec_map, 0)
+    ibuf_push(sec_map, 0)
+    ibuf_push(sec_map, 0)
+
+    mut s := 0
+    while s < nsec {
+        sh := sec_hdr_base + s * 40
+        raw_sz := coff_read_u32(raw, sh + 16)
+        raw_ptr := coff_read_u32(raw, sh + 20)
+        chars := coff_read_u32(raw, sh + 36)
+        // Skip debug / metadata / discardable / `.pdata` / `.xdata` / `.debug*` / `.drectve` sections (keep `.data`!)
+        // `IMAGE_SCN_MEM_EXECUTE = 0x20000000`, `IMAGE_SCN_CNT_CODE = 0x20`, `MEM_DISCARDABLE = 0x02000000`
+        n0 := buf_get(raw, sh)
+        n1 := buf_get(raw, sh + 1)
+        n2 := buf_get(raw, sh + 2)
+        is_skip_sec := n0 == 46 and (n1 == 112 or n1 == 120 or (n1 == 100 and (n2 == 101 or n2 == 114)))
+        mut skind := 0
+        mut base_o := 0
+        mut copied_sz := 0
+        code_cap := unsafe { ptr_read_i64(code as i64, 1) }
+        rdata_cap := unsafe { ptr_read_i64(rdata as i64, 1) }
+        if (chars & 0x02000000) == 0 and not is_skip_sec {
+            if (chars & 0x20000020) != 0 {
+                if raw_ptr > 0 and raw_sz > 0 and raw_sz <= obj_end - obj_off and raw_ptr <= (obj_end - obj_off) - raw_sz and buf_len(code) + raw_sz + 16 <= code_cap {
+                    while (buf_len(code) & 15) != 0 {
+                        buf_push(code, 0xCC)
+                    }
+                    skind = 1
+                    base_o = buf_len(code)
+                    mut bi := 0
+                    while bi < raw_sz {
+                        buf_push(code, buf_get(raw, obj_off + raw_ptr + bi))
+                        bi += 1
+                    }
+                    copied_sz = raw_sz
+                }
+            } else if (chars & 0x000000C0) != 0 {
+                if raw_ptr > 0 and raw_sz <= obj_end - obj_off and raw_ptr <= (obj_end - obj_off) - raw_sz and buf_len(rdata) + raw_sz + 16 <= rdata_cap {
+                    while (buf_len(rdata) & 15) != 0 {
+                        buf_push(rdata, 0)
+                    }
+                    skind = 2
+                    base_o = buf_len(rdata)
+                    mut bi := 0
+                    while bi < raw_sz {
+                        buf_push(rdata, buf_get(raw, obj_off + raw_ptr + bi))
+                        bi += 1
+                    }
+                    copied_sz = raw_sz
+                } else if raw_ptr == 0 and raw_sz > 0 and raw_sz <= 67108864 and buf_len(rdata) + raw_sz + 16 <= rdata_cap {
+                    while (buf_len(rdata) & 15) != 0 {
+                        buf_push(rdata, 0)
+                    }
+                    skind = 2
+                    base_o = buf_len(rdata)
+                    emit_zeros(rdata, raw_sz)
+                    copied_sz = raw_sz
+                }
+            }
+        }
+        ibuf_push(sec_map, skind)
+        ibuf_push(sec_map, base_o)
+        ibuf_push(sec_map, copied_sz)
+        s += 1
+    }
+
+    // Parse COFF Symbol Table (`18` bytes per symbol) + String Table (strictly bounds-checked!)
+    if nsyms > 1000000 or sym_ptr > obj_end - obj_off or nsyms * 18 > (obj_end - obj_off) - sym_ptr {
+        buf_free(move sec_map)
+        return false
+    }
+    str_tbl_base := obj_off + sym_ptr + nsyms * 18
+    // `local_syms`: 4 words per COFF symbol index `[skind, merged_off, name_soff, name_slen]`
+    local_syms := ibuf_new(nsyms * 4 + 8)
+    mut si := 0
+    while si < nsyms {
+        local_syms_pad := si * 4
+        ibuf_push(local_syms, 0)
+        ibuf_push(local_syms, 0)
+        ibuf_push(local_syms, 0)
+        ibuf_push(local_syms, 0)
+        if local_syms_pad < 0 { break }
+        si += 1
+    }
+
+    pool_cap := unsafe { ptr_read_i64(pool as i64, 1) }
+    csym_cap := unsafe { ptr_read_i64(coff_syms as i64, 1) }
+    fx_cap := unsafe { ptr_read_i64(fixups as i64, 1) }
+    si = 0
+    while si < nsyms {
+        sb := obj_off + sym_ptr + si * 18
+        if sb + 18 > obj_end {
+            break
+        }
+        mut nsoff := buf_len(pool)
+        mut nslen := 0
+        if coff_read_u32(raw, sb) == 0 {
+            stroff := coff_read_u32(raw, sb + 4)
+            mut p := str_tbl_base + stroff
+            while p >= str_tbl_base and p < obj_end and buf_get(raw, p) != 0 and buf_len(pool) + 4 < pool_cap {
+                buf_push(pool, buf_get(raw, p))
+                nslen += 1
+                p += 1
+            }
+        } else {
+            mut k := 0
+            while k < 8 and buf_get(raw, sb + k) != 0 and buf_len(pool) + 4 < pool_cap {
+                buf_push(pool, buf_get(raw, sb + k))
+                nslen += 1
+                k += 1
+            }
+        }
+        val := coff_read_u32(raw, sb + 8)
+        sec_num := coff_read_i16(raw, sb + 12)
+        sclass := buf_get(raw, sb + 16)
+        naux := buf_get(raw, sb + 17)
+
+        mut sk := 0
+        mut moff := 0
+        if sec_num >= 1 and sec_num <= nsec {
+            sk = ibuf_get(sec_map, sec_num * 3)
+            moff = ibuf_get(sec_map, sec_num * 3 + 1) + val
+        }
+        lb := si * 4
+        ibuf_set(local_syms, lb, sk)
+        ibuf_set(local_syms, lb + 1, moff)
+        ibuf_set(local_syms, lb + 2, nsoff)
+        ibuf_set(local_syms, lb + 3, nslen)
+
+        if sclass == 2 and sk > 0 and nslen > 0 and ibuf_len(coff_syms) + 4 <= csym_cap {
+            ibuf_push(coff_syms, nsoff)
+            ibuf_push(coff_syms, nslen)
+            ibuf_push(coff_syms, sk)
+            ibuf_push(coff_syms, moff)
+        }
+        si += 1 + naux
+    }
+
+    // Apply COFF `.text` relocations (`IMAGE_REL_AMD64_REL32 = 4`, `REL32_1..5 = 5..9`)
+    s = 0
+    while s < nsec {
+        if ibuf_get(sec_map, (s + 1) * 3) == 1 {
+            cbase := ibuf_get(sec_map, (s + 1) * 3 + 1)
+            csz := ibuf_get(sec_map, (s + 1) * 3 + 2)
+            sh := sec_hdr_base + s * 40
+            rel_ptr := coff_read_u32(raw, sh + 24)
+            nrel := coff_read_u16(raw, sh + 32)
+            mut ri := 0
+            while ri < nrel {
+                rb := obj_off + rel_ptr + ri * 10
+                if rb + 10 <= obj_end {
+                    vaddr := coff_read_u32(raw, rb)
+                    sym_i := coff_read_u32(raw, rb + 4)
+                    rtype := coff_read_u16(raw, rb + 8)
+                    if rtype >= 4 and rtype <= 9 and sym_i < nsyms {
+                        s_raw_ptr := coff_read_u32(raw, sh + 20)
+                        add_off := obj_off + s_raw_ptr + vaddr
+                        if vaddr + 4 <= csz and add_off >= obj_off and add_off + 4 <= obj_end {
+                            extra_disp := rtype - 4
+                            disp_pos := cbase + vaddr
+                            next_rip := disp_pos + 4 + extra_disp
+                            existing_addend := coff_read_u32(raw, add_off)
+                            mut addend := existing_addend
+                            if addend >= 0x80000000 { addend = addend - 0x100000000 }
+
+                            mut t_sk := ibuf_get(local_syms, sym_i * 4)
+                            mut t_off := ibuf_get(local_syms, sym_i * 4 + 1)
+                            if t_sk == 0 {
+                                // Cross-object symbol lookup in `coff_syms`
+                                un_soff := ibuf_get(local_syms, sym_i * 4 + 2)
+                                un_slen := ibuf_get(local_syms, sym_i * 4 + 3)
+                                mut ci := 0
+                                while ci < ibuf_len(coff_syms) / 4 {
+                                    cb := ci * 4
+                                    if ibuf_get(coff_syms, cb + 1) == un_slen and pool_str_eq2(pool, ibuf_get(coff_syms, cb), un_slen, un_soff) {
+                                        t_sk = ibuf_get(coff_syms, cb + 2)
+                                        t_off = ibuf_get(coff_syms, cb + 3)
+                                        break
+                                    }
+                                    ci += 1
+                                }
+                            }
+                            if t_sk == 1 and disp_pos >= 0 and disp_pos + 4 <= buf_len(code) {
+                                rel_d := (t_off + addend) - next_rip
+                                if rel_d >= -2147483648 and rel_d <= 2147483647 {
+                                    buf_put_u32(code, disp_pos, rel_d)
+                                }
+                            } else if t_sk == 2 and disp_pos >= 0 and disp_pos + 4 <= buf_len(code) and ibuf_len(fixups) + 4 <= fx_cap {
+                                // Record `fx_rdata()` (`2`) fixup!
+                                ibuf_push(fixups, disp_pos)
+                                ibuf_push(fixups, next_rip)
+                                ibuf_push(fixups, 2)
+                                ibuf_push(fixups, t_off + addend)
+                            }
+                        }
+                    }
+                }
+                ri += 1
+            }
+        }
+        s += 1
+    }
+
+    buf_free(move local_syms)
+    buf_free(move sec_map)
+    return true
+}
+
+// Links either a standalone Win64 `.obj` OR an `!<arch>\n` `.lib` static library!
+fn coff_link_archive_or_obj(pool: ByteBuf, raw: ByteBuf, code: ByteBuf, rdata: ByteBuf, fixups: IntBuf, coff_syms: IntBuf) -> i64 {
+    n := buf_len(raw)
+    if n < 20 {
+        return 0
+    }
+    // Check `!<arch>\n` (`33, 60, 97, 114, 99, 104, 62, 10`)
+    if buf_get(raw, 0) == 33 and buf_get(raw, 1) == 60 and buf_get(raw, 2) == 97 and buf_get(raw, 7) == 10 {
+        mut merged := 0
+        mut pos := 8
+        while pos + 60 <= n {
+            if (pos & 1) != 0 {
+                pos += 1
+            }
+            if pos + 60 > n {
+                break
+            }
+            // Parse decimal size at `pos + 48 .. pos + 58`
+            mut msize := 0
+            mut k := 48
+            while k < 58 {
+                ch := buf_get(raw, pos + k)
+                if ch >= 48 and ch <= 57 {
+                    msize = msize * 10 + (ch - 48)
+                }
+                k += 1
+            }
+            body_off := pos + 60
+            body_end := body_off + msize
+            if msize < 0 or body_end < body_off or body_end > n {
+                break
+            }
+            if msize >= 20 and coff_read_u16(raw, body_off) == 0x8664 and coff_read_u16(raw, body_off + 2) != 0xFFFF {
+                if coff_merge_single_obj(pool, raw, body_off, body_end, code, rdata, fixups, coff_syms) {
+                    merged += 1
+                }
+            }
+            pos = body_end
+        }
+        return merged
+    }
+    if coff_merge_single_obj(pool, raw, 0, n, code, rdata, fixups, coff_syms) {
+        return 1
+    }
+    return 0
+}

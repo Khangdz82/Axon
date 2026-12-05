@@ -3,7 +3,7 @@
 Compile the pure-Axon in-memory compiler directly to WebAssembly 2.0 + ES module bindings:
 
 ```bash
-axc build compiler_ax/bt_wasm_selfhost.ax --target wasm32-web --emit-js -o playground/axc_wasm/axc.wasm
+axc build compiler/backend/wasm_selfhost.ax --target wasm32-web --emit-js -o playground/axc_wasm/axc.wasm
 ```
 
 Then serve `playground/axc_wasm/` over any static local HTTP server (required for Web Workers & ES modules):

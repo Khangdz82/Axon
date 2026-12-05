@@ -1,0 +1,300 @@
+// Axon Breakthrough-03c: Native AArch64 Machine Peephole, Store-Reload Elim & `LDP`/`STP` Pair Fusion
+// (`compiler/codegen/arm64_peephole.ax`) - 100% Pure Axon, Zero GC, Branch-Target & Relocation-Fixup Exact.
+// Slashes `macos-arm64` / `linux-arm64` binary footprint and boosts Apple Silicon / ARM64 execution speed:
+//   1. Removes zero-immediate prologue/epilogue `SUB/ADD SP, SP, #0, LSL #12` (-8 B/fn)
+//   2. Eliminates exact redundant `STR Xt, [SP, #q]; LDR Xt, [SP, #q]` (-4 B + 1 mem load saved)
+//   3. Rewrites `STR Xt, [SP, #q]; LDR Xd, [SP, #q]` into zero-latency register move `MOV Xd, Xt`
+//   4. Fuses adjacent stack-frame pairs into `STP Xt1, Xt2, [SP, #q]` & `LDP Xt1, Xt2, [SP, #q]` (-4 B/pair)
+//   5. Exact `old_word -> new_word` remap for every intra-fn `B`/`B.cc`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ` AND cross-fn `fixups`!
+
+use compiler::frontend::ast
+use compiler::sema::pass_registry
+
+fn a64_read_u32(c: ByteBuf, off: i64) -> i64 {
+    b0 := buf_get(c, off)
+    b1 := buf_get(c, off + 1)
+    b2 := buf_get(c, off + 2)
+    b3 := buf_get(c, off + 3)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn a64_write_u32(c: ByteBuf, off: i64, w: i64) {
+    buf_set(c, off, w & 255)
+    buf_set(c, off + 1, (w >> 8) & 255)
+    buf_set(c, off + 2, (w >> 16) & 255)
+    buf_set(c, off + 3, (w >> 24) & 255)
+}
+
+fn a64_sext(val: i64, bits: i64) -> i64 {
+    sign := 1 << (bits - 1)
+    mask := (1 << bits) - 1
+    v := val & mask
+    if (v & sign) != 0 { return v - (1 << bits) }
+    return v
+}
+
+// Check if instruction is `STR Xt, [SP, #(q*8)]`: `(w & 0xFFC003E0) == 0xF90003E0`
+fn a64_is_str_sp(w: i64) -> bool {
+    return (w & 0xFFC003E0) == 0xF90003E0
+}
+
+// Check if instruction is `LDR Xt, [SP, #(q*8)]`: `(w & 0xFFC003E0) == 0xF94003E0`
+fn a64_is_ldr_sp(w: i64) -> bool {
+    return (w & 0xFFC003E0) == 0xF94003E0
+}
+
+// Check if instruction is `SUB SP, SP, #0, LSL #12` (`0xD14003FF`) or `ADD SP, SP, #0, LSL #12` (`0x914003FF`)
+fn a64_is_nop_sp_hi12(w: i64) -> bool {
+    return w == 0xD14003FF or w == 0x914003FF
+}
+
+// Check if instruction is `MOV Xd, Xd` (`ORR Xd, XZR, Xd`)
+fn a64_is_self_mov(w: i64) -> bool {
+    if (w & 0xFFE0FFE0) != 0xAA0003E0 { return false }
+    rd := w & 31
+    rm := (w >> 16) & 31
+    return rd == rm
+}
+
+// Classify intra-function PC-relative branch & extract signed word delta (0 = not a branch, 1=B, 2=B.cc, 3=CBZ/CBNZ, 4=TBZ/TBNZ, 5=PC-REL-UNSAFE)
+fn a64_branch_kind(w: i64) -> i64 {
+    // Unconditional B (not BL `0x94...` which is handled by fixups)
+    if (w & 0xFC000000) == 0x14000000 { return 1 }
+    // B.cond: `01010100 imm19 0 cond`
+    if (w & 0xFF000010) == 0x54000000 { return 2 }
+    // CBZ / CBNZ (32/64-bit): `sf 011010 op imm19 rt`
+    if (w & 0x7E000000) == 0x34000000 { return 3 }
+    // TBZ / TBNZ: `b5 011011 op b40 imm14 rt`
+    if (w & 0x7E000000) == 0x36000000 { return 4 }
+    // ADR / ADRP (`0x10000000`) or PC-relative LDR literal (`0x18000000`) — bail conservatively if untracked!
+    if (w & 0x1F000000) == 0x10000000 or (w & 0x3B000000) == 0x18000000 { return 5 }
+    return 0
+}
+
+fn a64_branch_delta(w: i64, bk: i64) -> i64 {
+    if bk == 1 { return a64_sext(w & 0x3FFFFFF, 26) }
+    if bk == 2 or bk == 3 { return a64_sext((w >> 5) & 0x7FFFF, 19) }
+    if bk == 4 { return a64_sext((w >> 5) & 0x3FFF, 14) }
+    return 0
+}
+
+fn a64_patch_branch_delta(w: i64, bk: i64, new_delta: i64) -> i64 {
+    if bk == 1 { return (w & 0xFC000000) | (new_delta & 0x3FFFFFF) }
+    if bk == 2 or bk == 3 { return (w & 0xFF00001F) | ((new_delta & 0x7FFFF) << 5) }
+    if bk == 4 { return (w & 0xFFF8001F) | ((new_delta & 0x3FFF) << 5) }
+    return w
+}
+
+// Optimize a single AArch64 function in-place `[fn_start_byte .. buf_len(code))`,
+// updating `fixups[fx_start_idx ..]` cleanly and preserving 100% of branch targets!
+// Returns number of 32-bit instructions eliminated.
+fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i64, fx_start_idx: i64, is_secret: bool) -> i64 {
+    if is_secret { return 0 }
+    fn_end := buf_len(code)
+    fn_bytes := fn_end - fn_start
+    if fn_bytes < 16 or (fn_bytes & 3) != 0 { return 0 }
+    n := fn_bytes >> 2
+    if n > 32768 { return 0 }
+
+    // 1. Snapshot original 32-bit instruction stream & mark protected instructions (branch targets + fixup sites)
+    words := ibuf_new(n + 4)
+    prot := ibuf_new(n + 4)   // bit0=BRANCH_TARGET, bit1=FIXUP_SITE, bit2=DELETED
+    mut i := 0
+    while i < n {
+        ibuf_push(words, a64_read_u32(code, fn_start + i * 4))
+        ibuf_push(prot, 0)
+        i += 1
+    }
+
+    // Mark every fixup site inside this function as protected (so ADRP+ADD data relocs & BL calls are NEVER dropped!)
+    fx_tot := ibuf_len(fixups) / 3
+    mut fi := fx_start_idx
+    while fi < fx_tot {
+        foff := ibuf_get(fixups, fi * 3)
+        if foff >= fn_start and foff < fn_end {
+            wi := (foff - fn_start) >> 2
+            ibuf_set(prot, wi, ibuf_get(prot, wi) | 2)
+            // ADRP+ADD data/rodata relocs span 2 consecutive words (`wi` and `wi + 1`)!
+            fk := ibuf_get(fixups, fi * 3 + 1)
+            if (fk == 2 or fk == 3 or fk == 4 or fk == 5) and wi + 1 < n {
+                ibuf_set(prot, wi + 1, ibuf_get(prot, wi + 1) | 2)
+            }
+        }
+        fi += 1
+    }
+
+    // Scan all intra-function branches to mark exact target words (and abort if any unrecorded PC-rel ADR/ADRP exists)
+    mut has_untracked_pcrel := false
+    i = 0
+    while i < n {
+        w := ibuf_get(words, i)
+        bk := a64_branch_kind(w)
+        if bk == 5 and (ibuf_get(prot, i) & 2) == 0 {
+            has_untracked_pcrel = true
+            break
+        }
+        if bk >= 1 and bk <= 4 and (ibuf_get(prot, i) & 2) == 0 {
+            d := a64_branch_delta(w, bk)
+            tgt := i + d
+            if tgt >= 0 and tgt < n {
+                ibuf_set(prot, tgt, ibuf_get(prot, tgt) | 1)
+            } else {
+                // Branch escapes function bounds -> skip conservatively
+                has_untracked_pcrel = true
+                break
+            }
+        }
+        i += 1
+    }
+
+    if has_untracked_pcrel {
+        buf_free(move words)
+        buf_free(move prot)
+        return 0
+    }
+
+    // 2. Peephole passes over instruction array `words[0..n-1]`
+    mut saved := 0
+    mut changed := false
+    i = 0
+    while i < n {
+        if (ibuf_get(prot, i) & 4) != 0 { i += 1; continue }
+        w0 := ibuf_get(words, i)
+        p0 := ibuf_get(prot, i)
+
+        // Rule A: Zero-immediate `SUB/ADD SP, SP, #0, LSL #12` or self `MOV Xd, Xd`
+        if (p0 & 3) == 0 and (a64_is_nop_sp_hi12(w0) or a64_is_self_mov(w0)) {
+            ibuf_set(prot, i, p0 | 4)
+            saved += 1
+            changed = true
+            i += 1
+            continue
+        }
+
+        // Lookahead to next live instruction `i + 1`
+        if i + 1 < n and (ibuf_get(prot, i + 1) & 7) == 0 {
+            w1 := ibuf_get(words, i + 1)
+
+            // Rule B: `STR Xt, [SP, #q]; LDR Xd, [SP, #q]` (exact store-reload elimination / reg-reg forwarding!)
+            if a64_is_str_sp(w0) and a64_is_ldr_sp(w1) {
+                q0 := (w0 >> 10) & 0xFFF
+                q1 := (w1 >> 10) & 0xFFF
+                if q0 == q1 {
+                    rt0 := w0 & 31
+                    rt1 := w1 & 31
+                    if rt0 == rt1 {
+                        // Exact redundant reload -> delete `LDR`!
+                        ibuf_set(prot, i + 1, ibuf_get(prot, i + 1) | 4)
+                        saved += 1
+                        changed = true
+                        i += 2
+                        continue
+                    } else if rt0 != 31 and rt1 != 31 {
+                        // Forward register directly via 0-cycle `MOV Xd, Xt` (`ORR Xd, XZR, Xt`)
+                        ibuf_set(words, i + 1, 0xAA0003E0 | (rt0 << 16) | rt1)
+                        changed = true
+                        i += 2
+                        continue
+                    }
+                }
+            }
+
+            // Rule C: Adjacent `STR Xt1, [SP, #q]; STR Xt2, [SP, #(q+1)]` (`q <= 62`) -> `STP Xt1, Xt2, [SP, #q]` (-4 B!)
+            if (p0 & 2) == 0 and a64_is_str_sp(w0) and a64_is_str_sp(w1) {
+                q0 := (w0 >> 10) & 0xFFF
+                q1 := (w1 >> 10) & 0xFFF
+                if q0 >= 2 and q0 <= 62 and q1 == q0 + 1 {
+                    rt0 := w0 & 31
+                    rt1 := w1 & 31
+                    if rt0 != 31 and rt1 != 31 {
+                        stp := 0xA90003E0 | ((q0 & 0x7F) << 15) | (rt1 << 10) | rt0
+                        ibuf_set(words, i, stp)
+                        ibuf_set(prot, i + 1, ibuf_get(prot, i + 1) | 4)
+                        saved += 1
+                        changed = true
+                        i += 2
+                        continue
+                    }
+                }
+            }
+
+            // Rule D: Adjacent `LDR Xt1, [SP, #q]; LDR Xt2, [SP, #(q+1)]` (`q <= 62`, `rt1 != rt2`) -> `LDP Xt1, Xt2, [SP, #q]` (-4 B!)
+            if (p0 & 2) == 0 and a64_is_ldr_sp(w0) and a64_is_ldr_sp(w1) {
+                q0 := (w0 >> 10) & 0xFFF
+                q1 := (w1 >> 10) & 0xFFF
+                if q0 >= 2 and q0 <= 62 and q1 == q0 + 1 {
+                    rt0 := w0 & 31
+                    rt1 := w1 & 31
+                    if rt0 != 31 and rt1 != 31 and rt0 != rt1 {
+                        ldp := 0xA94003E0 | ((q0 & 0x7F) << 15) | (rt1 << 10) | rt0
+                        ibuf_set(words, i, ldp)
+                        ibuf_set(prot, i + 1, ibuf_get(prot, i + 1) | 4)
+                        saved += 1
+                        changed = true
+                        i += 2
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if not changed {
+        buf_free(move words)
+        buf_free(move prot)
+        return 0
+    }
+
+    // 3. Build exact `old_word -> new_word` remap table
+    remap := ibuf_new(n + 4)
+    mut new_n := 0
+    i = 0
+    while i < n {
+        ibuf_push(remap, new_n)
+        if (ibuf_get(prot, i) & 4) == 0 {
+            new_n += 1
+        }
+        i += 1
+    }
+    ibuf_push(remap, new_n)
+
+    // 4. Emit compacted words with exact remapped intra-function branch offsets
+    mut out_pos := fn_start
+    i = 0
+    while i < n {
+        if (ibuf_get(prot, i) & 4) == 0 {
+            mut w := ibuf_get(words, i)
+            bk := a64_branch_kind(w)
+            if bk >= 1 and bk <= 4 and (ibuf_get(prot, i) & 2) == 0 {
+                old_d := a64_branch_delta(w, bk)
+                old_tgt := i + old_d
+                new_src := ibuf_get(remap, i)
+                new_tgt := ibuf_get(remap, old_tgt)
+                w = a64_patch_branch_delta(w, bk, new_tgt - new_src)
+            }
+            a64_write_u32(code, out_pos, w)
+            out_pos += 4
+        }
+        i += 1
+    }
+
+    // 5. Remap all cross-function fixups belonging to this function
+    fi = fx_start_idx
+    while fi < fx_tot {
+        foff := ibuf_get(fixups, fi * 3)
+        if foff >= fn_start and foff < fn_end {
+            old_wi := (foff - fn_start) >> 2
+            new_wi := ibuf_get(remap, old_wi)
+            ibuf_set(fixups, fi * 3, fn_start + new_wi * 4)
+        }
+        fi += 1
+    }
+
+    buf_truncate(code, fn_start + new_n * 4)
+    bt_ext_add(sym, btext_arm64_saved_insns(), saved)
+    buf_free(move remap)
+    buf_free(move words)
+    buf_free(move prot)
+    return saved
+}
