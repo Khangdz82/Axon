@@ -150,12 +150,58 @@ fn cap_join_root(root_dir: str, rel_path: str) -> str {
     return f"{clean_root}/{rel_path}"
 }
 
+fn _cap_cstr_alloc(s: str, max_len: i64) -> i64 {
+    n := str_len(s)
+    if n <= 0 or n > max_len { return 0 }
+    p := unsafe { mem_alloc_aligned(n + 2) }
+    if p == 0 { return 0 }
+    mut i := 0
+    while i < n {
+        ch := str_byte(s, i)
+        if ch == 0 {
+            unsafe { mem_free_aligned(p) }
+            return 0
+        }
+        unsafe { ptr_write_u8(p, i, ch) }
+        i += 1
+    }
+    unsafe { ptr_write_u8(p, n, 0) }
+    return p
+}
+
 // Verifies that `path` is NOT a symlink / NTFS reparse point / directory junction (CWE-59) on Windows & POSIX!
 fn _cap_win_has_reparse_point(path: str) -> bool {
     mut n := str_len(path)
     // Strip trailing '/' or '\' (POSIX `readlink("/link/", ...)` resolves through trailing slash and misses the symlink!)
     while n > 1 and (str_byte(path, n - 1) == 47 or str_byte(path, n - 1) == 92) { n -= 1 }
     if n <= 0 or n > 4096 { return true }
+    os := sys_target_os()
+    // Zero-libc Linux x86_64 (2) / Linux ARM64 (4): direct kernel `readlinkat(AT_FDCWD, path, tmp, 1) >= 0`
+    if os == 2 or os == 4 {
+        p := unsafe { mem_alloc_aligned(n + 2) }
+        if p == 0 { return true }
+        mut i := 0
+        while i < n {
+            ch := str_byte(path, i)
+            if ch == 0 {
+                unsafe { mem_free_aligned(p) }
+                return true
+            }
+            unsafe { ptr_write_u8(p, i, ch) }
+            i += 1
+        }
+        unsafe { ptr_write_u8(p, n, 0) }
+        tmp := unsafe { mem_alloc_aligned(16) }
+        if tmp == 0 {
+            unsafe { mem_free_aligned(p) }
+            return true
+        }
+        sys_rl := if os == 4 { 78 } else { 267 } // SYS_readlinkat
+        rc := unsafe { sys_linux_syscall6(sys_rl, -100, p, tmp, 1, 0, 0) }
+        unsafe { mem_free_aligned(tmp); mem_free_aligned(p) }
+        // Returns >= 0 iff `path` is a symlink (-22 EINVAL for regular files/dirs, -2 ENOENT for missing)
+        return rc >= 0
+    }
     k32 := unsafe { dll_load("kernel32.dll") }
     if k32 != 0 {
         f_gfa := unsafe { dll_sym(k32, "GetFileAttributesA") }
@@ -182,9 +228,7 @@ fn _cap_win_has_reparse_point(path: str) -> bool {
         if attrs == 0xFFFFFFFF { return false } // File doesn't exist yet -> not a symlink
         return (attrs & 0x0400) != 0            // FILE_ATTRIBUTE_REPARSE_POINT
     }
-    // POSIX fallback (Linux glibc/musl, macOS): check `readlink(path, tmp, 1) >= 0`.
-    // Note: Axon static-PIE zero-libc ELF64 executables have no dynamic linker (`dll_load` always returns 0);
-    // only fail closed when a dynamic libc handle IS loaded (`lc != 0`) yet `readlink` cannot be resolved.
+    // Dynamic POSIX fallback (macOS / dynamically linked libc): `readlink(path, tmp, 1) >= 0`.
     mut lc := unsafe { dll_load("libc.so.6") }
     if lc == 0 { lc = unsafe { dll_load("libSystem.B.dylib") } }
     if lc == 0 { lc = unsafe { dll_load("libc.musl-x86_64.so.1") } }
@@ -211,8 +255,225 @@ fn _cap_win_has_reparse_point(path: str) -> bool {
     unsafe { ptr_write_i64(args, 0, p); ptr_write_i64(args, 1, out_b); ptr_write_i64(args, 2, 1) }
     rc := unsafe { c_call_v(f_rl, 3, args) }
     unsafe { mem_free_aligned(args); mem_free_aligned(out_b); mem_free_aligned(p) }
-    // `readlink` returns >= 0 iff `path` is a symlink (returns -1 EINVAL for regular files/dirs or ENOENT)
     return rc >= 0
+}
+
+// Atomic TOCTOU-free Linux `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` with
+// iterative `O_NOFOLLOW` segment-walk fallback for kernels < 5.6 (zero libc, zero symlink escape).
+fn _cap_linux_open_beneath(os: i64, root_dir: str, rel_path: str, flags: i64, mode: i64) -> i64 {
+    sys_openat := if os == 4 { 56 } else { 257 }
+    sys_close  := if os == 4 { 57 } else { 3 }
+    o_dir      := if os == 4 { 0x4000 } else { 0x10000 }
+    o_nofol    := if os == 4 { 0x8000 } else { 0x20000 }
+    o_path_dir := 0x280000 | o_dir | o_nofol // O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
+
+    c_root := _cap_cstr_alloc(root_dir, 4096)
+    if c_root == 0 { return -22 }
+    dirfd := unsafe { sys_linux_syscall6(sys_openat, -100, c_root, o_path_dir, 0, 0, 0) }
+    unsafe { mem_free_aligned(c_root) }
+    if dirfd < 0 { return dirfd }
+
+    c_rel := _cap_cstr_alloc(rel_path, 4096)
+    how   := unsafe { mem_alloc_aligned(32) }
+    if c_rel == 0 or how == 0 {
+        if c_rel != 0 { unsafe { mem_free_aligned(c_rel) } }
+        if how != 0 { unsafe { mem_free_aligned(how) } }
+        _ := unsafe { sys_linux_syscall6(sys_close, dirfd, 0, 0, 0, 0, 0) }
+        return -12
+    }
+    // struct open_how { u64 flags; u64 mode; u64 resolve; } (24 bytes)
+    // RESOLVE_NO_MAGICLINKS(0x02) | RESOLVE_NO_SYMLINKS(0x04) | RESOLVE_BENEATH(0x08) = 0x0E
+    unsafe {
+        ptr_write_i64(how, 0, flags | 0x80000)
+        ptr_write_i64(how, 1, mode)
+        ptr_write_i64(how, 2, 0x0E)
+    }
+    mut fd := unsafe { sys_linux_syscall6(437, dirfd, c_rel, how, 24, 0, 0) }
+    unsafe { mem_free_aligned(how); mem_free_aligned(c_rel) }
+    if fd != -38 {
+        _ := unsafe { sys_linux_syscall6(sys_close, dirfd, 0, 0, 0, 0, 0) }
+        return fd
+    }
+    // Graceful fallback on Linux < 5.6 (-ENOSYS): walk each `/` component with O_NOFOLLOW|O_DIRECTORY
+    mut cur_fd := dirfd
+    n := str_len(rel_path)
+    mut seg_start := 0
+    mut i := 0
+    while i <= n {
+        if i == n or str_byte(rel_path, i) == 47 {
+            seg := str_slice(rel_path, seg_start, i)
+            c_seg := _cap_cstr_alloc(seg, 1024)
+            if c_seg == 0 {
+                _ := unsafe { sys_linux_syscall6(sys_close, cur_fd, 0, 0, 0, 0, 0) }
+                return -22
+            }
+            if i < n {
+                nxt := unsafe { sys_linux_syscall6(sys_openat, cur_fd, c_seg, o_path_dir, 0, 0, 0) }
+                unsafe { mem_free_aligned(c_seg) }
+                _ := unsafe { sys_linux_syscall6(sys_close, cur_fd, 0, 0, 0, 0, 0) }
+                if nxt < 0 { return nxt }
+                cur_fd = nxt
+            } else {
+                fd = unsafe { sys_linux_syscall6(sys_openat, cur_fd, c_seg, flags | o_nofol | 0x80000, mode, 0, 0) }
+                unsafe { mem_free_aligned(c_seg) }
+                _ := unsafe { sys_linux_syscall6(sys_close, cur_fd, 0, 0, 0, 0, 0) }
+                return fd
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    _ := unsafe { sys_linux_syscall6(sys_close, cur_fd, 0, 0, 0, 0, 0) }
+    return -22
+}
+
+fn _cap_linux_read_fd(os: i64, fd: i64) -> ByteBuf ! i64 {
+    sys_read  := if os == 4 { 63 } else { 0 }
+    sys_close := if os == 4 { 57 } else { 3 }
+    sys_fstat := if os == 4 { 80 } else { 5 }
+    st_mode_off := if os == 4 { 16 } else { 24 }
+
+    st := unsafe { mem_alloc_aligned(160) }
+    if st == 0 {
+        _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+        return err(-12)
+    }
+    frc := unsafe { sys_linux_syscall6(sys_fstat, fd, st, 0, 0, 0, 0) }
+    if frc < 0 {
+        unsafe { mem_free_aligned(st) }
+        _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+        return err(frc)
+    }
+    st_mode := unsafe { ptr_read_u32(st, st_mode_off) }
+    st_size := unsafe { ptr_read_i64(st, 6) } // byte offset 48 on both x86_64 and arm64
+    unsafe { mem_free_aligned(st) }
+    // Require regular file (S_IFREG = 0x8000) and bounded size (<= 2 GiB)
+    if (st_mode & 0xF000) != 0x8000 or st_size < 0 or st_size > 0x7FFF0000 {
+        _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+        return err(403)
+    }
+    tmp := unsafe { mem_alloc_aligned(4096) }
+    if tmp == 0 {
+        _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+        return err(-12)
+    }
+    out := buf_new(st_size + 1)
+    mut failed := 0
+    while buf_len(out) < st_size {
+        rem := st_size - buf_len(out)
+        want := if rem > 4096 { 4096 } else { rem }
+        r := unsafe { sys_linux_syscall6(sys_read, fd, tmp, want, 0, 0, 0) }
+        if r == -4 { continue } // -EINTR
+        if r == 0 { break }
+        if r < 0 {
+            failed = r
+            break
+        }
+        mut j := 0
+        while j < r {
+            buf_push(out, unsafe { ptr_read_u8(tmp, j) })
+            j += 1
+        }
+    }
+    unsafe { mem_free_aligned(tmp) }
+    _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+    if failed < 0 {
+        buf_free(move out)
+        return err(failed)
+    }
+    return ok(move out)
+}
+
+fn _cap_linux_write_fd(os: i64, fd: i64, data: ByteBuf) -> i64 ! i64 {
+    sys_write := if os == 4 { 64 } else { 1 }
+    sys_close := if os == 4 { 57 } else { 3 }
+    tmp := unsafe { mem_alloc_aligned(4096) }
+    if tmp == 0 {
+        _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+        return err(-12)
+    }
+    total := buf_len(data)
+    mut pos := 0
+    mut failed := 0
+    while pos < total {
+        rem := total - pos
+        chunk := if rem > 4096 { 4096 } else { rem }
+        mut j := 0
+        while j < chunk {
+            unsafe { ptr_write_u8(tmp, j, buf_get(data, pos + j)) }
+            j += 1
+        }
+        mut woff := 0
+        while woff < chunk {
+            w := unsafe { sys_linux_syscall6(sys_write, fd, tmp + woff, chunk - woff, 0, 0, 0) }
+            if w == -4 { continue }
+            if w <= 0 {
+                failed = if w < 0 { w } else { -5 }
+                break
+            }
+            woff += w
+        }
+        if failed < 0 { break }
+        pos += chunk
+    }
+    unsafe { mem_free_aligned(tmp) }
+    _ := unsafe { sys_linux_syscall6(sys_close, fd, 0, 0, 0, 0, 0) }
+    if failed < 0 { return err(failed) }
+    return ok(total)
+}
+
+// Kernel-enforces an `FsCap` root directory on Linux >= 5.13 via zero-libc Landlock LSM syscalls (444/445/446).
+// Returns `false` gracefully on non-Linux OSes or kernels without Landlock enabled.
+fn cap_enforce_kernel_sandbox(cap: FsCap) -> bool {
+    os := sys_target_os()
+    if os != 2 and os != 4 { return false }
+    if str_len(cap.root_dir) == 0 { return false }
+    // Probe Landlock ABI version (LANDLOCK_CREATE_RULESET_VERSION = 1)
+    abi := unsafe { sys_linux_syscall6(444, 0, 0, 1, 0, 0, 0) }
+    if abi < 1 { return false }
+    // PR_SET_NO_NEW_PRIVS = 38
+    sys_prctl := if os == 4 { 167 } else { 157 }
+    if unsafe { sys_linux_syscall6(sys_prctl, 38, 1, 0, 0, 0, 0) } != 0 { return false }
+
+    mut handled := 0x1FFF
+    if abi >= 2 { handled = handled | 0x2000 } // REFER
+    if abi >= 3 { handled = handled | 0x4000 } // TRUNCATE
+
+    attr := unsafe { mem_alloc_aligned(16) }
+    if attr == 0 { return false }
+    unsafe { ptr_write_i64(attr, 0, handled) }
+    rs_fd := unsafe { sys_linux_syscall6(444, attr, 8, 0, 0, 0, 0) }
+    unsafe { mem_free_aligned(attr) }
+    if rs_fd < 0 { return false }
+
+    sys_openat := if os == 4 { 56 } else { 257 }
+    sys_close  := if os == 4 { 57 } else { 3 }
+    o_dir      := if os == 4 { 0x4000 } else { 0x10000 }
+    c_root := _cap_cstr_alloc(cap.root_dir, 4096)
+    rule := unsafe { mem_alloc_aligned(16) }
+    if c_root == 0 or rule == 0 {
+        if c_root != 0 { unsafe { mem_free_aligned(c_root) } }
+        if rule != 0 { unsafe { mem_free_aligned(rule) } }
+        _ := unsafe { sys_linux_syscall6(sys_close, rs_fd, 0, 0, 0, 0, 0) }
+        return false
+    }
+    pfd := unsafe { sys_linux_syscall6(sys_openat, -100, c_root, 0x280000 | o_dir, 0, 0, 0) }
+    unsafe { mem_free_aligned(c_root) }
+    mut ok_res := false
+    if pfd >= 0 {
+        allow_mask := if cap.read_only { 13 } else { handled } // RO: EXECUTE(1)|READ_FILE(4)|READ_DIR(8)
+        unsafe {
+            ptr_write_i64(rule, 0, allow_mask)
+            ptr_write_u32(rule, 8, pfd & 0xFFFFFFFF)
+        }
+        if unsafe { sys_linux_syscall6(445, rs_fd, 1, rule, 0, 0, 0) } == 0 {
+            ok_res = unsafe { sys_linux_syscall6(446, rs_fd, 0, 0, 0, 0, 0) } == 0
+        }
+        _ := unsafe { sys_linux_syscall6(sys_close, pfd, 0, 0, 0, 0, 0) }
+    }
+    unsafe { mem_free_aligned(rule) }
+    _ := unsafe { sys_linux_syscall6(sys_close, rs_fd, 0, 0, 0, 0, 0) }
+    return ok_res
 }
 
 fn cap_check_no_symlink_escape(root_dir: str, rel_path: str) -> bool {
@@ -254,6 +515,12 @@ fn cap_read_file(cap: FsCap, rel_path: str) -> ByteBuf ! i64 {
     if not is_safe_subpath(rel_path) {
         return err(401)
     }
+    os := sys_target_os()
+    if os == 2 or os == 4 {
+        fd := _cap_linux_open_beneath(os, cap.root_dir, rel_path, 0, 0)
+        if fd < 0 { return err(fd) }
+        return _cap_linux_read_fd(os, fd)
+    }
     if not cap_check_no_symlink_escape(cap.root_dir, rel_path) {
         return err(403)
     }
@@ -267,6 +534,13 @@ fn cap_write_file(cap: FsCap, rel_path: str, data: ByteBuf) -> i64 ! i64 {
     }
     if not is_safe_subpath(rel_path) {
         return err(401)
+    }
+    os := sys_target_os()
+    if os == 2 or os == 4 {
+        // O_WRONLY(1) | O_CREAT(0x40) | O_TRUNC(0x200) = 0x241, mode 0644 (420)
+        fd := _cap_linux_open_beneath(os, cap.root_dir, rel_path, 0x241, 420)
+        if fd < 0 { return err(fd) }
+        return _cap_linux_write_fd(os, fd, data)
     }
     if not cap_check_no_symlink_escape(cap.root_dir, rel_path) {
         return err(403)
