@@ -30,7 +30,7 @@ Quét trực tiếp toàn bộ `.text` của `bin/axc.exe` sau Phase 6 cho thấ
 Mỗi Phase phải vượt qua đầy đủ **Cổng Nghiệm thu Bắt buộc**:
 `(1) 3-stage bootstrap SHA256(s2)==SHA256(s3)` + `(2) --verify-ir = 0` + `(3) --strict-seh = 0` + `(4) alive_check 7-mode bit-exact` + `(5) verify_gate 0 regression` + `(6) AxSmith differential fuzzing` + `(7) self-review diff & alloc/free balance`.
 
-### Phase 7 — Machine-Level Peephole Optimizer & Dead-Temp Store/Reload Elimination (`compiler_ax/mc_peephole.ax`)
+### Phase 7 — Machine-Level Peephole Optimizer & Dead-Temp Store/Reload Elimination (`compiler/codegen/mc_peephole.ax`)
 - **Kiến trúc Zero-Risk:** Chạy ngay trước `mc_relax_fn`, xây dựng **Jump-Target Bitset `is_target[off]`** từ toàn bộ `recs` (`kind 10..12` branch targets) — **CẤM TUYỆT ĐỐI** gộp hoặc xóa lệnh tại điểm đích nhảy (`is_target[off] == 1`) để bảo toàn 100% tính đúng đắn qua mọi basic block!
 - **Tích hợp thống nhất vào `mc_relax_fn`:** Xuất các bản ghi viết lại (`br_del`, `br_mov_rr`, `br_imm32`, v.v.) trực tiếp vào `recs` để `mc_relax_fn` thực hiện nén byte, cập nhật `off_map`, rút gọn nhánh `rel32 -> rel8` và remap RIP-relative fixups trong **1 lượt hội tụ duy nhất**.
 - **Quy tắc Peephole (100% bảo toàn `RFLAGS` & ngữ nghĩa):**
@@ -67,7 +67,7 @@ Mỗi Phase phải vượt qua đầy đủ **Cổng Nghiệm thu Bắt buộc**
 - **Mục tiêu Phase 9:** **`-220 KB đến -340 KB`** trên `axc.exe`, **`+15% đến +45%`** tốc độ vòng lặp, **100% giữ nguyên trap semantics trên mọi đầu vào bất hợp lệ**.
 
 ### Phase 10 — True `AxMIR` Optimization (`mir_opt.ax`) + Multi-Register Allocation & Coalescing
-1. **`compiler_ax/mir_opt.ax`:** SCCP + Interval Range Analysis + Dominator GVN/CSE (khử nạp lặp `cg.code`/`cg.fixups`/`ibuf_len`) + LICM + Full SRoA cho struct không escape.
+1. **`compiler/mir_opt.ax`:** SCCP + Interval Range Analysis + Dominator GVN/CSE (khử nạp lặp `cg.code`/`cg.fixups`/`ibuf_len`) + LICM + Full SRoA cho struct không escape.
 2. **Expanded Register Allocation & Coalescing (`codegen_x86_64.ax`):**
    - Tận dụng đủ 7 callee-saved GPR (`RBX, R12..R15, RSI, RDI`) + 4 caller-saved GPR (`R8..R11`) trong hàm lá -> tối đa **11 GPR đồng thời**.
    - **Live-Range Coalescing:** Cho phép các biến cục bộ có vòng đời rời nhau (ví dụ các vòng `while` nối tiếp dùng `i, j, k`) dùng chung cùng 1 thanh ghi GPR.
@@ -127,5 +127,5 @@ Mỗi Phase phải vượt qua đầy đủ **Cổng Nghiệm thu Bắt buộc**
 
 ### 3. Ghi Chú Kiến Trúc & Ràng Buộc Đã Bảo Toàn Tuyệt Đối
 - **Biased-RBP bị loại bỏ có chủ đích:** `h_sec_trap` duyệt frame chain qua `[RBP] = saved_rbp` nên dịch chuyển `RBP` sẽ hỏng backtrace; thay bằng **Precision-Pinned Hot-Slot Frequency Swap** giữ nguyên `RBP`/`RSP`/SEH/backtrace 100%.
-- **Single-threaded codegen được giữ sạch:** Thay vì thêm Win32-only raw thread marshaling vào `compiler_ax/` (gây rủi ro cross-target & không tất định), tốc độ biên dịch được tăng tốc an toàn qua O(1) instruction-length fast-path, lazy-grown `off_map`/`ph_flags`/`ph_dinfo` (xóa >5.5M `ibuf_push` calls), và bulk-slice lexer — nhanh hơn **`1.39x`** so với `master` và tất định bit-cho-bit trên mọi nền tảng.
+- **Single-threaded codegen được giữ sạch:** Thay vì thêm Win32-only raw thread marshaling vào `compiler/` (gây rủi ro cross-target & không tất định), tốc độ biên dịch được tăng tốc an toàn qua O(1) instruction-length fast-path, lazy-grown `off_map`/`ph_flags`/`ph_dinfo` (xóa >5.5M `ibuf_push` calls), và bulk-slice lexer — nhanh hơn **`1.39x`** so với `master` và tất định bit-cho-bit trên mọi nền tảng.
 - **Bảo mật & đúng đắn 100% giữ nguyên:** `W^X`, `@shield`, `@secret` (tắt hoàn toàn mọi DSE khi `has_secret != 0`), Perceus 0-GC (`leaks: 0`), `E0501..E0503`, exit code `101` cho mọi trap (kể cả dưới `--strip`), và đầy đủ backtrace nhiều tầng cho cả hàm có `k_save > 0`.

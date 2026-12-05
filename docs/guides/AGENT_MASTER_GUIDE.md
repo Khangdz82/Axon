@@ -1,4 +1,4 @@
-# AI Agent Master Guide for Axon (`docs/AGENT_MASTER_GUIDE.md`)
+# AI Agent Master Guide for Axon (`docs/guides/AGENT_MASTER_GUIDE.md`)
 
 > **Zero-Hallucination Specification, Standard Library Lookup Matrix (`218` modules: `168` core `std/*.ax` + `50` `std/py/*.ax`), Error Dictionary (`E0001..E0604`), and Full-Stack Templates (`axc` v1.2.1).**
 > Read this guide to generate **100% first-try compiling, zero-leak, memory-safe pure Axon (`.ax`)** without falling back to C, Python, Node.js, or PowerShell.

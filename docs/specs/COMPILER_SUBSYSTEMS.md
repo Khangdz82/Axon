@@ -2,7 +2,7 @@
 
 > **Branch:** `feat/axon-breakthrough-10-suite` (strictly isolated from `master`)  
 > **Implementation:** 100% Pure Axon (`.ax`) compiler & standard library modules (plus standalone static browser playground in `playground/axc_wasm/`)  
-> **Zero-Conflict Architecture:** All 10 upgrades live in dedicated `compiler_ax/bt_*.ax` and `std/*.ax` modules wired via minimal surgical hooks and isolated extension state at `sym[47]` (`bt_registry.ax`), with zero changes to `bin/*`, `README.md`, `AGENTS.md`, `docs/internal/MEMORY.md`, or `axon.lock`.
+> **Zero-Conflict Architecture:** All 10 upgrades live in dedicated `compiler/bt_*.ax` and `std/*.ax` modules wired via minimal surgical hooks and isolated extension state at `sym[47]` (`bt_registry.ax`), with zero changes to `bin/*`, `README.md`, `AGENTS.md`, `docs/internal/MEMORY.md`, or `axon.lock`.
 
 ---
 
@@ -10,16 +10,16 @@
 
 | ID | Breakthrough | Compiler / Stdlib Modules | Key Syntax / CLI / API | Error Codes |
 |---|---|---|---|---|
-| **BT-01** | Proof-Carrying Refinement Types & Difference-Logic Micro-SMT | `compiler_ax/bt_smt.ax`, `codegen_x86_64.ax`, `codegen_calls.ax` | `x: i64 where x != 0`, `@verified`, proof-carrying witness elision (`pw_in_bounds`, `pw_nonzero_div`, `pw_no_overflow`) | `E0701`–`E0704` |
-| **BT-02** | Compile-Time Reverse-Mode Autodiff (VJP) + Exact HVP + Checkpointing | `compiler_ax/bt_rev_autodiff.ax` | `@adjoint`, `@checkpoint`, auto-synthesized `vjp_<fn>`, `hvp_<fn>` | `E0706`–`E0707` |
-| **BT-03** | Unified `AxMIR` E-Graph Equality Saturation, Linear-Scan RegAlloc & ARM64 Peephole | `compiler_ax/bt_mir_egraph.ax`, `bt_mir_regalloc.ax`, `bt_arm64_opt.ax`, `codegen_arm64_rv64.ax` | `--mir-egraph`, `--mir-codegen`, ARM64 `ADRP`/`MOV`/redundant-load elimination | `E0708`–`E0710` |
-| **BT-04** | Polyhedral GPU Tile-IR + Native Apple Metal MSL 3.1 & WebGPU WGSL Backends | `compiler_ax/bt_gpu_tile.ax`, `bt_backend_metal_wgsl.ax` | `@gpu`, `@gpu_tile(tx, ty)`, `--target metal`, `--target wgsl` | `E0711`–`E0713` |
-| **BT-05** | Static Algebraic Effects + Zero-Alloc Stackless Async State Machines + Cross-OS Proactor | `compiler_ax/bt_effects.ax`, `bt_async_sm.ax`, `std/proactor.ax` | `effect`, `perform`, `handle`/`resume`, `AxFrame_<fn>`, `proactor_*` (IOCP / `io_uring` / `kqueue`) | `E0716`–`E0717` |
-| **BT-06** | Merkle Content-Addressed Incremental Cache & Atomic Hot-Code Swapping | `compiler_ax/bt_merkle_incr.ax`, `bt_hot_swap.ax`, `std/hot_reload.ax` | `--incremental`, `--cache-file <path>`, `@hot_swap`, `hot_register_slot` / `hot_swap_slot` (`unsafe fn`) | `E0718`–`E0719` |
-| **BT-07** | Native DWARF 5 + Win64 CodeView-PDB + Deterministic Time-Travel Replay | `compiler_ax/bt_debug_info.ax`, `std/time_travel.ax` | `-g` / `--debug` (emits `.pdb` / `.dwarf5` + `.map` + `.axdbg.json`), `tt_rec_*` / `tt_replay_*` | — |
-| **BT-08** | Affine Protocol Typestates & Actor / Delta-CRDT Mesh | `compiler_ax/bt_typestate.ax`, `std/actor_mesh.ax` | `@protocol`, `@transition(A -> B)`, `@terminal(State)`, `PNCounter`, `ORSet`, `actor_mesh_*` | `E0720`–`E0723` |
-| **BT-09** | Zero-Tool PGO + BOLT-Lite Hot/Cold Code Layout & `@multiversion` Multi-ISA SIMD | `compiler_ax/bt_pgo_bolt.ax`, `bt_multiversion.ax` | `--pgo-gen <file>`, `--pgo-use <file>`, `@multiversion(scalar, avx2, avx512, neon)` | `E0724`–`E0725` |
-| **BT-10** | Self-Hosted `axc.wasm` Browser Compiler & SLSA-4 Ed25519 Capability Attestation | `compiler_ax/bt_wasm_selfhost.ax`, `bt_attest.ax`, `playground/axc_wasm/*` | `--target wasm32-web --emit-js`, `--attest-key-file <path>`, `axc verify-attest <bin> <manifest.axatt> --pubkey <64-hex> [--max-caps <mask>]` | `E0726`–`E0727` |
+| **BT-01** | Proof-Carrying Refinement Types & Difference-Logic Micro-SMT | `compiler/sema/smt.ax`, `codegen_x86_64.ax`, `codegen_calls.ax` | `x: i64 where x != 0`, `@verified`, proof-carrying witness elision (`pw_in_bounds`, `pw_nonzero_div`, `pw_no_overflow`) | `E0701`–`E0704` |
+| **BT-02** | Compile-Time Reverse-Mode Autodiff (VJP) + Exact HVP + Checkpointing | `compiler/middle/autodiff_rev.ax` | `@adjoint`, `@checkpoint`, auto-synthesized `vjp_<fn>`, `hvp_<fn>` | `E0706`–`E0707` |
+| **BT-03** | Unified `AxMIR` E-Graph Equality Saturation, Linear-Scan RegAlloc & ARM64 Peephole | `compiler/middle/mir_egraph.ax`, `bt_mir_regalloc.ax`, `bt_arm64_opt.ax`, `codegen_arm64_rv64.ax` | `--mir-egraph`, `--mir-codegen`, ARM64 `ADRP`/`MOV`/redundant-load elimination | `E0708`–`E0710` |
+| **BT-04** | Polyhedral GPU Tile-IR + Native Apple Metal MSL 3.1 & WebGPU WGSL Backends | `compiler/backend/gpu_tile.ax`, `bt_backend_metal_wgsl.ax` | `@gpu`, `@gpu_tile(tx, ty)`, `--target metal`, `--target wgsl` | `E0711`–`E0713` |
+| **BT-05** | Static Algebraic Effects + Zero-Alloc Stackless Async State Machines + Cross-OS Proactor | `compiler/sema/effect_lower.ax`, `bt_async_sm.ax`, `std/proactor.ax` | `effect`, `perform`, `handle`/`resume`, `AxFrame_<fn>`, `proactor_*` (IOCP / `io_uring` / `kqueue`) | `E0716`–`E0717` |
+| **BT-06** | Merkle Content-Addressed Incremental Cache & Atomic Hot-Code Swapping | `compiler/jit/merkle_cache.ax`, `bt_hot_swap.ax`, `std/hot_reload.ax` | `--incremental`, `--cache-file <path>`, `@hot_swap`, `hot_register_slot` / `hot_swap_slot` (`unsafe fn`) | `E0718`–`E0719` |
+| **BT-07** | Native DWARF 5 + Win64 CodeView-PDB + Deterministic Time-Travel Replay | `compiler/linker/debug_info.ax`, `std/time_travel.ax` | `-g` / `--debug` (emits `.pdb` / `.dwarf5` + `.map` + `.axdbg.json`), `tt_rec_*` / `tt_replay_*` | — |
+| **BT-08** | Affine Protocol Typestates & Actor / Delta-CRDT Mesh | `compiler/sema/typestate.ax`, `std/actor_mesh.ax` | `@protocol`, `@transition(A -> B)`, `@terminal(State)`, `PNCounter`, `ORSet`, `actor_mesh_*` | `E0720`–`E0723` |
+| **BT-09** | Zero-Tool PGO + BOLT-Lite Hot/Cold Code Layout & `@multiversion` Multi-ISA SIMD | `compiler/middle/pgo_bolt.ax`, `bt_multiversion.ax` | `--pgo-gen <file>`, `--pgo-use <file>`, `@multiversion(scalar, avx2, avx512, neon)` | `E0724`–`E0725` |
+| **BT-10** | Self-Hosted `axc.wasm` Browser Compiler & SLSA-4 Ed25519 Capability Attestation | `compiler/backend/wasm_selfhost.ax`, `bt_attest.ax`, `playground/axc_wasm/*` | `--target wasm32-web --emit-js`, `--attest-key-file <path>`, `axc verify-attest <bin> <manifest.axatt> --pubkey <64-hex> [--max-caps <mask>]` | `E0726`–`E0727` |
 
 ---
 

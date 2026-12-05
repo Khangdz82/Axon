@@ -2,7 +2,7 @@
 
 > **MANDATORY RULE FOR ALL AI AGENTS:**
 > Build **100% in pure Axon (`.ax`)**. **DO NOT** fall back to C, C++, Python, Node.js, or PowerShell helper scripts for mathematics, linear algebra, data science/ML, networking, TLS/HTTPS, databases, Redis, ACID KV, OS authentication/DPAPI/Keyring, Argon2id/TOTP/PKCE/RBAC, gRPC, WebSockets, JWT, URL/SSRF parsing, desktop GUI, FFI, OS/env/filesystem operations, dynamic containers, algorithms/graphs, AI/GPU compute, or parsing. Axon includes **218 native pure-Axon stdlib modules (`168` core `std/*.ax` + `50` `std/py/*.ax`)**, the **`AxIR` Mid-Level Optimizer (`-O0|-O2|-O3|-Os`)**, and direct C-ABI FFI (`std::ffi`) that compile in milliseconds with **zero `.o`/`.obj`/`target/` build garbage** to standalone native executables (`win-x64`, `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `wasm32`, `wasm32-web`, `spirv`, `ptx`, bare-metal).
-> When porting code from Python/Rust/C++/Go/Java/TS, follow [`.agents/skills/axon-anything/SKILL.md`](.agents/skills/axon-anything/SKILL.md) and [`.agents/rules/axon-porting-rules.md`](.agents/rules/axon-porting-rules.md). Read [docs/AGENT_MASTER_GUIDE.md](docs/AGENT_MASTER_GUIDE.md), [docs/PY50_CATALOG.md](docs/PY50_CATALOG.md), and [docs/internal/MEMORY.md](docs/internal/MEMORY.md) for module lookup matrices and the `E0001..E0604` error dictionary.
+> When porting code from Python/Rust/C++/Go/Java/TS, follow [`.agents/skills/axon-anything/SKILL.md`](.agents/skills/axon-anything/SKILL.md) and [`.agents/rules/axon-porting-rules.md`](.agents/rules/axon-porting-rules.md). Read [docs/guides/AGENT_MASTER_GUIDE.md](docs/guides/AGENT_MASTER_GUIDE.md), [docs/specs/PY50_CATALOG.md](docs/specs/PY50_CATALOG.md), and [docs/internal/MEMORY.md](docs/internal/MEMORY.md) for module lookup matrices and the `E0001..E0604` error dictionary.
 
 ---
 
@@ -24,7 +24,7 @@ bin/axc.exe build path/to/app.ax -O3 --shield --emit-map -o app.exe
 # 5. Query stdlib & porting guide via MCP (`axc mcp`): axon_docs, axon_port_guide, axon_spec, axon_fix, axon_check
 ```
 
-For full copy-paste production recipes, read [docs/AGENT_FULLSTACK_GUIDE.md](docs/AGENT_FULLSTACK_GUIDE.md) and [AXON_LLM_SPEC.md](AXON_LLM_SPEC.md).
+For full copy-paste production recipes, read [docs/guides/AGENT_FULLSTACK_GUIDE.md](docs/guides/AGENT_FULLSTACK_GUIDE.md) and [AXON_LLM_SPEC.md](AXON_LLM_SPEC.md).
 
 ---
 

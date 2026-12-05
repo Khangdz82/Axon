@@ -57,14 +57,14 @@ DeferStmt     ::= "defer" ( Block | Stmt ) ;
 | **Primitives** | `bool`, `str`, `void` | `str` = `{ ptr, len }` fat slice |
 | **Error Unions** | `T ! E` | Register-carried tagged result (`ok(v)` / `err(e)`); unwrapped via `expr or fallback` or `expr or return [v]` |
 | **Owned Containers** | `ByteBuf`, `IntBuf`, `Table[T]` | Bounds-checked heap buffers & SoA tables; trap with `exit 101` + stack backtrace on OOB |
-| **Generics** | `struct S[T]`, `fn f[T](...)` | Zero-cost compile-time monomorphization (`compiler_ax/generics.ax`) |
+| **Generics** | `struct S[T]`, `fn f[T](...)` | Zero-cost compile-time monomorphization (`compiler/sema/generics.ax`) |
 | **Algebraic Types** | `enum` + `match` | Tagged flat structs (SRoA-eligible); exhaustive pattern checking |
 
 ---
 
 ## 3. Memory Model & Perceus Linear Ownership (0-GC)
 
-Axon performs **no stop-the-world garbage collection**. Ownership and lifetimes are verified statically in `compiler_ax/sema_perceus.ax`:
+Axon performs **no stop-the-world garbage collection**. Ownership and lifetimes are verified statically in `compiler/sema/perceus.ax`:
 
 1. **Immutability by Default (`E0301`):** Bindings created with `:=` or `let` cannot be mutated unless declared `mut` or `var`.
 2. **Linear Ownership & Move Semantics (`E0201`–`E0205`):**
@@ -91,7 +91,7 @@ Axon performs **no stop-the-world garbage collection**. Ownership and lifetimes 
 ## 5. ABI, GPU Layout & Runtime Invariants
 
 - **C FFI (`std::ffi` & `@cImport`):** Direct calling-convention lowering for Win64 x64 and System V AMD64 ABI (up to 16 arguments via `ffi_call_arr`).
-- **GPU Struct Layout (`@repr(std430)` & `@align(N)`):** Enforced exact byte offset/stride parity between CPU structs and Khronos `SPIR-V` / Vulkan 1.3 `std430` storage buffers (`compiler_ax/gpu_abi_gate.ax`), validated in CI against `spirv-val --target-env vulkan1.3`.
+- **GPU Struct Layout (`@repr(std430)` & `@align(N)`):** Enforced exact byte offset/stride parity between CPU structs and Khronos `SPIR-V` / Vulkan 1.3 `std430` storage buffers (`compiler/backend/gpu_abi_gate.ax`), validated in CI against `spirv-val --target-env vulkan1.3`.
 - **Win64 SEH Unwind Tables:** All generated `PE32+` executables emit `.pdata` `RUNTIME_FUNCTION` and `.xdata` `UNWIND_INFO` descriptors audited by `tools/verify_gate.ax -- --strict-seh` (`0` under-described prologues).
 - **W^X Memory Protection:** Native executables and in-process JIT slabs (`bin/axc_jit.dll`) never map pages simultaneously writable and executable (`RW` -> `RX`).
 

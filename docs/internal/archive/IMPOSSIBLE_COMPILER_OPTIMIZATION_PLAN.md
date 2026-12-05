@@ -36,7 +36,7 @@ Thay vì sao chép mù quáng một hệ thống nặng nề (như nhúng LLVM g
 
 ### 1. Rust (`rustc` + MIR + Polonius + LLVM)
 
-| Vấn đề / Điểm nghẽn thực tế trong Rust | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler_ax/`) |
+| Vấn đề / Điểm nghẽn thực tế trong Rust | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler/`) |
 | :--- | :--- | :--- |
 | **Monomorphization Explosion** | Mỗi kiểu generic `Vec<T>`, `HashMap<K,V>` nhân bản toàn bộ thân hàm + LLVM IR xuyên suốt các CGU -> 60%–80% thời gian biên dịch bị đốt ở backend LLVM và phình binary. | **HỌC & CẢI TIẾN:** Trong `generics.ax`, áp dụng **Shape/Layout Polymorphization** (kiểu 8-byte layout giống nhau như `i64`/`u64`/`ptr` dùng chung thân máy, chỉ stencil theo layout) + **Safe ICF** ở linker để gộp các bản monomorphization giống hệt nhau. |
 | **LLVM Pipeline Latency (`431 ms` vs `15.9 ms` của `axc`)** | `rustc` phát sinh lượng LLVM IR khổng lồ với vô số `alloca`/copy trung gian trước SROA, ép LLVM chạy hàng chục pass dọn dẹp tốn thời gian. | **TRÁNH:** Tuyệt đối **KHÔNG** phụ thuộc LLVM. Giữ backend tự host biên dịch trực tiếp ra machine code, dùng **Flat-Arena SSA `AxMIR`** với ~10 pass $O(N)$ phẫu thuật chuẩn xác (kiểu Cranelift / Go SSA / QBE). |
@@ -45,7 +45,7 @@ Thay vì sao chép mù quáng một hệ thống nặng nề (như nhúng LLVM g
 
 ### 2. Java (HotSpot C1/C2, GraalVM Compiler, Graal Native Image AOT)
 
-| Vấn đề / Điểm nghẽn thực tế trong Java | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler_ax/`) |
+| Vấn đề / Điểm nghẽn thực tế trong Java | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler/`) |
 | :--- | :--- | :--- |
 | **Sea-of-Nodes IR Bugs (HotSpot C2 & Graal)** | Trong Sea-of-Nodes, node tính toán "trôi nổi" không gắn cố định vào Basic Block. Rất nhiều lỗi miscompilation khét tiếng của C2 đến từ **Range-Check Elimination (RCE) bị tràn số `i + stride`**, **anti-dependency scheduling hoist load vượt qua store/trap**, và strip-mining. Chính V8 TurboFan đã phải **bỏ Sea-of-Nodes sang Turboshaft CFG-SSA** (2023–2025) để tăng tốc độ biên dịch và giảm lỗi. | **TRÁNH SEA-OF-NODES:** Sử dụng **Structured CFG + Block-Argument SSA** (như Cranelift / MLIR / V8 Turboshaft / Swift SIL). Dễ verify dominance trong 1 pass $O(N)$, không cần Phi-node phức tạp, không có lỗi floating-node scheduling. |
 | **Warmup Latency & RAM RSS Khổng lồ (`39–951 MB`)** | JIT cần lưu bytecode, profile counters, code cache đa tầng, và metadata cho deoptimization. | **GIỮ AOT 100% (`3 MB` RSS)**, nhưng **HỌC 3 kỹ thuật đỉnh nhất của HotSpot C2 & Graal áp dụng hoàn toàn tĩnh (AOT):** |
@@ -55,7 +55,7 @@ Thay vì sao chép mù quáng một hệ thống nặng nề (như nhúng LLVM g
 
 ### 3. Go (`cmd/compile` + `cmd/link`)
 
-| Vấn đề / Điểm nghẽn thực tế trong Go | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler_ax/`) |
+| Vấn đề / Điểm nghẽn thực tế trong Go | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler/`) |
 | :--- | :--- | :--- |
 | **Binary Size Phình To (`1.63 MB` cho Hello/HTTP)** | (1) Runtime GC + goroutine scheduler + netpoller luôn được nhúng; (2) **`reflect.Value.MethodByName`** phá hủy toàn bộ Whole-Program DCE vì linker không dám xóa bất kỳ exported method nào; (3) `pclntab` không nén cho stack trace. | **TRÁNH:** Tuyệt đối giữ mô hình không-runtime-reflection của Axon; giữ Whole-Program DCE triệt để (chạy **lặp sau constant-fold + inline**); nén bảng symbol backtrace và cho phép `--strip`. |
 | **Escape Analysis Bảo Thủ & Thiếu Vectorization** | Go dễ đẩy biến lên heap khi gặp interface/slice động (`B7` `334 ms`) và thiếu tối ưu SIMD (`B1b` `411 ms` vs Axon `15.6 ms`). | **GIỮ LỢI THẾ AXON:** Giữ Perceus 0-GC + SIMD AVX2/NEON/WASM128, đồng thời kết hợp Escape Analysis chính xác hơn dựa trên quyền sở hữu tuyến tính Perceus. |
@@ -65,7 +65,7 @@ Thay vì sao chép mù quáng một hệ thống nặng nề (như nhúng LLVM g
 
 ### 4. C / C++ (`Clang/LLVM`, `GCC`, `MSVC`, `LLD`, `BOLT`, `Alive2`)
 
-| Vấn đề / Điểm nghẽn thực tế trong C/C++ | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler_ax/`) |
+| Vấn đề / Điểm nghẽn thực tế trong C/C++ | Cơ chế gốc rễ | Bài học áp dụng trực tiếp cho Axon (`compiler/`) |
 | :--- | :--- | :--- |
 | **Thảm họa Undefined Behavior (UB) & Alive2 Miscompilations** | Khai thác UB (signed overflow, strict aliasing, poison/undef, infinite loop) từng khiến GCC/Clang **xóa kiểm tra bảo mật** (`x + 100 < x`), **xóa lệnh `memset(secret, 0)`** bằng Dead Store Elimination, hoặc hoist phép chia gây `SIGFPE`. Công cụ **Alive2** (PLDI 2021) đã phát hiện hàng trăm bug soundness trong LLVM `InstCombine`/`GVN`/`LICM` (chủ yếu liên quan đến `INT64_MIN / -1`, `poison`, NaN/`-0.0`). | **HỌC TUYỆT ĐỐI CHO ĐỘ CHUẨN XÁC:** (1) `AxMIR` có **ngữ nghĩa xác định 100% (Zero-UB)**: phân tách rõ `add.wrap` vs `add.trap` (`--shield`), phép chia/mod giữ đúng guard `divisor != 0` & `INT64_MIN / -1`, FP tuân IEEE-754 trừ khi gắn `@fast_math`, đánh dấu **`volatile_zero` barrier** cấm DSE xóa `emit_wipe_secrets_ax`; (2) Xây **Translation Validator + Differential Fuzzer (`AxSmith`)** kiểm chứng mọi quy tắc biến đổi. |
 | **Header Reparsing & Disk `.obj` Bottleneck (`1,602 ms` MSVC)** | Biên dịch lại hàng MB header ở mỗi `.cpp`, ghi file `.obj` xuống đĩa rồi linker đọc lại. | **GIỮ LỢI THẾ AXON:** Giữ đồ thị module in-memory duy nhất, **0 file `.o`/`.obj`**, nâng cấp bảng tra cứu từ $O(N)$ lên $O(1)$ hash + lex/parse song song theo file. |
@@ -85,11 +85,11 @@ Thay vì sao chép mù quáng một hệ thống nặng nề (như nhúng LLVM g
 
 ---
 
-## Phần II — Khám nghiệm Pháp y (Forensic Audit) `compiler_ax/` (`v1.2.0`)
+## Phần II — Khám nghiệm Pháp y (Forensic Audit) `compiler/` (`v1.2.0`)
 
-Kết quả khám nghiệm trực tiếp toàn bộ **19 file (`43,200` LOC)** trong `compiler_ax/` và phân tích byte-level các file thực thi do `bin/axc.exe` biên dịch ra:
+Kết quả khám nghiệm trực tiếp toàn bộ **19 file (`43,200` LOC)** trong `compiler/` và phân tích byte-level các file thực thi do `bin/axc.exe` biên dịch ra:
 
-### 1. Phân rã Thời gian Biên dịch Thực đo (`compiler_ax/main.ax`, 43.2K LOC)
+### 1. Phân rã Thời gian Biên dịch Thực đo (`compiler/main.ax`, 43.2K LOC)
 
 | Giai đoạn | Thời gian thực đo | Tỷ lệ | Nguyên nhân nghẽn đã xác minh trong mã nguồn |
 | :--- | ---: | ---: | :--- |
@@ -102,7 +102,7 @@ Kết quả khám nghiệm trực tiếp toàn bộ **19 file (`43,200` LOC)** t
 
 Phân tích trực tiếp PE header, `.map` và opcode x86-64 trong `.text` (`2,585,600 B`) & `.rdata` (`70,884 B`):
 
-| Nguồn phình dung lượng đã đo trực tiếp | Số lượng đo được | Dung lượng chiếm dụng / lãng phí | Nguyên nhân gốc trong `compiler_ax/` |
+| Nguồn phình dung lượng đã đo trực tiếp | Số lượng đo được | Dung lượng chiếm dụng / lãng phí | Nguyên nhân gốc trong `compiler/` |
 | :--- | ---: | ---: | :--- |
 | **`mov rax, [rbp+disp32]` (7B) + `mov [rbp+disp32], rax` (7B)** | `47,601` + `46,510` = **`94,111` lệnh** | **`658,777 B` (25.5% `.text`)** | `cg_alloc_slots` (`codegen_calls.ax:76`) tăng đơn điệu không bao giờ tái sử dụng slot tạm/scope; bộ cấp phát thanh ghi `scan_promo_vars_ax` (`codegen_x86_64.ax:1518`) chỉ promote biến có `weight > 16`, đẩy hầu hết biến cục bộ xuống stack vượt mốc `-128`! |
 | **`mov rax, [rbp+disp8]` (4B) + `mov [rbp+disp8], rax` (4B)** | `35,412` + `7,999` = **`43,411` lệnh** | **`173,644 B` (6.7% `.text`)** | Tổng lưu lượng load/store `[rbp+disp]` chỉ riêng qua `RAX` đã là **`832,421 B` (32.2% toàn bộ `.text`)**! |
@@ -117,19 +117,19 @@ Phân tích trực tiếp PE header, `.map` và opcode x86-64 trong `.text` (`2,
 
 | Mã | Mức độ | Vị trí chính xác (`file:line`) | Mô tả lỗi / điểm nghẽn đã chứng minh | Tác động |
 | :--- | :---: | :--- | :--- | :--- |
-| **S1** | **CRITICAL** | `compiler_ax/linker_pe.ax:412-425, 530-537` | **Win64 SEH `UNWIND_INFO` sai chuẩn ABI:** Mọi hàm trong `.pdata` dùng chung 1 `UNWIND_INFO` cứng chỉ khai báo `PUSH RBP; MOV RBP, RSP`, hoàn toàn bỏ qua `SUB RSP, frame` và các thanh ghi callee-saved (`RBX, RSI, RDI, R12..R15, XMM6..XMM13`) được lưu ở prologue. | Làm hỏng stack unwinding khi xảy ra Windows SEH exception, crash/sai callstack trong WinDbg, ETW và sampling profilers. |
-| **S2** | **CRITICAL** | `compiler_ax/codegen_arm64_rv64.ax:893-902` | **AArch64 miscompilation:** `while pi < p_cnt and pi < 8` âm thầm **bỏ rơi tham số thứ 9 trở đi**, chỉ cấp `1` slot cho mỗi tham số (làm hỏng `str`/`ByteBuf`/struct 2+ slot!), thiếu Perceus drops và runtime helper parity. | Mọi hàm >8 tham số hoặc truyền struct/string nhiều slot bị sinh mã sai âm thầm trên Linux/macOS ARM64. |
-| **S3** | **HIGH** | `compiler_ax/sema_perceus.ax:800-885` + `codegen_x86_64.ax:3732` | **Thiếu kiểm tra Aliasing cho `mut` (`E0205`):** Cho phép gọi `foo(mut x, mut x)` hoặc `foo(mut x, &x)`. Codegen sao chép 2 tham số vào 2 slot riêng rồi writeback tuần tự lúc thoát hàm -> **mất dữ liệu cập nhật âm thầm (silent lost-update corruption)**. | Vi phạm nguyên lý soundness cốt lõi của hệ thống ownership; gây bug cực khó gỡ trong code ứng dụng. |
-| **S4** | **HIGH** | `compiler_ax/ir_opt.ax:476-526, 1855, 1875` | **Bug `-Os` phình binary lớn hơn cả `-O2` và `-O0`:** `-Os` (`opt_level == 4`) thiếu nhánh giới hạn `eff_budget` theo tần suất gọi `ccnt > 24` (trong khi `-O2` chặn về `3`, `-Os` vẫn giữ `4`!) và tắt SRoA/LICM (`opt_level >= 2 and opt_level <= 3`). | Thực đo: `axc_os.exe` (`2,669,568 B`) > `axc_o2.exe` (`2,657,280 B`, **+12.3 KB**) > `axc_o0.exe` (`2,642,432 B`, **+27.1 KB**)! |
-| **S5** | **HIGH** | `compiler_ax/ir_opt.ax:1824` + `codegen_x86_64.ax:10976` | **Pass-Ordering DCE Bug:** Reachability DCE chỉ chạy **trước** constant folding, dead-branch pruning và auto-inlining, không chạy lại sau đó. | Hàm single-caller đã inline hoàn toàn và hàm chỉ nằm trong nhánh chết `if false` vẫn bị phát code vào binary. |
-| **S6** | **MEDIUM** | `compiler_ax/sema_perceus.ax:2443-2509` + `codegen_x86_64.ax:10503-10589` | **Conditional move & Frame-zeroing overhead:** `emit_perceus_drops_ax` dựa vào null-check nên bắt buộc `rep stosq` xóa toàn bộ stack frame ở mọi hàm có khả năng drop (hoặc vá `JMP +17 + NOP sled` khi `drops == 0`), và không có drop-flag tối thiểu hóa trên CFG. | Tốn chi phí runtime ở mọi hàm gọi + phình code prologue. |
-| **P1** | **CRITICAL** | `compiler_ax/ir_opt.ax` + `codegen_x86_64.ax` | **`AxIR` không phải SSA IR thực thụ:** Đột biến trực tiếp AST; codegen duyệt AST 1 pass + ~3,500 LOC template nhận dạng pattern cho từng benchmark cụ thể. | Mọi code thực tế không khớp template bị chậm 2.5x–8x (`B4`, `B5`, `B6`, `B9`) và tăng chi phí bảo trì (như nhánh `axon_extreme_performance_optimization` đã phình `axc.exe` thêm +103 KB lên `2.76 MB`). |
-| **P2** | **CRITICAL** | `compiler_ax/codegen_calls.ax:76-86` + `codegen_x86_64.ax:1476-1660` | **Monotonic Stack Allocator + Weak RegAlloc:** Không tái sử dụng stack slot, không giữ temporary/local bình thường trong GPR/XMM, `min_gpr_w = 16`, vẫn cấp stack shadow slot cho biến đã promote (`L10377`). | **832 KB (32.2% `.text`)** là load/store `[rbp+disp]`; nghẽn nặng trên `B5` SHA-256 và `B6` HashMap. |
-| **P3** | **HIGH** | `compiler_ax/codegen_calls.ax:3784-3953` | **Inliner từ chối `mut`/`&T`/`move` & spill arg:** Chặn hoàn toàn việc inline `spsc_try_push(mut q, v)`, `dvec_push(mut v, x)`, `sha256_update(mut ctx, ...)`; mỗi site inline còn spill hằng/reg xuống stack mới và cấp phát 4 `IntBuf`. | Nguyên nhân trực tiếp khiến `B4` SPSC chậm **8.1x** so với Rust và `B6` HashMap chậm **6.0x** so với C++. |
-| **P4** | **HIGH** | `compiler_ax/codegen_x86_64.ax:10368-10445` | **Fast-ABI 6-slot Cliff:** Hàm có `> 6` scalar slot hoặc struct trả về `> 2` slot rơi xuống cơ chế truyền buffer gián tiếp (`arg_buf`/`ret_buf`) copy 2 lần qua stack. | Chi phí gọi hàm tăng vọt trên API nhiều tham số hoặc trả về struct/Result/Option lớn. |
-| **P5** | **HIGH** | `compiler_ax/tokens_ast.ax:413` + `main.ax:44` + `sema_perceus.ax:82, 700` | **Không Intern String + Tra cứu $O(N)$/$O(N^2)$:** `pool_intern_str` chỉ append trùng lặp; mọi bảng tên dùng so sánh chuỗi từng byte. | Đốt phần lớn `250 ms` frontend+sema và làm chậm `cg_var_find` trong codegen. |
+| **S1** | **CRITICAL** | `compiler/linker/pe.ax:412-425, 530-537` | **Win64 SEH `UNWIND_INFO` sai chuẩn ABI:** Mọi hàm trong `.pdata` dùng chung 1 `UNWIND_INFO` cứng chỉ khai báo `PUSH RBP; MOV RBP, RSP`, hoàn toàn bỏ qua `SUB RSP, frame` và các thanh ghi callee-saved (`RBX, RSI, RDI, R12..R15, XMM6..XMM13`) được lưu ở prologue. | Làm hỏng stack unwinding khi xảy ra Windows SEH exception, crash/sai callstack trong WinDbg, ETW và sampling profilers. |
+| **S2** | **CRITICAL** | `compiler/codegen/arm64_rv64.ax:893-902` | **AArch64 miscompilation:** `while pi < p_cnt and pi < 8` âm thầm **bỏ rơi tham số thứ 9 trở đi**, chỉ cấp `1` slot cho mỗi tham số (làm hỏng `str`/`ByteBuf`/struct 2+ slot!), thiếu Perceus drops và runtime helper parity. | Mọi hàm >8 tham số hoặc truyền struct/string nhiều slot bị sinh mã sai âm thầm trên Linux/macOS ARM64. |
+| **S3** | **HIGH** | `compiler/sema/perceus.ax:800-885` + `codegen_x86_64.ax:3732` | **Thiếu kiểm tra Aliasing cho `mut` (`E0205`):** Cho phép gọi `foo(mut x, mut x)` hoặc `foo(mut x, &x)`. Codegen sao chép 2 tham số vào 2 slot riêng rồi writeback tuần tự lúc thoát hàm -> **mất dữ liệu cập nhật âm thầm (silent lost-update corruption)**. | Vi phạm nguyên lý soundness cốt lõi của hệ thống ownership; gây bug cực khó gỡ trong code ứng dụng. |
+| **S4** | **HIGH** | `compiler/middle/axir_opt.ax:476-526, 1855, 1875` | **Bug `-Os` phình binary lớn hơn cả `-O2` và `-O0`:** `-Os` (`opt_level == 4`) thiếu nhánh giới hạn `eff_budget` theo tần suất gọi `ccnt > 24` (trong khi `-O2` chặn về `3`, `-Os` vẫn giữ `4`!) và tắt SRoA/LICM (`opt_level >= 2 and opt_level <= 3`). | Thực đo: `axc_os.exe` (`2,669,568 B`) > `axc_o2.exe` (`2,657,280 B`, **+12.3 KB**) > `axc_o0.exe` (`2,642,432 B`, **+27.1 KB**)! |
+| **S5** | **HIGH** | `compiler/middle/axir_opt.ax:1824` + `codegen_x86_64.ax:10976` | **Pass-Ordering DCE Bug:** Reachability DCE chỉ chạy **trước** constant folding, dead-branch pruning và auto-inlining, không chạy lại sau đó. | Hàm single-caller đã inline hoàn toàn và hàm chỉ nằm trong nhánh chết `if false` vẫn bị phát code vào binary. |
+| **S6** | **MEDIUM** | `compiler/sema/perceus.ax:2443-2509` + `codegen_x86_64.ax:10503-10589` | **Conditional move & Frame-zeroing overhead:** `emit_perceus_drops_ax` dựa vào null-check nên bắt buộc `rep stosq` xóa toàn bộ stack frame ở mọi hàm có khả năng drop (hoặc vá `JMP +17 + NOP sled` khi `drops == 0`), và không có drop-flag tối thiểu hóa trên CFG. | Tốn chi phí runtime ở mọi hàm gọi + phình code prologue. |
+| **P1** | **CRITICAL** | `compiler/middle/axir_opt.ax` + `codegen_x86_64.ax` | **`AxIR` không phải SSA IR thực thụ:** Đột biến trực tiếp AST; codegen duyệt AST 1 pass + ~3,500 LOC template nhận dạng pattern cho từng benchmark cụ thể. | Mọi code thực tế không khớp template bị chậm 2.5x–8x (`B4`, `B5`, `B6`, `B9`) và tăng chi phí bảo trì (như nhánh `axon_extreme_performance_optimization` đã phình `axc.exe` thêm +103 KB lên `2.76 MB`). |
+| **P2** | **CRITICAL** | `compiler/codegen/calls.ax:76-86` + `codegen_x86_64.ax:1476-1660` | **Monotonic Stack Allocator + Weak RegAlloc:** Không tái sử dụng stack slot, không giữ temporary/local bình thường trong GPR/XMM, `min_gpr_w = 16`, vẫn cấp stack shadow slot cho biến đã promote (`L10377`). | **832 KB (32.2% `.text`)** là load/store `[rbp+disp]`; nghẽn nặng trên `B5` SHA-256 và `B6` HashMap. |
+| **P3** | **HIGH** | `compiler/codegen/calls.ax:3784-3953` | **Inliner từ chối `mut`/`&T`/`move` & spill arg:** Chặn hoàn toàn việc inline `spsc_try_push(mut q, v)`, `dvec_push(mut v, x)`, `sha256_update(mut ctx, ...)`; mỗi site inline còn spill hằng/reg xuống stack mới và cấp phát 4 `IntBuf`. | Nguyên nhân trực tiếp khiến `B4` SPSC chậm **8.1x** so với Rust và `B6` HashMap chậm **6.0x** so với C++. |
+| **P4** | **HIGH** | `compiler/codegen/x86_64.ax:10368-10445` | **Fast-ABI 6-slot Cliff:** Hàm có `> 6` scalar slot hoặc struct trả về `> 2` slot rơi xuống cơ chế truyền buffer gián tiếp (`arg_buf`/`ret_buf`) copy 2 lần qua stack. | Chi phí gọi hàm tăng vọt trên API nhiều tham số hoặc trả về struct/Result/Option lớn. |
+| **P5** | **HIGH** | `compiler/frontend/ast.ax:413` + `main.ax:44` + `sema_perceus.ax:82, 700` | **Không Intern String + Tra cứu $O(N)$/$O(N^2)$:** `pool_intern_str` chỉ append trùng lặp; mọi bảng tên dùng so sánh chuỗi từng byte. | Đốt phần lớn `250 ms` frontend+sema và làm chậm `cg_var_find` trong codegen. |
 | **P6** | **HIGH** | `codegen_x86_64.ax:10364`, `ir_opt.ax:1402, 1755`, `sema_perceus.ax:2451`, `linker_pe.ax:497` | **Heap Churn & Byte-by-Byte Copy:** `526 MB` alloc/free trong `compile_single_fn_ax`; `512 KB`/vòng `while` trong LICM; copy binary đầu ra 2.6 MB từng byte một. | Chiếm ~35%–45% thời gian biên dịch không cần thiết. |
-| **P7** | **HIGH** | `compiler_ax/codegen_runtime.ax:728-810` | **Không có Escape Analysis / Perceus Reuse / Thread-Local Slab Magazine:** Mọi `buf_new` nhỏ vẫn gọi trực tiếp `h_alloc_mem_raw` (`HeapAlloc`/`mmap`) mà không stack-alloc hay tái sử dụng bộ nhớ vừa giải phóng. | `B7` chậm **3.8x** C++; `B9` chậm **6.9x** Java C2 và tốn `416 MB` RSS. |
+| **P7** | **HIGH** | `compiler/codegen/runtime.ax:728-810` | **Không có Escape Analysis / Perceus Reuse / Thread-Local Slab Magazine:** Mọi `buf_new` nhỏ vẫn gọi trực tiếp `h_alloc_mem_raw` (`HeapAlloc`/`mmap`) mà không stack-alloc hay tái sử dụng bộ nhớ vừa giải phóng. | `B7` chậm **3.8x** C++; `B9` chậm **6.9x** Java C2 và tốn `416 MB` RSS. |
 
 ---
 
@@ -212,7 +212,7 @@ master (protected, untouched)
 
 **Mục tiêu:** Đảm bảo mọi tối ưu ở Phase 1–6 đều được chứng minh bằng số liệu và được bảo vệ khỏi miscompilation ngầm trước khi viết 1 dòng tối ưu nào.
 
-1. **Built-in Compiler Telemetry (`compiler_ax/main.ax`):**
+1. **Built-in Compiler Telemetry (`compiler/main.ax`):**
    - Thêm cờ `--timings` in breakdown chính xác đến microsecond: `lex | parse | merge | generics | comptime | sema | mir_build | mir_opt | regalloc | emit | link | total`.
    - Thêm cờ `--emit-size-report` (học `cargo-bloat`): in top 30 hàm lớn nhất, kích thước từng section (`.text`, `.rdata`, `.pdata`, `symtab`, `runtime helpers`), tỷ lệ `disp32/disp8`, số lệnh `rel32`.
 2. **Differential Compiler Fuzzer (`tools/axsmith_fuzz.ax` — viết bằng 100% Pure Axon):**
@@ -228,13 +228,13 @@ master (protected, untouched)
 
 **Mục tiêu:** Chữa ngay 4 bug nghiêm trọng (**S1, S3, S4, S5**) và xóa toàn bộ điểm nghẽn heap churn / copy ngớ ngẩn (**P6**), cắt gần **~50% thời gian biên dịch** ngay trước khi xây `AxMIR`.
 
-1. **Fix S1 — Exact Deduplicated Win64 SEH `UNWIND_INFO` (`compiler_ax/linker_pe.ax` + `codegen_x86_64.ax`):**
+1. **Fix S1 — Exact Deduplicated Win64 SEH `UNWIND_INFO` (`compiler/linker/pe.ax` + `codegen_x86_64.ax`):**
    - Thay `UNWIND_INFO` cứng duy nhất (`linker_pe.ax:412-425`) bằng **bảng `UNWIND_INFO` deduplicated theo chữ ký prologue** `(saved_gpr_mask, saved_xmm_mask, frame_size_bucket, has_fp)`.
    - Ghi đủ các `UNWIND_CODE` chuẩn Microsoft x64 ABI (`UWOP_PUSH_NONVOL`, `UWOP_ALLOC_SMALL`/`UWOP_ALLOC_LARGE`, `UWOP_SET_FPREG`, `UWOP_SAVE_XMM128`).
    - Vì nhiều hàm dùng chung chữ ký prologue, tổng kích thước `.xdata` chỉ `< 600 B` nhưng **100% chuẩn Windows SEH/ETW/WinDbg**.
-2. **Fix S3 — Mutable Aliasing Exclusivity (`E0205`) (`compiler_ax/sema_perceus.ax`):**
+2. **Fix S3 — Mutable Aliasing Exclusivity (`E0205`) (`compiler/sema/perceus.ax`):**
    - Trong `verify_fn_call_sig` (`sema_perceus.ax:800-885`), kiểm tra cặp đối số cùng trỏ về 1 root local variable `rlb`: nếu có `>= 2` đối số cùng root và ít nhất 1 đối số là `pmode_mut()` -> báo lỗi biên dịch **`E0205`** (mutable aliasing violation). Chấm dứt hoàn toàn lỗi mất dữ liệu writeback âm thầm!
-3. **Fix S4 — Sửa Bug `-Os` (`compiler_ax/ir_opt.ax`):**
+3. **Fix S4 — Sửa Bug `-Os` (`compiler/middle/axir_opt.ax`):**
    - Sửa `ir_pass_auto_inline` (`ir_opt.ax:476-526`): ở `-Os` (`opt_level == 4`), đặt `eff_budget = 2` nếu `ccnt > 4`, `eff_budget = 0` nếu `ccnt > 12` (chỉ inline single-caller hoặc hàm 1–2 lệnh nhỏ hơn chính lệnh `CALL` 5B!).
    - Bật **SRoA** và **dead-branch pruning** cho `-Os` (`opt_level >= 2`, bao gồm `4`), vì SRoA loại bỏ hoàn toàn lệnh đọc/ghi struct trên stack -> **vừa nhanh hơn vừa nhỏ hơn**!
 4. **Fix S5 — Iterative Post-Inline / Post-Fold Whole-Program DCE (`ir_opt.ax` + `codegen_x86_64.ax`):**
@@ -253,9 +253,9 @@ master (protected, untouched)
 
 ### Phase 2: `SymbolId(u32)` Interning, Bảng Hash $O(1)$ & Frontend Nhanh (Tuần 2–3)
 
-**Mục tiêu:** Đưa thời gian Frontend + Sema (`axc check compiler_ax/main.ax`) từ `250 ms` xuống **`< 85 ms`** (**~3x nhanh hơn**).
+**Mục tiêu:** Đưa thời gian Frontend + Sema (`axc check compiler/main.ax`) từ `250 ms` xuống **`< 85 ms`** (**~3x nhanh hơn**).
 
-1. **True String Interner (`SymbolId: u32`) trong `compiler_ax/tokens_ast.ax`:**
+1. **True String Interner (`SymbolId: u32`) trong `compiler/frontend/ast.ax`:**
    - Thay `pool_intern_str` append mù quáng bằng bảng băm mở địa chỉ (open-addressed FNV-1a, load factor `<= 0.5`, lưu `[sym_id -> (soff, slen, hash)]`).
    - Mọi token định danh (`tk_ident`) trong `lexer.ax` nhận ngay `sym_id: u32` duy nhất!
    - Toàn bộ so sánh tên biến/hàm/struct/field trong `sema_perceus.ax`, `generics.ax`, `ir_opt.ax`, `codegen_*.ax` chuyển từ `pool_str_eq2(...)` (vòng lặp byte) thành **`id1 == id2` (1 lệnh `CMP`)**!
@@ -263,7 +263,7 @@ master (protected, untouched)
    - `main.ax:44` `has_decl_named` & `is_rel_mod_loaded`: đổi sang HashSet trên `SymbolId`.
    - `sema_perceus.ax:82` `find_struct_method_idx`: đổi từ quét $O(F)$ toàn bộ hàm sang HashMap `(struct_idx, method_sym_id) -> fidx`.
    - `sema_perceus.ax:700` `local_find` & `codegen_calls.ax:88` `cg_var_find`: đổi sang bảng tra cứu `sym_id -> stack_of_bindings` (mảng kích thước `max_sym_id` tái sử dụng O(1) push/pop khi vào/ra block — chuẩn kỹ thuật của Clang/GCC/rustc, tra cứu biến cục bộ đúng **$O(1)$** thay vì duyệt mảng tuyến tính!).
-3. **Tối ưu Lexer (`compiler_ax/lexer.ax`):**
+3. **Tối ưu Lexer (`compiler/frontend/lexer.ax`):**
    - `classify_keyword`: chuyển sang bảng hash hoàn hảo (perfect hash) trên `(len, first_byte, last_byte)` hoặc 64-bit packed SWAR key (mọi keyword dài `<= 8` byte nhét gọn vào 1 thanh ghi `i64` -> so sánh 1 lệnh duy nhất!).
    - Quét khoảng trắng / comment / chuỗi bằng vòng lặp 8-byte SWAR.
 4. **Module Parse Cache (Optional In-Memory / Content-Hash):**
@@ -275,10 +275,10 @@ master (protected, untouched)
 
 **Mục tiêu:** Thay thế nền tảng đột biến AST cũ bằng Mid-Level SSA IR chuẩn công nghiệp — giải quyết tận gốc **P1, P3, P7** và tăng tốc **2x–7x** các bài toán tổng quát (`B4`, `B5`, `B6`, `B9`).
 
-1. **Module mới `compiler_ax/mir_core.ax` + `compiler_ax/mir_lower.ax` (~1,800 LOC):**
+1. **Module mới `compiler/middle/mir.ax` + `compiler/mir_lower.ax` (~1,800 LOC):**
    - Xây dựng SSA trực tiếp 1 pass từ AST theo thuật toán **Braun et al. (CC 2013: "Simple and Efficient Construction of Static Single Assignment Form")** — **không cần tính dominator tree hay dominance frontier trước**, tự động chèn và tối giản Block Arguments!
    - Gắn ngay `mir_verify()` kiểm tra 100% tính đúng đắn SSA, kiểu dữ liệu, dominance và Zero-UB invariants.
-2. **Module mới `compiler_ax/mir_opt.ax` — 8 Pass Phẫu thuật $O(N)$ (học tinh hoa Go SSA + Java C2 + Rust MIR + Clang):**
+2. **Module mới `compiler/mir_opt.ax` — 8 Pass Phẫu thuật $O(N)$ (học tinh hoa Go SSA + Java C2 + Rust MIR + Clang):**
    - **Pass 1 — Closed-World Devirtualization (từ Graal Native Image):** Mọi lời gọi phương thức trên `interface` có đúng 1 concrete struct implementor sống được chuyển thành `call_direct` tĩnh; interface có `2` implementors dùng inline 1-branch guarded devirt.
    - **Pass 2 — Sparse Conditional Constant Propagation (SCCP — Wegman & Zadeck):** Kết hợp lan truyền hằng + cắt nhánh chết đồng thời trên đồ thị SSA (xử lý được hằng xuyên qua vòng lặp và block arguments, mạnh hơn nhiều lần so với gập cục bộ trên AST).
    - **Pass 3 — Cost-Aware SSA Inliner hỗ trợ `mut`, `&T`, và `move` (Fix P3):**
@@ -313,7 +313,7 @@ master (protected, untouched)
 
 **Mục tiêu:** Đập tan điểm nghẽn **832 KB `[rbp+disp]` spill tax (P2)**, xóa bỏ **Fast-ABI 6-slot cliff (P4)**, và **chữa dứt điểm bug AArch64 (S2)** bằng 1 backend LIR thống nhất.
 
-1. **SSA Linear-Scan / Tree-Scan Register Allocator (`compiler_ax/lir_regalloc.ax`):**
+1. **SSA Linear-Scan / Tree-Scan Register Allocator (`compiler/lir_regalloc.ax`):**
    - Tính Live Intervals chính xác theo số thứ tự lệnh trong RPO (Reverse Post-Order), mở rộng vòng đời qua loop back-edges (thuật toán **Wimmer & Mössenböck 2010** dùng trong HotSpot C1 & Cranelift!).
    - **Toàn bộ tập thanh ghi khả dụng:**
      - `x86-64`: 14 GPRs (`RAX, RCX, RDX, RBX, RSI, RDI, R8..R15`; `RSP` stack, `RBP` chỉ dùng khi cần frame pointer!) + 16 XMM/YMM (`XMM0..15`).
@@ -345,11 +345,11 @@ master (protected, untouched)
 
 **Mục tiêu:** Ép dung lượng binary đầu ra xuống **thấp nhất có thể mà 0% ảnh hưởng app**, hoàn thiện tốc độ cấp phát runtime (`B7`) và biên dịch đa luồng (`< 120 ms`).
 
-1. **Iterative x86-64 Branch Relaxation (`compiler_ax/mc_relax.ax`):**
+1. **Iterative x86-64 Branch Relaxation (`compiler/codegen/mc_relax.ax`):**
    - Khi emit 1 hàm, biểu diễn chuỗi machine code bằng danh sách mảnh (fragments) + jump records `(frag_id, opcode, target_label)`.
    - Chạy vòng lặp hội tụ (thường chỉ **2–3 lượt**, $O(N)$): mọi `Jcc` (`0F 8x`, 6B) và `JMP` (`E9`, 5B) có đích nằm trong `[-128, +127]` được co xuống `7x` (2B) / `EB` (2B).
    - **Tiết kiệm thực đo dự kiến:** **~130–160 KB** riêng trên `axc.exe` (và giảm 6%–10% `.text` trên mọi app x86-64), đồng thời tăng tốc chạy thực tế nhờ tăng mật độ I-cache / uop-cache!
-2. **Machine-Level Peephole Optimizer (`compiler_ax/mc_peephole.ax`):**
+2. **Machine-Level Peephole Optimizer (`compiler/codegen/mc_peephole.ax`):**
    - `mov rax, 0` (7B/10B) -> `xor eax, eax` (2B).
    - `mov r64, imm32_unsigned` (7B–10B) -> `mov r32, imm32` (5B, tận dụng zero-extend ngầm định của x86-64!).
    - Gộp `shl + add` / `add + add` thành `lea r, [base + idx*scale + disp]`.
@@ -431,26 +431,26 @@ master (protected, untouched)
 
 ## Phụ lục: Đối chiếu Nhanh các Tệp Cốt lõi sẽ Chỉnh sửa / Tạo mới
 
-| Tệp trong `compiler_ax/` | Vai trò trong Kế hoạch v2.0 | Phase |
+| Tệp trong `compiler/` | Vai trò trong Kế hoạch v2.0 | Phase |
 | :--- | :--- | :---: |
-| `compiler_ax/tokens_ast.ax` | Thêm `SymbolId(u32)` hash interner thay thế `pool_intern_str` append trùng | P2 |
-| `compiler_ax/lexer.ax` | Keyword perfect-hash / SWAR 8-byte scanner phát trực tiếp `SymbolId` | P2 |
-| `compiler_ax/main.ax` | `--timings`, `--emit-size-report`, `--strip`, `--backtrace=...`, `--jobs=N`, hash `has_decl_named` | P0, P2, P5 |
-| `compiler_ax/sema_perceus.ax` | Fix **S3 (`E0205` aliasing)**, reusable `move_snaps` arena, $O(1)$ `SymbolId` method & local lookup | P1, P2 |
-| `compiler_ax/generics.ax` | Layout-based Polymorphization cho kiểu 8-byte + structural hash dedup | P5 |
-| `compiler_ax/ir_opt.ax` | Fix **S4 (`-Os`)**, **S5 (post-inline DCE)**, **P6 (LICM/GVN arena)** trong P1; nâng cấp/thay thế bởi `mir_opt.ax` ở P3 | P1, P3 |
-| **`compiler_ax/mir_core.ax`** *(mới)* | Flat-Arena CFG + Block-Argument SSA `AxMIR`, Zero-UB opcodes, `mir_verify()` | P3 |
-| **`compiler_ax/mir_lower.ax`** *(mới)* | Single-pass Braun AST -> `AxMIR` lowering | P3 |
-| **`compiler_ax/mir_opt.ax`** *(mới)* | Devirt, SCCP, `mut`/`&T`/`move` Inliner, Escape/StackAlloc/SRoA, GVN/DSE, LICM/IVSR/RCE, Perceus Reuse, Post-Inline DCE | P3 |
-| **`compiler_ax/lir_regalloc.ax`** *(mới)* | SSA Linear-Scan/Tree-Scan RA, Coalescing, Remat, Stack-Slot Coloring & `disp8` Sorting | P4 |
-| **`compiler_ax/mc_relax.ax`** *(mới)* | Iterative x86-64 Branch Relaxation (`rel32 -> rel8`) + Machine Peephole | P5 |
-| `compiler_ax/codegen_x86_64.ax` | Reusable `vars/drops/breaks`, Hybrid 8-GPR/8-XMM ABI, Leaf Omission, Shrink-Wrap, TCO, Parallel Fn Emit | P1, P4, P5 |
-| `compiler_ax/codegen_calls.ax` | Chuyển inlining lên `AxMIR`, giữ intrinsic SIMD/AI/GPU và FFI/C-ABI boundary | P3, P4 |
-| `compiler_ax/codegen_arm64_rv64.ax` | Fix **S2**: hạ trực tiếp từ `AxMIR`/`LIR` hỗ trợ đầy đủ `>8` params, multi-slot structs, Perceus drops | P4 |
-| `compiler_ax/backend_gpu_wasm.ax` | Hạ `WASM32` từ `AxMIR` đã tối ưu + slot coloring | P4 |
-| `compiler_ax/codegen_runtime.ax` | Thread-local small-block slab magazine (giữ 0 B leak & 3 MB RSS), compact backtrace decoder | P5 |
-| `compiler_ax/linker_pe.ax` | Fix **S1 (exact deduplicated SEH `UNWIND_INFO`)**, `mem_copy` sections, Safe ICF, String Tail-Merge, Delta/LEB128 symtab | P1, P5 |
-| `compiler_ax/linker_unix_bare.ax` | Safe ICF, String Tail-Merge, compact symtab, tight W^X ELF64/Mach-O 64 layout | P5 |
+| `compiler/frontend/ast.ax` | Thêm `SymbolId(u32)` hash interner thay thế `pool_intern_str` append trùng | P2 |
+| `compiler/frontend/lexer.ax` | Keyword perfect-hash / SWAR 8-byte scanner phát trực tiếp `SymbolId` | P2 |
+| `compiler/main.ax` | `--timings`, `--emit-size-report`, `--strip`, `--backtrace=...`, `--jobs=N`, hash `has_decl_named` | P0, P2, P5 |
+| `compiler/sema/perceus.ax` | Fix **S3 (`E0205` aliasing)**, reusable `move_snaps` arena, $O(1)$ `SymbolId` method & local lookup | P1, P2 |
+| `compiler/sema/generics.ax` | Layout-based Polymorphization cho kiểu 8-byte + structural hash dedup | P5 |
+| `compiler/middle/axir_opt.ax` | Fix **S4 (`-Os`)**, **S5 (post-inline DCE)**, **P6 (LICM/GVN arena)** trong P1; nâng cấp/thay thế bởi `mir_opt.ax` ở P3 | P1, P3 |
+| **`compiler/middle/mir.ax`** *(mới)* | Flat-Arena CFG + Block-Argument SSA `AxMIR`, Zero-UB opcodes, `mir_verify()` | P3 |
+| **`compiler/mir_lower.ax`** *(mới)* | Single-pass Braun AST -> `AxMIR` lowering | P3 |
+| **`compiler/mir_opt.ax`** *(mới)* | Devirt, SCCP, `mut`/`&T`/`move` Inliner, Escape/StackAlloc/SRoA, GVN/DSE, LICM/IVSR/RCE, Perceus Reuse, Post-Inline DCE | P3 |
+| **`compiler/lir_regalloc.ax`** *(mới)* | SSA Linear-Scan/Tree-Scan RA, Coalescing, Remat, Stack-Slot Coloring & `disp8` Sorting | P4 |
+| **`compiler/codegen/mc_relax.ax`** *(mới)* | Iterative x86-64 Branch Relaxation (`rel32 -> rel8`) + Machine Peephole | P5 |
+| `compiler/codegen/x86_64.ax` | Reusable `vars/drops/breaks`, Hybrid 8-GPR/8-XMM ABI, Leaf Omission, Shrink-Wrap, TCO, Parallel Fn Emit | P1, P4, P5 |
+| `compiler/codegen/calls.ax` | Chuyển inlining lên `AxMIR`, giữ intrinsic SIMD/AI/GPU và FFI/C-ABI boundary | P3, P4 |
+| `compiler/codegen/arm64_rv64.ax` | Fix **S2**: hạ trực tiếp từ `AxMIR`/`LIR` hỗ trợ đầy đủ `>8` params, multi-slot structs, Perceus drops | P4 |
+| `compiler/backend/gpu_wasm.ax` | Hạ `WASM32` từ `AxMIR` đã tối ưu + slot coloring | P4 |
+| `compiler/codegen/runtime.ax` | Thread-local small-block slab magazine (giữ 0 B leak & 3 MB RSS), compact backtrace decoder | P5 |
+| `compiler/linker/pe.ax` | Fix **S1 (exact deduplicated SEH `UNWIND_INFO`)**, `mem_copy` sections, Safe ICF, String Tail-Merge, Delta/LEB128 symtab | P1, P5 |
+| `compiler/linker/unix_bare.ax` | Safe ICF, String Tail-Merge, compact symtab, tight W^X ELF64/Mach-O 64 layout | P5 |
 | **`tools/axsmith_fuzz.ax`** *(mới)* | Differential compiler fuzzer (`-O0/-O2/-O3/-Os/--shield/--simd=scalar`) + `ddmin` shrinker | P0, P6 |
 | **`tools/verify_gate.ax`** *(mới)* | Regression gate + PE32+ Win64 SEH `.pdata`/`.xdata` `--strict-seh` auditor | P0, P1, P6 |
 | **`tools/alive_check.ax`** *(mới)* | Alive2-lite bounded equivalence verifier (`i64` boundaries, IEEE-754 `f64`, `dec`, `Result`, `mut`-inline, ICF, TCO) | P6 |
@@ -468,9 +468,9 @@ Tất cả số liệu dưới đây được đo trực tiếp trên nhánh cô
 | **P0** | `b4af1b6` | `--timings`, `--emit-size-report`, `tools/axsmith_fuzz.ax`, `tools/verify_gate.ax` (`--strict-seh`), test 55 | Baseline telemetry + SEH audit (`783` under-described prologues được phát hiện) |
 | **P1** | `e5cea07` | Fix **S1** (exact Win64 SEH `UNWIND_INFO` pool), **S3** (`E0205` mut-aliasing), **S4** (`-Os` caps + SRoA), **S5** (on-demand DCE), **P6** (reusable arenas + selective `ENDBR64` + 8B bulk copy) | SEH `783 -> 0`; `E0205` test 43 pass; 109 dead inlined fns bị loại bỏ |
 | **P2** | `73990e0` | Canonical FNV-1a string interner (`tokens_ast.ax`, `lexer.ax`, `main.ax`), O(1) user-fn/struct fast-path, zero-churn `sema_perceus.ax` | Self-compile giảm từ `754 ms -> 437 ms` (`101K LOC/s`) |
-| **P3** | `61fc77f` | `compiler_ax/mir_core.ax` (SSA `AxMIR` + `--verify-ir`), `mut`-param & multi-slot auto-inliner + aliasing snapshot, stack-promoted `ByteBuf`/`IntBuf`, monomorphic interface devirt, Zero-UB folding + dead pure locals | `--verify-ir`: `0 IR errors`; test 56 pass; `mut`-inline microbench `5.4x–7.2x` nhanh hơn |
+| **P3** | `61fc77f` | `compiler/middle/mir.ax` (SSA `AxMIR` + `--verify-ir`), `mut`-param & multi-slot auto-inliner + aliasing snapshot, stack-promoted `ByteBuf`/`IntBuf`, monomorphic interface devirt, Zero-UB folding + dead pure locals | `--verify-ir`: `0 IR errors`; test 56 pass; `mut`-inline microbench `5.4x–7.2x` nhanh hơn |
 | **P4** | `3045ea6` | Hybrid 12-Reg/4-Ret Fast-ABI (`RCX..R11` + `XMM0..5` -> `RAX:RDX:R8:R9`), callee-saved `PUSH/POP` mở khóa toàn bộ 7 khe vàng `disp8`, call-slot recycling, GPR promotion, **TCO** (`JMP rel32`), Fix **S2** (ARM64 `>8` args + multi-slot + `mut` parity) | `axc.exe` `-O2`: `-422 KB` (`-15.1%`); `[rbp+disp32]`: `100,178 -> 63,744`; test 57 pass (2M-deep TCO) |
-| **P5** | `c66da37` | `compiler_ax/mc_relax.ax`: iterative x86-64 branch relaxation (`Jcc`/`JMP` `rel32 -> rel8` & dead `+0`), prologue `chkstk_nop` & 23B `rep stosq` sled compaction, **Safe ICF**, `.rdata` NUL-safe string suffix tail-merge, true `--strip`/`--backtrace=none` | `jcc32`: `54,496 -> 44,395`; `jmp32`: `6,608 -> 2,628`; `chkstk_nop`: `865 -> 114`; `.rdata`: `-42.8%` với `--strip`; test 58 pass |
+| **P5** | `c66da37` | `compiler/codegen/mc_relax.ax`: iterative x86-64 branch relaxation (`Jcc`/`JMP` `rel32 -> rel8` & dead `+0`), prologue `chkstk_nop` & 23B `rep stosq` sled compaction, **Safe ICF**, `.rdata` NUL-safe string suffix tail-merge, true `--strip`/`--backtrace=none` | `jcc32`: `54,496 -> 44,395`; `jmp32`: `6,608 -> 2,628`; `chkstk_nop`: `865 -> 114`; `.rdata`: `-42.8%` với `--strip`; test 58 pass |
 | **P6** | *(head)* | `tools/alive_check.ax` (7-mode bit-exact), `250`-program (`1,500`-run) AxSmith fuzzing, `14/14` examples `--verify-ir` audit, 5-run jitter-free benchmark suite & promoted `bin/axc.exe` | **0 mismatch**, **0 IR errors**, **0 SEH errors**, **SHA256(s2)==SHA256(s3)** |
 
 ### 2. Bảng So sánh Tốc độ Biên dịch & Dung lượng Binary (Baseline `master` vs Phase 6)
@@ -501,7 +501,7 @@ Tất cả số liệu dưới đây được đo trực tiếp trên nhánh cô
 ### 4. Chứng nhận Độ chuẩn xác & An toàn (Zero App Impact)
 
 - **3-Stage Deterministic Self-Hosting Bootstrap:** `SHA256(s2) == SHA256(s3) == 91E65F751FA65B183DD52D6A2AD4BA4A480EF140A678400B334A581CEC0D1B13`.
-- **Static `AxMIR` Verifier (`--verify-ir`):** `1,227` functions / `29,989` basic blocks / `220,646` SSA instructions trên `compiler_ax/main.ax` -> **`0 IR errors`**.
+- **Static `AxMIR` Verifier (`--verify-ir`):** `1,227` functions / `29,989` basic blocks / `220,646` SSA instructions trên `compiler/main.ax` -> **`0 IR errors`**.
 - **Win64 SEH Strict Audit (`--strict-seh`):** **`0`** under-described prologues trên cả `-O0` (`853` fns), `-O2` (`765` fns / `172` unique `UNWIND_INFO`s), và `-Os --strip` (`814` fns) — giảm từ `783` lỗi ở `master`.
 - **Alive2-Lite Bounded Equivalence (`tools/alive_check.ax`):** Bit-exact `hash=401989368945672949` trên cả **7 chế độ** (`-O0`, `-O2`, `-O3`, `-Os`, `--shield`, `--simd=scalar`, `-Os --strip`).
 - **AxSmith Differential Fuzzing (`tools/axsmith_fuzz.ax`):** **`250/250` chương trình (`1,500/1,500` lượt biên dịch & chạy)** khớp 100% exit code & stdout qua cả 6 chế độ (`0` mismatch, `0` ICE).

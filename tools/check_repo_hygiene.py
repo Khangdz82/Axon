@@ -126,12 +126,35 @@ def check_benchmark_security() -> None:
                 err(f"Unsafe shell-mode subprocess invocation in {rel}:{lineno}")
 
 
+def check_architecture_invariants() -> None:
+    if (ROOT / "compiler_ax").exists():
+        err("Legacy flat `compiler_ax/` directory must not exist; use layered `compiler/` subsystems")
+    for sub in ("pass", "fail_compile"):
+        tdir = ROOT / "tests" / sub
+        if not tdir.is_dir():
+            err(f"Missing required test directory: tests/{sub}")
+            continue
+        for p in sorted(tdir.iterdir()):
+            if not p.is_file():
+                continue
+            if p.suffix != ".ax":
+                err(f"Non-.ax fixture inside tests/{sub}/{p.name} (move to tests/fixtures/)")
+            elif re.match(r"^\d+_", p.name):
+                err(f"Numeric prefix in tests/{sub}/{p.name} (use domain-prefixed snake_case)")
+    ex_dir = ROOT / "examples"
+    if ex_dir.is_dir():
+        for p in sorted(ex_dir.iterdir()):
+            if p.is_dir() and p.name.startswith("bench_"):
+                err(f"Benchmark directory inside examples/: {p.name} (move to benchmarks/)")
+
+
 def main() -> int:
     links = check_markdown_links()
     jsons = check_json_manifests()
     ver = check_version_parity()
     check_public_doc_hygiene()
     check_benchmark_security()
+    check_architecture_invariants()
     if ERRORS:
         print(f"\n[HYGIENE FAILED] {len(ERRORS)} issue(s) found.")
         return 1

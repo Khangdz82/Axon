@@ -6,7 +6,7 @@ Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDU
 
 ## Engineering Principles
 
-1. **100% Self-Hosted Pure Axon:** Compiler passes (`compiler_ax/`) and standard library modules (`std/`) must be written in pure Axon (`.ax`). Do not add LLVM, GCC, Clang, MSVC, Python, or Node.js dependencies to the compiler or runtime.
+1. **100% Self-Hosted Pure Axon:** Compiler passes (`compiler/`) and standard library modules (`std/`) must be written in pure Axon (`.ax`). Do not add LLVM, GCC, Clang, MSVC, Python, or Node.js dependencies to the compiler or runtime.
 2. **Deterministic Builds & Zero Temp Artifacts:** `axc check`, `axc test`, and `axc run` must leave zero leftover temporary files behind. Compiler binaries must remain bit-for-bit reproducible across 3-stage self-hosting bootstrap.
 3. **Verifiable Claims Only:** Any performance, binary-size, or security claim added to documentation must be backed by a reproducible command and verbatim measured output in `benchmarks/`.
 4. **Safety Invariants:** Never weaken Perceus ownership (`E0201`–`E0205`), capability attenuation (`E0501`/`E0504`), taint tracking (`E0502`), `unsafe` boundaries (`E0503`), or `--shield` runtime traps.
@@ -23,10 +23,10 @@ Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDU
 
 ```bash
 # Windows
-.\bin\axc.exe check compiler_ax/main.ax
+.\bin\axc.exe check compiler/main.ax
 
 # Linux
-./bin/axc-linux-x64 check compiler_ax/main.ax
+./bin/axc-linux-x64 check compiler/main.ax
 ```
 
 ### 2. Full Regression, SEH, Alive2-Lite & GPU/ABI Gates
@@ -43,12 +43,12 @@ Participation in this project is governed by the [Code of Conduct](CODE_OF_CONDU
 .\bin\axc.exe run tools/verify_gate.ax -- --gpu-abi-gate
 ```
 
-### 3. 3-Stage Deterministic Bootstrap (Mandatory When Editing `compiler_ax/`)
+### 3. 3-Stage Deterministic Bootstrap (Mandatory When Editing `compiler/`)
 
 ```powershell
-.\bin\axc.exe build compiler_ax/main.ax -o axc_s1.exe
-.\axc_s1.exe build compiler_ax/main.ax -o axc_s2.exe
-.\axc_s2.exe build compiler_ax/main.ax -o axc_s3.exe
+.\bin\axc.exe build compiler/main.ax -o axc_s1.exe
+.\axc_s1.exe build compiler/main.ax -o axc_s2.exe
+.\axc_s2.exe build compiler/main.ax -o axc_s3.exe
 (Get-FileHash axc_s2.exe -Algorithm SHA256).Hash -eq (Get-FileHash axc_s3.exe -Algorithm SHA256).Hash
 Remove-Item -Force axc_s1.exe, axc_s2.exe, axc_s3.exe
 ```

@@ -1,4 +1,4 @@
-# Learn Axon from Zero to Expert (`docs/LEARN_AXON_HUMAN.md`)
+# Learn Axon from Zero to Expert (`docs/guides/LEARN_AXON_HUMAN.md`)
 
 > Complete hands-on textbook & curriculum for developers learning **Axon (`.ax` v1.2.1)** — from your first 5-line script to zero-GC systems engineering, full-stack web/JWT/WebSockets/SQL, native HTML5/Tailwind desktop apps, and AVX2/GPU AI compute.
 
@@ -273,7 +273,7 @@ fn main() -> i32 {
 
 Build crisp `< 12 MB` RAM native desktop apps using Direct2D Hardware Acceleration (`Photon-D2D v2`) with **zero Electron/WebView bloat**:
 - Supports Flexbox, Grid, `border-radius`, `linear-gradient(...)`, multi-layer `box-shadow`, `:hover`, `:focus`, `:active`, smooth 60 FPS mouse-wheel inertia, live `<input>` editing, and embedded `<script>` JS (`let`/`const`, `if`/`else`, `while`, `setText`, `getValue`, `addClass`, `removeClass`, `toggleClass`).
-- Run [`examples/ui/antigravity_ui.ax`](../examples/ui/antigravity_ui.ax) (`.\bin\axc.exe run examples/ui/antigravity_ui.ax`) for a complete showcase dashboard!
+- Run [`examples/ui/antigravity_ui.ax`](../../examples/ui/antigravity_ui.ax) (`.\bin\axc.exe run examples/ui/antigravity_ui.ax`) for a complete showcase dashboard!
 
 ---
 

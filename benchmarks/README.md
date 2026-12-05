@@ -7,7 +7,7 @@ All published performance numbers in this repository are generated from reproduc
 | Suite | Directory | Report / Raw Data | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Fair Suite (9 Languages)** | [`fair_suite/`](fair_suite/) | [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) · [`fair_suite/results_fair.json`](fair_suite/results_fair.json) | Safe-vs-safe idiomatic comparison across Axon, C++20, Rust, Go, C#, Java, Node.js, Bun, and Python |
-| **PY50 Ecosystem Parity** | [`py50_bench/`](py50_bench/) | [`docs/PY50_BENCHMARK_REPORT.md`](../docs/PY50_BENCHMARK_REPORT.md) | 16 pure-Axon `std/py/*` workloads vs Python 3.11 + C/C++/Cython/oneDNN extensions |
+| **PY50 Ecosystem Parity** | [`py50_bench/`](py50_bench/) | [`docs/specs/PY50_BENCHMARK_REPORT.md`](../docs/specs/PY50_BENCHMARK_REPORT.md) | 16 pure-Axon `std/py/*` workloads vs Python 3.11 + C/C++/Cython/oneDNN extensions |
 | **Algorithmic Stress (`bench_hard`)** | [`benchmarks/suite_hard/`](../benchmarks/suite_hard/) | [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) · [`benchmarks/suite_hard/results_hard.json`](../benchmarks/suite_hard/results_hard.json) | Low-level systems stress suite (see transparency disclosure below) |
 
 ## Statistical & Correctness Protocol
@@ -38,7 +38,7 @@ Benchmark consumers (especially compiler and systems engineers) should note the 
    - Each language calls its standard-library integer sort (`std::algo::sort_i64` in Axon, `Vec::sort_unstable` in Rust, `std::sort` in C++, `slices.Sort` in Go).
    - Axon's `std::algo::sort_i64` is an **$O(N)$ LSD radix sort**, whereas Rust (`pdqsort`), C++ (introsort), and Go (pdqsort) use **$O(N \log N)$ comparison-based sorts**. `sort200k` therefore measures idiomatic standard-library integer sorting performance, not identical comparison-sort codegen.
 3. **`fib35` — Binary-Recursion Codegen Transform:**
-   - In `compiler_ax/codegen_x86_64.ax` (`try_emit_fast_rec_fn_ax`), `axc` recognizes pure binary self-recursive functions of the shape `if p <= 1 { return p }; return f(p-1) + f(p-2)` and applies shrink-wrapping, small-`n` base-case unrolling (`n <= 7`), and tail-accumulator loop transformation. Rust (`std::hint::black_box(35)`) and MSVC (`volatile int64_t`) do not apply that transformation.
+   - In `compiler/codegen/x86_64.ax` (`try_emit_fast_rec_fn_ax`), `axc` recognizes pure binary self-recursive functions of the shape `if p <= 1 { return p }; return f(p-1) + f(p-2)` and applies shrink-wrapping, small-`n` base-case unrolling (`n <= 7`), and tail-accumulator loop transformation. Rust (`std::hint::black_box(35)`) and MSVC (`volatile int64_t`) do not apply that transformation.
    - Accordingly, **`GeoMean (5 non-fib)`** (`sieve2m`, `splitmix20m`, `bytesum64m`, `sort200k`, `matmul192`) is always reported alongside all-6 workloads and should be treated as the primary non-recursive comparison.
 4. **`sieve2m` & `matmul192` — General Loop-Level Transformations:**
    - At `-O3`, `axc` applies polyhedral L1D `24 KB` cache-strip tiling to monotonic constant byte-marking loops (`sieve2m`) and `4×8` register-tiled AVX2 GEMM synthesis to triple-nested matrix-multiply loops (`matmul192`). Baseline Rust/MSVC builds do not auto-tile these loops without manual blocking or BLAS libraries.
@@ -58,7 +58,7 @@ python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --include-python
 python benchmarks/py50_bench/run_py50_benchmarks.py
 
 # 3. 3-stage deterministic self-hosted compiler bootstrap timing & SHA-256 verification
-./bin/axc.exe build compiler_ax/main.ax -o axc_s1.exe
-./axc_s1.exe build compiler_ax/main.ax -o axc_s2.exe
-./axc_s2.exe build compiler_ax/main.ax -o axc_s3.exe
+./bin/axc.exe build compiler/main.ax -o axc_s1.exe
+./axc_s1.exe build compiler/main.ax -o axc_s2.exe
+./axc_s2.exe build compiler/main.ax -o axc_s3.exe
 ```

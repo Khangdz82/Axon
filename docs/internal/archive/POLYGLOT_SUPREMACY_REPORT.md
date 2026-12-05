@@ -39,10 +39,10 @@ Every workload verifies identical deterministic checksums (`chk`) across all 5 l
 
 ## 3. New Compiler, Intrinsic & Stdlib Additions in `v1.3.0`
 
-### Compiler (`compiler_ax/`)
-- **`compiler_ax/polyglot_lower.ax`**: Zero-overhead pre-sema lowering pass for `enum` (unit + payload ADTs), `match` (OR, `..`/`..=`, guards, destructuring, `_`), compile-time LIFO `defer`, Python list literals `[a, b, c]` & comprehensions `[expr for x in a..b if cond]`, and static lambdas `|x| expr` (auto-converting bool predicates for `fn_addr`).
-- **`compiler_ax/codegen_x86_64.ax`**: PIE-safe O(1) RIP-relative hardware Jump Tables (`try_emit_jump_table_if_chain_ax`) for dense `match` & `if/else if` chains, plus branchless `CMOV` lowering for pure scalar `if` expressions.
-- **`compiler_ax/codegen_calls.ax` & `codegen_runtime.ax`**: 20+ hardware intrinsics (`clz64`, `ctz64`, `bswap32`, `bswap64`, `rotr32`, `rotl32`, `rotr64`, `rotl64`, `mulhi_u64`, `min_i64`, `max_i64`, `cmov_i64`, `f64_from_bits`, `f64_to_bits`, `mem_alloc_raw`, `ptr_read_u32`, `ptr_write_u32`, `prefetch_t0`, `simd_eq_mask32`, `simd_highbit_mask32`, `simd_find_byte`, `simd_count_byte`, `simd_ascii_lower`, `sha256_compress_block`, `sha256_compress_blocks`, `fn_call2`, `fn_call3`), AVX2 64B/cycle slab zeroing, and bumped `@inline` / `-O3` auto-inliner thresholds.
+### Compiler (`compiler/`)
+- **`compiler/frontend/polyglot_lower.ax`**: Zero-overhead pre-sema lowering pass for `enum` (unit + payload ADTs), `match` (OR, `..`/`..=`, guards, destructuring, `_`), compile-time LIFO `defer`, Python list literals `[a, b, c]` & comprehensions `[expr for x in a..b if cond]`, and static lambdas `|x| expr` (auto-converting bool predicates for `fn_addr`).
+- **`compiler/codegen/x86_64.ax`**: PIE-safe O(1) RIP-relative hardware Jump Tables (`try_emit_jump_table_if_chain_ax`) for dense `match` & `if/else if` chains, plus branchless `CMOV` lowering for pure scalar `if` expressions.
+- **`compiler/codegen/calls.ax` & `codegen_runtime.ax`**: 20+ hardware intrinsics (`clz64`, `ctz64`, `bswap32`, `bswap64`, `rotr32`, `rotl32`, `rotr64`, `rotl64`, `mulhi_u64`, `min_i64`, `max_i64`, `cmov_i64`, `f64_from_bits`, `f64_to_bits`, `mem_alloc_raw`, `ptr_read_u32`, `ptr_write_u32`, `prefetch_t0`, `simd_eq_mask32`, `simd_highbit_mask32`, `simd_find_byte`, `simd_count_byte`, `simd_ascii_lower`, `sha256_compress_block`, `sha256_compress_blocks`, `fn_call2`, `fn_call3`), AVX2 64B/cycle slab zeroing, and bumped `@inline` / `-O3` auto-inliner thresholds.
 
 ### Standard Library (`std/` — 8 New Modules + `std/crypto.ax` Upgrade)
 - `std/swiss_map.ax` — Cache-coalesced flat `SwissMap` (`i64 -> i64`), `SwissSet`, and AVX2 32-way SIMD `SwissStrMap` (`str -> i64`).

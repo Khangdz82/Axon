@@ -1,17 +1,17 @@
 # MEMORY.md — Persistent Architecture, Compiler, `AxIR`, Perceus, Perf & Security Reference (`axc` v1.2.1)
 
-> Canonical engineering memory bank for **Humans** and **AI Coding Agents** working on the Axon compiler (`compiler_ax/`), standard library (`std/`), `axon-anything` porting suite, and native applications.
+> Canonical engineering memory bank for **Humans** and **AI Coding Agents** working on the Axon compiler (`compiler/`), standard library (`std/`), `axon-anything` porting suite, and native applications.
 
 ---
 
 ## 1. Golden Project Invariants
 
-1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler_ax/`](../../compiler_ax/) — **`35` files, `101,603` LOC**) and standard library module ([`std/`](../../std/) — **`218` files (`168` core + `50` `std/py`), `133,810` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
-2. **Deterministic 3-Stage Bootstrap Gate (`axc v1.2.1`):** Any edit to `compiler_ax/*.ax` MUST pass:
+1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler/`](../../compiler/) — **`35` files, `101,603` LOC**) and standard library module ([`std/`](../../std/) — **`218` files (`168` core + `50` `std/py`), `133,810` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
+2. **Deterministic 3-Stage Bootstrap Gate (`axc v1.2.1`):** Any edit to `compiler/*.ax` MUST pass:
    ```powershell
-   .\bin\axc.exe build compiler_ax/main.ax -O2 -o _s1.exe
-   .\_s1.exe build compiler_ax/main.ax -O2 --verify-ir -o _s2.exe
-   .\_s2.exe build compiler_ax/main.ax -O2 -o _s3.exe
+   .\bin\axc.exe build compiler/main.ax -O2 -o _s1.exe
+   .\_s1.exe build compiler/main.ax -O2 --verify-ir -o _s2.exe
+   .\_s2.exe build compiler/main.ax -O2 -o _s3.exe
    ```
    - Verified `SHA256(_s2.exe) == SHA256(_s3.exe) == DA0430B5B84735BEC36BD3995A83B5D3045D61D26CF96A8D675EB0048B4C3F2D` (`2,516,992` bytes `win-x64`, commit `6297450`).
    - Cross-compiled & JIT artifacts: `bin/axc_jit.dll` (`1,399,296` bytes), `bin/axc-linux-x64` (`2,509,752` bytes), `bin/axc-macos-arm64` (`5,324,864` bytes).
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. Compiler Architecture (`compiler_ax/` — 31 Modules)
+## 2. Compiler Architecture (`compiler/` — 31 Modules)
 
 | Module | Responsibility |
 | :--- | :--- |
@@ -210,7 +210,7 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 
 ## Compiler v4.0 Optimization Invariants (`compiler_performance_optimization_plan`)
 
-- **New compiler modules (`compiler_ax/`):** Added `mir_core.ax`, `mc_cfg.ax` (cross-BB Liveness DSE, Dom-based `AvailNN`, Chaitin-Briggs `1..16` `disp8` slot coloring, backward imm32 store fold), `mc_peephole.ax` (16-reg tracker, redundant reload/store DSE, intra-BB BCE, hot-slot `disp8` swap), and `mc_relax.ax` (`O(k log k)` sparse branch relaxation, cold trap islands, chunked Safe ICF).
+- **New compiler modules (`compiler/`):** Added `mir_core.ax`, `mc_cfg.ax` (cross-BB Liveness DSE, Dom-based `AvailNN`, Chaitin-Briggs `1..16` `disp8` slot coloring, backward imm32 store fold), `mc_peephole.ax` (16-reg tracker, redundant reload/store DSE, intra-BB BCE, hot-slot `disp8` swap), and `mc_relax.ax` (`O(k log k)` sparse branch relaxation, cold trap islands, chunked Safe ICF).
 - **`ph_flags` bit layout (`mc_peephole.ax` / `mc_cfg.ax`):** `1` = BB leader, `2` = fixup/reloc record, `4` = unrecorded raw short jump span, `8` = valid insn boundary (present on all insns — use mask `54` or `55`, never include `8`), `16` = rewritten, `32` = pre-existing `br_del`, `64` = LIVE rewrite (`br_mov_rr` / `br_mov_u32` / `br_mov_m64_imm32`, never treat bit `64` as deleted).
 - **`PassMode::Indirect` (`pmode_indir() = 4`):** `scan_promo_vars_ax` tags indirect struct params with `ok = 3` and promotes only into callee-saved GPRs; `emit_direct_fn_call` snapshots mutable local struct/value args if a later argument can mutate them.
 - **`op_or()` vs Error-Union Unwrap:** Always guard boolean `op_or()` short-circuiting with `is_definitely_bool_expr_ax(cg, vars, lhs)`.
@@ -220,7 +220,7 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 
 ## Security Hardening & Compiler Soundness Ledger (`roadmap/axon-world-top-strategy`, Phases 1–6)
 
-- **Hardening Summary (`compiler_ax/` & `std/`):**
+- **Hardening Summary (`compiler/` & `std/`):**
   1. **Phase 1 (`4affc6c`):** Closed `tensor_ptr` `E0503` unsafe gap, all 5 `axpm` `E0504` capability sandbox bypasses + `# caps = ["all"]` smuggling, LSP `didSave` host file read, `pkg_mcp` CMDi/path traversal, HTTP smuggling, Auth/HKDF/Argon2id/TOTP/RBAC/JWT/SSRF/DoS bugs (`tests/pass/sec_hardening_hostile_round1.ax`).
   2. **Phase 2 (`06d3f20`):** Bounded `parser.ax` `match` arms (`1024`)/OR-patterns (`256`)/bindings (`64`), restricted all 12 `.ax`-only MCP tools via `mcp_is_safe_ax_path` + `axon_eval` length/control-char cap, added single-resolution DNS-rebinding SSRF guards (`tcp_connect_public`, `socket_create_connection_public`, `net_host_resolves_public`, `sock_host_resolves_public`), hardened `redis.ax`/`kv_acid.ax`/`postgres.ax`/`mysql.ax`/`sqlite.ax`, and eliminated remaining unchecked `ffi_alloc`/`mem_alloc_aligned` CWE-476 NULL derefs across `std/` (`tests/pass/sec_hardening_hostile_round2.ax`).
   3. **Phase 3 (`eee8385`):** Hardened `tls.ax` (NULL guards, WinHTTP TLS 1.2/1.3, 30s timeouts, `REDIRECT_POLICY_NEVER`), `grpc.ax` (`grpc_connect_public`, `:authority` validation, protobuf field-0 rejection, single-stream lock, response msg sanitization), `ws.ax` (reserved opcodes + overflow-safe length), `ai_serve.ax` (15s `SO_RCVTIMEO`/`SO_SNDTIMEO` anti-Slowloris + NUL/TE rejection), `csv.ax` (dynamic growth to 1M cells), `json_dom.ax` (serializer depth `<= 128`), `vllm.ax` (block leak fix) (`tests/pass/sec_hardening_hostile_round3.ax`).
@@ -238,5 +238,5 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 ## WebAssembly 2.0 & Browser Engine Invariants (`feat/wasm-2.0`)
 
 - **Targets & Flags:** `wasm32` (WASI Preview1 + SIMD128 + Bulk-Memory + On-Demand WASI), `wasm32-web` (`--target wasm32-web` zero-WASI Browser/Edge + typed JS ABI), `--wasm-threads` / `--threads` (`SharedArrayBuffer` shared `env.memory` + `0xFE` atomics), and `--emit-js` (ESM `.mjs` + `.d.ts` sidecars).
-- **WASM Backend Modules (`compiler_ax/backend_wasm_rt.ax`, `compiler_ax/backend_gpu_wasm.ax`, `std/wasm.ax`):** `wc.state[224..255]` (`wst_owned_bits()`) 2048-bit owned-local tracking prevents double-free/alias drop; `wasm_emit_block_val` also handles `nk_block()` from `ir_opt` constant-branch folding.
+- **WASM Backend Modules (`compiler/backend/wasm_runtime.ax`, `compiler/backend/gpu_wasm.ax`, `std/wasm.ax`):** `wc.state[224..255]` (`wst_owned_bits()`) 2048-bit owned-local tracking prevents double-free/alias drop; `wasm_emit_block_val` also handles `nk_block()` from `ir_opt` constant-branch folding.
 - **Browser Demo Security (`docs/wasm-demo/`):** `app.js` uses `textContent`/`replaceChildren` DOM builders only (0 `.innerHTML` XSS sinks); `tests/wasm/run_all_wasm_tests.mjs` covers WASI Preview1, `wasm32-web`, SIMD128, and `--wasm-threads`.

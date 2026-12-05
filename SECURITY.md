@@ -11,7 +11,7 @@
 
 **Do not report security vulnerabilities via public GitHub Issues or Pull Requests.**
 
-If you discover a vulnerability in the Axon compiler (`compiler_ax/`), generated machine code or `--shield` runtime protections, static safety gates (`E0101`–`E0605`), `axpm` capability sandboxing (`E0504`), in-process W^X JIT (`bin/axc_jit.dll`), `axc mcp`/`axc lsp`, or standard library modules (`std/`):
+If you discover a vulnerability in the Axon compiler (`compiler/`), generated machine code or `--shield` runtime protections, static safety gates (`E0101`–`E0605`), `axpm` capability sandboxing (`E0504`), in-process W^X JIT (`bin/axc_jit.dll`), `axc mcp`/`axc lsp`, or standard library modules (`std/`):
 
 1. Submit a **private Security Advisory** on GitHub:
    [https://github.com/Khangdz82/Axon/security/advisories/new](https://github.com/Khangdz82/Axon/security/advisories/new)

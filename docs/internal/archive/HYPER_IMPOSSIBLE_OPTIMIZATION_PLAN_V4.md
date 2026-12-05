@@ -49,7 +49,7 @@ Mỗi Phase đều tuân thủ **Cổng Nghiệm Thu Bắt Buộc**:
 - **Direct `MOV QWORD [rbp+d], sign_ext_imm32` & `SETcc; MOVZX` Elimination:** Mở rộng `emit_cond_jump_ax` cho biểu thức `and`/`or`/`not`/so sánh lồng nhau để nhảy thẳng không qua `SETcc; MOVZX; TEST; JZ`, và gộp `MOV EAX, imm32; MOV [rbp+d], RAX` khi `RAX` chết.
 - **Regression test:** `tests/pass/65_phase14_stmt_temp_recycle_and_cond.ax`.
 
-### Phase 15 — True Machine-Level CFG Dataflow Engine (`compiler_ax/mc_cfg.ax`)
+### Phase 15 — True Machine-Level CFG Dataflow Engine (`compiler/codegen/mc_cfg.ax`)
 - Xây dựng Basic Block CFG chính xác từ `ph_insns` + Jump-Target Bitset (0 cấp phát mỗi hàm, dùng arena tái sử dụng).
 - **Forward Dominator Non-Null Dataflow (`AvailNN`):** Giao tập non-null slot trên mọi predecessor đạt được (`AvailNN_in[B] = intersect AvailNN_out[P]`) -> loại bỏ 60–80% các lệnh `TEST r,r; JE trap` dư thừa xuyên suốt toàn bộ CFG (sau `if`, trong vòng lặp, sau `CALL` trên slot không pin).
 - **Backward CFG Liveness DSE (`LiveIn`/`LiveOut`):** Lặp điểm bất động lùi trên bitvector 1,024-bit -> xóa toàn bộ `MOV [rbp+d], r64` chết xuyên `Jcc`/`JMP`/vòng lặp/temp tái chế (`has_secret == 0` & `not has_rbp_escape`).
@@ -79,7 +79,7 @@ Mỗi Phase đều tuân thủ **Cổng Nghiệm Thu Bắt Buộc**:
 > **Trạng thái:** **HOÀN TẤT 100% (Phases 13–18)** trên nhánh cô lập `compiler_performance_optimization_plan` (`master @ be3058a` giữ nguyên 100%).
 > **Binary chính thức (`bin/axc.exe`):** `1,727,488 B` (`1.647 MiB`), `SHA256 = 2321A420BB0573AB001C5D4E725B3EFA0214AA49EC3D2F7986B72F940C8477CA` (3-stage bit-exact self-reproduction `MATCH=True`).
 
-### 1. So sánh trực diện trên CÙNG mã nguồn `compiler_ax/main.ax` (51,879 LOC, 5 lượt)
+### 1. So sánh trực diện trên CÙNG mã nguồn `compiler/main.ax` (51,879 LOC, 5 lượt)
 
 | Phiên bản | Self-Compile `-O2` (median) | Win64 `-O2` | Win64 `-Os --strip` | Linux ELF64 `-Os --strip` | `bench_30` `-O3` Size | `bench_30` Runtime (median) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
