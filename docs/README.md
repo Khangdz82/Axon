@@ -28,7 +28,7 @@ Canonical engineering documentation for the Axon programming language (`.ax`), s
 | :--- | :--- | :--- |
 | [`STDLIB_ARCHITECTURE.md`](STDLIB_ARCHITECTURE.md) | `std/` (`229` modules) | Two-tier standard library architecture (`179` core `std/*.ax` + `50` `std/py/*.ax`) |
 | [`STDLIB_FULL_REFERENCE.md`](STDLIB_FULL_REFERENCE.md) | `std/*.ax` | Core standard library API index (run `axc doc std` for live source signatures) |
-| [`specs/COMPILER_SUBSYSTEMS.md`](specs/COMPILER_SUBSYSTEMS.md) | `compiler/` (`54` files) | SMT refinement types, reverse-mode autodiff, E-Graph MIR, GPU Tile-IR/Metal/WGSL, algebraic effects, PGO/BOLT, DWARF5/PDB & Ed25519 attestation |
+| [`specs/COMPILER_SUBSYSTEMS.md`](specs/COMPILER_SUBSYSTEMS.md) | `compiler/` (`71` files) | SMT refinement types, reverse-mode autodiff, E-Graph MIR, GPU Tile-IR/Metal/WGSL, algebraic effects, PGO/BOLT, DWARF5/PDB & Ed25519 attestation |
 | [`specs/PY50_CATALOG.md`](specs/PY50_CATALOG.md) | `std/py/*.ax` (`50` modules) | Catalog of pure-Axon scientific, ML, serialization, and utility libraries |
 | [`specs/PY50_BENCHMARK_REPORT.md`](specs/PY50_BENCHMARK_REPORT.md) | `benchmarks/py50_bench/` | Live-measured PY50 pure-Axon vs Python 3.11 + C/C++/Cython parity and timing report |
 | [`specs/SEMICONDUCTOR_IOT_AI_SPEC.md`](specs/SEMICONDUCTOR_IOT_AI_SPEC.md) | Hardware & AI | Bare-metal IoT, semiconductor register interfaces, NPU, and quantized inference specs |

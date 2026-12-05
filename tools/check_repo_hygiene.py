@@ -126,9 +126,19 @@ def check_benchmark_security() -> None:
                 err(f"Unsafe shell-mode subprocess invocation in {rel}:{lineno}")
 
 
+MAX_COMPILER_FILE_LOC = 4800
+
+
 def check_architecture_invariants() -> None:
     if (ROOT / "compiler_ax").exists():
         err("Legacy flat `compiler_ax/` directory must not exist; use layered `compiler/` subsystems")
+    comp_dir = ROOT / "compiler"
+    if comp_dir.is_dir():
+        for p in sorted(comp_dir.rglob("*.ax")):
+            loc = len(p.read_text(encoding="utf-8", errors="ignore").splitlines())
+            if loc > MAX_COMPILER_FILE_LOC:
+                rel = p.relative_to(ROOT).as_posix()
+                err(f"Oversized compiler monolith ({loc} LOC > {MAX_COMPILER_FILE_LOC}): {rel}")
     for sub in ("pass", "fail_compile"):
         tdir = ROOT / "tests" / sub
         if not tdir.is_dir():

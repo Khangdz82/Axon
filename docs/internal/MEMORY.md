@@ -238,5 +238,5 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 ## WebAssembly 2.0 & Browser Engine Invariants (`feat/wasm-2.0`)
 
 - **Targets & Flags:** `wasm32` (WASI Preview1 + SIMD128 + Bulk-Memory + On-Demand WASI), `wasm32-web` (`--target wasm32-web` zero-WASI Browser/Edge + typed JS ABI), `--wasm-threads` / `--threads` (`SharedArrayBuffer` shared `env.memory` + `0xFE` atomics), and `--emit-js` (ESM `.mjs` + `.d.ts` sidecars).
-- **WASM Backend Modules (`compiler/backend/wasm_runtime.ax`, `compiler/backend/gpu_wasm.ax`, `std/wasm.ax`):** `wc.state[224..255]` (`wst_owned_bits()`) 2048-bit owned-local tracking prevents double-free/alias drop; `wasm_emit_block_val` also handles `nk_block()` from `ir_opt` constant-branch folding.
+- **WASM Backend Modules (`compiler/backend/wasm_runtime.ax`, `compiler/backend/wasm.ax`, `std/wasm.ax`):** `wc.state[224..255]` (`wst_owned_bits()`) 2048-bit owned-local tracking prevents double-free/alias drop; `wasm_emit_block_val` also handles `nk_block()` from `ir_opt` constant-branch folding.
 - **Browser Demo Security (`docs/wasm-demo/`):** `app.js` uses `textContent`/`replaceChildren` DOM builders only (0 `.innerHTML` XSS sinks); `tests/wasm/run_all_wasm_tests.mjs` covers WASI Preview1, `wasm32-web`, SIMD128, and `--wasm-threads`.

@@ -6,7 +6,7 @@
 [![Release: v1.2.1](https://img.shields.io/badge/Release-v1.2.1-blue.svg)](https://github.com/Khangdz82/Axon/releases/tag/v1.2.1)
 [![CI Protect](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml)
 [![WASM Studio](https://img.shields.io/badge/Demo-WebAssembly_2.0_Studio-orange.svg)](https://khangdz82.github.io/Axon/)
-[![Compiler: Self-Hosted Axon](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Axon%20(54%20files)-blueviolet.svg)](compiler/README.md)
+[![Compiler: Self-Hosted Axon](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Axon%20(71%20files)-blueviolet.svg)](compiler/README.md)
 [![Stdlib: 229 Modules](https://img.shields.io/badge/stdlib-229%20pure--Axon%20modules-brightgreen.svg)](std/README.md)
 [![Targets: 14 Backends](https://img.shields.io/badge/targets-14%20native%20%2B%20WASM%20%2B%20GPU-orange.svg)](#cross-compilation-targets)
 
@@ -16,7 +16,7 @@
 
 ## Core Architecture
 
-- **100% Self-Hosted Compiler ([`compiler/`](compiler/README.md)):** `54` pure-Axon files (`112,448` LOC) organized into **9 layered subsystems** (`frontend`, `sema`, `middle`, `codegen`, `backend`, `linker`, `jit`, `security`, `tooling`) implementing lexer, Pratt/recursive-descent parser, `@cImport`, `comptime`, Perceus 0-GC, Micro-SMT refinement prover, affine typestates, algebraic effects, `AxIR`/`AxMIR` + E-Graph optimizer, forward/reverse autodiff, PGO/BOLT layout, and direct `PE32+` / `ELF64` / `Mach-O 64` / `DWARF5` / `PDB` / `WASM` / `SPIR-V` / `PTX` / `Metal` / `WGSL` emitters.
+- **100% Self-Hosted Compiler ([`compiler/`](compiler/README.md)):** `71` pure-Axon files (`111,445` LOC, every file `<= 4.3k` LOC) organized into **9 layered subsystems** (`frontend`, `sema`, `middle`, `codegen`, `backend`, `linker`, `jit`, `security`, `tooling`) implementing lexer, Pratt/recursive-descent parser, `@cImport`, `comptime`, Perceus 0-GC, Micro-SMT refinement prover, affine typestates, algebraic effects, `AxIR`/`AxMIR` + E-Graph optimizer, forward/reverse autodiff, PGO/BOLT layout, and direct `PE32+` / `ELF64` / `Mach-O 64` / `DWARF5` / `PDB` / `WASM` / `SPIR-V` / `PTX` / `Metal` / `WGSL` emitters.
 - **Deterministic Memory Safety & Hardened Security (0-GC):** Compile-time Perceus linear ownership (`E0201`–`E0205`), non-escaping `&T` borrows (`E0101`–`E0102`), enforced `unsafe { ... }` boundaries (`E0503`), static taint flow (`tainted[str]`, `E0502`), `@no_alloc` verification (`E0601`), Static-PIE ELF64 + Intel CET (`ENDBR64` / `CETCOMPAT`) + ARM64 `BTI`/`PAC`, `--shield` Zero-on-Free + Safe-Linking, Lockfile v2, CycloneDX v1.5 SBOM, and Ed25519 SLSA-4 capability attestation (`E0726`–`E0727`).
 - **Compile-Time Package Capability Sandbox (`E0504`):** Dependencies declared in `axon.toml` receive zero ambient OS/FS/Net/`unsafe` capabilities unless explicitly granted.
 - **Batteries-Included Pure-Axon Standard Library ([`std/`](std/README.md)):** `229` modules (`179` core `std/*.ax` + `50` `std/py/*.ax`, `140,182` LOC) covering TCP/UDP, TLS 1.2/1.3, HTTP/1.1, WebSockets, gRPC/Protobuf, PostgreSQL/MySQL/SQLite/Redis/ACID KV, AEAD/Ed25519/PQC (ML-KEM/ML-DSA)/Argon2id/TOTP/DPAPI, OS sandboxing, AI firewall, linear algebra/ML/DataFrames, desktop UI (`Lumina`/`Photon`), and 16-arg Win64/SysV C-ABI FFI.
@@ -221,15 +221,15 @@ Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew]
 
 ```text
 .
-├── compiler/       # Self-hosted compiler in 9 layered subsystems (54 .ax files, 112,448 LOC)
-│   ├── frontend/   # ast, diagnostics, lexer, parser, syntax_v2, polyglot_lower, c_import, comptime
-│   ├── sema/       # generics, effects, effect_lower, perceus, smt, typestate, pass_registry
+├── compiler/       # Self-hosted compiler in 9 layered subsystems (71 .ax files, 111,445 LOC, <= 4.3k LOC/file)
+│   ├── frontend/   # ast, diagnostics, lexer, parser_{expr,stmt}, parser, syntax_v2, polyglot_lower, c_import, comptime
+│   ├── sema/       # generics, effects, effect_lower, types, expr_check, perceus, smt, typestate, pass_registry
 │   ├── middle/     # axir_opt, mir, mir_egraph, mir_regalloc, autodiff_*, async_sm, multiversion, pgo_bolt
-│   ├── codegen/    # runtime, calls, x86_64, arm64_rv64, arm64_peephole, mc_cfg, mc_peephole, mc_relax
-│   ├── backend/    # gpu_abi_gate, gpu_tile, gpu_metal_wgsl, gpu_spirv, gpu_wasm, wasm_runtime, wasm_selfhost
+│   ├── codegen/    # x86_asm, runtime_{core,ai_simd}, intrinsics_*, calls, x86_64/* (6 files), arm64, rv64, mc_*
+│   ├── backend/    # gpu_abi_gate, gpu_tile, gpu_metal_wgsl, gpu_spirv*, gpu_ptx, wasm_runtime, wasm, wasm_selfhost
 │   ├── linker/     # pe, unix_bare, debug_info (DWARF5/PDB)
 │   ├── jit/        # core, dll_api, hot_swap, merkle_cache
-│   ├── security/   # supply_chain (Lock-v2/SBOM), attest (Ed25519 SLSA-4)
+│   ├── security/   # sha256 (shared FIPS 180-4), supply_chain (Lock-v2/SBOM), attest (Ed25519 SLSA-4)
 │   └── tooling/    # axpm, pkg_mcp, lsp_doc, span_patch
 ├── std/            # Pure-Axon standard library (179 core std/*.ax + 50 std/py/*.ax, 140,182 LOC)
 ├── tests/          # 168 pass/, 167 fail_compile/ (domain-prefixed), wasm/, audit/, fixtures/

@@ -1,21 +1,32 @@
 # Axon Self-Hosted Compiler (`compiler/`)
 
-54 pure-Axon files (`112,448` LOC) organized into 9 layered subsystems with [`main.ax`](main.ax) as the CLI driver.
+`71` pure-Axon files (`111,445` LOC, every file `<= 4,320` LOC) organized into 9 layered subsystems with [`main.ax`](main.ax) as the CLI driver.
 
 ## Subsystem Map
 
-| Directory | Files | LOC | Responsibility |
+| Directory | Files | LOC | Modules |
 | :--- | :---: | :---: | :--- |
-| [`main.ax`](main.ax) | 1 | 2,762 | CLI commands (`build`, `run`, `check`, `test`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), multi-segment module loader & driver |
-| [`frontend/`](frontend/) | 8 | 13,019 | `ast.ax`, `diagnostics.ax`, `lexer.ax`, `parser.ax`, `syntax_v2.ax`, `polyglot_lower.ax`, `c_import.ax`, `comptime.ax` |
-| [`sema/`](sema/) | 7 | 13,419 | `generics.ax`, `effects.ax`, `effect_lower.ax`, `perceus.ax` (types & 0-GC), `smt.ax`, `typestate.ax`, `pass_registry.ax` |
-| [`middle/`](middle/) | 10 | 10,803 | `axir_opt.ax`, `mir.ax`, `mir_egraph.ax`, `mir_regalloc.ax`, `autodiff_{fwd,rev,gpu}.ax`, `async_sm.ax`, `multiversion.ax`, `pgo_bolt.ax` |
-| [`codegen/`](codegen/) | 8 | 42,666 | `runtime.ax`, `calls.ax`, `x86_64.ax`, `arm64_rv64.ax`, `arm64_peephole.ax`, `mc_cfg.ax`, `mc_peephole.ax`, `mc_relax.ax` |
-| [`backend/`](backend/) | 7 | 15,867 | `gpu_abi_gate.ax`, `gpu_tile.ax`, `gpu_metal_wgsl.ax`, `gpu_spirv.ax`, `gpu_wasm.ax`, `wasm_runtime.ax`, `wasm_selfhost.ax` |
-| [`linker/`](linker/) | 3 | 2,625 | `pe.ax` (Win64 PE32+/SEH/CET/COFF), `unix_bare.ax` (ELF64 Static-PIE/Mach-O/Multiboot2), `debug_info.ax` (DWARF5/PDB) |
-| [`jit/`](jit/) | 4 | 4,643 | `core.ax` (W^X RAM compiler), `dll_api.ax` (`axc_jit.dll`), `hot_swap.ax`, `merkle_cache.ax` |
-| [`security/`](security/) | 2 | 1,898 | `supply_chain.ax` (Lockfile v2 & CycloneDX v1.5 SBOM), `attest.ax` (Ed25519 SLSA-4 capability attestation) |
-| [`tooling/`](tooling/) | 4 | 4,746 | `axpm.ax`, `pkg_mcp.ax`, `lsp_doc.ax`, `span_patch.ax` |
+| [`main.ax`](main.ax) | 1 | 2,767 | CLI commands (`build`, `run`, `check`, `test`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & driver |
+| [`frontend/`](frontend/) | 10 | 12,294 | `ast`, `diagnostics`, `lexer`, `parser_expr`, `parser_stmt`, `parser`, `syntax_v2`, `polyglot_lower`, `c_import`, `comptime` |
+| [`sema/`](sema/) | 9 | 13,392 | `generics`, `effects`, `effect_lower`, `types`, `expr_check`, `perceus`, `smt`, `typestate`, `pass_registry` |
+| [`middle/`](middle/) | 10 | 10,765 | `axir_opt`, `mir`, `mir_egraph`, `mir_regalloc`, `autodiff_{fwd,rev,gpu}`, `async_sm`, `multiversion`, `pgo_bolt` |
+| [`codegen/`](codegen/) | 18 | 42,722 | `x86_asm`, `runtime_core`, `runtime_ai_simd`, `intrinsics_domain`, `intrinsics_core`, `calls`, [`x86_64/`](codegen/x86_64/) (`reg_scan`, `expr`, `stmt`, `loops_simd`, `loops_opt`, `driver`), `arm64`, `arm64_peephole`, `rv64`, `mc_cfg`, `mc_peephole`, `mc_relax` |
+| [`backend/`](backend/) | 9 | 15,881 | `gpu_abi_gate`, `gpu_tile`, `gpu_metal_wgsl`, `gpu_spirv`, `gpu_spirv_simd`, `gpu_ptx`, `wasm_runtime`, `wasm`, `wasm_selfhost` |
+| [`linker/`](linker/) | 3 | 2,624 | `pe` (Win64 PE32+/SEH/CET/COFF), `unix_bare` (ELF64 Static-PIE/Mach-O/Multiboot2), `debug_info` (DWARF5/PDB) |
+| [`jit/`](jit/) | 4 | 4,586 | `core` (W^X RAM compiler), `dll_api` (`axc_jit.dll`), `hot_swap`, `merkle_cache` |
+| [`security/`](security/) | 3 | 1,818 | `sha256` (shared FIPS 180-4 SHA-256), `supply_chain` (Lockfile v2 & CycloneDX v1.5 SBOM), `attest` (Ed25519 SLSA-4 attestation) |
+| [`tooling/`](tooling/) | 4 | 4,596 | `axpm`, `pkg_mcp`, `lsp_doc`, `span_patch` |
+
+## x86-64 Codegen Package (`compiler/codegen/x86_64/`)
+
+| File | Responsibility |
+| :--- | :--- |
+| `reg_scan.ax` | LValues, GPR/FPR promotion, AST pre-scan, 64-bit magic division & bounds analysis |
+| `expr.ax` | Integer/float/SIMD tree emitters, fused branches, COM/Perceus drops & `emit_expr_ax` |
+| `stmt.ax` | SoA `Table[T]` SIMD, CET-hardened jump tables, `emit_stmt_ax` & block emitters |
+| `loops_simd.ax` | AVX2/FMA3 auto-vectorizers (AXPY, DP-max, L2, N-body, for-range, Mandelbrot) |
+| `loops_opt.ax` | Safe RCE loops, packed 4x12/4x16 GEMM, blocked sieve, `emit_while_core_ax` & 4x unroller |
+| `driver.ax` | `compile_single_fn_ax`, `@extern_callback` trampolines, reachability DCE & `compile_module_x86_64_v7` |
 
 ## Verification & Bootstrap
 

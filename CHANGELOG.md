@@ -12,7 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Repository & Compiler Architecture Maps:** Added `docs/ARCHITECTURE.md`, `compiler/README.md`, `std/README.md`, `examples/README.md`, and `tests/README.md`.
 
 ### Changed
-- Reorganized the flat 54-file `compiler_ax/` directory into **9 layered compiler subsystems** under `compiler/` (`frontend/`, `sema/`, `middle/`, `codegen/`, `backend/`, `linker/`, `jit/`, `security/`, `tooling/`) with `compiler/main.ax` as the driver.
+- Reorganized the flat `compiler_ax/` directory into **9 layered compiler subsystems** (`71` files, max `<= 4.3k` LOC/file) under `compiler/`, decomposing monolithic files (`x86_64.ax` 19.8k LOC -> 6 focused modules under `compiler/codegen/x86_64/`; plus splitting `gpu_wasm.ax`, `calls.ax`, `runtime.ax`, `arm64_rv64.ax`, `perceus.ax`, and `parser.ax`).
+- Unified duplicated compiler SHA-256 implementations into `compiler/security/sha256.ax`, randomized JIT `poly_seed` per slab reload, and removed ~1.1k LOC of dead legacy compiler code.
 - Moved all 5 benchmark suites out of `examples/bench_*` into `benchmarks/` (`suite_30/`, `suite_hard/`, `suite_multilang/`, `vs_rust_30/`, `vs_rust_100/`) and grouped runnable `examples/` by domain (`basics/`, `ui/`, `systems/`, `integrations/`).
 - Standardized all `335` compiler test files (`168` `tests/pass/*.ax`, `167` `tests/fail_compile/*.ax`) and `3` `tests/audit/*.py` scripts to collision-free domain-prefixed `snake_case`, and moved C FFI header fixtures into `tests/fixtures/`.
 - Organized documentation into canonical top-level specs (`docs/*.md`), `docs/guides/`, `docs/specs/`, `docs/wasm-demo/`, and `docs/internal/`.
