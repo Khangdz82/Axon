@@ -14,7 +14,64 @@ fn ax_os_exec(cmd: str) -> i64 {
     return os_exec(cmd)
 }
 
-// Zero-CRT cross-platform temporary file deleter (Win32 `DeleteFileA` / POSIX `rm -f` fallback)
+// Cryptographically unpredictable 62-bit temp-file nonce (OS CSPRNG + PID + clock/RDTSC, CWE-377)
+fn ax_temp_nonce(seq: i64) -> i64 {
+    mut ent := (clock_ns() ^ cpu_rdtsc()) ^ (seq *% 0x9E3779B97F4A7C15)
+    unsafe {
+        rbuf := mem_alloc_aligned(16)
+        av := mem_alloc_aligned(32)
+        if rbuf != 0 and av != 0 {
+            ptr_write_i64(rbuf, 0, 0)
+            k := dll_load("kernel32.dll")
+            if k != 0 {
+                fp := dll_sym(k, "GetCurrentProcessId")
+                if fp != 0 { ent = ent ^ ((c_call_v(fp, 0, av) & 0xFFFFFFFF) *% 0xBF58476D1CE4E5B9) }
+                bc := dll_load("bcrypt.dll")
+                if bc != 0 {
+                    fr := dll_sym(bc, "BCryptGenRandom")
+                    if fr != 0 {
+                        ptr_write_i64(av, 0, 0)
+                        ptr_write_i64(av, 1, rbuf)
+                        ptr_write_i64(av, 2, 8)
+                        ptr_write_i64(av, 3, 2) // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+                        _ := c_call_v(fr, 4, av)
+                        ent = ent ^ ptr_read_i64(rbuf, 0)
+                    }
+                }
+            } else {
+                mut lc := dll_load("libc.so.6")
+                if lc == 0 { lc = dll_load("libSystem.B.dylib") }
+                if lc != 0 {
+                    fp := dll_sym(lc, "getpid")
+                    if fp != 0 { ent = ent ^ ((c_call_v(fp, 0, av) & 0xFFFFFFFF) *% 0xBF58476D1CE4E5B9) }
+                    fg := dll_sym(lc, "getrandom")
+                    if fg != 0 {
+                        ptr_write_i64(av, 0, rbuf)
+                        ptr_write_i64(av, 1, 8)
+                        ptr_write_i64(av, 2, 0)
+                        _ := c_call_v(fg, 3, av)
+                        ent = ent ^ ptr_read_i64(rbuf, 0)
+                    } else {
+                        fa := dll_sym(lc, "arc4random_buf")
+                        if fa != 0 {
+                            ptr_write_i64(av, 0, rbuf)
+                            ptr_write_i64(av, 1, 8)
+                            _ := c_call_v(fa, 2, av)
+                            ent = ent ^ ptr_read_i64(rbuf, 0)
+                        }
+                    }
+                }
+            }
+        }
+        if av != 0 { mem_free_aligned(av) }
+        if rbuf != 0 { mem_free_aligned(rbuf) }
+    }
+    res := ent & 0x3FFFFFFFFFFFFFFF
+    if res == 0 { return 1 }
+    return res
+}
+
+// Zero-CRT cross-platform temporary file deleter (Win32 `DeleteFileA` / POSIX `unlink`)
 fn ax_remove_file(path: str) {
     n := str_len(path)
     if n <= 0 or n > 512 { return }
@@ -39,6 +96,29 @@ fn ax_remove_file(path: str) {
                 if cp != 0 { mem_free_aligned(cp) }
                 return
             }
+        } else {
+            mut lc := dll_load("libc.so.6")
+            if lc == 0 { lc = dll_load("libSystem.B.dylib") }
+            if lc != 0 {
+                fn_ul := dll_sym(lc, "unlink")
+                if fn_ul != 0 {
+                    cp := mem_alloc_aligned(n + 8)
+                    av := mem_alloc_aligned(24)
+                    if cp != 0 and av != 0 {
+                        mut i := 0
+                        while i < n {
+                            ptr_write_u8(cp, i, str_byte(path, i))
+                            i += 1
+                        }
+                        ptr_write_u8(cp, n, 0)
+                        ptr_write_i64(av, 0, cp)
+                        _d := c_call_v(fn_ul, 1, av)
+                    }
+                    if av != 0 { mem_free_aligned(av) }
+                    if cp != 0 { mem_free_aligned(cp) }
+                    return
+                }
+            }
         }
     }
     if str_len(path) > 0 and str_byte(path, 0) != 45 and not repl_str_contains(path, "..") and mcp_is_safe_shell_str(path) {
@@ -54,13 +134,13 @@ fn ax_remove_file(path: str) {
     }
 }
 
-// Appends an OS-native temporary directory prefix with trailing separator (`%TEMP%\` on Win32, `/tmp/` on POSIX)
-// into `out`, keeping project CWD free of transient executable/capture temp files.
+// Appends an OS-native temporary directory prefix with trailing separator (`%TEMP%\` on Win32,
+// user-private `$XDG_RUNTIME_DIR/` / `$TMPDIR/` or `/tmp/` on POSIX) into `out`.
 fn ax_push_temp_dir(out: ByteBuf) -> i64 {
     cap := mcp_buf_cap(out)
     s0 := buf_len(out)
     mut is_win := false
-    mut pushed_win := false
+    mut pushed_dir := false
     unsafe {
         k := dll_load("kernel32.dll")
         if k != 0 {
@@ -79,21 +159,61 @@ fn ax_push_temp_dir(out: ByteBuf) -> i64 {
                             buf_push(out, ptr_read_u8(tbuf, j))
                             j += 1
                         }
-                        pushed_win = true
+                        pushed_dir = true
                     }
                 }
                 if av != 0 { mem_free_aligned(av) }
                 if tbuf != 0 { mem_free_aligned(tbuf) }
             }
+        } else {
+            // Prefer user-private 0700 dirs ($XDG_RUNTIME_DIR on Linux, $TMPDIR on macOS) over shared /tmp
+            mut lc := dll_load("libc.so.6")
+            if lc == 0 { lc = dll_load("libSystem.B.dylib") }
+            if lc != 0 {
+                fg := dll_sym(lc, "getenv")
+                if fg != 0 {
+                    ebuf := mem_alloc_aligned(32)
+                    av := mem_alloc_aligned(24)
+                    if ebuf != 0 and av != 0 {
+                        mut epass := 0
+                        while epass < 2 and not pushed_dir {
+                            en := if epass == 0 { "XDG_RUNTIME_DIR" } else { "TMPDIR" }
+                            mut ei := 0
+                            while ei < str_len(en) {
+                                ptr_write_u8(ebuf, ei, str_byte(en, ei))
+                                ei += 1
+                            }
+                            ptr_write_u8(ebuf, str_len(en), 0)
+                            ptr_write_i64(av, 0, ebuf)
+                            vp := c_call_v(fg, 1, av)
+                            if vp != 0 {
+                                mut jl := 0
+                                while jl < 220 and ptr_read_u8(vp, jl) != 0 { jl += 1 }
+                                if jl > 1 and jl < 220 and ptr_read_u8(vp, 0) == 47 and s0 + jl + 4 < cap {
+                                    mut j := 0
+                                    while j < jl {
+                                        buf_push(out, ptr_read_u8(vp, j))
+                                        j += 1
+                                    }
+                                    pushed_dir = true
+                                }
+                            }
+                            epass += 1
+                        }
+                    }
+                    if av != 0 { mem_free_aligned(av) }
+                    if ebuf != 0 { mem_free_aligned(ebuf) }
+                }
+            }
         }
     }
-    if pushed_win {
+    if pushed_dir {
         s1 := buf_len(out)
         cand := buf_slice_str(out, s0, s1)
         if mcp_is_safe_shell_str(cand) and not repl_str_contains(cand, "..") {
             last_b := buf_get(out, s1 - 1)
             if last_b != 92 and last_b != 47 and buf_len(out) + 2 < cap {
-                buf_push(out, 92)
+                buf_push(out, if is_win { 92 } else { 47 })
             }
             return buf_len(out) - s0
         }
@@ -914,14 +1034,18 @@ fn mcp_is_safe_cmd_line(cmd: str) -> bool {
 }
 
 fn mcp_exec_capture_with_rc(cmd_line: str, out_file: str, rc_out: IntBuf) -> str {
-    if str_len(cmd_line) + str_len(out_file) > 900 or not mcp_is_safe_cmd_line(cmd_line) or not mcp_is_safe_shell_str(out_file) or repl_str_contains(out_file, "..") {
+    if str_len(cmd_line) + str_len(out_file) > 1800 or not mcp_is_safe_cmd_line(cmd_line) or not mcp_is_safe_shell_str(out_file) or repl_str_contains(out_file, "..") {
         if ibuf_len(rc_out) > 0 { ibuf_set(rc_out, 0, 1) }
         return "(command rejected: exceeds safe command length or contains unsafe characters)"
     }
-    // Clear stale capture file before running child command
+    // Clear stale capture file before running child command (fail-closed on write error!)
     empty_b := buf_new(4)
-    _cl := fs_write_file(out_file, empty_b) or 0
+    cl_w := fs_write_file(out_file, empty_b) or -1
     buf_free(move empty_b)
+    if cl_w < 0 {
+        if ibuf_len(rc_out) > 0 { ibuf_set(rc_out, 0, 1) }
+        return "(command rejected: unable to create temporary capture file)"
+    }
 
     cbuf := buf_new(str_len(cmd_line) + str_len(out_file) + 128)
     buf_push_str(cbuf, "cmd.exe /c \"")
@@ -1416,7 +1540,7 @@ fn cmd_format_file(fpath: str, write_back: bool) -> i32 {
 fn mcp_auto_repair_code(in_src: str, fpath: str, out: ByteBuf) {
     disp_path := if str_len(fpath) > 0 { fpath } else { "inline.ax" }
     jrep := buf_new(65536)
-    ok_c := check_file_to_json_buf(disp_path, jrep, true, in_src)
+    ok_c := check_file_to_json_buf(disp_path, jrep, true, in_src, true)
     
     if ok_c {
         buf_push_str(out, "=== Axon AI Auto-Repair Tool (axon_fix) ===\n")
