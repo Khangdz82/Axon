@@ -376,16 +376,44 @@ fn mir_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
         cslen := ast_get(nodes, enid, 2)
         aoff := ast_get(nodes, enid, 3)
         acnt := ast_get(nodes, enid, 4)
-        ibuf_set(st, 6, ibuf_get(st, 6) + 1)
         fidx := mir_find_fn_idx(pool, sym, csoff, cslen)
         if fidx >= 0 {
             cfo := ibuf_get(sym, 7) + fidx * 10
+            cfnid := ibuf_get(sym, cfo + 2)
             cp_base := ibuf_get(sym, cfo + 3)
             cp_cnt := ibuf_get(sym, cfo + 4)
             cret_ty := ibuf_get(sym, cfo + 5)
             cfast := ibuf_get(sym, cfo + 8)
             cflags := ibuf_get(sym, cfo + 9)
-            mut call_ok := (cfast == 1) and cp_cnt <= 6 and ((cflags & (fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback())) == 0)
+            // Wave 16B: Constant-fold pure 0-arg scalar constant-return callees (e.g., `tk_*`, `op_*`, `nk_*`)
+            // so MIR never emits out-of-line `CALL`s or bloats leaf dispatchers!
+            if acnt == 0 and cp_cnt == 0 and (cret_ty == ty_int() or cret_ty == ty_bool()) and (cflags & (fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback() | fnflag_export() | fnflag_hot_swap() | fnflag_record_tt())) == 0 {
+                cbody := ast_get(nodes, cfnid, 6) & 0xFFFFFFFF
+                if cbody > 0 and ast_kind(nodes, cbody) == nk_block() and ast_get(nodes, cbody, 2) == 1 {
+                    cs0 := ibuf_get(extra, ast_get(nodes, cbody, 1))
+                    if cs0 > 0 and ast_kind(nodes, cs0) == nk_return() {
+                        cre := ast_get(nodes, cs0, 1)
+                        if cre > 0 {
+                            crk := ast_kind(nodes, cre)
+                            if crk == nk_int() and cret_ty == ty_int() {
+                                return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                            }
+                            if crk == nk_bool() and cret_ty == ty_bool() {
+                                return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_bool(), ty_bool(), ast_get(nodes, cre, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                            }
+                            if crk == nk_unary() and ast_get(nodes, cre, 1) == uop_neg() and cret_ty == ty_int() {
+                                csub := ast_get(nodes, cre, 2)
+                                if csub > 0 and ast_kind(nodes, csub) == nk_int() {
+                                    return mir_emit(blks, insts, ibuf_get(st, 0), mop_const_i64(), ty_int(), 0 -% ast_get(nodes, csub, 1), 0, 0, mflag_no_trap() | mflag_pure(), enid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ibuf_set(st, 6, ibuf_get(st, 6) + 1)
+            // Never defeat `@inline` / `ir_pass_auto_inline` by turning non-const inline callees back into real `CALL`s!
+            mut call_ok := (cfast == 1) and cp_cnt <= 6 and ((cflags & (fnflag_inline() | fnflag_extern() | fnflag_comptime() | fnflag_async() | fnflag_c_abi() | fnflag_whitebox() | fnflag_shield() | fnflag_gpu() | fnflag_shader() | fnflag_extern_callback())) == 0)
             if cret_ty == ty_float() { mir_mark_inelig(st, 2) }
             else if cret_ty != ty_int() and cret_ty != ty_bool() and cret_ty != ty_unit() { call_ok = false }
             if call_ok {
@@ -440,6 +468,8 @@ fn mir_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
                 buf_free(move tmp_vids)
                 return mir_emit(blks, insts, ibuf_get(st, 0), mop_call(), cret_ty, csoff, cslen, (moff << 16) | (cp_cnt & 0xFFFF), sh_flag, enid)
             }
+        } else {
+            ibuf_set(st, 6, ibuf_get(st, 6) + 1)
         }
         mir_mark_inelig(st, 1)
         // Fallback lowering for builtins / complex calls (still produces valid MIR for `mir_verify_fn`)
@@ -672,6 +702,39 @@ fn mir_lower_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
     return mir_emit(blks, insts, ibuf_get(st, 0), mop_nop(), 0, 0, 0, 0, mflag_no_trap(), enid)
 }
 
+// Wave 16B: Direct short-circuit boolean condition lowering (`and`/`or`/`not`) to branch targets
+// Avoids temp `res_lid` locals & enables 100% `cmp_fused` (`CMP + Jcc`) on every comparison in `or`/`and` chains!
+fn mir_lower_cond(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, st: IntBuf, cnid: i64, b_true: i64, b_false: i64) {
+    if mir_blk_is_terminated(blks, ibuf_get(st, 0)) { return }
+    if cnid > 0 {
+        ck := ast_kind(nodes, cnid)
+        if ck == nk_binary() {
+            cop := ast_get(nodes, cnid, 1)
+            if cop == op_or() {
+                b_rhs := mir_new_block(blks)
+                mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, cnid, 2), b_true, b_rhs)
+                ibuf_set(st, 0, b_rhs)
+                mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, cnid, 3), b_true, b_false)
+                return
+            }
+            if cop == op_and() {
+                b_rhs := mir_new_block(blks)
+                mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, cnid, 2), b_rhs, b_false)
+                ibuf_set(st, 0, b_rhs)
+                mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, cnid, 3), b_true, b_false)
+                return
+            }
+        } else if ck == nk_unary() and ast_get(nodes, cnid, 1) == uop_not() {
+            mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, cnid, 2), b_false, b_true)
+            return
+        }
+    }
+    cv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, st, cnid)
+    if not mir_blk_is_terminated(blks, ibuf_get(st, 0)) {
+        mir_set_term(blks, ibuf_get(st, 0), mterm_br(), cv, b_true, b_false)
+    }
+}
+
 fn mir_lower_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks: IntBuf, insts: IntBuf, margs: IntBuf, locals: IntBuf, st: IntBuf, snid: i64) {
     if snid <= 0 { return }
     if mir_blk_is_terminated(blks, ibuf_get(st, 0)) { return }
@@ -785,6 +848,21 @@ fn mir_lower_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
     }
     if k == nk_return() {
         rv_nid := ast_get(nodes, snid, 1)
+        if rv_nid > 0 and ast_kind(nodes, rv_nid) == nk_binary() {
+            rop := ast_get(nodes, rv_nid, 1)
+            if rop == op_and() or rop == op_or() {
+                b_rt := mir_new_block(blks)
+                b_rf := mir_new_block(blks)
+                mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, rv_nid, b_rt, b_rf)
+                ibuf_set(st, 0, b_rt)
+                vt := mir_emit(blks, insts, b_rt, mop_const_bool(), ty_bool(), 1, 0, 0, mflag_no_trap() | mflag_pure(), rv_nid)
+                mir_set_term(blks, b_rt, mterm_ret(), vt, 0, 0)
+                ibuf_set(st, 0, b_rf)
+                vf := mir_emit(blks, insts, b_rf, mop_const_bool(), ty_bool(), 0, 0, 0, mflag_no_trap() | mflag_pure(), rv_nid)
+                mir_set_term(blks, b_rf, mterm_ret(), vf, 0, 0)
+                return
+            }
+        }
         mut rv := 0
         if rv_nid > 0 {
             rv = mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, st, rv_nid)
@@ -807,12 +885,11 @@ fn mir_lower_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
         return
     }
     if k == nk_if() {
-        cv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, snid, 1))
         b_then := mir_new_block(blks)
         eb := ast_get(nodes, snid, 3)
         b_merge := mir_new_block(blks)
         b_else := if eb > 0 { mir_new_block(blks) } else { b_merge }
-        mir_set_term(blks, ibuf_get(st, 0), mterm_br(), cv, b_then, b_else)
+        mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, snid, 1), b_then, b_else)
 
         ibuf_set(st, 0, b_then)
         mir_lower_block(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, snid, 2))
@@ -840,8 +917,7 @@ fn mir_lower_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, blks
         mir_set_term(blks, ibuf_get(st, 0), mterm_jmp(), b_hdr, 0, 0)
 
         ibuf_set(st, 0, b_hdr)
-        cv := mir_lower_expr(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, snid, 1))
-        mir_set_term(blks, ibuf_get(st, 0), mterm_br(), cv, b_body, b_exit)
+        mir_lower_cond(pool, nodes, extra, sym, blks, insts, margs, locals, st, ast_get(nodes, snid, 1), b_body, b_exit)
 
         old_brk := ibuf_get(st, 1)
         old_cnt := ibuf_get(st, 2)
