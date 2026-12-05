@@ -4,6 +4,19 @@
 // and `Multiboot2` (`0xE85250D6`) Bare-Metal / Unikernel images.
 
 use compiler::frontend::ast
+use compiler::security::sha256
+
+fn ub_push_u32_be(buf: ByteBuf, v: i64) {
+    buf_push(buf, ushr64(v, 24) & 255)
+    buf_push(buf, ushr64(v, 16) & 255)
+    buf_push(buf, ushr64(v, 8) & 255)
+    buf_push(buf, v & 255)
+}
+
+fn ub_push_u64_be(buf: ByteBuf, v: i64) {
+    ub_push_u32_be(buf, ushr64(v, 32))
+    ub_push_u32_be(buf, v & 0xFFFFFFFF)
+}
 
 fn ub_zeros(buf: ByteBuf, count: i64) {
     mut i := 0
@@ -351,9 +364,18 @@ fn build_macho64_executable(text_code: ByteBuf, rdata: ByteBuf, data_sec: ByteBu
     data_filesz := if nz_data == 0 { 0 } else { align_up(nz_data, 0x4000) }
     linkedit_va := data_va + data_seg_sz
     linkedit_foff := data_foff + data_filesz
-    linkedit_sz := 0x4000
+    // Native Ad-Hoc Mach-O `LC_CODE_SIGNATURE` (`0x1D`, CodeDirectory v0x20400 + SHA-256 4 KB page hashes)
+    // Makes emitted Apple Silicon (`macos-arm64`) binaries immediately executable with zero external `codesign`!
+    cs_foff := linkedit_foff + 64
+    n_code_slots := (cs_foff + 4095) >> 12
+    cd_id_len := 4 // "axc\0"
+    cd_len := 88 + cd_id_len + n_code_slots * 32
+    cs_raw_sz := 20 + cd_len
+    cs_size := align_up(cs_raw_sz, 16)
+    linkedit_filesz := 64 + cs_size
+    linkedit_sz := align_up(linkedit_filesz, 0x4000)
 
-    // Build Load Commands in `lcs` buffer first so `sizeofcmds` is exact
+    // Build Load Commands in `lcs` buffer first so `sizeofcmds` is exact (10 commands = 752 B < 0x400)
     lcs := buf_new(2048)
 
     // 1. LC_SEGMENT_64 ("__PAGEZERO") = 72 bytes
@@ -409,7 +431,7 @@ fn build_macho64_executable(text_code: ByteBuf, rdata: ByteBuf, data_sec: ByteBu
     buf_push_u64(lcs, linkedit_va)
     buf_push_u64(lcs, linkedit_sz)
     buf_push_u64(lcs, linkedit_foff)
-    buf_push_u64(lcs, 64)
+    buf_push_u64(lcs, linkedit_filesz)
     buf_push_u32(lcs, 1) // VM_PROT_READ
     buf_push_u32(lcs, 1)
     buf_push_u32(lcs, 0)
@@ -421,11 +443,11 @@ fn build_macho64_executable(text_code: ByteBuf, rdata: ByteBuf, data_sec: ByteBu
     buf_push_u32(lcs, 12)
     ub_fixed_str(lcs, "/usr/lib/dyld", 20)
 
-    // 6. LC_MAIN (`0x80000028`) = 24 bytes
+    // 6. LC_MAIN (`0x80000028`) = 24 bytes (16 MiB stack for deep recursive compiler passes)
     buf_push_u32(lcs, 0x80000028)
     buf_push_u32(lcs, 24)
     buf_push_u64(lcs, text_foff) // entryoff = 0x400
-    buf_push_u64(lcs, 0x400000)
+    buf_push_u64(lcs, 0x1000000)
 
     // 7. LC_FUNCTION_STARTS (`0x26`) = 16 bytes
     buf_push_u32(lcs, 0x26)
@@ -450,6 +472,12 @@ fn build_macho64_executable(text_code: ByteBuf, rdata: ByteBuf, data_sec: ByteBu
     buf_push_u32(lcs, 1)
     ub_zeros(lcs, 56)
 
+    // 10. LC_CODE_SIGNATURE (`0x1D`) = 16 bytes
+    buf_push_u32(lcs, 0x1D)
+    buf_push_u32(lcs, 16)
+    buf_push_u32(lcs, cs_foff)
+    buf_push_u32(lcs, cs_size)
+
     // Mach-O 64 Header (32 bytes)
     buf_push_u32(macho_out, 0xFEEDFACF)
     if is_arm64 {
@@ -459,8 +487,8 @@ fn build_macho64_executable(text_code: ByteBuf, rdata: ByteBuf, data_sec: ByteBu
         buf_push_u32(macho_out, 0x01000007) // CPU_TYPE_X86_64
         buf_push_u32(macho_out, 3)
     }
-    buf_push_u32(macho_out, 2) // MH_EXECUTE
-    buf_push_u32(macho_out, 9) // ncmds = 9
+    buf_push_u32(macho_out, 2)  // MH_EXECUTE
+    buf_push_u32(macho_out, 10) // ncmds = 10
     buf_push_u32(macho_out, buf_len(lcs))
     buf_push_u32(macho_out, 0x01200085) // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE | MH_NO_HEAP_EXECUTION
     buf_push_u32(macho_out, 0)
@@ -516,10 +544,54 @@ fn build_macho64_executable(text_code: ByteBuf, rdata: ByteBuf, data_sec: ByteBu
     buf_push(macho_out, 1)
     buf_push_u16(macho_out, 0)
     buf_push_u64(macho_out, text_va)
-    // String table (`\0_main\0` padded to 16B) + pad total `__LINKEDIT` file bytes to 64B
+    // String table (`\0_main\0` padded to 16B) + pad to `cs_foff` (`linkedit_foff + 64`)
     buf_push(macho_out, 0)
     buf_push_str(macho_out, "_main")
     ub_zeros(macho_out, 64 - 30)
+
+    // Append Ad-Hoc `CS_SuperBlob` + `CS_CodeDirectory` (v0x20400, SHA-256 4 KB page digests, big-endian)
+    ub_push_u32_be(macho_out, 0xFADE0CC0) // CSMAGIC_EMBEDDED_SIGNATURE
+    ub_push_u32_be(macho_out, cs_raw_sz)  // total SuperBlob length
+    ub_push_u32_be(macho_out, 1)          // 1 blob index (CodeDirectory)
+    ub_push_u32_be(macho_out, 0)          // CSSLOT_CODEDIRECTORY
+    ub_push_u32_be(macho_out, 20)         // offset to CodeDirectory
+
+    ub_push_u32_be(macho_out, 0xFADE0C02) // CSMAGIC_CODEDIRECTORY
+    ub_push_u32_be(macho_out, cd_len)     // CodeDirectory length
+    ub_push_u32_be(macho_out, 0x00020400) // version 0x20400 (supports execSeg fields)
+    ub_push_u32_be(macho_out, 0x00020002) // CS_ADHOC (0x2) | CS_LINKER_SIGNED (0x20000)
+    ub_push_u32_be(macho_out, 88 + cd_id_len) // hashOffset (92)
+    ub_push_u32_be(macho_out, 88)         // identOffset
+    ub_push_u32_be(macho_out, 0)          // nSpecialSlots
+    ub_push_u32_be(macho_out, n_code_slots) // nCodeSlots
+    ub_push_u32_be(macho_out, cs_foff)    // codeLimit
+    buf_push(macho_out, 32)               // hashSize = 32 (SHA-256)
+    buf_push(macho_out, 2)                // hashType = CS_HASHTYPE_SHA256
+    buf_push(macho_out, 0)                // platform
+    buf_push(macho_out, 12)               // pageSize = log2(4096) = 12
+    ub_push_u32_be(macho_out, 0)          // spare2
+    ub_push_u32_be(macho_out, 0)          // scatterOffset
+    ub_push_u32_be(macho_out, 0)          // teamOffset
+    ub_push_u32_be(macho_out, 0)          // spare3
+    ub_push_u64_be(macho_out, 0)          // codeLimit64 (0 => use 32-bit codeLimit)
+    ub_push_u64_be(macho_out, 0)          // execSegBase = 0 (__TEXT fileoff)
+    ub_push_u64_be(macho_out, text_seg_sz) // execSegLimit (__TEXT filesize)
+    ub_push_u64_be(macho_out, 1)          // execSegFlags = CS_EXECSEG_MAIN_BINARY
+    // Identifier ("axc\0", 4 bytes)
+    buf_push_str(macho_out, "axc")
+    buf_push(macho_out, 0)
+    // SHA-256 hash of every 4 KB page in `[0 .. cs_foff)`
+    mut pg := 0
+    while pg < n_code_slots {
+        pg_start := pg * 4096
+        mut pg_len := cs_foff - pg_start
+        if pg_len > 4096 { pg_len = 4096 }
+        sec_sha256_slice_raw(macho_out, pg_start, pg_len, macho_out)
+        pg += 1
+    }
+    if cs_size > cs_raw_sz {
+        ub_zeros(macho_out, cs_size - cs_raw_sz)
+    }
 }
 
 // --- 3. Bare-Metal / Unikernel `Multiboot2` (`0xE85250D6`) `ELF64` Builder (`--target unikernel-x64`) ---
