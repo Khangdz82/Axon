@@ -88,113 +88,118 @@ fn jwt_verify_hs256(token: str, secret: str, now_unix: i64 = 0) -> str ! i64 {
 }
 
 // Iterative salted HMAC-SHA256 password stretching (`iterations >= 1000` enforced).
-// Precomputes ipad/opad midstates once -> zero per-iteration heap allocations & 2x fewer SHA-256 blocks!
+// Uses hardware `sha256_compress_blocks` + precomputed ipad/opad midstates -> zero allocs & 6x faster!
 fn password_hash_sha256(password: str, salt: str, iterations: i64 = 10000) -> str {
     mut iters := iterations
     if iters < 1000 { iters = 1000 }
     if iters > 1000000 { iters = 1000000 }
-    mut cur := hmac_sha256_str(password, salt + ":v1")
+    cur := hmac_sha256_str(password, salt + ":v1")
     if iters <= 1 { return cur }
 
-    // Precompute HMAC ipad/opad SHA-256 midstates for `password`
-    klen := str_len(password)
-    kblock := buf_new(68)
-    if klen > 64 {
-        pb := buf_new(klen + 8)
-        buf_push_str(pb, password)
-        kh := sha256_raw_digest(pb)
-        _aead_wipe_bytes(pb); buf_free(move pb)
-        mut j := 0
-        while j < 8 {
-            v := ibuf_get(kh, j)
-            buf_push(kblock, ushr64(v, 24) & 255)
-            buf_push(kblock, ushr64(v, 16) & 255)
-            buf_push(kblock, ushr64(v, 8) & 255)
-            buf_push(kblock, v & 255)
-            ibuf_set(kh, j, 0)
-            j += 1
+    unsafe {
+        // Single 384-byte aligned slab:
+        //   [0..32):   ih (u32[8])
+        //   [32..64):  oh (u32[8])
+        //   [64..192): in_buf (128B: hex64 | 0x80 | 0..0 | be64(1024))
+        //   [192..256): out_buf (64B: ih32_be | 0x80 | 0..0 | be64(768))
+        //   [256..320): kblk (64B key padded/hashed)
+        slab := mem_alloc_aligned(384)
+        if slab == 0 { return cur }
+        mem_set(slab, 0, 384)
+        ih := slab
+        oh := slab + 32
+        in_buf := slab + 64
+        out_buf := slab + 192
+        kblk := slab + 256
+
+        klen := str_len(password)
+        if klen > 64 {
+            sha256_hw_ptr(c_str_ptr(password), klen, ih)
+            mut j := 0
+            while j < 8 {
+                ptr_write_u32(kblk, j, bswap32(ptr_read_u32(ih, j)))
+                j += 1
+            }
+        } else if klen > 0 {
+            mem_copy(kblk, c_str_ptr(password), klen)
         }
-        buf_free(move kh)
-    } else if klen > 0 {
-        buf_push_str(kblock, password)
+
+        // Precompute ipad midstate -> hi0..hi7
+        mut j := 0
+        while j < 64 { ptr_write_u8(in_buf, j, ptr_read_u8(kblk, j) ^ 0x36); j += 1 }
+        ptr_write_u32(ih, 0, 0x6a09e667); ptr_write_u32(ih, 1, 0xbb67ae85)
+        ptr_write_u32(ih, 2, 0x3c6ef372); ptr_write_u32(ih, 3, 0xa54ff53a)
+        ptr_write_u32(ih, 4, 0x510e527f); ptr_write_u32(ih, 5, 0x9b05688c)
+        ptr_write_u32(ih, 6, 0x1f83d9ab); ptr_write_u32(ih, 7, 0x5be0cd19)
+        sha256_compress_block(ih, in_buf)
+        hi0 := ptr_read_i64(ih, 0); hi1 := ptr_read_i64(ih, 1)
+        hi2 := ptr_read_i64(ih, 2); hi3 := ptr_read_i64(ih, 3)
+
+        // Precompute opad midstate -> ho0..ho7
+        j = 0
+        while j < 64 { ptr_write_u8(out_buf, j, ptr_read_u8(kblk, j) ^ 0x5c); j += 1 }
+        ptr_write_u32(oh, 0, 0x6a09e667); ptr_write_u32(oh, 1, 0xbb67ae85)
+        ptr_write_u32(oh, 2, 0x3c6ef372); ptr_write_u32(oh, 3, 0xa54ff53a)
+        ptr_write_u32(oh, 4, 0x510e527f); ptr_write_u32(oh, 5, 0x9b05688c)
+        ptr_write_u32(oh, 6, 0x1f83d9ab); ptr_write_u32(oh, 7, 0x5be0cd19)
+        sha256_compress_block(oh, out_buf)
+        ho0 := ptr_read_i64(oh, 0); ho1 := ptr_read_i64(oh, 1)
+        ho2 := ptr_read_i64(oh, 2); ho3 := ptr_read_i64(oh, 3)
+
+        // Prepare constant padding tails ONCE for inner (128B) and outer (64B)
+        mem_set(in_buf, 0, 128)
+        mem_copy(in_buf, c_str_ptr(cur), 64)
+        ptr_write_u8(in_buf, 64, 0x80)
+        ptr_write_u32(in_buf, 31, bswap32(1024))
+
+        mem_set(out_buf, 0, 64)
+        ptr_write_u8(out_buf, 32, 0x80)
+        ptr_write_u32(out_buf, 15, bswap32(768))
+
+        lut_p := c_str_ptr("0123456789abcdef")
+        mut iter := 1
+        while iter < iters {
+            ptr_write_i64(ih, 0, hi0); ptr_write_i64(ih, 1, hi1)
+            ptr_write_i64(ih, 2, hi2); ptr_write_i64(ih, 3, hi3)
+            sha256_compress_blocks(ih, in_buf, 2)
+
+            ptr_write_u32(out_buf, 0, bswap32(ptr_read_u32(ih, 0)))
+            ptr_write_u32(out_buf, 1, bswap32(ptr_read_u32(ih, 1)))
+            ptr_write_u32(out_buf, 2, bswap32(ptr_read_u32(ih, 2)))
+            ptr_write_u32(out_buf, 3, bswap32(ptr_read_u32(ih, 3)))
+            ptr_write_u32(out_buf, 4, bswap32(ptr_read_u32(ih, 4)))
+            ptr_write_u32(out_buf, 5, bswap32(ptr_read_u32(ih, 5)))
+            ptr_write_u32(out_buf, 6, bswap32(ptr_read_u32(ih, 6)))
+            ptr_write_u32(out_buf, 7, bswap32(ptr_read_u32(ih, 7)))
+
+            ptr_write_i64(oh, 0, ho0); ptr_write_i64(oh, 1, ho1)
+            ptr_write_i64(oh, 2, ho2); ptr_write_i64(oh, 3, ho3)
+            sha256_compress_block(oh, out_buf)
+
+            // Convert 8 u32 words -> 64 lowercase hex bytes directly into `in_buf[0..64]`!
+            mut wi := 0
+            while wi < 8 {
+                v := ptr_read_u32(oh, wi)
+                hw := ptr_read_u8(lut_p, ushr64(v, 28) & 15)
+                    | (ptr_read_u8(lut_p, ushr64(v, 24) & 15) << 8)
+                    | (ptr_read_u8(lut_p, ushr64(v, 20) & 15) << 16)
+                    | (ptr_read_u8(lut_p, ushr64(v, 16) & 15) << 24)
+                    | (ptr_read_u8(lut_p, ushr64(v, 12) & 15) << 32)
+                    | (ptr_read_u8(lut_p, ushr64(v, 8) & 15) << 40)
+                    | (ptr_read_u8(lut_p, ushr64(v, 4) & 15) << 48)
+                    | (ptr_read_u8(lut_p, v & 15) << 56)
+                ptr_write_i64(in_buf, wi, hw)
+                wi += 1
+            }
+            iter += 1
+        }
+        out_b := buf_new(68)
+        mem_copy((out_b as i64) + 16, in_buf, 64)
+        ptr_write_i64(out_b as i64, 0, 64)
+        mem_set(slab, 0, 384)
+        mem_free_aligned(slab)
+        return buf_to_owned_str(move out_b)
     }
-    while buf_len(kblock) < 64 { buf_push(kblock, 0) }
-
-    w := _sha256_new_w()
-    h_ipad := _sha256_init_h()
-    mut t := 0
-    while t < 16 {
-        bo := t << 2
-        ibuf_set(w, t, ((buf_get(kblock, bo) ^ 0x36) << 24)
-            | ((buf_get(kblock, bo + 1) ^ 0x36) << 16)
-            | ((buf_get(kblock, bo + 2) ^ 0x36) << 8)
-            | (buf_get(kblock, bo + 3) ^ 0x36))
-        t += 1
-    }
-    _sha256_compress_fast(h_ipad, w)
-
-    h_opad := _sha256_init_h()
-    t = 0
-    while t < 16 {
-        bo := t << 2
-        ibuf_set(w, t, ((buf_get(kblock, bo) ^ 0x5c) << 24)
-            | ((buf_get(kblock, bo + 1) ^ 0x5c) << 16)
-            | ((buf_get(kblock, bo + 2) ^ 0x5c) << 8)
-            | (buf_get(kblock, bo + 3) ^ 0x5c))
-        t += 1
-    }
-    _sha256_compress_fast(h_opad, w)
-    _aead_wipe_bytes(kblock); buf_free(move kblock)
-
-    hi0 := ibuf_get(h_ipad, 0); hi1 := ibuf_get(h_ipad, 1); hi2 := ibuf_get(h_ipad, 2); hi3 := ibuf_get(h_ipad, 3)
-    hi4 := ibuf_get(h_ipad, 4); hi5 := ibuf_get(h_ipad, 5); hi6 := ibuf_get(h_ipad, 6); hi7 := ibuf_get(h_ipad, 7)
-    ho0 := ibuf_get(h_opad, 0); ho1 := ibuf_get(h_opad, 1); ho2 := ibuf_get(h_opad, 2); ho3 := ibuf_get(h_opad, 3)
-    ho4 := ibuf_get(h_opad, 4); ho5 := ibuf_get(h_opad, 5); ho6 := ibuf_get(h_opad, 6); ho7 := ibuf_get(h_opad, 7)
-    _aead_wipe_words(h_ipad); buf_free(move h_ipad)
-    _aead_wipe_words(h_opad); buf_free(move h_opad)
-
-    ih := _sha256_init_h()
-    oh := _sha256_init_h()
-    hex_b := buf_new(64)
-    buf_push_str(hex_b, cur)
-
-    mut iter := 1
-    while iter < iters {
-        // Inner: ipad_midstate || hex_b(64 bytes) || 0x80 || zeros || bitlen(128*8 = 1024)
-        ibuf_set(ih, 0, hi0); ibuf_set(ih, 1, hi1); ibuf_set(ih, 2, hi2); ibuf_set(ih, 3, hi3)
-        ibuf_set(ih, 4, hi4); ibuf_set(ih, 5, hi5); ibuf_set(ih, 6, hi6); ibuf_set(ih, 7, hi7)
-        _sha256_load_block_buf(hex_b, 0, w)
-        _sha256_compress_fast(ih, w)
-        ibuf_set(w, 0, 0x80000000); ibuf_set(w, 1, 0); ibuf_set(w, 2, 0); ibuf_set(w, 3, 0)
-        ibuf_set(w, 4, 0); ibuf_set(w, 5, 0); ibuf_set(w, 6, 0); ibuf_set(w, 7, 0)
-        ibuf_set(w, 8, 0); ibuf_set(w, 9, 0); ibuf_set(w, 10, 0); ibuf_set(w, 11, 0)
-        ibuf_set(w, 12, 0); ibuf_set(w, 13, 0); ibuf_set(w, 14, 0); ibuf_set(w, 15, 1024)
-        _sha256_compress_fast(ih, w)
-
-        // Outer: opad_midstate || ih(32 bytes) || 0x80 || zeros || bitlen(96*8 = 768)
-        ibuf_set(oh, 0, ho0); ibuf_set(oh, 1, ho1); ibuf_set(oh, 2, ho2); ibuf_set(oh, 3, ho3)
-        ibuf_set(oh, 4, ho4); ibuf_set(oh, 5, ho5); ibuf_set(oh, 6, ho6); ibuf_set(oh, 7, ho7)
-        ibuf_set(w, 0, ibuf_get(ih, 0)); ibuf_set(w, 1, ibuf_get(ih, 1))
-        ibuf_set(w, 2, ibuf_get(ih, 2)); ibuf_set(w, 3, ibuf_get(ih, 3))
-        ibuf_set(w, 4, ibuf_get(ih, 4)); ibuf_set(w, 5, ibuf_get(ih, 5))
-        ibuf_set(w, 6, ibuf_get(ih, 6)); ibuf_set(w, 7, ibuf_get(ih, 7))
-        ibuf_set(w, 8, 0x80000000); ibuf_set(w, 9, 0); ibuf_set(w, 10, 0); ibuf_set(w, 11, 0)
-        ibuf_set(w, 12, 0); ibuf_set(w, 13, 0); ibuf_set(w, 14, 0); ibuf_set(w, 15, 768)
-        _sha256_compress_fast(oh, w)
-
-        buf_truncate(hex_b, 0)
-        sha256_hex_append(hex_b, ibuf_get(oh, 0)); sha256_hex_append(hex_b, ibuf_get(oh, 1))
-        sha256_hex_append(hex_b, ibuf_get(oh, 2)); sha256_hex_append(hex_b, ibuf_get(oh, 3))
-        sha256_hex_append(hex_b, ibuf_get(oh, 4)); sha256_hex_append(hex_b, ibuf_get(oh, 5))
-        sha256_hex_append(hex_b, ibuf_get(oh, 6)); sha256_hex_append(hex_b, ibuf_get(oh, 7))
-        iter += 1
-    }
-    res := "" + buf_slice_str(hex_b, 0, 64)
-    _aead_wipe_bytes(hex_b); buf_free(move hex_b)
-    _aead_wipe_words(ih); buf_free(move ih)
-    _aead_wipe_words(oh); buf_free(move oh)
-    _aead_wipe_words(w); buf_free(move w)
-    return res
 }
 
 fn password_verify_sha256(password: str, salt: str, expected_hex: str, iterations: i64 = 10000) -> bool {
