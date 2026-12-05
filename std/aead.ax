@@ -1,0 +1,991 @@
+// Axon Standard Library — Modern Authenticated Encryption (AEAD) & BLAKE3 (`std/aead.ax`)
+// 100% Pure Axon, Constant-Time, Zero External Dependencies:
+//   - RFC 8439 ChaCha20 & Poly1305 (5-limb radix-2^26, zero-branch constant-time tag verify)
+//   - RFC 8439 ChaCha20-Poly1305 AEAD (96-bit nonce, 128-bit auth tag)
+//   - draft-irtf-cfrg-xchacha XChaCha20-Poly1305 AEAD (HChaCha20 subkey + 192-bit nonce)
+//   - Official BLAKE3 Cryptographic Hash, Keyed MAC & KDF (full Merkle-tree multi-chunk support)
+//   - All temporary key/state buffers explicitly wiped before free (`_aead_wipe_bytes`/`_aead_wipe_words`)
+
+use std::str
+use std::secrets
+
+fn _aead_rotl32(v: i64, n: i64) -> i64 {
+    s := n & 31
+    u := v & 0xFFFFFFFF
+    if s == 0 { return u }
+    return (((u << s) | (u >> (32 - s))) & 0xFFFFFFFF)
+}
+
+fn _aead_rotr32(v: i64, n: i64) -> i64 {
+    s := n & 31
+    u := v & 0xFFFFFFFF
+    if s == 0 { return u }
+    return (((u >> s) | (u << (32 - s))) & 0xFFFFFFFF)
+}
+
+fn _aead_load32_le(b: ByteBuf, off: i64) -> i64 {
+    b0 := buf_get(b, off) & 255
+    b1 := buf_get(b, off + 1) & 255
+    b2 := buf_get(b, off + 2) & 255
+    b3 := buf_get(b, off + 3) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn _aead_store32_le(b: ByteBuf, off: i64, v: i64) {
+    buf_set(b, off, v & 255)
+    buf_set(b, off + 1, (v >> 8) & 255)
+    buf_set(b, off + 2, (v >> 16) & 255)
+    buf_set(b, off + 3, (v >> 24) & 255)
+}
+
+fn _aead_push32_le(b: ByteBuf, v: i64) {
+    buf_push(b, v & 255)
+    buf_push(b, (v >> 8) & 255)
+    buf_push(b, (v >> 16) & 255)
+    buf_push(b, (v >> 24) & 255)
+}
+
+fn _aead_push64_le(b: ByteBuf, v: i64) {
+    _aead_push32_le(b, v & 0xFFFFFFFF)
+    _aead_push32_le(b, ushr64(v, 32) & 0xFFFFFFFF)
+}
+
+fn _aead_wipe_bytes(b: ByteBuf) {
+    n := buf_len(b)
+    mut i := 0
+    while i < n {
+        buf_set(b, i, 0)
+        i += 1
+    }
+}
+
+fn _aead_wipe_words(w: IntBuf) {
+    n := ibuf_len(w)
+    mut i := 0
+    while i < n {
+        ibuf_set(w, i, 0)
+        i += 1
+    }
+}
+
+fn aead_ct_eq_bytes(a: ByteBuf, a_off: i64, b: ByteBuf, b_off: i64, n: i64) -> bool {
+    if n < 0 { return false }
+    if a_off < 0 or b_off < 0 { return false }
+    if a_off + n > buf_len(a) or b_off + n > buf_len(b) { return false }
+    mut diff := 0
+    mut i := 0
+    while i < n {
+        diff = diff | ((buf_get(a, a_off + i) ^ buf_get(b, b_off + i)) & 255)
+        i += 1
+    }
+    return diff == 0
+}
+
+fn aead_bytes_to_hex(b: ByteBuf) -> str {
+    n := buf_len(b)
+    if n <= 0 { return "" }
+    out := buf_new(n * 2 + 4)
+    mut i := 0
+    while i < n {
+        v := buf_get(b, i) & 255
+        hi := (v >> 4) & 15
+        lo := v & 15
+        buf_push(out, if hi < 10 { 48 + hi } else { 87 + hi })
+        buf_push(out, if lo < 10 { 48 + lo } else { 87 + lo })
+        i += 1
+    }
+    return buf_to_owned_str(move out)
+}
+
+fn aead_hex_to_bytes(hx: str) -> ByteBuf ! i64 {
+    n := str_len(hx)
+    if (n & 1) != 0 { return err(400) }
+    out := buf_new((n >> 1) + 4)
+    mut i := 0
+    while i < n {
+        c0 := str_byte(hx, i)
+        c1 := str_byte(hx, i + 1)
+        mut h0 := -1
+        if c0 >= 48 and c0 <= 57 { h0 = c0 - 48 }
+        else if c0 >= 97 and c0 <= 102 { h0 = c0 - 87 }
+        else if c0 >= 65 and c0 <= 70 { h0 = c0 - 55 }
+        mut h1 := -1
+        if c1 >= 48 and c1 <= 57 { h1 = c1 - 48 }
+        else if c1 >= 97 and c1 <= 102 { h1 = c1 - 87 }
+        else if c1 >= 65 and c1 <= 70 { h1 = c1 - 55 }
+        if h0 < 0 or h1 < 0 {
+            buf_free(move out)
+            return err(400)
+        }
+        buf_push(out, (h0 << 4) | h1)
+        i += 2
+    }
+    return ok(out)
+}
+
+fn aead_str_to_bytes(s: str) -> ByteBuf {
+    n := str_len(s)
+    out := buf_new(n + 4)
+    mut i := 0
+    while i < n {
+        buf_push(out, str_byte(s, i))
+        i += 1
+    }
+    return out
+}
+
+// ============================================================================
+// SECTION 1: RFC 8439 ChaCha20 & HChaCha20
+// ============================================================================
+
+fn _chacha_qr(st: IntBuf, a: i64, b: i64, c: i64, d: i64) {
+    mut va := ibuf_get(st, a)
+    mut vb := ibuf_get(st, b)
+    mut vc := ibuf_get(st, c)
+    mut vd := ibuf_get(st, d)
+
+    va = (va +% vb) & 0xFFFFFFFF
+    vd = _aead_rotl32(vd ^ va, 16)
+    vc = (vc +% vd) & 0xFFFFFFFF
+    vb = _aead_rotl32(vb ^ vc, 12)
+    va = (va +% vb) & 0xFFFFFFFF
+    vd = _aead_rotl32(vd ^ va, 8)
+    vc = (vc +% vd) & 0xFFFFFFFF
+    vb = _aead_rotl32(vb ^ vc, 7)
+
+    ibuf_set(st, a, va)
+    ibuf_set(st, b, vb)
+    ibuf_set(st, c, vc)
+    ibuf_set(st, d, vd)
+}
+
+fn _chacha_init_state(st: IntBuf, key: ByteBuf, counter: i64, nonce12: ByteBuf) {
+    // "expand 32-byte k"
+    ibuf_set(st, 0, 0x61707865)
+    ibuf_set(st, 1, 0x3320646E)
+    ibuf_set(st, 2, 0x79622D32)
+    ibuf_set(st, 3, 0x6B206574)
+    mut i := 0
+    while i < 8 {
+        ibuf_set(st, 4 + i, _aead_load32_le(key, i * 4))
+        i += 1
+    }
+    ibuf_set(st, 12, counter & 0xFFFFFFFF)
+    ibuf_set(st, 13, _aead_load32_le(nonce12, 0))
+    ibuf_set(st, 14, _aead_load32_le(nonce12, 4))
+    ibuf_set(st, 15, _aead_load32_le(nonce12, 8))
+}
+
+fn _chacha_block_into(key: ByteBuf, counter: i64, nonce12: ByteBuf, init_st: IntBuf, work_st: IntBuf, out64: ByteBuf) {
+    _chacha_init_state(init_st, key, counter, nonce12)
+    mut i := 0
+    while i < 16 {
+        ibuf_set(work_st, i, ibuf_get(init_st, i))
+        i += 1
+    }
+    mut r := 0
+    while r < 10 {
+        _chacha_qr(work_st, 0, 4, 8, 12)
+        _chacha_qr(work_st, 1, 5, 9, 13)
+        _chacha_qr(work_st, 2, 6, 10, 14)
+        _chacha_qr(work_st, 3, 7, 11, 15)
+        _chacha_qr(work_st, 0, 5, 10, 15)
+        _chacha_qr(work_st, 1, 6, 11, 12)
+        _chacha_qr(work_st, 2, 7, 8, 13)
+        _chacha_qr(work_st, 3, 4, 9, 14)
+        r += 1
+    }
+    i = 0
+    while i < 16 {
+        w := (ibuf_get(work_st, i) +% ibuf_get(init_st, i)) & 0xFFFFFFFF
+        _aead_store32_le(out64, i * 4, w)
+        i += 1
+    }
+}
+
+// HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha): 32-byte key + 16-byte nonce -> 32-byte subkey
+fn hchacha20(key32: ByteBuf, nonce16: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or buf_len(nonce16) != 16 { return err(400) }
+    st := ibuf_new(16)
+    mut i := 0
+    while i < 16 { ibuf_push(st, 0); i += 1 }
+    ibuf_set(st, 0, 0x61707865)
+    ibuf_set(st, 1, 0x3320646E)
+    ibuf_set(st, 2, 0x79622D32)
+    ibuf_set(st, 3, 0x6B206574)
+    i = 0
+    while i < 8 {
+        ibuf_set(st, 4 + i, _aead_load32_le(key32, i * 4))
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        ibuf_set(st, 12 + i, _aead_load32_le(nonce16, i * 4))
+        i += 1
+    }
+    mut r := 0
+    while r < 10 {
+        _chacha_qr(st, 0, 4, 8, 12)
+        _chacha_qr(st, 1, 5, 9, 13)
+        _chacha_qr(st, 2, 6, 10, 14)
+        _chacha_qr(st, 3, 7, 11, 15)
+        _chacha_qr(st, 0, 5, 10, 15)
+        _chacha_qr(st, 1, 6, 11, 12)
+        _chacha_qr(st, 2, 7, 8, 13)
+        _chacha_qr(st, 3, 4, 9, 14)
+        r += 1
+    }
+    out := buf_new(36)
+    _aead_push32_le(out, ibuf_get(st, 0))
+    _aead_push32_le(out, ibuf_get(st, 1))
+    _aead_push32_le(out, ibuf_get(st, 2))
+    _aead_push32_le(out, ibuf_get(st, 3))
+    _aead_push32_le(out, ibuf_get(st, 12))
+    _aead_push32_le(out, ibuf_get(st, 13))
+    _aead_push32_le(out, ibuf_get(st, 14))
+    _aead_push32_le(out, ibuf_get(st, 15))
+    _aead_wipe_words(st)
+    buf_free(move st)
+    return ok(out)
+}
+
+fn chacha20_xor(key32: ByteBuf, counter: i64, nonce12: ByteBuf, input: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or buf_len(nonce12) != 12 { return err(400) }
+    n := buf_len(input)
+    blocks := (n + 63) >> 6
+    // Prevent 32-bit block counter wrap-around (would collide with Poly1305 one-time key block `counter == 0`!)
+    if counter < 0 or counter > 0xFFFFFFFF or (counter + blocks) > 0x100000000 { return err(400) }
+    out := buf_new(n + 8)
+    init_st := ibuf_new(16)
+    work_st := ibuf_new(16)
+    blk := buf_new(64)
+    mut i := 0
+    while i < 16 { ibuf_push(init_st, 0); ibuf_push(work_st, 0); i += 1 }
+    i = 0
+    while i < 64 { buf_push(blk, 0); i += 1 }
+
+    mut off := 0
+    mut ctr := counter & 0xFFFFFFFF
+    while off < n {
+        _chacha_block_into(key32, ctr, nonce12, init_st, work_st, blk)
+        mut take := n - off
+        if take > 64 { take = 64 }
+        mut j := 0
+        while j < take {
+            buf_push(out, (buf_get(input, off + j) ^ buf_get(blk, j)) & 255)
+            j += 1
+        }
+        off += take
+        ctr = (ctr +% 1) & 0xFFFFFFFF
+    }
+    _aead_wipe_words(init_st)
+    _aead_wipe_words(work_st)
+    _aead_wipe_bytes(blk)
+    buf_free(move init_st)
+    buf_free(move work_st)
+    buf_free(move blk)
+    return ok(out)
+}
+
+// ============================================================================
+// SECTION 2: RFC 8439 Poly1305 (5-limb radix-2^26, constant-time)
+// ============================================================================
+
+fn poly1305_mac(key32: ByteBuf, msg: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 { return err(400) }
+    // Load & clamp r (bytes 0..15)
+    t0 := _aead_load32_le(key32, 0)
+    t1 := _aead_load32_le(key32, 4)
+    t2 := _aead_load32_le(key32, 8)
+    t3 := _aead_load32_le(key32, 12)
+
+    r0 := t0 & 0x03FFFFFF
+    r1 := ((t0 >> 26) | (t1 << 6)) & 0x03FFFF03
+    r2 := ((t1 >> 20) | (t2 << 12)) & 0x03FFC0FF
+    r3 := ((t2 >> 14) | (t3 << 18)) & 0x03F03FFF
+    r4 := (t3 >> 8) & 0x000FFFFF
+
+    s1 := r1 * 5
+    s2 := r2 * 5
+    s3 := r3 * 5
+    s4 := r4 * 5
+
+    pad0 := _aead_load32_le(key32, 16)
+    pad1 := _aead_load32_le(key32, 20)
+    pad2 := _aead_load32_le(key32, 24)
+    pad3 := _aead_load32_le(key32, 28)
+
+    mut h0 := 0
+    mut h1 := 0
+    mut h2 := 0
+    mut h3 := 0
+    mut h4 := 0
+
+    blk := buf_new(17)
+    mut bi := 0
+    while bi < 17 { buf_push(blk, 0); bi += 1 }
+
+    n := buf_len(msg)
+    mut off := 0
+    while off < n {
+        mut take := n - off
+        if take > 16 { take = 16 }
+        mut j := 0
+        while j < 17 { buf_set(blk, j, 0); j += 1 }
+        j = 0
+        while j < take {
+            buf_set(blk, j, buf_get(msg, off + j))
+            j += 1
+        }
+        buf_set(blk, take, 1) // hibit (at byte 16 for full block, or byte `take` for partial block)
+
+        m0 := _aead_load32_le(blk, 0)
+        m1 := _aead_load32_le(blk, 4)
+        m2 := _aead_load32_le(blk, 8)
+        m3 := _aead_load32_le(blk, 12)
+        hib := buf_get(blk, 16) & 255
+
+        h0 = h0 +% (m0 & 0x03FFFFFF)
+        h1 = h1 +% (((m0 >> 26) | (m1 << 6)) & 0x03FFFFFF)
+        h2 = h2 +% (((m1 >> 20) | (m2 << 12)) & 0x03FFFFFF)
+        h3 = h3 +% (((m2 >> 14) | (m3 << 18)) & 0x03FFFFFF)
+        h4 = h4 +% ((m3 >> 8) | (hib << 24))
+
+        // d = h * r (mod 2^130 - 5)
+        d0 := (h0 *% r0) +% (h1 *% s4) +% (h2 *% s3) +% (h3 *% s2) +% (h4 *% s1)
+        mut d1 := (h0 *% r1) +% (h1 *% r0) +% (h2 *% s4) +% (h3 *% s3) +% (h4 *% s2)
+        mut d2 := (h0 *% r2) +% (h1 *% r1) +% (h2 *% r0) +% (h3 *% s4) +% (h4 *% s3)
+        mut d3 := (h0 *% r3) +% (h1 *% r2) +% (h2 *% r1) +% (h3 *% r0) +% (h4 *% s4)
+        mut d4 := (h0 *% r4) +% (h1 *% r3) +% (h2 *% r2) +% (h3 *% r1) +% (h4 *% r0)
+
+        mut c := ushr64(d0, 26); h0 = d0 & 0x03FFFFFF; d1 = d1 +% c
+        c = ushr64(d1, 26); h1 = d1 & 0x03FFFFFF; d2 = d2 +% c
+        c = ushr64(d2, 26); h2 = d2 & 0x03FFFFFF; d3 = d3 +% c
+        c = ushr64(d3, 26); h3 = d3 & 0x03FFFFFF; d4 = d4 +% c
+        c = ushr64(d4, 26); h4 = d4 & 0x03FFFFFF; h0 = h0 +% (c *% 5)
+        c = ushr64(h0, 26); h0 = h0 & 0x03FFFFFF; h1 = h1 +% c
+
+        off += take
+    }
+    _aead_wipe_bytes(blk)
+    buf_free(move blk)
+
+    // Full carry chain
+    mut c := ushr64(h1, 26); h1 = h1 & 0x03FFFFFF; h2 = h2 +% c
+    c = ushr64(h2, 26); h2 = h2 & 0x03FFFFFF; h3 = h3 +% c
+    c = ushr64(h3, 26); h3 = h3 & 0x03FFFFFF; h4 = h4 +% c
+    c = ushr64(h4, 26); h4 = h4 & 0x03FFFFFF; h0 = h0 +% (c *% 5)
+    c = ushr64(h0, 26); h0 = h0 & 0x03FFFFFF; h1 = h1 +% c
+
+    // Constant-time conditional subtraction of p = 2^130 - 5: compute g = h + 5 - 2^130
+    mut g0 := h0 +% 5; c = ushr64(g0, 26); g0 = g0 & 0x03FFFFFF
+    mut g1 := h1 +% c; c = ushr64(g1, 26); g1 = g1 & 0x03FFFFFF
+    mut g2 := h2 +% c; c = ushr64(g2, 26); g2 = g2 & 0x03FFFFFF
+    mut g3 := h3 +% c; c = ushr64(g3, 26); g3 = g3 & 0x03FFFFFF
+    g4 := (h4 +% c) -% (1 << 26)
+
+    // If g4 < 0 (bit 63 set), keep h; else select g
+    mask := (g4 >> 63) // -1 if g4 < 0 else 0
+    nmask := mask ^ -1
+    h0 = (h0 & mask) | (g0 & nmask)
+    h1 = (h1 & mask) | (g1 & nmask)
+    h2 = (h2 & mask) | (g2 & nmask)
+    h3 = (h3 & mask) | (g3 & nmask)
+    h4 = (h4 & mask) | (g4 & nmask)
+
+    // Pack 5x26-bit limbs into 4x32-bit words and add s = pad0..pad3 mod 2^128
+    mut f0 := ((h0) | (h1 << 26)) & 0xFFFFFFFF
+    mut f1 := ((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF
+    mut f2 := ((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF
+    mut f3 := ((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF
+
+    f0 = f0 +% pad0
+    f1 = f1 +% pad1 +% ushr64(f0, 32)
+    f2 = f2 +% pad2 +% ushr64(f1, 32)
+    f3 = f3 +% pad3 +% ushr64(f2, 32)
+
+    tag := buf_new(20)
+    _aead_push32_le(tag, f0 & 0xFFFFFFFF)
+    _aead_push32_le(tag, f1 & 0xFFFFFFFF)
+    _aead_push32_le(tag, f2 & 0xFFFFFFFF)
+    _aead_push32_le(tag, f3 & 0xFFFFFFFF)
+    return ok(tag)
+}
+
+// ============================================================================
+// SECTION 3: RFC 8439 ChaCha20-Poly1305 & XChaCha20-Poly1305 AEAD
+// ============================================================================
+
+fn _aead_poly1305_key(key32: ByteBuf, nonce12: ByteBuf) -> ByteBuf {
+    init_st := ibuf_new(16)
+    work_st := ibuf_new(16)
+    blk := buf_new(64)
+    mut i := 0
+    while i < 16 { ibuf_push(init_st, 0); ibuf_push(work_st, 0); i += 1 }
+    i = 0
+    while i < 64 { buf_push(blk, 0); i += 1 }
+    _chacha_block_into(key32, 0, nonce12, init_st, work_st, blk)
+    otk := buf_new(36)
+    i = 0
+    while i < 32 { buf_push(otk, buf_get(blk, i)); i += 1 }
+    _aead_wipe_words(init_st)
+    _aead_wipe_words(work_st)
+    _aead_wipe_bytes(blk)
+    buf_free(move init_st)
+    buf_free(move work_st)
+    buf_free(move blk)
+    return otk
+}
+
+fn _aead_build_mac_data(aad: ByteBuf, ct: ByteBuf, ct_len: i64) -> ByteBuf {
+    alen := buf_len(aad)
+    apad := (16 - (alen & 15)) & 15
+    cpad := (16 - (ct_len & 15)) & 15
+    m := buf_new(alen + apad + ct_len + cpad + 20)
+    mut i := 0
+    while i < alen { buf_push(m, buf_get(aad, i)); i += 1 }
+    i = 0
+    while i < apad { buf_push(m, 0); i += 1 }
+    i = 0
+    while i < ct_len { buf_push(m, buf_get(ct, i)); i += 1 }
+    i = 0
+    while i < cpad { buf_push(m, 0); i += 1 }
+    _aead_push64_le(m, alen)
+    _aead_push64_le(m, ct_len)
+    return m
+}
+
+// Seals plaintext -> returns `ciphertext || 16-byte Poly1305 tag`
+fn chacha20_poly1305_seal(key32: ByteBuf, nonce12: ByteBuf, aad: ByteBuf, plaintext: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or buf_len(nonce12) != 12 { return err(400) }
+    ct := chacha20_xor(key32, 1, nonce12, plaintext) or return
+    otk := _aead_poly1305_key(key32, nonce12)
+    mac_in := _aead_build_mac_data(aad, ct, buf_len(ct))
+    tag := poly1305_mac(otk, mac_in) or buf_new(0)
+    _aead_wipe_bytes(otk); buf_free(move otk)
+    _aead_wipe_bytes(mac_in); buf_free(move mac_in)
+    if buf_len(tag) != 16 {
+        buf_free(move tag)
+        buf_free(move ct)
+        return err(500)
+    }
+
+    out := buf_new(buf_len(ct) + 20)
+    mut i := 0
+    while i < buf_len(ct) { buf_push(out, buf_get(ct, i)); i += 1 }
+    i = 0
+    while i < 16 { buf_push(out, buf_get(tag, i)); i += 1 }
+    buf_free(move ct)
+    buf_free(move tag)
+    return ok(out)
+}
+
+// Opens `ciphertext || 16-byte tag` -> verifies tag in constant time BEFORE decrypting!
+fn chacha20_poly1305_open(key32: ByteBuf, nonce12: ByteBuf, aad: ByteBuf, ct_and_tag: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or buf_len(nonce12) != 12 { return err(400) }
+    total := buf_len(ct_and_tag)
+    if total < 16 { return err(401) }
+    ct_len := total - 16
+
+    otk := _aead_poly1305_key(key32, nonce12)
+    mac_in := _aead_build_mac_data(aad, ct_and_tag, ct_len)
+    exp_tag := poly1305_mac(otk, mac_in) or buf_new(0)
+    _aead_wipe_bytes(otk); buf_free(move otk)
+    _aead_wipe_bytes(mac_in); buf_free(move mac_in)
+    if buf_len(exp_tag) != 16 {
+        buf_free(move exp_tag)
+        return err(500)
+    }
+
+    ok_tag := aead_ct_eq_bytes(ct_and_tag, ct_len, exp_tag, 0, 16)
+    _aead_wipe_bytes(exp_tag); buf_free(move exp_tag)
+    if not ok_tag { return err(401) }
+
+    ct_only := buf_new(ct_len + 4)
+    mut i := 0
+    while i < ct_len { buf_push(ct_only, buf_get(ct_and_tag, i)); i += 1 }
+    pt := chacha20_xor(key32, 1, nonce12, ct_only) or buf_new(0)
+    buf_free(move ct_only)
+    if buf_len(pt) != ct_len {
+        buf_free(move pt)
+        return err(500)
+    }
+    return ok(pt)
+}
+
+// XChaCha20-Poly1305 (192-bit / 24-byte nonce -> safe for random nonces without collision risk!)
+fn xchacha20_poly1305_seal(key32: ByteBuf, nonce24: ByteBuf, aad: ByteBuf, plaintext: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or buf_len(nonce24) != 24 { return err(400) }
+    n16 := buf_new(16)
+    mut i := 0
+    while i < 16 { buf_push(n16, buf_get(nonce24, i)); i += 1 }
+    subkey := hchacha20(key32, n16) or buf_new(0)
+    buf_free(move n16)
+    if buf_len(subkey) != 32 {
+        buf_free(move subkey)
+        return err(500)
+    }
+
+    n12 := buf_new(12)
+    buf_push(n12, 0); buf_push(n12, 0); buf_push(n12, 0); buf_push(n12, 0)
+    i = 16
+    while i < 24 { buf_push(n12, buf_get(nonce24, i)); i += 1 }
+    res := chacha20_poly1305_seal(subkey, n12, aad, plaintext) or buf_new(0)
+    _aead_wipe_bytes(subkey); buf_free(move subkey)
+    buf_free(move n12)
+    if buf_len(res) < 16 {
+        buf_free(move res)
+        return err(500)
+    }
+    return ok(res)
+}
+
+fn xchacha20_poly1305_open(key32: ByteBuf, nonce24: ByteBuf, aad: ByteBuf, ct_and_tag: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or buf_len(nonce24) != 24 { return err(400) }
+    if buf_len(ct_and_tag) < 16 { return err(401) }
+    n16 := buf_new(16)
+    mut i := 0
+    while i < 16 { buf_push(n16, buf_get(nonce24, i)); i += 1 }
+    subkey := hchacha20(key32, n16) or buf_new(0)
+    buf_free(move n16)
+    if buf_len(subkey) != 32 {
+        buf_free(move subkey)
+        return err(500)
+    }
+
+    n12 := buf_new(12)
+    buf_push(n12, 0); buf_push(n12, 0); buf_push(n12, 0); buf_push(n12, 0)
+    i = 16
+    while i < 24 { buf_push(n12, buf_get(nonce24, i)); i += 1 }
+    mut ok_open := true
+    res := chacha20_poly1305_open(subkey, n12, aad, ct_and_tag) or buf_new(0)
+    // Detect failure for both non-empty and empty plaintexts using explicit re-check on empty
+    if buf_len(res) != buf_len(ct_and_tag) - 16 {
+        ok_open = false
+    } else if buf_len(ct_and_tag) == 16 {
+        // Verify tag explicitly when plaintext is 0 bytes so `buf_new(0)` fallback can't mask auth failure!
+        otk := _aead_poly1305_key(subkey, n12)
+        mac_in := _aead_build_mac_data(aad, ct_and_tag, 0)
+        etag := poly1305_mac(otk, mac_in) or buf_new(0)
+        _aead_wipe_bytes(otk); buf_free(move otk)
+        _aead_wipe_bytes(mac_in); buf_free(move mac_in)
+        if buf_len(etag) != 16 or not aead_ct_eq_bytes(ct_and_tag, 0, etag, 0, 16) {
+            ok_open = false
+        }
+        _aead_wipe_bytes(etag); buf_free(move etag)
+    }
+    _aead_wipe_bytes(subkey); buf_free(move subkey)
+    buf_free(move n12)
+    if not ok_open {
+        buf_free(move res)
+        return err(401)
+    }
+    return ok(res)
+}
+
+// High-level safe envelope: auto-generates 24-byte CSPRNG nonce and returns `nonce24 || ct || tag16`
+fn xchacha20_seal_envelope(key32: ByteBuf, aad: ByteBuf, plaintext: ByteBuf) -> ByteBuf ! i64 {
+    nonce := secrets_urandom(24) or return
+    sealed := xchacha20_poly1305_seal(key32, nonce, aad, plaintext) or buf_new(0)
+    if buf_len(sealed) < 16 {
+        buf_free(move nonce)
+        buf_free(move sealed)
+        return err(500)
+    }
+    out := buf_new(24 + buf_len(sealed) + 4)
+    mut i := 0
+    while i < 24 { buf_push(out, buf_get(nonce, i)); i += 1 }
+    i = 0
+    while i < buf_len(sealed) { buf_push(out, buf_get(sealed, i)); i += 1 }
+    buf_free(move nonce)
+    buf_free(move sealed)
+    return ok(out)
+}
+
+fn xchacha20_open_envelope(key32: ByteBuf, aad: ByteBuf, env: ByteBuf) -> ByteBuf ! i64 {
+    if buf_len(env) < 40 { return err(401) }
+    nonce := buf_new(24)
+    mut i := 0
+    while i < 24 { buf_push(nonce, buf_get(env, i)); i += 1 }
+    ct_tag := buf_new(buf_len(env) - 24 + 4)
+    while i < buf_len(env) { buf_push(ct_tag, buf_get(env, i)); i += 1 }
+    if buf_len(env) == 40 {
+        // Zero-byte plaintext envelope: verify tag explicitly & ALWAYS free `nonce` + `ct_tag` (0 leaks!)
+        n16 := buf_new(16)
+        mut k := 0
+        while k < 16 { buf_push(n16, buf_get(nonce, k)); k += 1 }
+        subkey := hchacha20(key32, n16) or buf_new(0)
+        buf_free(move n16)
+        mut ok0 := false
+        if buf_len(subkey) == 32 {
+            n12 := buf_new(12)
+            buf_push(n12, 0); buf_push(n12, 0); buf_push(n12, 0); buf_push(n12, 0)
+            k = 16
+            while k < 24 { buf_push(n12, buf_get(nonce, k)); k += 1 }
+            otk := _aead_poly1305_key(subkey, n12)
+            mac_in := _aead_build_mac_data(aad, ct_tag, 0)
+            etag := poly1305_mac(otk, mac_in) or buf_new(0)
+            _aead_wipe_bytes(otk); buf_free(move otk)
+            _aead_wipe_bytes(mac_in); buf_free(move mac_in)
+            buf_free(move n12)
+            if buf_len(etag) == 16 and aead_ct_eq_bytes(ct_tag, 0, etag, 0, 16) { ok0 = true }
+            _aead_wipe_bytes(etag); buf_free(move etag)
+        }
+        _aead_wipe_bytes(subkey); buf_free(move subkey)
+        buf_free(move nonce)
+        buf_free(move ct_tag)
+        if not ok0 { return err(401) }
+        return ok(buf_new(0))
+    }
+    pt := xchacha20_poly1305_open(key32, nonce, aad, ct_tag) or buf_new(0)
+    buf_free(move nonce)
+    buf_free(move ct_tag)
+    if buf_len(pt) != buf_len(env) - 40 {
+        buf_free(move pt)
+        return err(401)
+    }
+    return ok(pt)
+}
+
+// ============================================================================
+// SECTION 4: Official BLAKE3 Cryptographic Hash, Keyed MAC & KDF
+// ============================================================================
+
+fn _b3_iv(idx: i64) -> i64 {
+    if idx == 0 { return 0x6A09E667 }
+    if idx == 1 { return 0xBB67AE85 }
+    if idx == 2 { return 0x3C6EF372 }
+    if idx == 3 { return 0xA54FF53A }
+    if idx == 4 { return 0x510E527F }
+    if idx == 5 { return 0x9B05688C }
+    if idx == 6 { return 0x1F83D9AB }
+    return 0x5BE0CD19
+}
+
+fn _b3_g(st: IntBuf, a: i64, b: i64, c: i64, d: i64, mx: i64, my: i64) {
+    mut va := ibuf_get(st, a)
+    mut vb := ibuf_get(st, b)
+    mut vc := ibuf_get(st, c)
+    mut vd := ibuf_get(st, d)
+
+    va = (va +% vb +% mx) & 0xFFFFFFFF
+    vd = _aead_rotr32(vd ^ va, 16)
+    vc = (vc +% vd) & 0xFFFFFFFF
+    vb = _aead_rotr32(vb ^ vc, 12)
+    va = (va +% vb +% my) & 0xFFFFFFFF
+    vd = _aead_rotr32(vd ^ va, 8)
+    vc = (vc +% vd) & 0xFFFFFFFF
+    vb = _aead_rotr32(vb ^ vc, 7)
+
+    ibuf_set(st, a, va)
+    ibuf_set(st, b, vb)
+    ibuf_set(st, c, vc)
+    ibuf_set(st, d, vd)
+}
+
+fn _b3_round(st: IntBuf, m: IntBuf) {
+    _b3_g(st, 0, 4, 8, 12, ibuf_get(m, 0), ibuf_get(m, 1))
+    _b3_g(st, 1, 5, 9, 13, ibuf_get(m, 2), ibuf_get(m, 3))
+    _b3_g(st, 2, 6, 10, 14, ibuf_get(m, 4), ibuf_get(m, 5))
+    _b3_g(st, 3, 7, 11, 15, ibuf_get(m, 6), ibuf_get(m, 7))
+    _b3_g(st, 0, 5, 10, 15, ibuf_get(m, 8), ibuf_get(m, 9))
+    _b3_g(st, 1, 6, 11, 12, ibuf_get(m, 10), ibuf_get(m, 11))
+    _b3_g(st, 2, 7, 8, 13, ibuf_get(m, 12), ibuf_get(m, 13))
+    _b3_g(st, 3, 4, 9, 14, ibuf_get(m, 14), ibuf_get(m, 15))
+}
+
+fn _b3_permute(m: IntBuf, tmp: IntBuf) {
+    // Official MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+    ibuf_set(tmp, 0, ibuf_get(m, 2))
+    ibuf_set(tmp, 1, ibuf_get(m, 6))
+    ibuf_set(tmp, 2, ibuf_get(m, 3))
+    ibuf_set(tmp, 3, ibuf_get(m, 10))
+    ibuf_set(tmp, 4, ibuf_get(m, 7))
+    ibuf_set(tmp, 5, ibuf_get(m, 0))
+    ibuf_set(tmp, 6, ibuf_get(m, 4))
+    ibuf_set(tmp, 7, ibuf_get(m, 13))
+    ibuf_set(tmp, 8, ibuf_get(m, 1))
+    ibuf_set(tmp, 9, ibuf_get(m, 11))
+    ibuf_set(tmp, 10, ibuf_get(m, 12))
+    ibuf_set(tmp, 11, ibuf_get(m, 5))
+    ibuf_set(tmp, 12, ibuf_get(m, 9))
+    ibuf_set(tmp, 13, ibuf_get(m, 14))
+    ibuf_set(tmp, 14, ibuf_get(m, 15))
+    ibuf_set(tmp, 15, ibuf_get(m, 8))
+    mut i := 0
+    while i < 16 { ibuf_set(m, i, ibuf_get(tmp, i)); i += 1 }
+}
+
+fn _b3_compress(cv: IntBuf, cv_off: i64, m_in: IntBuf, ctr: i64, block_len: i64, flags: i64, out16: IntBuf) {
+    st := ibuf_new(16)
+    m := ibuf_new(16)
+    tmp := ibuf_new(16)
+    mut i := 0
+    while i < 8 { ibuf_push(st, ibuf_get(cv, cv_off + i)); i += 1 }
+    ibuf_push(st, _b3_iv(0))
+    ibuf_push(st, _b3_iv(1))
+    ibuf_push(st, _b3_iv(2))
+    ibuf_push(st, _b3_iv(3))
+    ibuf_push(st, ctr & 0xFFFFFFFF)
+    ibuf_push(st, ushr64(ctr, 32) & 0xFFFFFFFF)
+    ibuf_push(st, block_len & 0xFFFFFFFF)
+    ibuf_push(st, flags & 0xFFFFFFFF)
+
+    i = 0
+    while i < 16 { ibuf_push(m, ibuf_get(m_in, i)); ibuf_push(tmp, 0); i += 1 }
+
+    _b3_round(st, m); _b3_permute(m, tmp)
+    _b3_round(st, m); _b3_permute(m, tmp)
+    _b3_round(st, m); _b3_permute(m, tmp)
+    _b3_round(st, m); _b3_permute(m, tmp)
+    _b3_round(st, m); _b3_permute(m, tmp)
+    _b3_round(st, m); _b3_permute(m, tmp)
+    _b3_round(st, m)
+
+    i = 0
+    while i < 8 {
+        ibuf_set(out16, i, (ibuf_get(st, i) ^ ibuf_get(st, i + 8)) & 0xFFFFFFFF)
+        ibuf_set(out16, i + 8, (ibuf_get(st, i + 8) ^ ibuf_get(cv, cv_off + i)) & 0xFFFFFFFF)
+        i += 1
+    }
+    _aead_wipe_words(st); buf_free(move st)
+    _aead_wipe_words(m); buf_free(move m)
+    _aead_wipe_words(tmp); buf_free(move tmp)
+}
+
+fn _b3_load_block_words(data: ByteBuf, start: i64, take: i64, m16: IntBuf) {
+    pad := buf_new(64)
+    mut i := 0
+    while i < 64 { buf_push(pad, 0); i += 1 }
+    i = 0
+    while i < take { buf_set(pad, i, buf_get(data, start + i)); i += 1 }
+    i = 0
+    while i < 16 { ibuf_set(m16, i, _aead_load32_le(pad, i * 4)); i += 1 }
+    _aead_wipe_bytes(pad); buf_free(move pad)
+}
+
+fn _b3_hash_core(key_words: IntBuf, base_flags: i64, data: ByteBuf, out_len: i64) -> ByteBuf ! i64 {
+    if out_len <= 0 or out_len > 65536 { return err(400) }
+    n := buf_len(data)
+    // Stack of up to 54 chaining values (54 * 8 = 432 words)
+    cv_stack := ibuf_new(512)
+    mut i := 0
+    while i < 512 { ibuf_push(cv_stack, 0); i += 1 }
+    mut stack_len := 0
+
+    m16 := ibuf_new(16)
+    out16 := ibuf_new(16)
+    cur_cv := ibuf_new(8)
+    i = 0
+    while i < 16 { ibuf_push(m16, 0); ibuf_push(out16, 0); i += 1 }
+    i = 0
+    while i < 8 { ibuf_push(cur_cv, 0); i += 1 }
+
+    // Empty input or single chunk (<= 1024 bytes): root compression directly
+    if n <= 1024 {
+        i = 0
+        while i < 8 { ibuf_set(cur_cv, i, ibuf_get(key_words, i)); i += 1 }
+        mut pos := 0
+        mut blk_idx := 0
+        mut last_len := 0
+        mut last_flags := base_flags | 1 | 2 // CHUNK_START | CHUNK_END
+        if n == 0 {
+            _b3_load_block_words(data, 0, 0, m16)
+            last_len = 0
+            last_flags = base_flags | 1 | 2
+        } else {
+            while pos + 64 < n {
+                _b3_load_block_words(data, pos, 64, m16)
+                mut fl := base_flags
+                if blk_idx == 0 { fl = fl | 1 }
+                _b3_compress(cur_cv, 0, m16, 0, 64, fl, out16)
+                i = 0
+                while i < 8 { ibuf_set(cur_cv, i, ibuf_get(out16, i)); i += 1 }
+                pos += 64
+                blk_idx += 1
+            }
+            last_len = n - pos
+            _b3_load_block_words(data, pos, last_len, m16)
+            last_flags = base_flags | 2
+            if blk_idx == 0 { last_flags = last_flags | 1 }
+        }
+        // Emit XOF root output blocks
+        res := buf_new(out_len + 64)
+        mut out_ctr := 0
+        while buf_len(res) < out_len {
+            _b3_compress(cur_cv, 0, m16, out_ctr, last_len, last_flags | 8, out16)
+            i = 0
+            while i < 16 and buf_len(res) < out_len {
+                w := ibuf_get(out16, i)
+                if buf_len(res) < out_len { buf_push(res, w & 255) }
+                if buf_len(res) < out_len { buf_push(res, (w >> 8) & 255) }
+                if buf_len(res) < out_len { buf_push(res, (w >> 16) & 255) }
+                if buf_len(res) < out_len { buf_push(res, (w >> 24) & 255) }
+                i += 1
+            }
+            out_ctr += 1
+        }
+        _aead_wipe_words(cv_stack); buf_free(move cv_stack)
+        _aead_wipe_words(m16); buf_free(move m16)
+        _aead_wipe_words(out16); buf_free(move out16)
+        _aead_wipe_words(cur_cv); buf_free(move cur_cv)
+        return ok(res)
+    }
+
+    // Multi-chunk Merkle tree (> 1024 bytes)
+    mut chunk_off := 0
+    mut chunk_idx := 0
+    while chunk_off < n {
+        mut clen := n - chunk_off
+        if clen > 1024 { clen = 1024 }
+        i = 0
+        while i < 8 { ibuf_set(cur_cv, i, ibuf_get(key_words, i)); i += 1 }
+        mut bpos := 0
+        mut bidx := 0
+        while bpos < clen {
+            mut bl := clen - bpos
+            if bl > 64 { bl = 64 }
+            _b3_load_block_words(data, chunk_off + bpos, bl, m16)
+            mut fl := base_flags
+            if bidx == 0 { fl = fl | 1 }
+            if bpos + bl >= clen { fl = fl | 2 }
+            _b3_compress(cur_cv, 0, m16, chunk_idx, bl, fl, out16)
+            i = 0
+            while i < 8 { ibuf_set(cur_cv, i, ibuf_get(out16, i)); i += 1 }
+            bpos += bl
+            bidx += 1
+        }
+
+        // Merge completed subtrees when not the final chunk
+        chunk_idx += 1
+        if chunk_off + clen < n {
+            mut total_chunks := chunk_idx
+            while (total_chunks & 1) == 0 {
+                // Pop left CV from stack, combine with cur_cv -> parent CV
+                stack_len -= 1
+                lbase := stack_len * 8
+                i = 0
+                while i < 8 { ibuf_set(m16, i, ibuf_get(cv_stack, lbase + i)); i += 1 }
+                i = 0
+                while i < 8 { ibuf_set(m16, 8 + i, ibuf_get(cur_cv, i)); i += 1 }
+                _b3_compress(key_words, 0, m16, 0, 64, base_flags | 4, out16)
+                i = 0
+                while i < 8 { ibuf_set(cur_cv, i, ibuf_get(out16, i)); i += 1 }
+                total_chunks = total_chunks >> 1
+            }
+            pbase := stack_len * 8
+            i = 0
+            while i < 8 { ibuf_set(cv_stack, pbase + i, ibuf_get(cur_cv, i)); i += 1 }
+            stack_len += 1
+        }
+        chunk_off += clen
+    }
+
+    // Collapse remaining stack CVs right-to-left until final root parent
+    while stack_len > 1 {
+        stack_len -= 1
+        lbase := stack_len * 8
+        i = 0
+        while i < 8 { ibuf_set(m16, i, ibuf_get(cv_stack, lbase + i)); i += 1 }
+        i = 0
+        while i < 8 { ibuf_set(m16, 8 + i, ibuf_get(cur_cv, i)); i += 1 }
+        _b3_compress(key_words, 0, m16, 0, 64, base_flags | 4, out16)
+        i = 0
+        while i < 8 { ibuf_set(cur_cv, i, ibuf_get(out16, i)); i += 1 }
+    }
+    // Final root parent block
+    i = 0
+    while i < 8 { ibuf_set(m16, i, ibuf_get(cv_stack, i)); i += 1 }
+    i = 0
+    while i < 8 { ibuf_set(m16, 8 + i, ibuf_get(cur_cv, i)); i += 1 }
+
+    res := buf_new(out_len + 64)
+    mut out_ctr := 0
+    while buf_len(res) < out_len {
+        _b3_compress(key_words, 0, m16, out_ctr, 64, base_flags | 4 | 8, out16)
+        i = 0
+        while i < 16 and buf_len(res) < out_len {
+            w := ibuf_get(out16, i)
+            if buf_len(res) < out_len { buf_push(res, w & 255) }
+            if buf_len(res) < out_len { buf_push(res, (w >> 8) & 255) }
+            if buf_len(res) < out_len { buf_push(res, (w >> 16) & 255) }
+            if buf_len(res) < out_len { buf_push(res, (w >> 24) & 255) }
+            i += 1
+        }
+        out_ctr += 1
+    }
+    _aead_wipe_words(cv_stack); buf_free(move cv_stack)
+    _aead_wipe_words(m16); buf_free(move m16)
+    _aead_wipe_words(out16); buf_free(move out16)
+    _aead_wipe_words(cur_cv); buf_free(move cur_cv)
+    return ok(res)
+}
+
+fn blake3_bytes(data: ByteBuf, out_len: i64 = 32) -> ByteBuf ! i64 {
+    if out_len <= 0 or out_len > 65536 { return err(400) }
+    kw := ibuf_new(8)
+    mut i := 0
+    while i < 8 { ibuf_push(kw, _b3_iv(i)); i += 1 }
+    res := _b3_hash_core(kw, 0, data, out_len) or buf_new(0)
+    buf_free(move kw)
+    if buf_len(res) != out_len {
+        buf_free(move res)
+        return err(400)
+    }
+    return ok(res)
+}
+
+fn blake3_hex(msg: str, out_len: i64 = 32) -> str ! i64 {
+    if out_len <= 0 or out_len > 65536 { return err(400) }
+    b := aead_str_to_bytes(msg)
+    d := blake3_bytes(b, out_len) or buf_new(0)
+    buf_free(move b)
+    if buf_len(d) != out_len {
+        buf_free(move d)
+        return err(400)
+    }
+    hx := aead_bytes_to_hex(d)
+    buf_free(move d)
+    return ok(hx)
+}
+
+fn blake3_keyed_mac(key32: ByteBuf, data: ByteBuf, out_len: i64 = 32) -> ByteBuf ! i64 {
+    if buf_len(key32) != 32 or out_len <= 0 or out_len > 65536 { return err(400) }
+    kw := ibuf_new(8)
+    mut i := 0
+    while i < 8 { ibuf_push(kw, _aead_load32_le(key32, i * 4)); i += 1 }
+    res := _b3_hash_core(kw, 16, data, out_len) or buf_new(0)
+    _aead_wipe_words(kw); buf_free(move kw)
+    if buf_len(res) != out_len {
+        buf_free(move res)
+        return err(400)
+    }
+    return ok(res)
+}
+
+fn blake3_derive_key(context: str, key_material: ByteBuf, out_len: i64 = 32) -> ByteBuf ! i64 {
+    if out_len <= 0 or out_len > 65536 { return err(400) }
+    ctx_b := aead_str_to_bytes(context)
+    iv := ibuf_new(8)
+    mut i := 0
+    while i < 8 { ibuf_push(iv, _b3_iv(i)); i += 1 }
+    ctx_key := _b3_hash_core(iv, 32, ctx_b, 32) or buf_new(0)
+    buf_free(move ctx_b)
+    buf_free(move iv)
+    if buf_len(ctx_key) != 32 {
+        buf_free(move ctx_key)
+        return err(400)
+    }
+
+    kw := ibuf_new(8)
+    i = 0
+    while i < 8 { ibuf_push(kw, _aead_load32_le(ctx_key, i * 4)); i += 1 }
+    _aead_wipe_bytes(ctx_key); buf_free(move ctx_key)
+    res := _b3_hash_core(kw, 64, key_material, out_len) or buf_new(0)
+    _aead_wipe_words(kw); buf_free(move kw)
+    if buf_len(res) != out_len {
+        buf_free(move res)
+        return err(400)
+    }
+    return ok(res)
+}

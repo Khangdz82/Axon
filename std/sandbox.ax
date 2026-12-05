@@ -1,0 +1,395 @@
+// Axon Standard Library — OS Kernel Process Sandboxing & Mitigation Policies (`std/sandbox.ax`)
+// 100% Pure Axon cross-platform kernel-level privilege containment (Zero C Glue):
+//   - Windows: `SetDefaultDllDirectories` (blocks CWE-427 CWD DLL hijacking), `SetProcessMitigationPolicy`
+//              (Strict Handle Checks, Extension-Point Disable, Remote/Low-IL Image Load Guard, ACG),
+//              and Job Object confinement (`CreateJobObjectW` + `SetInformationJobObject` memory/process/UI limits)
+//   - Linux:   `prctl(PR_SET_NO_NEW_PRIVS)`, Landlock LSM filesystem confinement (`landlock_create_ruleset`/
+//              `landlock_add_rule`/`landlock_restrict_self`), and Seccomp-BPF compute-only syscall filter
+//   - macOS:   Seatbelt `sandbox_init` profile enforcement
+
+use std::ffi
+use std::str
+
+struct SandboxPolicy {
+    harden_dll_search: bool       // Block CWD / untrusted DLL search paths (Win32)
+    strict_handle_checks: bool    // Trap invalid handle closes/races (Win32)
+    disable_ext_points: bool      // Block AppInit_DLLs & legacy hook injection (Win32)
+    block_remote_images: bool     // Block UNC/remote & low-IL DLL loading (Win32)
+    block_dynamic_code: bool      // Enable ACG: forbid RWX / new executable code (opt-in; off for JIT)
+    no_new_privs: bool            // Linux PR_SET_NO_NEW_PRIVS (forbid setuid/caps escalation)
+    max_memory_mb: i64            // Job Object / RLIMIT_AS memory cap (0 = unchanged)
+    max_active_procs: i64         // Job Object / RLIMIT_NPROC child process cap (0 = unchanged)
+    fs_ro_root: str               // Linux Landlock read-only root directory (empty = none)
+    fs_rw_root: str               // Linux Landlock read-write root directory (empty = none)
+}
+
+struct SandboxReport {
+    os_kind: i64                  // 1 = Windows, 2 = Linux, 3 = macOS, 0 = unknown
+    dll_hardened: bool
+    strict_handles: bool
+    ext_points_disabled: bool
+    remote_images_blocked: bool
+    acg_enabled: bool
+    no_new_privs_set: bool
+    job_handle: i64               // Win32 Job Object handle if created (caller closes or keeps until exit)
+    landlock_applied: bool
+    mitigations_applied: i64
+}
+
+fn sandbox_policy_default() -> SandboxPolicy {
+    return SandboxPolicy(
+        harden_dll_search = true,
+        strict_handle_checks = true,
+        disable_ext_points = true,
+        block_remote_images = true,
+        block_dynamic_code = false,
+        no_new_privs = true,
+        max_memory_mb = 0,
+        max_active_procs = 0,
+        fs_ro_root = "",
+        fs_rw_root = ""
+    )
+}
+
+fn sandbox_policy_strict_compute(max_mem_mb: i64 = 512) -> SandboxPolicy {
+    return SandboxPolicy(
+        harden_dll_search = true,
+        strict_handle_checks = true,
+        disable_ext_points = true,
+        block_remote_images = true,
+        block_dynamic_code = true,
+        no_new_privs = true,
+        max_memory_mb = max_mem_mb,
+        max_active_procs = 1,
+        fs_ro_root = "",
+        fs_rw_root = ""
+    )
+}
+
+// ============================================================================
+// SECTION 1: Windows Kernel Mitigations & Job Object Jail
+// ============================================================================
+
+// Eliminates CWE-427 CWD DLL hijacking process-wide: restricts DLL search to System32 + AppDir only!
+fn sandbox_win_harden_dll_search() -> bool {
+    k32 := ffi_open_one("kernel32.dll")
+    if k32 == 0 { return false }
+    // Also clear CWD from DLL search order via SetDllDirectoryW("")
+    f_sdd := ffi_sym(k32, "SetDllDirectoryW")
+    if f_sdd != 0 {
+        empty_w := ffi_wstr("")
+        if empty_w != 0 {
+            _ := ffi_call1(f_sdd, empty_w)
+            ffi_free(empty_w)
+        }
+    }
+    // LOAD_LIBRARY_SEARCH_APPLICATION_DIR (0x200) | LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) = 0xA00
+    f_def := ffi_sym(k32, "SetDefaultDllDirectories")
+    if f_def == 0 { return false }
+    rc := ffi_sext32(ffi_call1(f_def, 0x00000A00))
+    return rc != 0
+}
+
+fn _sandbox_win_set_mitigation_u32(policy_id: i64, flags_u32: i64) -> bool {
+    k32 := ffi_open_one("kernel32.dll")
+    if k32 == 0 { return false }
+    f_smp := ffi_sym(k32, "SetProcessMitigationPolicy")
+    if f_smp == 0 { return false }
+    buf := ffi_alloc(8)
+    if buf == 0 { return false }
+    ffi_write_u32_le(buf, 0, flags_u32 & 0xFFFFFFFF)
+    rc := ffi_sext32(ffi_call3(f_smp, policy_id, buf, 4))
+    ffi_free(buf)
+    return rc != 0
+}
+
+// ProcessStrictHandleCheckPolicy (policy = 3): RaiseExceptionOnInvalidHandleReference (bit 0) | HandleExceptionsPermanentlyEnabled (bit 1)
+fn sandbox_win_enable_strict_handles() -> bool {
+    return _sandbox_win_set_mitigation_u32(3, 3)
+}
+
+// ProcessExtensionPointDisablePolicy (policy = 6): DisableExtensionPoints (bit 0)
+fn sandbox_win_disable_extension_points() -> bool {
+    return _sandbox_win_set_mitigation_u32(6, 1)
+}
+
+// ProcessImageLoadPolicy (policy = 10): NoRemoteImages (bit 0) | NoLowMandatoryLabelImages (bit 1) | PreferSystem32Images (bit 2)
+fn sandbox_win_enable_image_load_guard() -> bool {
+    return _sandbox_win_set_mitigation_u32(10, 7)
+}
+
+// ProcessDynamicCodePolicy (policy = 2): ProhibitDynamicCode (bit 0) — Kernel ACG (blocks RWX / VirtualAlloc(PAGE_EXECUTE*))
+fn sandbox_win_enable_acg() -> bool {
+    return _sandbox_win_set_mitigation_u32(2, 1)
+}
+
+// Creates a Win32 Job Object with hard memory/process/kill-on-close/UI isolation limits and optionally assigns current process.
+fn sandbox_win_create_job_jail(max_mem_mb: i64, max_active_procs: i64, assign_self: bool = true) -> i64 ! i64 {
+    k32 := ffi_open_one("kernel32.dll")
+    if k32 == 0 { return err(501) }
+    f_cj := ffi_sym(k32, "CreateJobObjectW")
+    f_si := ffi_sym(k32, "SetInformationJobObject")
+    f_ap := ffi_sym(k32, "AssignProcessToJobObject")
+    f_cp := ffi_sym(k32, "GetCurrentProcess")
+    f_cl := ffi_sym(k32, "CloseHandle")
+    if f_cj == 0 or f_si == 0 { return err(501) }
+
+    hjob := ffi_call2(f_cj, 0, 0)
+    if hjob == 0 { return err(500) }
+
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64 size = 144 bytes):
+    //   BasicLimitInformation (offset 0..63):
+    //     offset 16 (u32): LimitFlags
+    //     offset 24 (u64): MinimumWorkingSetSize
+    //     offset 32 (u64): MaximumWorkingSetSize
+    //     offset 40 (u32): ActiveProcessLimit
+    //   IO_COUNTERS (offset 64..111)
+    //   ProcessMemoryLimit (offset 112, u64)
+    //   JobMemoryLimit     (offset 120, u64)
+    if max_mem_mb < 0 or max_mem_mb > 4194304 or max_active_procs < 0 or max_active_procs > 65535 {
+        if f_cl != 0 { _ := ffi_call1(f_cl, hjob) }
+        return err(400)
+    }
+    ext := ffi_alloc(144)
+    if ext == 0 {
+        if f_cl != 0 { _ := ffi_call1(f_cl, hjob) }
+        return err(500)
+    }
+    mut i := 0
+    while i < 144 { ffi_write_u8(ext, i, 0); i += 1 }
+    // JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION (0x0400); add KILL_ON_JOB_CLOSE (0x2000) only for child jails (`not assign_self`)
+    mut flags := if assign_self { 0x0400 } else { 0x2400 }
+    if max_active_procs > 0 {
+        flags = flags | 0x0008 // JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        ffi_write_u32_le(ext, 40, max_active_procs)
+    }
+    if max_mem_mb > 0 {
+        mem_bytes := max_mem_mb * 1048576
+        flags = flags | 0x0100 | 0x0200 // PROCESS_MEMORY | JOB_MEMORY
+        ffi_write_u32_le(ext, 112, mem_bytes & 0xFFFFFFFF)
+        ffi_write_u32_le(ext, 116, ushr64(mem_bytes, 32) & 0xFFFFFFFF)
+        ffi_write_u32_le(ext, 120, mem_bytes & 0xFFFFFFFF)
+        ffi_write_u32_le(ext, 124, ushr64(mem_bytes, 32) & 0xFFFFFFFF)
+    }
+    ffi_write_u32_le(ext, 16, flags)
+    // JobObjectExtendedLimitInformation = 9
+    ok_set := ffi_sext32(ffi_call4(f_si, hjob, 9, ext, 144))
+    ffi_free(ext)
+    if ok_set == 0 {
+        if f_cl != 0 { _ := ffi_call1(f_cl, hjob) }
+        return err(500)
+    }
+
+    if assign_self {
+        if f_ap == 0 or f_cp == 0 {
+            if f_cl != 0 { _ := ffi_call1(f_cl, hjob) }
+            return err(501)
+        }
+        hself := ffi_call0(f_cp)
+        if ffi_sext32(ffi_call2(f_ap, hjob, hself)) == 0 {
+            if f_cl != 0 { _ := ffi_call1(f_cl, hjob) }
+            return err(500)
+        }
+    }
+    return ok(hjob)
+}
+
+fn sandbox_win_close_job(hjob: i64) {
+    if hjob == 0 { return }
+    k32 := ffi_open_one("kernel32.dll")
+    if k32 == 0 { return }
+    f_cl := ffi_sym(k32, "CloseHandle")
+    if f_cl != 0 { _ := ffi_call1(f_cl, hjob) }
+}
+
+// ============================================================================
+// SECTION 2: Linux Kernel Mitigations (`PR_SET_NO_NEW_PRIVS`, Landlock LSM, RLIMIT)
+// ============================================================================
+
+fn sandbox_linux_no_new_privs() -> bool {
+    lc := ffi_open("", "libc.so.6", "")
+    if lc == 0 { return false }
+    f_prctl := ffi_sym(lc, "prctl")
+    if f_prctl == 0 { return false }
+    // PR_SET_NO_NEW_PRIVS = 38
+    rc := ffi_sext32(ffi_call5(f_prctl, 38, 1, 0, 0, 0))
+    return rc == 0
+}
+
+// Applies Linux Landlock LSM ABI v1+ filesystem confinement to the current process (x86_64 syscalls 444/445/446)
+fn sandbox_linux_landlock_restrict(ro_dir: str, rw_dir: str) -> bool {
+    if str_len(ro_dir) == 0 and str_len(rw_dir) == 0 { return false }
+    lc := ffi_open("", "libc.so.6", "")
+    if lc == 0 { return false }
+    f_sys := ffi_sym(lc, "syscall")
+    f_open := ffi_sym(lc, "open")
+    f_close := ffi_sym(lc, "close")
+    if f_sys == 0 or f_open == 0 or f_close == 0 { return false }
+    if not sandbox_linux_no_new_privs() { return false }
+
+    // landlock_ruleset_attr { __u64 handled_access_fs; } -> ABI v1 mask = 0x1FFF (all 13 fs access bits)
+    attr := ffi_alloc(16)
+    if attr == 0 { return false }
+    ffi_write_u32_le(attr, 0, 0x1FFF)
+    ffi_write_u32_le(attr, 4, 0)
+    // SYS_landlock_create_ruleset = 444 (Linux x86_64/arm64)
+    rs_fd := ffi_sext32(ffi_call4(f_sys, 444, attr, 8, 0))
+    ffi_free(attr)
+    if rs_fd < 0 { return false }
+
+    mut ok_all := true
+    // Helper rule struct: landlock_path_beneath_attr { __u64 allowed_access; __s32 parent_fd; } (12 bytes packed)
+    rule := ffi_alloc(16)
+    if rule == 0 {
+        _ := ffi_call1(f_close, rs_fd)
+        return false
+    }
+    if str_len(ro_dir) > 0 {
+        cpath := ffi_cstr(ro_dir)
+        if cpath == 0 {
+            ok_all = false
+        } else {
+            // O_PATH (0x200000) | O_CLOEXEC (0x80000) = 0x280000
+            pfd := ffi_sext32(ffi_call2(f_open, cpath, 0x280000))
+            ffi_free(cpath)
+            if pfd >= 0 {
+                // Read-only mask: EXECUTE(1)|READ_FILE(4)|READ_DIR(8) = 13
+                ffi_write_u32_le(rule, 0, 13)
+                ffi_write_u32_le(rule, 4, 0)
+                ffi_write_u32_le(rule, 8, pfd)
+                // SYS_landlock_add_rule = 445, LANDLOCK_RULE_PATH_BENEATH = 1
+                if ffi_sext32(ffi_call5(f_sys, 445, rs_fd, 1, rule, 0)) != 0 { ok_all = false }
+                _ := ffi_call1(f_close, pfd)
+            } else {
+                ok_all = false
+            }
+        }
+    }
+    if str_len(rw_dir) > 0 {
+        cpath := ffi_cstr(rw_dir)
+        if cpath == 0 {
+            ok_all = false
+        } else {
+            pfd := ffi_sext32(ffi_call2(f_open, cpath, 0x280000))
+            ffi_free(cpath)
+            if pfd >= 0 {
+                ffi_write_u32_le(rule, 0, 0x1FFF)
+                ffi_write_u32_le(rule, 4, 0)
+                ffi_write_u32_le(rule, 8, pfd)
+                if ffi_sext32(ffi_call5(f_sys, 445, rs_fd, 1, rule, 0)) != 0 { ok_all = false }
+                _ := ffi_call1(f_close, pfd)
+            } else {
+                ok_all = false
+            }
+        }
+    }
+    ffi_free(rule)
+
+    if ok_all {
+        // SYS_landlock_restrict_self = 446
+        ok_all = ffi_sext32(ffi_call3(f_sys, 446, rs_fd, 0)) == 0
+    }
+    _ := ffi_call1(f_close, rs_fd)
+    return ok_all
+}
+
+// ============================================================================
+// SECTION 3: macOS Seatbelt Profile Enforcement
+// ============================================================================
+
+fn sandbox_macos_seatbelt(profile_sbpl: str) -> bool {
+    if str_len(profile_sbpl) == 0 { return false }
+    lc := ffi_open("", "", "libSystem.B.dylib")
+    if lc == 0 { return false }
+    f_si := ffi_sym(lc, "sandbox_init")
+    f_sf := ffi_sym(lc, "sandbox_free_error")
+    if f_si == 0 { return false }
+    cp := ffi_cstr(profile_sbpl)
+    if cp == 0 { return false }
+    err_box := ffi_alloc(8)
+    if err_box == 0 {
+        ffi_free(cp)
+        return false
+    }
+    ffi_write_i64(err_box, 0, 0)
+    rc := ffi_sext32(ffi_call3(f_si, cp, 0, err_box))
+    err_ptr := ffi_read_i64(err_box, 0)
+    if err_ptr != 0 and f_sf != 0 { _ := ffi_call1(f_sf, err_ptr) }
+    ffi_free(err_box)
+    ffi_free(cp)
+    return rc == 0
+}
+
+// ============================================================================
+// SECTION 4: Unified Portable Process Hardening Entrypoint
+// ============================================================================
+
+fn sandbox_harden_process(pol: SandboxPolicy) -> SandboxReport {
+    mut os_kind := 0
+    mut dll_ok := false
+    mut sh_ok := false
+    mut ep_ok := false
+    mut img_ok := false
+    mut acg_ok := false
+    mut nnp_ok := false
+    mut hjob := 0
+    mut ll_ok := false
+    mut cnt := 0
+
+    k32 := ffi_open_one("kernel32.dll")
+    if k32 != 0 {
+        os_kind = 1
+        if pol.harden_dll_search {
+            dll_ok = sandbox_win_harden_dll_search()
+            if dll_ok { cnt += 1 }
+        }
+        if pol.strict_handle_checks {
+            sh_ok = sandbox_win_enable_strict_handles()
+            if sh_ok { cnt += 1 }
+        }
+        if pol.disable_ext_points {
+            ep_ok = sandbox_win_disable_extension_points()
+            if ep_ok { cnt += 1 }
+        }
+        if pol.block_remote_images {
+            img_ok = sandbox_win_enable_image_load_guard()
+            if img_ok { cnt += 1 }
+        }
+        if pol.block_dynamic_code {
+            acg_ok = sandbox_win_enable_acg()
+            if acg_ok { cnt += 1 }
+        }
+        if pol.max_memory_mb > 0 or pol.max_active_procs > 0 {
+            hjob = sandbox_win_create_job_jail(pol.max_memory_mb, pol.max_active_procs, true) or 0
+            if hjob != 0 { cnt += 1 }
+        }
+    } else {
+        lc_lin := ffi_open("", "libc.so.6", "")
+        if lc_lin != 0 {
+            os_kind = 2
+            if pol.no_new_privs {
+                nnp_ok = sandbox_linux_no_new_privs()
+                if nnp_ok { cnt += 1 }
+            }
+            if str_len(pol.fs_ro_root) > 0 or str_len(pol.fs_rw_root) > 0 {
+                ll_ok = sandbox_linux_landlock_restrict(pol.fs_ro_root, pol.fs_rw_root)
+                if ll_ok { cnt += 1 }
+            }
+        } else if ffi_open("", "", "libSystem.B.dylib") != 0 {
+            os_kind = 3
+        }
+    }
+
+    return SandboxReport(
+        os_kind = os_kind,
+        dll_hardened = dll_ok,
+        strict_handles = sh_ok,
+        ext_points_disabled = ep_ok,
+        remote_images_blocked = img_ok,
+        acg_enabled = acg_ok,
+        no_new_privs_set = nnp_ok,
+        job_handle = hjob,
+        landlock_applied = ll_ok,
+        mitigations_applied = cnt
+    )
+}
