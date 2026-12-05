@@ -66,9 +66,16 @@ fn _j2_resolve_atom(ctx: J2Context, expr_in: str) -> str {
         return str_slice(e, 1, n - 1)
     }
     if (c0 >= 48 and c0 <= 57) or (c0 == 45 and n > 1) { return e }
-    // Single-lookup StrMap fetch (eliminates redundant `smap_has` + `"" +` allocation!)
-    hit := smap_get_str(ctx.vars, e, "\x1e")
-    if str_len(hit) != 1 or str_byte(hit, 0) != 30 { return hit }
+    (found, vp, vl) := smap_get_raw_span(ctx.vars, unsafe { c_str_ptr(e) }, n)
+    if found {
+        if vl == 0 { return "" }
+        tb := buf_new(vl + 4)
+        unsafe {
+            mem_copy((tb as i64) + 16, vp, vl)
+            ptr_write_i64(tb as i64, 0, vl)
+        }
+        return buf_to_owned_str(move tb)
+    }
     if n == 4 and (str_eq(e, "true") or str_eq(e, "True")) { return "true" }
     return ""
 }
@@ -104,6 +111,7 @@ fn _j2_apply_filter(val: str, flt_in: str) -> str {
         comma := str_find(arg_raw, ",", 0)
         if comma > 0 {
             old_s := _j2_unquote(str_slice(arg_raw, 0, comma))
+            if str_len(old_s) == 0 or str_len(val) > 1048576 { return val }
             new_s := _j2_unquote(str_slice(arg_raw, comma + 1, str_len(arg_raw)))
             return str_replace(val, old_s, new_s)
         }
@@ -161,7 +169,7 @@ fn _j2_buf_ensure(mut ob: _J2Buf, add_n: i64) -> bool {
     if ob.truncated { return false }
     if add_n <= 0 { return true }
     cur := buf_len(ob.buf)
-    if cur + add_n > ob.max_bytes {
+    if add_n > ob.max_bytes - cur {
         ob.truncated = true
         return false
     }
@@ -184,11 +192,28 @@ fn _j2_buf_ensure(mut ob: _J2Buf, add_n: i64) -> bool {
     return true
 }
 
+@inline
 fn _j2_buf_push_raw(mut ob: _J2Buf, src: i64, n: i64) {
-    if n <= 0 or not _j2_buf_ensure(mut ob, n) { return }
+    if n <= 0 or ob.truncated { return }
     cur := buf_len(ob.buf)
+    if cur + n + 1 > ob.cap {
+        if not _j2_buf_ensure(mut ob, n) { return }
+    }
     unsafe {
-        mem_copy((ob.buf as i64) + 16 + cur, src, n)
+        dst := (ob.buf as i64) + 16 + cur
+        if n <= 16 {
+            mut i := 0
+            while i + 8 <= n {
+                ptr_write_i64(dst + i, 0, ptr_read_i64(src + i, 0))
+                i += 8
+            }
+            while i < n {
+                ptr_write_u8(dst, i, ptr_read_u8(src, i))
+                i += 1
+            }
+        } else {
+            mem_copy(dst, src, n)
+        }
         ptr_write_i64(ob.buf as i64, 0, cur + n)
     }
 }
@@ -197,7 +222,17 @@ fn _j2_buf_push_str(mut ob: _J2Buf, s: str) {
     _j2_buf_push_raw(mut ob, unsafe { c_str_ptr(s) }, str_len(s))
 }
 
+@inline
 fn _j2_buf_push_i64(mut ob: _J2Buf, v_in: i64) {
+    if ob.truncated { return }
+    cur0 := buf_len(ob.buf)
+    if v_in >= 0 and v_in < 10 and cur0 + 2 <= ob.cap {
+        unsafe {
+            ptr_write_u8((ob.buf as i64) + 16, cur0, 48 + v_in)
+            ptr_write_i64(ob.buf as i64, 0, cur0 + 1)
+        }
+        return
+    }
     if not _j2_buf_ensure(mut ob, 24) { return }
     unsafe {
         cur := buf_len(ob.buf)
@@ -454,7 +489,7 @@ fn _j2_raw_try_i64(p: i64, n_in: i64) -> (bool, i64) {
 
 // Zero-alloc atom resolver: returns `(kind, ptr, len, num_val)`
 // kind: 0=empty, 1=raw span `(ptr, len)`, 2=integer `num_val`, 3="true"
-fn _j2_resolve_span(ctx: J2Context, lp: _J2Loop, p: i64, s_in: i64, e_in: i64) -> (i64, i64, i64, i64) {
+fn _j2_resolve_span(vars: StrMap, lp: _J2Loop, p: i64, s_in: i64, e_in: i64) -> (i64, i64, i64, i64) {
     (s, e) := _j2_span_trim(p, s_in, e_in)
     n := e - s
     if n == 0 { return (0, 0, 0, 0) }
@@ -470,33 +505,40 @@ fn _j2_resolve_span(ctx: J2Context, lp: _J2Loop, p: i64, s_in: i64, e_in: i64) -
             if n == lp.v_len and _j2_raw_eq(p + s, n, lp.v_ptr, lp.v_len) {
                 return (1, lp.item_ptr, lp.item_len, 0)
             }
-            if c0 == 108 and n >= 9 and ptr_read_u8(p, s + 4) == 46 { // "loop."
-                if _j2_span_eq(p, s, e, "loop.index")  { return (2, 0, 0, lp.idx + 1) }
-                if _j2_span_eq(p, s, e, "loop.index0") { return (2, 0, 0, lp.idx) }
-                if _j2_span_eq(p, s, e, "loop.length") { return (2, 0, 0, lp.len) }
-                if _j2_span_eq(p, s, e, "loop.first")  { return if lp.idx == 0 { (3, 0, 0, 0) } else { (0, 0, 0, 0) } }
-                if _j2_span_eq(p, s, e, "loop.last")   { return if lp.idx == lp.len - 1 { (3, 0, 0, 0) } else { (0, 0, 0, 0) } }
+            if c0 == 108 and n >= 9 and n <= 11 and ptr_read_u8(p, s + 4) == 46 and ptr_read_u8(p, s + 1) == 111 and ptr_read_u8(p, s + 2) == 111 and ptr_read_u8(p, s + 3) == 112 {
+                c5 := ptr_read_u8(p, s + 5)
+                if c5 == 105 { // 'i': index / index0
+                    if n == 10 and ptr_read_u32(p + s + 6, 0) == 2019910766 { return (2, 0, 0, lp.idx + 1) } // "ndex"
+                    if n == 11 and ptr_read_u32(p + s + 6, 0) == 2019910766 and ptr_read_u8(p, s + 10) == 48 { return (2, 0, 0, lp.idx) }
+                } else if c5 == 108 { // 'l': last / length
+                    if n == 9 and ptr_read_u8(p, s + 6) == 97 and ptr_read_u8(p, s + 7) == 115 and ptr_read_u8(p, s + 8) == 116 {
+                        return if lp.idx == lp.len - 1 { (3, 0, 0, 0) } else { (0, 0, 0, 0) }
+                    }
+                    if n == 11 and _j2_span_eq(p, s + 5, e, "length") { return (2, 0, 0, lp.len) }
+                } else if c5 == 102 and n == 10 and _j2_span_eq(p, s + 5, e, "first") {
+                    return if lp.idx == 0 { (3, 0, 0, 0) } else { (0, 0, 0, 0) }
+                }
             }
         }
-        (found, vp, vl) := smap_get_raw_span(ctx.vars, p + s, n)
+        (found, vp, vl) := smap_get_raw_span(vars, p + s, n)
         if found { return (1, vp, vl, 0) }
-        if n == 4 and (_j2_span_eq(p, s, e, "true") or _j2_span_eq(p, s, e, "True")) {
+        if n == 4 and (c0 == 116 or c0 == 84) and ptr_read_u8(p, s + 1) == 114 and ptr_read_u8(p, s + 2) == 117 and ptr_read_u8(p, s + 3) == 101 {
             return (3, 0, 0, 0)
         }
     }
     return (0, 0, 0, 0)
 }
 
-fn _j2_eval_expr_span(tmpl: str, tp: i64, s_in: i64, e_in: i64, ctx: J2Context, lp: _J2Loop, mut out: _J2Buf) {
+fn _j2_eval_expr_span(tmpl: str, tp: i64, s_in: i64, e_in: i64, vars: StrMap, autoescape: bool, lp: _J2Loop, mut out: _J2Buf) {
     (s, e) := _j2_span_trim(tp, s_in, e_in)
     if s >= e { return }
     pipe0 := _j2_find_byte(tp, s, e, 124)
     if pipe0 < 0 {
-        (k, vp, vl, nv) := _j2_resolve_span(ctx, lp, tp, s, e)
+        (k, vp, vl, nv) := _j2_resolve_span(vars, lp, tp, s, e)
         if k == 2 { _j2_buf_push_i64(mut out, nv); return }
         if k == 3 { _j2_buf_push_str(mut out, "true"); return }
         if k == 1 and vl > 0 {
-            if ctx.autoescape { _j2_buf_push_escaped_raw(mut out, vp, vl) }
+            if autoescape { _j2_buf_push_escaped_raw(mut out, vp, vl) }
             else { _j2_buf_push_raw(mut out, vp, vl) }
         }
         return
@@ -507,40 +549,45 @@ fn _j2_eval_expr_span(tmpl: str, tp: i64, s_in: i64, e_in: i64, ctx: J2Context, 
         (fs, fe) := _j2_span_trim(tp, pipe0 + 1, e)
         fl := fe - fs
         if fl >= 1 and fl <= 6 {
-            (k, vp, vl, nv) := _j2_resolve_span(ctx, lp, tp, s, pipe0)
-            if _j2_span_eq(tp, fs, fe, "upper") {
-                if k == 1 { _j2_buf_push_case_raw(mut out, vp, vl, true, ctx.autoescape); return }
+            fc0 := unsafe { ptr_read_u8(tp, fs) }
+            if fc0 == 117 and fl == 5 and unsafe { ptr_read_u8(tp, fs + 1) == 112 and ptr_read_u8(tp, fs + 2) == 112 and ptr_read_u8(tp, fs + 3) == 101 and ptr_read_u8(tp, fs + 4) == 114 } {
+                (k, vp, vl, nv) := _j2_resolve_span(vars, lp, tp, s, pipe0)
+                if k == 1 { _j2_buf_push_case_raw(mut out, vp, vl, true, autoescape); return }
                 if k == 2 { _j2_buf_push_i64(mut out, nv); return }
                 if k == 3 { _j2_buf_push_str(mut out, "TRUE"); return }
                 return
             }
-            if _j2_span_eq(tp, fs, fe, "lower") {
-                if k == 1 { _j2_buf_push_case_raw(mut out, vp, vl, false, ctx.autoescape); return }
-                if k == 2 { _j2_buf_push_i64(mut out, nv); return }
-                if k == 3 { _j2_buf_push_str(mut out, "true"); return }
-                return
-            }
-            if _j2_span_eq(tp, fs, fe, "trim") {
+            if fc0 == 108 {
+                if fl == 5 and _j2_span_eq(tp, fs, fe, "lower") {
+                    (k, vp, vl, nv) := _j2_resolve_span(vars, lp, tp, s, pipe0)
+                    if k == 1 { _j2_buf_push_case_raw(mut out, vp, vl, false, autoescape); return }
+                    if k == 2 { _j2_buf_push_i64(mut out, nv); return }
+                    if k == 3 { _j2_buf_push_str(mut out, "true"); return }
+                    return
+                }
+                if fl == 6 and _j2_span_eq(tp, fs, fe, "length") {
+                    (k, _vp, vl, _nv) := _j2_resolve_span(vars, lp, tp, s, pipe0)
+                    if k == 1 { _j2_buf_push_i64(mut out, vl); return }
+                    if k == 0 { _j2_buf_push_i64(mut out, 0); return }
+                    if k == 3 { _j2_buf_push_i64(mut out, 4); return }
+                }
+            } else if fc0 == 116 and fl == 4 and _j2_span_eq(tp, fs, fe, "trim") {
+                (k, vp, vl, nv) := _j2_resolve_span(vars, lp, tp, s, pipe0)
                 if k == 1 {
                     (ts, te) := _j2_span_trim(vp, 0, vl)
-                    if ctx.autoescape { _j2_buf_push_escaped_raw(mut out, vp + ts, te - ts) }
+                    if autoescape { _j2_buf_push_escaped_raw(mut out, vp + ts, te - ts) }
                     else { _j2_buf_push_raw(mut out, vp + ts, te - ts) }
                 } else if k == 2 { _j2_buf_push_i64(mut out, nv) }
                 else if k == 3 { _j2_buf_push_str(mut out, "true") }
                 return
-            }
-            if _j2_span_eq(tp, fs, fe, "length") {
-                if k == 1 { _j2_buf_push_i64(mut out, vl); return }
-                if k == 0 { _j2_buf_push_i64(mut out, 0); return }
-                if k == 3 { _j2_buf_push_i64(mut out, 4); return }
-            }
-            if _j2_span_eq(tp, fs, fe, "escape") or _j2_span_eq(tp, fs, fe, "e") {
+            } else if fc0 == 101 and (fl == 1 or (fl == 6 and _j2_span_eq(tp, fs, fe, "escape"))) {
+                (k, vp, vl, nv) := _j2_resolve_span(vars, lp, tp, s, pipe0)
                 if k == 1 { _j2_buf_push_escaped_raw(mut out, vp, vl) }
                 else if k == 2 { _j2_buf_push_i64(mut out, nv) }
                 else if k == 3 { _j2_buf_push_str(mut out, "true") }
                 return
-            }
-            if _j2_span_eq(tp, fs, fe, "safe") {
+            } else if fc0 == 115 and fl == 4 and _j2_span_eq(tp, fs, fe, "safe") {
+                (k, vp, vl, nv) := _j2_resolve_span(vars, lp, tp, s, pipe0)
                 if k == 1 { _j2_buf_push_raw(mut out, vp, vl) }
                 else if k == 2 { _j2_buf_push_i64(mut out, nv) }
                 else if k == 3 { _j2_buf_push_str(mut out, "true") }
@@ -548,19 +595,14 @@ fn _j2_eval_expr_span(tmpl: str, tp: i64, s_in: i64, e_in: i64, ctx: J2Context, 
             }
         }
     }
-    // General fallback for complex / multi-pipe filters (materialize loop atom if needed)
+    // General fallback for complex / multi-pipe filters (materialize atom via `_j2_resolve_span`)
     expr_str := str_slice(tmpl, s, e)
-    if not lp.active {
-        _j2_buf_push_str(mut out, _j2_eval_expr(ctx, expr_str))
-        return
-    }
-    // Resolve atom via `_j2_resolve_span`, then apply filter chain cleanly
     ranges := str_split_ranges(expr_str, 124)
     cnt := str_split_count(ranges)
     mut val := ""
     mut is_safe := false
     if cnt > 0 {
-        (k0, vp0, vl0, nv0) := _j2_resolve_span(ctx, lp, tp, s, pipe0)
+        (k0, vp0, vl0, nv0) := _j2_resolve_span(vars, lp, tp, s, pipe0)
         if k0 == 1 and vl0 > 0 {
             tb := buf_new(vl0 + 4)
             unsafe {
@@ -581,7 +623,7 @@ fn _j2_eval_expr_span(tmpl: str, tp: i64, s_in: i64, e_in: i64, ctx: J2Context, 
         }
     }
     buf_free(move ranges)
-    if ctx.autoescape and not is_safe {
+    if autoescape and not is_safe {
         _j2_buf_push_escaped_raw(mut out, unsafe { c_str_ptr(val) }, str_len(val))
     } else {
         _j2_buf_push_str(mut out, val)
@@ -723,22 +765,17 @@ fn _j2_eval_cond(ctx: J2Context, cond_in: str, depth: i64 = 0) -> bool {
     return true
 }
 
-fn _j2_eval_cond_span(ctx: J2Context, lp: _J2Loop, tp: i64, s_in: i64, e_in: i64, depth: i64) -> bool {
+fn _j2_eval_cond_span(vars: StrMap, lp: _J2Loop, tp: i64, s_in: i64, e_in: i64, depth: i64) -> bool {
     if depth > 32 { return false }
     (s, e) := _j2_span_trim(tp, s_in, e_in)
     cn := e - s
     if cn == 0 { return false }
-    if cn > 4 and unsafe { ptr_read_u8(tp, s) } == 110 and _j2_span_starts(tp, s, e, "not ") {
-        return not _j2_eval_cond_span(ctx, lp, tp, s + 4, e, depth + 1)
+    if cn > 4 and unsafe { ptr_read_u8(tp, s) == 110 and ptr_read_u8(tp, s + 1) == 111 and ptr_read_u8(tp, s + 2) == 116 and ptr_read_u8(tp, s + 3) == 32 } {
+        return not _j2_eval_cond_span(vars, lp, tp, s + 4, e, depth + 1)
     }
-    or_pos := _j2_span_find_lit(tp, s, e, " or ")
-    if or_pos > s {
-        return _j2_eval_cond_span(ctx, lp, tp, s, or_pos, depth + 1) or _j2_eval_cond_span(ctx, lp, tp, or_pos + 4, e, depth + 1)
-    }
-    and_pos := _j2_span_find_lit(tp, s, e, " and ")
-    if and_pos > s {
-        return _j2_eval_cond_span(ctx, lp, tp, s, and_pos, depth + 1) and _j2_eval_cond_span(ctx, lp, tp, and_pos + 5, e, depth + 1)
-    }
+    // Single-pass scan for ` or `, ` and `, and comparison operators (`==`, `!=`, `>=`, `<=`, `>`, `<`)
+    mut or_pos := -1
+    mut and_pos := -1
     mut op_id := 0
     mut opos := -1
     mut olen := 0
@@ -746,28 +783,49 @@ fn _j2_eval_cond_span(ctx: J2Context, lp: _J2Loop, tp: i64, s_in: i64, e_in: i64
         mut k := s + 1
         while k < e {
             b := ptr_read_u8(tp, k)
-            if b == 61 and k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 1; opos = k; olen = 2; break }
-            if b == 33 and k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 2; opos = k; olen = 2; break }
-            if b == 62 {
-                if k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 3; opos = k; olen = 2; break }
-                op_id = 5; opos = k; olen = 1; break
-            }
-            if b == 60 {
-                if k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 4; opos = k; olen = 2; break }
-                op_id = 6; opos = k; olen = 1; break
+            if b == 32 {
+                if or_pos < 0 and k + 4 <= e and ptr_read_u8(tp, k + 1) == 111 and ptr_read_u8(tp, k + 2) == 114 and ptr_read_u8(tp, k + 3) == 32 {
+                    or_pos = k; break
+                }
+                if and_pos < 0 and k + 5 <= e and ptr_read_u8(tp, k + 1) == 97 and ptr_read_u8(tp, k + 2) == 110 and ptr_read_u8(tp, k + 3) == 100 and ptr_read_u8(tp, k + 4) == 32 {
+                    and_pos = k
+                }
+            } else if opos < 0 {
+                if b == 61 and k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 1; opos = k; olen = 2 }
+                if b == 33 and k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 2; opos = k; olen = 2 }
+                if b == 62 {
+                    if k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 3; opos = k; olen = 2 }
+                    else { op_id = 5; opos = k; olen = 1 }
+                }
+                if b == 60 {
+                    if k + 1 < e and ptr_read_u8(tp, k + 1) == 61 { op_id = 4; opos = k; olen = 2 }
+                    else { op_id = 6; opos = k; olen = 1 }
+                }
             }
             k += 1
         }
     }
+    if or_pos > s {
+        return _j2_eval_cond_span(vars, lp, tp, s, or_pos, depth + 1) or _j2_eval_cond_span(vars, lp, tp, or_pos + 4, e, depth + 1)
+    }
+    if and_pos > s {
+        return _j2_eval_cond_span(vars, lp, tp, s, and_pos, depth + 1) and _j2_eval_cond_span(vars, lp, tp, and_pos + 5, e, depth + 1)
+    }
     if opos > s {
-        (lk, lptr, llen, lnum) := _j2_resolve_span(ctx, lp, tp, s, opos)
-        (rk, rptr, rlen, rnum) := _j2_resolve_span(ctx, lp, tp, opos + olen, e)
+        (lk, lptr, llen, lnum) := _j2_resolve_span(vars, lp, tp, s, opos)
+        (rk, rptr, rlen, rnum) := _j2_resolve_span(vars, lp, tp, opos + olen, e)
         mut li := false; mut lv := 0
         if lk == 2 { li = true; lv = lnum }
-        else if lk == 1 { (li, lv) = _j2_raw_try_i64(lptr, llen) }
+        else if lk == 1 {
+            (li_t, lv_t) := _j2_raw_try_i64(lptr, llen)
+            li = li_t; lv = lv_t
+        }
         mut ri := false; mut rv := 0
         if rk == 2 { ri = true; rv = rnum }
-        else if rk == 1 { (ri, rv) = _j2_raw_try_i64(rptr, rlen) }
+        else if rk == 1 {
+            (ri_t, rv_t) := _j2_raw_try_i64(rptr, rlen)
+            ri = ri_t; rv = rv_t
+        }
         if li and ri {
             if op_id == 1 { return lv == rv }
             if op_id == 2 { return lv != rv }
@@ -799,7 +857,7 @@ fn _j2_eval_cond_span(ctx: J2Context, lp: _J2Loop, tp: i64, s_in: i64, e_in: i64
         if op_id == 5 { return cmp > 0 }
         return cmp < 0
     }
-    (vk, vp, vl, vn) := _j2_resolve_span(ctx, lp, tp, s, e)
+    (vk, vp, vl, vn) := _j2_resolve_span(vars, lp, tp, s, e)
     if vk == 0 { return false }
     if vk == 3 { return true }
     if vk == 2 { return vn != 0 }
@@ -807,6 +865,35 @@ fn _j2_eval_cond_span(ctx: J2Context, lp: _J2Loop, tp: i64, s_in: i64, e_in: i64
     if vl == 1 and unsafe { ptr_read_u8(vp, 0) } == 48 { return false }
     if vl == 5 and (_j2_raw_eq(vp, 5, unsafe { c_str_ptr("false") }, 5) or _j2_raw_eq(vp, 5, unsafe { c_str_ptr("False") }, 5)) { return false }
     return true
+}
+
+fn _j2_find_if_end_span(tp: i64, start: i64, end: i64) -> (i64, i64, i64) {
+    mut depth := 1
+    mut first_alt := -1
+    mut i := start
+    while i < end {
+        op := _j2_span_find2(tp, i, end, 123, 37) // "{%"
+        if op < 0 { return (-1, -1, -1) }
+        cl := _j2_span_find2(tp, op + 2, end, 37, 125) // "%}"
+        if cl < 0 { return (-1, -1, -1) }
+        (ts, te) := _j2_span_trim(tp, op + 2, cl)
+        tl := te - ts
+        if tl >= 3 {
+            c0 := unsafe { ptr_read_u8(tp, ts) }
+            if c0 == 105 and unsafe { ptr_read_u8(tp, ts + 1) == 102 and ptr_read_u8(tp, ts + 2) == 32 } {
+                depth += 1
+            } else if c0 == 101 {
+                if tl == 5 and _j2_span_eq(tp, ts, te, "endif") {
+                    depth -= 1
+                    if depth == 0 { return (op, cl + 2, first_alt) }
+                } else if depth == 1 and first_alt < 0 and (_j2_span_eq(tp, ts, te, "else") or _j2_span_starts(tp, ts, te, "elif ")) {
+                    first_alt = op
+                }
+            }
+        }
+        i = cl + 2
+    }
+    return (-1, -1, -1)
 }
 
 fn _j2_find_block_end_span(tp: i64, start: i64, end: i64, open_kw: str, close_kw: str) -> (i64, i64) {
@@ -870,38 +957,38 @@ fn _j2_render_span(tmpl: str, tp: i64, start: i64, end: i64, mut ctx: J2Context,
         } else if kind == 1 {
             ve := _j2_span_find2(tp, best + 2, end, 125, 125) // "}}"
             if ve < 0 { _j2_buf_push_raw(mut out, tp + best, end - best); break }
-            _j2_eval_expr_span(tmpl, tp, best + 2, ve, ctx, lp, mut out)
+            mut handled := false
+            if lp.active {
+                (es, ee) := _j2_span_trim(tp, best + 2, ve)
+                en := ee - es
+                if en == lp.v_len and _j2_raw_eq(tp + es, en, lp.v_ptr, lp.v_len) {
+                    if ctx.autoescape { _j2_buf_push_escaped_raw(mut out, lp.item_ptr, lp.item_len) }
+                    else { _j2_buf_push_raw(mut out, lp.item_ptr, lp.item_len) }
+                    handled = true
+                } else if en == 10 and unsafe { ptr_read_u8(tp, es) == 108 and ptr_read_u8(tp, es + 4) == 46 and ptr_read_u8(tp, es + 5) == 105 and ptr_read_u32(tp + es + 6, 0) == 2019910766 and ptr_read_u8(tp, es + 1) == 111 and ptr_read_u8(tp, es + 2) == 111 and ptr_read_u8(tp, es + 3) == 112 } {
+                    _j2_buf_push_i64(mut out, lp.idx + 1)
+                    handled = true
+                }
+            }
+            if not handled {
+                _j2_eval_expr_span(tmpl, tp, best + 2, ve, ctx.vars, ctx.autoescape, lp, mut out)
+            }
             i = ve + 2
         } else {
             be := _j2_span_find2(tp, best + 2, end, 37, 125) // "%}"
             if be < 0 { _j2_buf_push_raw(mut out, tp + best, end - best); break }
             (ts, te) := _j2_span_trim(tp, best + 2, be)
-            if _j2_span_starts(tp, ts, te, "if ") {
-                (end_op, end_after) := _j2_find_block_end_span(tp, be + 2, end, "if ", "endif")
+            if te - ts >= 3 and unsafe { ptr_read_u8(tp, ts) == 105 and ptr_read_u8(tp, ts + 1) == 102 and ptr_read_u8(tp, ts + 2) == 32 } {
+                (end_op, end_after, first_alt) := _j2_find_if_end_span(tp, be + 2, end)
                 if end_op < 0 { i = be + 2; continue }
                 mut taken := false
-                if _j2_eval_cond_span(ctx, lp, tp, ts + 3, te, 0) {
-                    mut b_end := end_op
-                    mut scan := be + 2
-                    mut nd := 0
-                    while scan < end_op {
-                        op2 := _j2_span_find2(tp, scan, end_op, 123, 37)
-                        if op2 < 0 { break }
-                        tc2 := _j2_span_find2(tp, op2 + 2, end_op, 37, 125)
-                        if tc2 < 0 { break }
-                        (tts, tte) := _j2_span_trim(tp, op2 + 2, tc2)
-                        if _j2_span_starts(tp, tts, tte, "if ") { nd += 1 }
-                        else if _j2_span_eq(tp, tts, tte, "endif") { nd -= 1 }
-                        else if nd == 0 and (_j2_span_eq(tp, tts, tte, "else") or _j2_span_starts(tp, tts, tte, "elif ")) {
-                            b_end = op2; break
-                        }
-                        scan = tc2 + 2
-                    }
+                if _j2_eval_cond_span(ctx.vars, lp, tp, ts + 3, te, 0) {
+                    b_end := if first_alt >= 0 { first_alt } else { end_op }
                     _j2_render_span(tmpl, tp, be + 2, b_end, mut ctx, lp, mut out, depth + 1)
                     taken = true
                 }
-                if not taken {
-                    mut scan := be + 2
+                if not taken and first_alt >= 0 {
+                    mut scan := first_alt
                     mut nd := 0
                     while scan < end_op and not taken {
                         op2 := _j2_span_find2(tp, scan, end_op, 123, 37)
@@ -915,7 +1002,7 @@ fn _j2_render_span(tmpl: str, tp: i64, start: i64, end: i64, mut ctx: J2Context,
                             mut match_branch := false
                             if _j2_span_eq(tp, tts, tte, "else") { match_branch = true }
                             else if _j2_span_starts(tp, tts, tte, "elif ") {
-                                match_branch = _j2_eval_cond_span(ctx, lp, tp, tts + 5, tte, 0)
+                                match_branch = _j2_eval_cond_span(ctx.vars, lp, tp, tts + 5, tte, 0)
                             }
                             if match_branch {
                                 mut b_end := end_op

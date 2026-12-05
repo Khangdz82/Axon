@@ -126,6 +126,9 @@ fn tls_ctx_set_insecure_skip_verify(ctx: TlsCtx) -> bool {
 }
 
 fn tls_ctx_server(cert_pem_path: str, key_pem_path: str) -> TlsCtx ! i64 {
+    if str_len(cert_pem_path) == 0 or str_len(key_pem_path) == 0 or str_find_byte(cert_pem_path, 0, 0) >= 0 or str_find_byte(key_pem_path, 0, 0) >= 0 {
+        return err(-106)
+    }
     api := tls_load_openssl() or return
     meth := ffi_call0(api.fn_tls_server_method)
     if meth == 0 { return err(-104) }
@@ -182,8 +185,10 @@ fn tls_ctx_set_alpn_h2(ctx: TlsCtx) -> bool {
 }
 
 fn tls_wrap_client(ctx: TlsCtx, sock: TcpStream, sni_host: str) -> TlsStream ! i64 {
-    // Fail closed (CWE-297): require non-empty NUL-free `sni_host` for hostname verification
-    if str_len(sni_host) == 0 or str_find_byte(sni_host, 0, 0) >= 0 { return err(-114) }
+    // Fail closed (CWE-297 / CWE-113): require non-empty printable ASCII hostname without NUL, CR/LF, whitespace, or slashes
+    if not tls_is_safe_http_token(sni_host) or str_len(sni_host) > 255 or str_find_byte(sni_host, 47, 0) >= 0 or str_find_byte(sni_host, 92, 0) >= 0 {
+        return err(-114)
+    }
     ssl := ffi_call1(ctx.api.fn_ssl_new, ctx.handle)
     if ssl == 0 { return err(-110) }
     sh := ffi_cstr(sni_host)
@@ -449,6 +454,7 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
         out := buf_new(65536)
         mut out_cap := 65536
         mut out_buf := out
+        mut resp_too_large := false
         if ok_r {
             st_box := ffi_alloc(8)
             sz_box := ffi_alloc(8)
@@ -476,7 +482,7 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
                     got := ffi_read_u32_le(rd_box, 0)
                     if got <= 0 { break }
                     cur_len := buf_len(out_buf)
-                    if cur_len + got > max_resp_cap { break }
+                    if got > max_resp_cap - cur_len { resp_too_large = true; break }
                     if cur_len + got > out_cap {
                         mut new_cap := out_cap * 2
                         while new_cap < cur_len + got { new_cap = new_cap * 2 }
@@ -511,6 +517,10 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
             buf_free(move out_buf)
             return err(-132)
         }
+        if resp_too_large {
+            buf_free(move out_buf)
+            return err(-135)
+        }
         return ok(HttpsResponse(status = status_code, body = buf_to_owned_str(move out_buf)))
     }
 
@@ -519,8 +529,9 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
     sock := tcp_connect(host, port) or return _tls_https_fail_ctx(ctx, -131)
     _ := tcp_set_timeout_ms(sock, 30000)
     ts := tls_wrap_client(ctx, sock, host) or return _tls_https_fail_sock(ctx, sock, -133)
-    req := buf_new(str_len(method) + str_len(host) + str_len(path) + str_len(headers) + str_len(body) + 256)
-    buf_push_str(req, f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n")
+    host_hdr := if port == 443 { host } else { f"{host}:{port}" }
+    req := buf_new(str_len(method) + str_len(host_hdr) + str_len(path) + str_len(headers) + str_len(body) + 256)
+    buf_push_str(req, f"{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n")
     if str_len(headers) > 0 { buf_push_str(req, headers); buf_push_str(req, "\r\n") }
     if str_len(body) > 0 { buf_push_str(req, f"Content-Length: {str_len(body)}\r\n") }
     buf_push_str(req, "\r\n")
@@ -535,12 +546,13 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
     max_ssl_cap := 4194304
     mut ssl_cap := 65536
     mut raw_resp := buf_new(ssl_cap)
+    mut ssl_too_large := false
     while true {
         ch := tls_read(ts, 4096) or buf_new(0)
         cl := buf_len(ch)
         if cl <= 0 { buf_free(move ch); break }
         cur_l := buf_len(raw_resp)
-        if cur_l + cl > max_ssl_cap { buf_free(move ch); break }
+        if cl > max_ssl_cap - cur_l { buf_free(move ch); ssl_too_large = true; break }
         if cur_l + cl > ssl_cap {
             mut nc := ssl_cap * 2
             while nc < cur_l + cl { nc = nc * 2 }
@@ -564,6 +576,10 @@ fn https_request(method: str, host: str, port: i64, path: str, headers: str = ""
     }
     tls_close(ts)
     tls_ctx_free(ctx)
+    if ssl_too_large {
+        buf_free(move raw_resp)
+        return err(-135)
+    }
     full := buf_to_owned_str(move raw_resp)
     // Parse HTTP/1.1 status code & strip response headers properly (fail closed if truncated/missing HTTP status line!)
     if not str_starts_with(full, "HTTP/1.") { return err(-134) }
@@ -611,7 +627,7 @@ fn tls_ctx_require_tls13(ctx: TlsCtx) -> bool {
 // Configures mutual TLS (mTLS) client certificate & private key on a client TlsCtx.
 fn tls_ctx_set_client_cert(ctx: TlsCtx, cert_pem_path: str, key_pem_path: str) -> bool {
     if ctx.handle == 0 or ctx.api.fn_ctx_use_cert == 0 or ctx.api.fn_ctx_use_key == 0 { return false }
-    if str_len(cert_pem_path) == 0 or str_len(key_pem_path) == 0 { return false }
+    if str_len(cert_pem_path) == 0 or str_len(key_pem_path) == 0 or str_find_byte(cert_pem_path, 0, 0) >= 0 or str_find_byte(key_pem_path, 0, 0) >= 0 { return false }
     cc := ffi_cstr(cert_pem_path)
     ck := ffi_cstr(key_pem_path)
     if cc == 0 or ck == 0 {

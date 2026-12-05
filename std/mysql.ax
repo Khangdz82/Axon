@@ -262,11 +262,13 @@ fn mysql_connect(host: str, port: i64, user: str, password: str, database: str) 
     buf_push(resp, buf_len(tok))
     ri = 0
     while ri < buf_len(tok) { buf_push(resp, buf_get(tok, ri)); ri += 1 }
+    _my_wipe_bytes(tok)
     buf_free(move tok)
     if str_len(database) > 0 { buf_push_str(resp, database); buf_push(resp, 0) }
     buf_push_str(resp, "mysql_native_password"); buf_push(resp, 0)
 
     sent := _my_send_pkt(sock, 1, resp)
+    _my_wipe_bytes(resp)
     buf_free(move resp)
     if not sent { tcp_close(sock); return err(-402) }
 
@@ -303,11 +305,8 @@ fn mysql_query(conn: MysqlConn, sql: str) -> MysqlResult ! i64 {
         buf_free(move first)
         return err(-411)
     }
-    cell_data := buf_new(65536)
-    cell_offs := ibuf_new(4096)
-    cell_lens := ibuf_new(4096)
     tag := buf_get(first, 0)
-    if tag == 0x00 { // OK Packet
+    if tag == 0x00 { // OK Packet (zero ResultSet buffer allocation — saves 131 KB per DML query!)
         pbox := ibuf_new(2); ibuf_push(pbox, 1)
         aff := _my_read_lenenc(first, pbox)
         lid := _my_read_lenenc(first, pbox)
@@ -315,10 +314,10 @@ fn mysql_query(conn: MysqlConn, sql: str) -> MysqlResult ! i64 {
         return ok(MysqlResult(
             col_count = 0, row_count = 0, affected_rows = aff, last_insert_id = lid,
             ok_flag = true, err_code = 0, err_msg = "",
-            cell_data = cell_data, cell_offs = cell_offs, cell_lens = cell_lens
+            cell_data = buf_new(1), cell_offs = ibuf_new(1), cell_lens = ibuf_new(1)
         ))
     }
-    if tag == 0xFF { // ERR Packet
+    if tag == 0xFF { // ERR Packet (zero ResultSet buffer allocation!)
         mut ec := 0
         if flen >= 3 {
             ec = buf_get(first, 1) | (buf_get(first, 2) << 8)
@@ -331,7 +330,7 @@ fn mysql_query(conn: MysqlConn, sql: str) -> MysqlResult ! i64 {
         return ok(MysqlResult(
             col_count = 0, row_count = 0, affected_rows = 0, last_insert_id = 0,
             ok_flag = false, err_code = ec, err_msg = em,
-            cell_data = cell_data, cell_offs = cell_offs, cell_lens = cell_lens
+            cell_data = buf_new(1), cell_offs = ibuf_new(1), cell_lens = ibuf_new(1)
         ))
     }
 
@@ -341,9 +340,12 @@ fn mysql_query(conn: MysqlConn, sql: str) -> MysqlResult ! i64 {
     buf_free(move first)
     if ncols <= 0 or ncols > 4096 {
         buf_free(move pbox)
-        buf_free(move cell_data); buf_free(move cell_offs); buf_free(move cell_lens)
         return err(-413)
     }
+
+    cell_data := buf_new(65536)
+    cell_offs := ibuf_new(4096)
+    cell_lens := ibuf_new(4096)
 
     // Read `ncols` ColumnDefinition41 packets + intermediate EOF packet
     mut ci := 0
@@ -358,16 +360,41 @@ fn mysql_query(conn: MysqlConn, sql: str) -> MysqlResult ! i64 {
         ci += 1
     }
     eof1 := _my_recv_pkt(conn.sock) or buf_new(0)
+    if buf_len(eof1) > 0 and buf_get(eof1, 0) == 0xFF {
+        mut ec := if buf_len(eof1) >= 3 { buf_get(eof1, 1) | (buf_get(eof1, 2) << 8) } else { 0 }
+        mut ms := 3
+        if buf_len(eof1) > 9 and buf_get(eof1, 3) == 35 { ms = 9 }
+        em := if buf_len(eof1) > ms { "" + buf_slice_str(eof1, ms, buf_len(eof1)) } else { "" }
+        buf_free(move eof1); buf_free(move pbox)
+        return ok(MysqlResult(
+            col_count = 0, row_count = 0, affected_rows = 0, last_insert_id = 0,
+            ok_flag = false, err_code = ec, err_msg = em,
+            cell_data = cell_data, cell_offs = cell_offs, cell_lens = cell_lens
+        ))
+    }
     buf_free(move eof1)
 
     // Read Text ResultSet Rows until EOF (`0xFE` with len < 9) or ERR (`0xFF`)
     mut nrows := 0
+    mut res_ok := true
+    mut res_ec := 0
+    mut res_em := ""
     mut guard := 0
     while guard < 100000 {
         guard += 1
         rp := _my_recv_pkt(conn.sock) or buf_new(0)
         rlen := buf_len(rp)
-        if rlen == 0 or (buf_get(rp, 0) == 0xFE and rlen < 9) or buf_get(rp, 0) == 0xFF {
+        if rlen == 0 or (buf_get(rp, 0) == 0xFE and rlen < 9) {
+            buf_free(move rp)
+            break
+        }
+        if buf_get(rp, 0) == 0xFF {
+            // Propagate mid-stream server ERR instead of silently returning ok_flag=true (CWE-20)
+            res_ok = false
+            if rlen >= 3 { res_ec = buf_get(rp, 1) | (buf_get(rp, 2) << 8) }
+            mut ms := 3
+            if rlen > 9 and buf_get(rp, 3) == 35 { ms = 9 }
+            if rlen > ms { res_em = "" + buf_slice_str(rp, ms, rlen) }
             buf_free(move rp)
             break
         }
@@ -388,10 +415,12 @@ fn mysql_query(conn: MysqlConn, sql: str) -> MysqlResult ! i64 {
                     mut copy_n := avail
                     if copy_n > rem_cd { copy_n = rem_cd }
                     ibuf_push(cell_lens, copy_n)
-                    mut k := 0
-                    while k < copy_n {
-                        buf_push(cell_data, buf_get(rp, cur + k))
-                        k += 1
+                    if copy_n > 0 {
+                        unsafe {
+                            cd_cur := buf_len(cell_data)
+                            mem_copy((cell_data as i64) + 16 + cd_cur, (rp as i64) + 16 + cur, copy_n)
+                            ptr_write_i64(cell_data as i64, 0, cd_cur + copy_n)
+                        }
                     }
                     ibuf_set(pbox, 0, cur + avail)
                 }
@@ -404,7 +433,7 @@ fn mysql_query(conn: MysqlConn, sql: str) -> MysqlResult ! i64 {
     buf_free(move pbox)
     return ok(MysqlResult(
         col_count = ncols, row_count = nrows, affected_rows = 0, last_insert_id = 0,
-        ok_flag = true, err_code = 0, err_msg = "",
+        ok_flag = res_ok, err_code = res_ec, err_msg = res_em,
         cell_data = cell_data, cell_offs = cell_offs, cell_lens = cell_lens
     ))
 }
