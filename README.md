@@ -155,7 +155,7 @@ Compilation aborted for `examples/systems/capability_sandbox_demo/blocked_supply
 .\bin\axc.exe check --json examples/basics/flow_syntax_showcase.ax
 
 # Built-in @test runner
-.\bin\axc.exe test tests/pass/75_axon_flow_easy_syntax.ax
+.\bin\axc.exe test tests/pass/core_flow_syntax.ax
 
 # Hardened production build (-O3, overflow/integrity --shield, debug info, symbol map)
 .\bin\axc.exe build examples/basics/flow_syntax_showcase.ax -O3 --shield -g --emit-map -o app.exe

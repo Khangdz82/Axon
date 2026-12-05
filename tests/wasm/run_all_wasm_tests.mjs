@@ -13,22 +13,22 @@ const maxWorkers = Math.max(4, Math.min(cpus().length, 12));
 
 // Known native-host-only tests requiring OS DLLs (sqlite3/msvcrt/Direct2D/SharedMem), TCP sockets, or child `axc.exe` subprocesses
 const NATIVE_ONLY = new Set([
-  "14_v7_multicore_par_iocp.ax",
-  "18_v7_cimport_ffi_dll.ax",
-  "21_v8_tooling_lsp_repl.ax",
-  "37_security_audit_fixes.ax",
-  "43_web_ui_fidelity_and_sec.ax",
-  "52_hostile_zero_trust_suite.ax",
-  "54_python_stdlib_and_ai_harness_hostile.ax",
-  "54_sec_test_library_suite.ax",
-  "54_v1_2_ds_math_auth_db_ir.ax",
-  "55_threading_socket_requests_hostile.ax",
-  "57_frame_pure_blake2b_vram_cache.ax",
-  "60_extern_callback_abi_and_audio.ax",
-  "60_phase3_fonts_3d_tex_aot_full_suite.ax",
-  "61_security_phase4_hostile.ax",
-  "61_ultra_perf_fidelity_deep_sec_audit.ax",
-  "66_in_process_jit_hot_reload.ax",
+  "systems_multicore_par_iocp.ax",
+  "ffi_cimport_dll.ax",
+  "tooling_lsp_repl.ax",
+  "sec_audit_fixes.ax",
+  "ui_web_fidelity_and_sec.ax",
+  "sec_hostile_zero_trust.ax",
+  "stdlib_python_ai_harness_hostile.ax",
+  "sec_test_library_suite.ax",
+  "stdlib_ds_math_auth_db_ir.ax",
+  "async_threading_socket_requests_hostile.ax",
+  "frame_pure_blake2b_vram_cache.ax",
+  "ffi_extern_callback_abi_audio.ax",
+  "ui_fonts_3d_tex_aot_suite.ax",
+  "sec_hardening_hostile_round4.ax",
+  "ui_perf_fidelity_deep_sec_audit.ax",
+  "jit_in_process_hot_reload.ax",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {

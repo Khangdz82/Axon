@@ -88,8 +88,8 @@ It covers deep semiconductor register interfaces, bare-metal IoT microcontroller
 ## 4. Verification & Testing
 Execute test suite:
 ```powershell
-.\bin\axc.exe test tests/pass/28_semiconductor_iot_hardware.ax
-.\bin\axc.exe test tests/pass/29_ultra_low_bit_quant_1_to_16bit.ax
-.\bin\axc.exe test tests/pass/30_full_ai_libraries_suite.ax
+.\bin\axc.exe test tests/pass/systems_semiconductor_iot.ax
+.\bin\axc.exe test tests/pass/ai_quantization_1_to_16bit.ax
+.\bin\axc.exe test tests/pass/ai_libraries_suite.ax
 ```
 All 16 test functions pass with 0 errors, 0 runtime dependencies, and 0 memory leaks under Perceus Linear RC.

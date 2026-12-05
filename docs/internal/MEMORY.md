@@ -184,12 +184,12 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 .\bin\axc.exe check --json path/to/file.ax
 
 # 2. Comprehensive v1.2.1 core, security & UI/Web verification suites
-.\bin\axc.exe run tests/pass/54_v1_2_ds_math_auth_db_ir.ax
-.\bin\axc.exe run --shield tests/pass/54_v1_2_ds_math_auth_db_ir.ax
-.\bin\axc.exe run --simd=scalar tests/pass/54_v1_2_ds_math_auth_db_ir.ax
-.\bin\axc.exe run tests/pass/63_pkg1_w3c_js_dom_canvas2d_suite.ax
-.\bin\axc.exe run tests/pass/64_pkg2_css3_layout_table_gpu_suite.ax
-.\bin\axc.exe run tests/pass/65_pkg3_html5_controls_tailwind_full_suite.ax
+.\bin\axc.exe run tests/pass/stdlib_ds_math_auth_db_ir.ax
+.\bin\axc.exe run --shield tests/pass/stdlib_ds_math_auth_db_ir.ax
+.\bin\axc.exe run --simd=scalar tests/pass/stdlib_ds_math_auth_db_ir.ax
+.\bin\axc.exe run tests/pass/ui_w3c_js_dom_canvas2d_suite.ax
+.\bin\axc.exe run tests/pass/ui_css3_layout_table_gpu_suite.ax
+.\bin\axc.exe run tests/pass/ui_html5_controls_tailwind_suite.ax
 
 # 3. `axon-anything` v1.2.1 porting harness (8-Stage Zero-Drift, 10x-Speedup Pipeline)
 #    Workflow: ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL
@@ -221,11 +221,11 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 ## Security Hardening & Compiler Soundness Ledger (`roadmap/axon-world-top-strategy`, Phases 1–6)
 
 - **Hardening Summary (`compiler_ax/` & `std/`):**
-  1. **Phase 1 (`4affc6c`):** Closed `tensor_ptr` `E0503` unsafe gap, all 5 `axpm` `E0504` capability sandbox bypasses + `# caps = ["all"]` smuggling, LSP `didSave` host file read, `pkg_mcp` CMDi/path traversal, HTTP smuggling, Auth/HKDF/Argon2id/TOTP/RBAC/JWT/SSRF/DoS bugs (`tests/pass/58_security_hardening_v2_hostile.ax`).
-  2. **Phase 2 (`06d3f20`):** Bounded `parser.ax` `match` arms (`1024`)/OR-patterns (`256`)/bindings (`64`), restricted all 12 `.ax`-only MCP tools via `mcp_is_safe_ax_path` + `axon_eval` length/control-char cap, added single-resolution DNS-rebinding SSRF guards (`tcp_connect_public`, `socket_create_connection_public`, `net_host_resolves_public`, `sock_host_resolves_public`), hardened `redis.ax`/`kv_acid.ax`/`postgres.ax`/`mysql.ax`/`sqlite.ax`, and eliminated remaining unchecked `ffi_alloc`/`mem_alloc_aligned` CWE-476 NULL derefs across `std/` (`tests/pass/59_security_phase2_hostile.ax`).
-  3. **Phase 3 (`eee8385`):** Hardened `tls.ax` (NULL guards, WinHTTP TLS 1.2/1.3, 30s timeouts, `REDIRECT_POLICY_NEVER`), `grpc.ax` (`grpc_connect_public`, `:authority` validation, protobuf field-0 rejection, single-stream lock, response msg sanitization), `ws.ax` (reserved opcodes + overflow-safe length), `ai_serve.ax` (15s `SO_RCVTIMEO`/`SO_SNDTIMEO` anti-Slowloris + NUL/TE rejection), `csv.ax` (dynamic growth to 1M cells), `json_dom.ax` (serializer depth `<= 128`), `vllm.ax` (block leak fix) (`tests/pass/60_security_phase3_hostile.ax`).
-  4. **Phase 4 (`5a60336`):** Added Linux `getrandom` & macOS `arc4random_buf` OS CSPRNG + zeroize to `uuid.ax` (`uuid_v4`/`uuid_v7`/MCP sessions), CSPRNG profile dirs + `ffi_cstr` NULL guards in `webview.ax`, `javascript:`/`vbscript:`/`data:text/html` `src` stripping in `html.ax`, `shutil.ax` NULL guard, `sec_oracle.ax` CSPRNG temp names (`tests/pass/61_security_phase4_hostile.ax`).
-  5. **Phase 5 (`36777da`):** Fixed `-O2`/`-O3` miscompilation where `ir_opt.ax` folded `if const_bool` into `nk_block()` and `codegen_x86_64.ax` / `codegen_arm64_rv64.ax` dropped it; wired `nk_block()` across `emit_stmt_ax`, `emit_expr_ax`, `arm_emit_stmt`, `arm_emit_expr`, `sema_perceus.ax`, and `ir_opt.ax`; bounded `parse_enum_decl`, `generics.ax`, and `axpm_v2.ax` buffers (`tests/pass/62_security_phase5_compiler_hostile.ax`).
+  1. **Phase 1 (`4affc6c`):** Closed `tensor_ptr` `E0503` unsafe gap, all 5 `axpm` `E0504` capability sandbox bypasses + `# caps = ["all"]` smuggling, LSP `didSave` host file read, `pkg_mcp` CMDi/path traversal, HTTP smuggling, Auth/HKDF/Argon2id/TOTP/RBAC/JWT/SSRF/DoS bugs (`tests/pass/sec_hardening_hostile_round1.ax`).
+  2. **Phase 2 (`06d3f20`):** Bounded `parser.ax` `match` arms (`1024`)/OR-patterns (`256`)/bindings (`64`), restricted all 12 `.ax`-only MCP tools via `mcp_is_safe_ax_path` + `axon_eval` length/control-char cap, added single-resolution DNS-rebinding SSRF guards (`tcp_connect_public`, `socket_create_connection_public`, `net_host_resolves_public`, `sock_host_resolves_public`), hardened `redis.ax`/`kv_acid.ax`/`postgres.ax`/`mysql.ax`/`sqlite.ax`, and eliminated remaining unchecked `ffi_alloc`/`mem_alloc_aligned` CWE-476 NULL derefs across `std/` (`tests/pass/sec_hardening_hostile_round2.ax`).
+  3. **Phase 3 (`eee8385`):** Hardened `tls.ax` (NULL guards, WinHTTP TLS 1.2/1.3, 30s timeouts, `REDIRECT_POLICY_NEVER`), `grpc.ax` (`grpc_connect_public`, `:authority` validation, protobuf field-0 rejection, single-stream lock, response msg sanitization), `ws.ax` (reserved opcodes + overflow-safe length), `ai_serve.ax` (15s `SO_RCVTIMEO`/`SO_SNDTIMEO` anti-Slowloris + NUL/TE rejection), `csv.ax` (dynamic growth to 1M cells), `json_dom.ax` (serializer depth `<= 128`), `vllm.ax` (block leak fix) (`tests/pass/sec_hardening_hostile_round3.ax`).
+  4. **Phase 4 (`5a60336`):** Added Linux `getrandom` & macOS `arc4random_buf` OS CSPRNG + zeroize to `uuid.ax` (`uuid_v4`/`uuid_v7`/MCP sessions), CSPRNG profile dirs + `ffi_cstr` NULL guards in `webview.ax`, `javascript:`/`vbscript:`/`data:text/html` `src` stripping in `html.ax`, `shutil.ax` NULL guard, `sec_oracle.ax` CSPRNG temp names (`tests/pass/sec_hardening_hostile_round4.ax`).
+  5. **Phase 5 (`36777da`):** Fixed `-O2`/`-O3` miscompilation where `ir_opt.ax` folded `if const_bool` into `nk_block()` and `codegen_x86_64.ax` / `codegen_arm64_rv64.ax` dropped it; wired `nk_block()` across `emit_stmt_ax`, `emit_expr_ax`, `arm_emit_stmt`, `arm_emit_expr`, `sema_perceus.ax`, and `ir_opt.ax`; bounded `parse_enum_decl`, `generics.ax`, and `axpm_v2.ax` buffers (`tests/pass/sec_compiler_hostile_audit.ax`).
   6. **Phase 6 (`410bf42`):** Replaced shell-interpolated `terminal.sendText` with zero-shell `vscode.ProcessExecution` + `vscode.workspace.isTrusted` gating in `editors/vscode-axon/src/extension.ts`, added strict CSP + disabled `#code=` auto-execution in `playground/index.html`, guarded `--uninstall`/`-Uninstall` root/home deletion in `install.sh`/`install.ps1` and semver `-Version` in `tools/package_dist.ps1`.
 - **Mandatory Engineering Rules:**
   - Any AST walker handling `nk_unsafe_block()` MUST also handle `nk_block()` (produced by `ir_opt.ax` dead-branch folding).
