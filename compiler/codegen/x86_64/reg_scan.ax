@@ -1,0 +1,3000 @@
+// Axon x86-64 Codegen — LValues, Register Promotion, AST Pre-Scanner & Bounds Analysis
+// (`compiler/codegen/x86_64/reg_scan.ax`) - 100% Pure Axon, Zero External Toolchains.
+
+use compiler::frontend::ast
+use compiler::sema::pass_registry
+use compiler::middle::pgo_bolt
+use compiler::frontend::comptime
+use compiler::sema::perceus
+use compiler::linker::pe
+use compiler::linker::unix_bare
+use compiler::codegen::runtime
+use compiler::codegen::mc_peephole
+use compiler::codegen::mc_cfg
+use compiler::codegen::mc_relax
+use compiler::codegen::calls
+
+fn resolve_lval_ax(cg: CodegenCtx, vars: IntBuf, expr_nid: i64) -> i64 {
+    if expr_nid <= 0 {
+        return 0
+    }
+    k := ast_kind(cg.nodes, expr_nid)
+    if k == nk_ident() {
+        soff := ast_get(cg.nodes, expr_nid, 1)
+        slen := ast_get(cg.nodes, expr_nid, 2)
+        vb := cg_var_find(cg.pool, vars, soff, slen)
+        if vb < 0 {
+            return 0
+        }
+        vslot := ibuf_get(vars, vb + 2)
+        if vslot <= 0 {
+            return 0
+        }
+        vty := ibuf_get(vars, vb + 3)
+        return (vslot << 44) | (vty & 0xFFFFFFFF)
+    }
+    if k == nk_field() {
+        blv := resolve_lval_ax(cg, vars, ast_get(cg.nodes, expr_nid, 1))
+        if blv == 0 {
+            return 0
+        }
+        bslot := ushr64(blv, 44)
+        boff := (ushr64(blv, 32)) & 0xFFF
+        bty := blv & 0xFFFFFFFF
+        if bty == ty_mat4() {
+            fsoff := ast_get(cg.nodes, expr_nid, 2)
+            fslen := ast_get(cg.nodes, expr_nid, 3)
+            if pool_str_eq_lit(cg.pool, fsoff, fslen, "c0") { return (bslot << 44) | ((boff + 0) << 32) | (ty_vec4() & 0xFFFFFFFF) }
+            if pool_str_eq_lit(cg.pool, fsoff, fslen, "c1") { return (bslot << 44) | ((boff + 2) << 32) | (ty_vec4() & 0xFFFFFFFF) }
+            if pool_str_eq_lit(cg.pool, fsoff, fslen, "c2") { return (bslot << 44) | ((boff + 4) << 32) | (ty_vec4() & 0xFFFFFFFF) }
+            if pool_str_eq_lit(cg.pool, fsoff, fslen, "c3") { return (bslot << 44) | ((boff + 6) << 32) | (ty_vec4() & 0xFFFFFFFF) }
+        }
+        if ty_tag(bty) == 10 {
+            if is_std430_struct(cg.sym, ty_pay(bty)) {
+                return 0
+            }
+            fsoff := ast_get(cg.nodes, expr_nid, 2)
+            fslen := ast_get(cg.nodes, expr_nid, 3)
+            fo := find_struct_field(cg.pool, cg.sym, ty_pay(bty), fsoff | (fslen << 32))
+            if fo >= 0 {
+                f_slot_off := ibuf_get(cg.sym, fo + 2)
+                f_ty := ibuf_get(cg.sym, fo + 3)
+                return (bslot << 44) | ((boff + f_slot_off) << 32) | (f_ty & 0xFFFFFFFF)
+            }
+        }
+        return 0
+    }
+    if k == nk_tuple_idx() {
+        blv := resolve_lval_ax(cg, vars, ast_get(cg.nodes, expr_nid, 1))
+        if blv == 0 {
+            return 0
+        }
+        bslot := ushr64(blv, 44)
+        boff := (ushr64(blv, 32)) & 0xFFF
+        bty := blv & 0xFFFFFFFF
+        target_idx := ast_get(cg.nodes, expr_nid, 2)
+        if ty_tag(bty) == 14 {
+            doff := ty_pay(bty)
+            cnt := ibuf_get(cg.sym, doff)
+            mut off := 0
+            mut i := 0
+            while i < cnt {
+                et := ibuf_get(cg.sym, doff + 1 + i)
+                if i == target_idx {
+                    return (bslot << 44) | ((boff + off) << 32) | (et & 0xFFFFFFFF)
+                }
+                off += type_slots(cg.sym, et)
+                i += 1
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+// Phase 13: Resolves fields/tuples rooted at an implicit const-ref struct param (`vars[vb+2] < 0`).
+// Packed layout: `(ptr_slot << 44) | (sub_off << 32) | (field_ty & 0xFFFFFFFF)`
+fn resolve_indir_field_ax(cg: CodegenCtx, vars: IntBuf, expr_nid: i64) -> i64 {
+    if expr_nid <= 0 {
+        return 0
+    }
+    k := ast_kind(cg.nodes, expr_nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(cg.nodes, expr_nid, 1)
+        slen := ast_get(cg.nodes, expr_nid, 2)
+        vb := cg_var_find(cg.pool, vars, soff, slen)
+        if vb < 0 {
+            return 0
+        }
+        vslot := ibuf_get(vars, vb + 2)
+        if vslot >= 0 {
+            return 0
+        }
+        ptr_slot := 0 - vslot
+        vty := ibuf_get(vars, vb + 3)
+        vmeta := ibuf_get(vars, vb + 4)
+        mut base_sub := 0
+        if vmeta < 0 { base_sub = (0 - vmeta) - 1 }
+        return (ptr_slot << 44) | (base_sub << 32) | (vty & 0xFFFFFFFF)
+    }
+    if k == nk_field() {
+        blv := resolve_indir_field_ax(cg, vars, ast_get(cg.nodes, expr_nid, 1))
+        if blv == 0 {
+            return 0
+        }
+        pslot := ushr64(blv, 44)
+        boff := (ushr64(blv, 32)) & 0xFFF
+        bty := blv & 0xFFFFFFFF
+        if ty_tag(bty) == 10 {
+            fsoff := ast_get(cg.nodes, expr_nid, 2)
+            fslen := ast_get(cg.nodes, expr_nid, 3)
+            fo := find_struct_field(cg.pool, cg.sym, ty_pay(bty), fsoff | (fslen << 32))
+            if fo >= 0 {
+                f_slot_off := ibuf_get(cg.sym, fo + 2)
+                f_ty := ibuf_get(cg.sym, fo + 3)
+                return (pslot << 44) | ((boff + f_slot_off) << 32) | (f_ty & 0xFFFFFFFF)
+            }
+        }
+        return 0
+    }
+    if k == nk_tuple_idx() {
+        blv := resolve_indir_field_ax(cg, vars, ast_get(cg.nodes, expr_nid, 1))
+        if blv == 0 {
+            return 0
+        }
+        pslot := ushr64(blv, 44)
+        boff := (ushr64(blv, 32)) & 0xFFF
+        bty := blv & 0xFFFFFFFF
+        target_idx := ast_get(cg.nodes, expr_nid, 2)
+        if ty_tag(bty) == 14 {
+            doff := ty_pay(bty)
+            cnt := ibuf_get(cg.sym, doff)
+            mut off := 0
+            mut i := 0
+            while i < cnt {
+                et := ibuf_get(cg.sym, doff + 1 + i)
+                if i == target_idx {
+                    return (pslot << 44) | ((boff + off) << 32) | (et & 0xFFFFFFFF)
+                }
+                off += type_slots(cg.sym, et)
+                i += 1
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+fn resolve_indir_buf_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k != nk_field() and k != nk_tuple_idx() and k != nk_ident() and k != nk_move_ident() { return 0 }
+    ifl := resolve_indir_field_ax(cg, vars, nid)
+    if ifl != 0 {
+        fty := ifl & 0xFFFFFFFF
+        if fty == ty_intbuf() or fty == ty_bytebuf() { return ifl }
+    }
+    return 0
+}
+
+fn resolve_indir_str_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k != nk_field() and k != nk_tuple_idx() and k != nk_ident() and k != nk_move_ident() { return 0 }
+    ifl := resolve_indir_field_ax(cg, vars, nid)
+    if ifl != 0 {
+        fty := ifl & 0xFFFFFFFF
+        if fty == ty_str() or ty_tag(fty) == 12 { return ifl }
+    }
+    return 0
+}
+
+fn mc_load_from_indir_ptr(cg: CodegenCtx, ptr_slot: i64, sub_off: i64, dst_r3: i64, dst_hi: i64) {
+    c := cg.code
+    pr := cg_slot_reg(cg, ptr_slot)
+    disp := 0 - (sub_off * 8)
+    if pr > 0 {
+        mc_load_reg_from_base_disp(c, dst_r3, dst_hi, gpreg_hw(pr), gpreg_hi(pr), disp)
+    } else {
+        mc_rbp_slot(c, ((0x48 | ((dst_hi & 1) << 2)) << 16) | 0x8B00 | (dst_r3 & 7), ptr_slot, 0)
+        mc_load_reg_from_base_disp(c, dst_r3, dst_hi, dst_r3, dst_hi, disp)
+    }
+}
+
+fn mc_store_rax_to_indir_ptr(cg: CodegenCtx, ptr_slot: i64, sub_off: i64) {
+    c := cg.code
+    pr := cg_slot_reg(cg, ptr_slot)
+    disp := 0 - (sub_off * 8)
+    if pr > 0 {
+        mc_store_reg_to_base_disp(c, 0, 0, gpreg_hw(pr), gpreg_hi(pr), disp)
+    } else {
+        mc_load_rcx(c, ptr_slot, 0)
+        mc_store_reg_to_base_disp(c, 0, 0, 1, 0, disp)
+    }
+}
+
+fn mc_copy_slots_ax(cg: CodegenCtx, src_slot: i64, dst_slot: i64, slots: i64) {
+    if src_slot == dst_slot or slots <= 0 { return }
+    c := cg.code
+    overlaps := dst_slot < src_slot + slots and src_slot < dst_slot + slots
+    if (slots >= 6 or (ibuf_get(cg.sym, 35) == 4 and slots >= 4)) and not overlaps {
+        cg_pin_range(cg, src_slot, slots)
+        cg_pin_range(cg, dst_slot, slots)
+        mc_b2(c, 0x56, 0x57)
+        mc_rbp_slot(c, 0x488D06, src_slot, slots - 1)
+        mc_rbp_slot(c, 0x488D07, dst_slot, slots - 1)
+        mc_b1(c, 0xB9); mc_u32(c, slots)
+        mc_b3(c, 0xF3, 0x48, 0xA5)
+        mc_b2(c, 0x5F, 0x5E)
+        return
+    }
+    mut s := 0
+    while s < slots {
+        mc_load_rax(c, src_slot, s)
+        mc_store_rax(c, dst_slot, s)
+        s += 1
+    }
+}
+
+fn mc_zero_slots_ax(cg: CodegenCtx, dst_slot: i64, slots: i64) {
+    if slots <= 0 { return }
+    c := cg.code
+    if slots >= 6 or (ibuf_get(cg.sym, 35) == 4 and slots >= 4) {
+        cg_pin_range(cg, dst_slot, slots)
+        mc_b1(c, 0x57) // PUSH RDI
+        mc_rbp_slot(c, 0x488D07, dst_slot, slots - 1)
+        mc_b1(c, 0xB9); mc_u32(c, slots)
+        mc_b2(c, 0x31, 0xC0)
+        mc_b3(c, 0xF3, 0x48, 0xAB)
+        mc_b1(c, 0x5F) // POP RDI
+        return
+    }
+    mc_b2(c, 0x31, 0xC0)
+    mut s := 0
+    while s < slots {
+        mc_store_rax(c, dst_slot, s)
+        s += 1
+    }
+}
+
+// Copies `slots` qwords between descending stack `[RBP - slot*8 ..]` and ascending `[R8 + r8_off*8 ..]`, preserving `R8`!
+fn mc_copy_r8_slots_ax(cg: CodegenCtx, r8_off: i64, slot: i64, slots: i64, to_r8: bool) {
+    if slots <= 0 { return }
+    c := cg.code
+    if slots >= 6 or (ibuf_get(cg.sym, 35) == 4 and slots >= 4) {
+        cg_pin_range(cg, slot, slots)
+        mc_rbp_slot(c, 0x488D02, slot, 0) // LEA RDX, [RBP - slot*8]
+        mut sib_b := 0xC8                 // [R8 + RCX*8]
+        if r8_off != 0 {
+            d8 := r8_off * 8
+            if d8 >= -128 and d8 <= 127 { mc_b4(c, 0x4D, 0x8D, 0x48, d8 & 255) }
+            else { mc_b3(c, 0x4D, 0x8D, 0x88); mc_u32(c, d8) } // LEA R9, [R8 + d8]
+            sib_b = 0xC9                                       // [R9 + RCX*8]
+        }
+        mc_b2(c, 0x31, 0xC9) // XOR ECX, ECX
+        lp_r8 := buf_len(c)
+        if to_r8 {
+            mc_b3(c, 0x48, 0x8B, 0x02)         // MOV RAX, [RDX]
+            mc_b4(c, 0x49, 0x89, 0x04, sib_b)  // MOV [R8/R9 + RCX*8], RAX
+        } else {
+            mc_b4(c, 0x49, 0x8B, 0x04, sib_b)  // MOV RAX, [R8/R9 + RCX*8]
+            mc_b3(c, 0x48, 0x89, 0x02)         // MOV [RDX], RAX
+        }
+        mc_b4(c, 0x48, 0x83, 0xEA, 0x08)       // SUB RDX, 8
+        mc_b3(c, 0x48, 0xFF, 0xC1)             // INC RCX
+        if slots <= 127 { mc_b4(c, 0x48, 0x83, 0xF9, slots) }
+        else { mc_b3(c, 0x48, 0x81, 0xF9); mc_u32(c, slots) }
+        jb_r8 := mc_jcc8(c, 0x72)
+        cg_patch_jcc8(cg.code, cg.fixups, jb_r8, lp_r8)
+        return
+    }
+    mut s := 0
+    while s < slots {
+        if to_r8 {
+            mc_load_rax(c, slot, s)
+            mc_r8_store_rax(c, (r8_off + s) * 8)
+        } else {
+            mc_r8_load_rax(c, (r8_off + s) * 8)
+            mc_store_rax(c, slot, s)
+        }
+        s += 1
+    }
+}
+
+fn mc_copy_slots_to_indir_ax(cg: CodegenCtx, src_slot: i64, ptr_slot: i64, sub_off: i64, slots: i64) {
+    if slots <= 0 { return }
+    c := cg.code
+    if slots >= 6 or (ibuf_get(cg.sym, 35) == 4 and slots >= 4) {
+        cg_pin_range(cg, src_slot, slots)
+        pr := cg_slot_reg(cg, ptr_slot)
+        mc_b2(c, 0x56, 0x57)
+        if pr > 0 {
+            mc_b3(c, 0x48 | (gpreg_hi(pr) << 2), 0x89, 0xC7 | (gpreg_hw(pr) << 3))
+        } else {
+            mc_rbp_slot(c, 0x488B07, ptr_slot, 0)
+        }
+        d_end := (sub_off + slots - 1) * 8
+        if d_end > 0 {
+            if d_end <= 127 { mc_b4(c, 0x48, 0x83, 0xEF, d_end) }
+            else { mc_b3(c, 0x48, 0x81, 0xEF); mc_u32(c, d_end) }
+        }
+        mc_rbp_slot(c, 0x488D06, src_slot, slots - 1)
+        mc_b1(c, 0xB9); mc_u32(c, slots)
+        mc_b3(c, 0xF3, 0x48, 0xA5)
+        mc_b2(c, 0x5F, 0x5E)
+        return
+    }
+    mut s := 0
+    while s < slots {
+        mc_load_rax(c, src_slot, s)
+        mc_store_rax_to_indir_ptr(cg, ptr_slot, sub_off + s)
+        s += 1
+    }
+}
+
+fn mc_copy_indir_to_slots_ax(cg: CodegenCtx, ptr_slot: i64, sub_off: i64, dst_slot: i64, slots: i64) {
+    if slots <= 0 { return }
+    c := cg.code
+    if slots >= 6 or (ibuf_get(cg.sym, 35) == 4 and slots >= 4) {
+        cg_pin_range(cg, dst_slot, slots)
+        pr := cg_slot_reg(cg, ptr_slot)
+        mc_b2(c, 0x56, 0x57)
+        if pr > 0 {
+            mc_b3(c, 0x48 | (gpreg_hi(pr) << 2), 0x89, 0xC6 | (gpreg_hw(pr) << 3))
+        } else {
+            mc_rbp_slot(c, 0x488B06, ptr_slot, 0)
+        }
+        d_end := (sub_off + slots - 1) * 8
+        if d_end > 0 {
+            if d_end <= 127 { mc_b4(c, 0x48, 0x83, 0xEE, d_end) }
+            else { mc_b3(c, 0x48, 0x81, 0xEE); mc_u32(c, d_end) }
+        }
+        mc_rbp_slot(c, 0x488D07, dst_slot, slots - 1)
+        mc_b1(c, 0xB9); mc_u32(c, slots)
+        mc_b3(c, 0xF3, 0x48, 0xA5)
+        mc_b2(c, 0x5F, 0x5E)
+        return
+    }
+    mut s := 0
+    while s < slots {
+        mc_load_from_indir_ptr(cg, ptr_slot, sub_off + s, 0, 0)
+        mc_store_rax(c, dst_slot, s)
+        s += 1
+    }
+}
+
+fn mc_load_buf_handle_reg(cg: CodegenCtx, vars: IntBuf, nid: i64, dst_r3: i64) {
+    bsl := local_buf_slot_ax(cg, vars, nid)
+    if bsl > 0 {
+        pr := cg_slot_reg(cg, bsl)
+        if pr > 0 {
+            if dst_r3 == 0 { mc_mov_rax_gpreg(cg.code, pr) }
+            else           { mc_mov_rcx_gpreg(cg.code, pr) }
+            return
+        }
+        if dst_r3 == 0 { mc_load_rax(cg.code, bsl, 0) }
+        else           { mc_load_rcx(cg.code, bsl, 0) }
+        return
+    }
+    ifl := resolve_indir_buf_ax(cg, vars, nid)
+    mc_load_from_indir_ptr(cg, ushr64(ifl, 44), ushr64(ifl, 32) & 0xFFF, dst_r3, 0)
+}
+
+fn mc_load_str_slot_reg(cg: CodegenCtx, vars: IntBuf, nid: i64, word_off: i64, dst_r3: i64) {
+    ssl := local_str_slot_ax(cg, vars, nid)
+    if ssl > 0 {
+        if dst_r3 == 0 { mc_load_rax(cg.code, ssl, word_off) }
+        else if dst_r3 == 1 { mc_load_rcx(cg.code, ssl, word_off) }
+        else { mc_load_rdx(cg.code, ssl, word_off) }
+        return
+    }
+    ifl := resolve_indir_str_ax(cg, vars, nid)
+    mc_load_from_indir_ptr(cg, ushr64(ifl, 44), (ushr64(ifl, 32) & 0xFFF) + word_off, dst_r3, 0)
+}
+
+// Interns a `comptime` `IntBuf` or `ByteBuf` constant (`goff` in `cg.sym`) into `.rdata` as a zero-alloc buffer!
+fn cg_intern_ct_lut(cg: CodegenCtx, goff: i64) -> i64 {
+    icnt := ibuf_len(cg.interns) / 4
+    mut i := 0
+    while i < icnt {
+        base := i * 4
+        if ibuf_get(cg.interns, base) == 4 and ibuf_get(cg.interns, base + 1) == goff {
+            return ibuf_get(cg.interns, base + 3)
+        }
+        i += 1
+    }
+    while (buf_len(cg.rdata) & 7) != 0 {
+        buf_push(cg.rdata, 0)
+    }
+    roff := buf_len(cg.rdata)
+    rty := ibuf_get(cg.sym, goff + 2)
+    elen := ibuf_get(cg.sym, goff + 3)
+    lut_off := ibuf_get(cg.sym, goff + 5)
+    buf_push_u64(cg.rdata, elen)
+    buf_push_u64(cg.rdata, elen)
+    if rty == ty_intbuf() {
+        mut k := 0
+        while k < elen {
+            buf_push_u64(cg.rdata, ibuf_get(cg.sym, lut_off + k))
+            k += 1
+        }
+    } else {
+        mut k := 0
+        while k < elen {
+            buf_push(cg.rdata, buf_get(cg.pool, lut_off + k))
+            k += 1
+        }
+        buf_push(cg.rdata, 0)
+    }
+    ibuf_push(cg.interns, 4)
+    ibuf_push(cg.interns, goff)
+    ibuf_push(cg.interns, 0)
+    ibuf_push(cg.interns, roff)
+    return roff
+}
+
+fn emit_bounds_check_ax(cg: CodegenCtx, idx_slot: i64, tbl_slot: i64, idx_nid: i64) {
+    c := cg.code
+    mc_load_rax(c, idx_slot, 0)
+    mc_cmp_rax_slot(c, tbl_slot, 1)
+    cg_jmp_fn(cg, 0x83, h_sec_trap())
+}
+
+// Emits IEEE-754 `@nan_guard` check on `f64` bits in `RAX` (`(bits >> 52) & 0x7FF == 0x7FF` -> `h_nan_trap(line)`)
+fn emit_nan_guard_rax(cg: CodegenCtx) {
+    if (ibuf_get(cg.state, 18) & fnflag_nan_guard()) == 0 {
+        return
+    }
+    c := cg.code
+    mc_b3(c, 0x48, 0x89, 0xC2)       // MOV RDX, RAX
+    mc_b4(c, 0x48, 0xC1, 0xEA, 0x34) // SHR RDX, 52
+    mc_b2(c, 0x81, 0xE2); mc_u32(c, 0x7FF) // AND EDX, 0x7FF
+    mc_b2(c, 0x81, 0xFA); mc_u32(c, 0x7FF) // CMP EDX, 0x7FF
+    jne_ok := mc_jcc8(c, 0x75)
+    mc_b1(c, 0xB9); mc_u32(c, ibuf_get(cg.state, 20))
+    cg_call_fn(cg, h_nan_trap())
+    cg_patch_jcc8(cg.code, cg.fixups, jne_ok, buf_len(c))
+}
+
+fn stmt_has_break_or_cont_ax(nodes: IntBuf, extra: IntBuf, nid: i64) -> bool {
+    if nid <= 0 { return false }
+    k := ast_kind(nodes, nid)
+    if k == nk_continue() { return true }
+    if k == nk_while() or k == nk_for_range() or k == nk_par_for_range() or k == nk_for_each() or k == nk_par_for_each() {
+        return false
+    }
+    if k == nk_block() {
+        off := ast_get(nodes, nid, 1)
+        cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            if stmt_has_break_or_cont_ax(nodes, extra, ibuf_get(extra, off + i)) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == nk_if() {
+        if stmt_has_break_or_cont_ax(nodes, extra, ast_get(nodes, nid, 2)) { return true }
+        return stmt_has_break_or_cont_ax(nodes, extra, ast_get(nodes, nid, 3))
+    }
+    if k == nk_unsafe_block() {
+        return stmt_has_break_or_cont_ax(nodes, extra, ast_get(nodes, nid, 1))
+    }
+    return false
+}
+
+fn pow2_shift_ax(v: i64) -> i64 {
+    if v <= 0 or (v & (v - 1)) != 0 {
+        return -1
+    }
+    mut sh := 0
+    mut t := v
+    while t > 1 {
+        t = ushr64(t, 1)
+        sh += 1
+    }
+    return sh
+}
+
+fn ugt64(a: i64, b: i64) -> bool {
+    return (a ^ (1 << 63)) > (b ^ (1 << 63))
+}
+
+fn uge64(a: i64, b: i64) -> bool {
+    return (a ^ (1 << 63)) >= (b ^ (1 << 63))
+}
+
+// Hacker's Delight Fig 10-1: exact signed 64-bit magic multiplier `(M, s)` for any constant `d >= 3` (`d <= 2^62`).
+fn magic64_signed_div(d: i64, out_ms: IntBuf) {
+    t_m1 := 0x7FFFFFFFFFFFFFFF
+    rem_t := ((t_m1 % d) + 1) % d
+    anc := t_m1 - rem_t
+    mut p := 63
+    mut q1 := (t_m1 / anc) + (if (t_m1 % anc) + 1 == anc { 1 } else { 0 })
+    mut r1 := ((t_m1 % anc) + 1) % anc
+    mut q2 := (t_m1 / d) + (if (t_m1 % d) + 1 == d { 1 } else { 0 })
+    mut r2 := rem_t
+    while true {
+        p += 1
+        q1 = q1 +% q1
+        r1 = r1 +% r1
+        if uge64(r1, anc) {
+            q1 = q1 +% 1
+            r1 = r1 -% anc
+        }
+        q2 = q2 +% q2
+        r2 = r2 +% r2
+        if uge64(r2, d) {
+            q2 = q2 +% 1
+            r2 = r2 -% d
+        }
+        delta := d -% r2
+        if ugt64(q1, delta) or (q1 == delta and r1 != 0) {
+            break
+        }
+    }
+    ibuf_truncate(out_ms, 0)
+    ibuf_push(out_ms, q2 +% 1)
+    ibuf_push(out_ms, p - 64)
+}
+
+fn can_imm_binop_ax(op: i64, imm: i64) -> bool {
+    if op == op_shl() or op == op_shr() {
+        return imm >= 0 and imm <= 63
+    }
+    if op == op_div() or op == op_mod() {
+        return imm >= 1 and imm <= 0x3FFFFFFFFFFFFFFF
+    }
+    if op == op_mul() or op == op_wrap_mul() or op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() or op == op_bit_and() or op == op_bit_or() or op == op_bit_xor() or (op >= op_eq() and op <= op_gte()) {
+        return imm >= -2147483648 and imm <= 2147483647
+    }
+    return false
+}
+
+fn emit_rax_cmp_setcc(c: ByteBuf, op: i64) {
+    mut setcc := 0x94
+    if op == op_neq() { setcc = 0x95 }
+    else if op == op_lt() { setcc = 0x9C }
+    else if op == op_lte() { setcc = 0x9E }
+    else if op == op_gt() { setcc = 0x9F }
+    else if op == op_gte() { setcc = 0x9D }
+    mc_b3(c, 0x0F, setcc, 0xC0)
+    mc_b3(c, 0x0F, 0xB6, 0xC0)
+}
+
+fn emit_rax_op_imm(cg: CodegenCtx, op: i64, imm: i64) {
+    c := cg.code
+    if op == op_shl() {
+        if imm > 0 { mc_b4(c, 0x48, 0xC1, 0xE0, imm) }
+    } else if op == op_shr() {
+        if imm > 0 { mc_b4(c, 0x48, 0xC1, 0xF8, imm) }
+    } else if op == op_div() {
+        sh := pow2_shift_ax(imm)
+        if sh == 0 {
+            // x / 1 == x
+        } else if sh == 1 {
+            mc_b2(c, 0x48, 0x99)       // CQO (RDX = sign_mask)
+            mc_b3(c, 0x48, 0x29, 0xD0) // SUB RAX, RDX (add 1 if negative)
+            mc_b3(c, 0x48, 0xD1, 0xF8) // SAR RAX, 1
+        } else if sh >= 2 and sh <= 30 {
+            mask := imm - 1
+            mc_b2(c, 0x48, 0x99)       // CQO
+            if mask <= 127 {
+                mc_b4(c, 0x48, 0x83, 0xE2, mask)
+            } else {
+                mc_b3(c, 0x48, 0x81, 0xE2); mc_u32(c, mask)
+            }
+            mc_b3(c, 0x48, 0x01, 0xD0)       // ADD RAX, RDX
+            mc_b4(c, 0x48, 0xC1, 0xF8, sh)   // SAR RAX, sh
+        } else if sh >= 31 {
+            mc_b2(c, 0x48, 0x99)             // CQO
+            mc_b4(c, 0x48, 0xC1, 0xEA, 64 - sh) // SHR RDX, 64 - sh
+            mc_b3(c, 0x48, 0x01, 0xD0)       // ADD RAX, RDX
+            mc_b4(c, 0x48, 0xC1, 0xF8, sh)   // SAR RAX, sh
+        } else if imm >= 3 {
+            // Granlund-Montgomery signed 64-bit magic multiplier (replaces 40-90c IDIV with 4c IMUL!)
+            ms := ibuf_new(2)
+            magic64_signed_div(imm, ms)
+            mag := ibuf_get(ms, 0)
+            s_sh := ibuf_get(ms, 1)
+            buf_free(move ms)
+            mc_b3(c, 0x48, 0x89, 0xC1)       // MOV RCX, RAX
+            mc_b2(c, 0x48, 0xBA); mc_u64(c, mag) // MOVABS RDX, mag
+            mc_b3(c, 0x48, 0xF7, 0xEA)       // IMUL RDX
+            if mag < 0 {
+                mc_b3(c, 0x48, 0x01, 0xCA)   // ADD RDX, RCX
+            }
+            if s_sh > 0 {
+                mc_b4(c, 0x48, 0xC1, 0xFA, s_sh) // SAR RDX, s_sh
+            }
+            mc_b4(c, 0x48, 0xC1, 0xE9, 63)   // SHR RCX, 63
+            mc_b4(c, 0x48, 0x8D, 0x04, 0x0A) // LEA RAX, [RDX + RCX]
+        }
+    } else if op == op_mod() {
+        sh := pow2_shift_ax(imm)
+        if sh == 0 {
+            mc_b2(c, 0x31, 0xC0) // XOR EAX, EAX (x % 1 == 0)
+        } else if sh >= 1 and sh <= 31 {
+            mask := imm - 1
+            mc_b2(c, 0x48, 0x99)             // CQO (RDX = sign_mask)
+            mc_b4(c, 0x48, 0xC1, 0xEA, 64 - sh) // SHR RDX, 64 - sh (RDX = mask if <0 else 0)
+            mc_b3(c, 0x48, 0x01, 0xD0)       // ADD RAX, RDX
+            if mask <= 127 {
+                mc_b3(c, 0x83, 0xE0, mask) // AND EAX, mask (3B, zero-extends to RAX!)
+            } else {
+                mc_b1(c, 0x25); mc_u32(c, mask) // AND EAX, mask
+            }
+            mc_b3(c, 0x48, 0x29, 0xD0)       // SUB RAX, RDX
+        } else if sh >= 32 {
+            mc_b3(c, 0x48, 0x89, 0xC1)       // MOV RCX, RAX
+            mc_b2(c, 0x48, 0x99)             // CQO
+            mc_b4(c, 0x48, 0xC1, 0xEA, 64 - sh)
+            mc_b3(c, 0x48, 0x01, 0xD0)
+            mc_b4(c, 0x48, 0xC1, 0xF8, sh)
+            mc_b4(c, 0x48, 0xC1, 0xE0, sh)
+            mc_b3(c, 0x48, 0x29, 0xC1)       // SUB RCX, RAX
+            mc_b3(c, 0x48, 0x89, 0xC8)       // MOV RAX, RCX
+        } else if imm >= 3 {
+            ms := ibuf_new(2)
+            magic64_signed_div(imm, ms)
+            mag := ibuf_get(ms, 0)
+            s_sh := ibuf_get(ms, 1)
+            buf_free(move ms)
+            mc_b3(c, 0x48, 0x89, 0xC1)       // MOV RCX, RAX (save dividend n)
+            mc_b2(c, 0x48, 0xBA); mc_u64(c, mag) // MOVABS RDX, mag
+            mc_b3(c, 0x48, 0xF7, 0xEA)       // IMUL RDX
+            if mag < 0 {
+                mc_b3(c, 0x48, 0x01, 0xCA)   // ADD RDX, RCX
+            }
+            if s_sh > 0 {
+                mc_b4(c, 0x48, 0xC1, 0xFA, s_sh) // SAR RDX, s_sh
+            }
+            mc_b3(c, 0x48, 0x89, 0xD0)       // MOV RAX, RDX
+            mc_b4(c, 0x48, 0xC1, 0xE8, 63)   // SHR RAX, 63
+            mc_b3(c, 0x48, 0x01, 0xD0)       // ADD RAX, RDX (RAX = q)
+            if imm <= 127 {
+                mc_b4(c, 0x48, 0x6B, 0xC0, imm)
+            } else if imm <= 2147483647 {
+                mc_b3(c, 0x48, 0x69, 0xC0); mc_u32(c, imm)
+            } else {
+                mc_b2(c, 0x48, 0xBA); mc_u64(c, imm)
+                mc_b4(c, 0x48, 0x0F, 0xAF, 0xC2)
+            }
+            mc_b3(c, 0x48, 0x29, 0xC1)       // SUB RCX, RAX
+            mc_b3(c, 0x48, 0x89, 0xC8)       // MOV RAX, RCX
+        }
+    } else if op == op_mul() or op == op_wrap_mul() {
+        no_chk := op == op_wrap_mul() or ibuf_get(cg.state, 0) == 0
+        sh := pow2_shift_ax(imm)
+        if no_chk and imm == 1 {
+            // no-op
+        } else if no_chk and imm == 2 {
+            mc_b3(c, 0x48, 0x01, 0xC0) // ADD RAX, RAX
+        } else if no_chk and imm == 3 {
+            mc_b4(c, 0x48, 0x8D, 0x04, 0x40) // LEA RAX, [RAX + RAX*2]
+        } else if no_chk and imm == 5 {
+            mc_b4(c, 0x48, 0x8D, 0x04, 0x80) // LEA RAX, [RAX + RAX*4]
+        } else if no_chk and imm == 9 {
+            mc_b4(c, 0x48, 0x8D, 0x04, 0xC0) // LEA RAX, [RAX + RAX*8]
+        } else if no_chk and sh >= 2 and sh <= 62 {
+            mc_b4(c, 0x48, 0xC1, 0xE0, sh) // SHL RAX, sh
+        } else if imm >= -128 and imm <= 127 {
+            mc_b4(c, 0x48, 0x6B, 0xC0, imm & 255)
+        } else {
+            mc_b3(c, 0x48, 0x69, 0xC0)
+            mc_u32(c, imm)
+        }
+        if op == op_mul() and ibuf_get(cg.state, 0) == 1 {
+            cg_jmp_fn(cg, 0x80, h_sec_trap())
+        }
+    } else {
+        mut grp := 7
+        if op == op_add() or op == op_wrap_add() { grp = 0 }
+        else if op == op_bit_or() { grp = 1 }
+        else if op == op_bit_and() { grp = 4 }
+        else if op == op_sub() or op == op_wrap_sub() { grp = 5 }
+        else if op == op_bit_xor() { grp = 6 }
+
+        if grp == 7 and imm == 0 {
+            mc_b3(c, 0x48, 0x85, 0xC0)
+        } else if grp == 4 and imm == 255 {
+            mc_b3(c, 0x0F, 0xB6, 0xC0) // MOVZX EAX, AL (3B vs 6B `AND RAX, 0xFF`)
+        } else if grp == 4 and imm >= 0 and imm <= 127 {
+            mc_b3(c, 0x83, 0xE0, imm) // AND EAX, imm8 (3B, zero-extends to RAX)
+        } else if grp == 4 and imm > 127 and imm <= 2147483647 {
+            mc_b1(c, 0x25); mc_u32(c, imm) // AND EAX, imm32 (5B, zero-extends to RAX)
+        } else if imm >= -128 and imm <= 127 {
+            mc_b4(c, 0x48, 0x83, 0xC0 + (grp << 3), imm & 255)
+        } else {
+            mc_b2(c, 0x48, (grp << 3) | 5)
+            mc_u32(c, imm)
+        }
+        if (op == op_add() or op == op_sub()) and ibuf_get(cg.state, 0) == 1 {
+            cg_jmp_fn(cg, 0x80, h_sec_trap())
+        }
+        if op >= op_eq() and op <= op_gte() {
+            emit_rax_cmp_setcc(c, op)
+        }
+    }
+}
+
+fn emit_int_binop_imm_ax(cg: CodegenCtx, lslot: i64, op: i64, imm: i64) -> i64 {
+    if not can_imm_binop_ax(op, imm) { return -1 }
+    c := cg.code
+    dst := cg_alloc_slots(cg, 1)
+    mc_load_rax(c, lslot, 0)
+    emit_rax_op_imm(cg, op, imm)
+    mc_store_rax(c, dst, 0)
+    return dst
+}
+
+fn gpreg_hw(r: i64) -> i64 {
+    if r == 1 { return 3 }  // RBX
+    if r == 6 { return 6 }  // RSI (Win64 callee-saved)
+    if r == 7 { return 7 }  // RDI (Win64 callee-saved)
+    if r == 8 { return 2 }  // R10 (call-free volatile)
+    if r == 9 { return 3 }  // R11 (call-free volatile)
+    if r == 10 { return 0 } // R8  (call-free volatile)
+    return r + 2            // R12(2)->4 .. R15(5)->7
+}
+
+fn gpreg_hi(r: i64) -> i64 {
+    if r <= 1 or r == 6 or r == 7 { return 0 } // RBX, RSI, RDI
+    return 1                                   // R12..R15, R10, R11, R8
+}
+
+fn cg_max_gpr(cg: CodegenCtx) -> i64 {
+    if cg_is_win64(cg) { return 7 }
+    return 5
+}
+
+fn mc_load_gpreg(c: ByteBuf, slot: i64, r: i64) {
+    mc_rbp_slot(c, ((0x48 | (gpreg_hi(r) << 2)) << 16) | 0x8B00 | gpreg_hw(r), slot, 0)
+}
+
+fn mc_store_gpreg(c: ByteBuf, slot: i64, r: i64) {
+    mc_rbp_slot(c, ((0x48 | (gpreg_hi(r) << 2)) << 16) | 0x8900 | gpreg_hw(r), slot, 0)
+}
+
+fn mc_mov_rax_gpreg(c: ByteBuf, r: i64) {
+    mc_b3(c, 0x48 | gpreg_hi(r), 0x8B, 0xC0 | gpreg_hw(r))
+}
+
+fn mc_mov_gpreg_rax(c: ByteBuf, r: i64) {
+    mc_b3(c, 0x48 | gpreg_hi(r), 0x89, 0xC0 | gpreg_hw(r))
+}
+
+fn mc_mov_rcx_gpreg(c: ByteBuf, r: i64) {
+    mc_b3(c, 0x48 | gpreg_hi(r), 0x8B, 0xC8 | gpreg_hw(r))
+}
+
+fn mc_mov_rdx_gpreg(c: ByteBuf, r: i64) {
+    mc_b3(c, 0x48 | gpreg_hi(r), 0x8B, 0xD0 | gpreg_hw(r))
+}
+fn mc_mov_r8_gpreg(c: ByteBuf, r: i64) {
+    mc_b3(c, 0x4C | gpreg_hi(r), 0x8B, 0xC0 | gpreg_hw(r))
+}
+fn mc_mov_r9_gpreg(c: ByteBuf, r: i64) {
+    mc_b3(c, 0x4C | gpreg_hi(r), 0x8B, 0xC8 | gpreg_hw(r))
+}
+
+fn mc_mov_argreg_gpreg(c: ByteBuf, ridx: i64, r: i64) {
+    if ridx == 0 { mc_mov_rcx_gpreg(c, r) }
+    else if ridx == 1 { mc_mov_rdx_gpreg(c, r) }
+    else if ridx == 2 { mc_mov_r8_gpreg(c, r) }
+    else if ridx == 3 { mc_mov_r9_gpreg(c, r) }
+    else if ridx == 4 { mc_b3(c, 0x4C | gpreg_hi(r), 0x8B, 0xD0 | gpreg_hw(r)) }
+    else if ridx == 5 { mc_b3(c, 0x4C | gpreg_hi(r), 0x8B, 0xD8 | gpreg_hw(r)) }
+    else {
+        mc_mov_rax_gpreg(c, r)
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x6E)
+        mc_b1(c, 0xC0 | (((ridx - 6) & 7) << 3))
+    }
+}
+
+fn mc_mov_gpreg_argreg(c: ByteBuf, r: i64, ridx: i64) {
+    if ridx >= 6 {
+        mc_b4(c, 0x66, 0x48, 0x0F, 0x7E)
+        mc_b1(c, 0xC0 | (((ridx - 6) & 7) << 3))
+        mc_mov_gpreg_rax(c, r)
+        return
+    }
+    hi := gpreg_hi(r)
+    hw := gpreg_hw(r)
+    if ridx == 0 { mc_b3(c, 0x48 | hi, 0x89, 0xC8 | hw) }
+    else if ridx == 1 { mc_b3(c, 0x48 | hi, 0x89, 0xD0 | hw) }
+    else if ridx == 2 { mc_b3(c, 0x4C | hi, 0x89, 0xC0 | hw) }
+    else if ridx == 3 { mc_b3(c, 0x4C | hi, 0x89, 0xC8 | hw) }
+    else if ridx == 4 { mc_b3(c, 0x4C | hi, 0x89, 0xD0 | hw) }
+    else { mc_b3(c, 0x4C | hi, 0x89, 0xD8 | hw) }
+}
+
+fn mc_cmp_rax_gpreg(c: ByteBuf, r: i64) {
+    mc_b3(c, 0x48 | gpreg_hi(r), 0x3B, 0xC0 | gpreg_hw(r))
+}
+
+fn mc_cmp_gpreg_slot(c: ByteBuf, r: i64, slot: i64) {
+    mc_rbp_slot(c, ((0x48 | (gpreg_hi(r) << 2)) << 16) | 0x3B00 | gpreg_hw(r), slot, 0)
+}
+
+fn mc_cmp_gpreg_gpreg(c: ByteBuf, lr: i64, rr: i64) {
+    rex := 0x48 | (gpreg_hi(rr) << 2) | gpreg_hi(lr)
+    modrm := 0xC0 | (gpreg_hw(rr) << 3) | gpreg_hw(lr)
+    mc_b3(c, rex, 0x39, modrm)
+}
+
+fn mc_cmp_gpreg_imm(c: ByteBuf, r: i64, imm: i64) {
+    hi := gpreg_hi(r)
+    hw := gpreg_hw(r)
+    if imm == 0 {
+        mc_b3(c, 0x48 | (hi << 2) | hi, 0x85, 0xC0 | (hw << 3) | hw)
+    } else if imm >= -128 and imm <= 127 {
+        mc_b4(c, 0x48 | hi, 0x83, 0xF8 | hw, imm & 255)
+    } else {
+        mc_b3(c, 0x48 | hi, 0x81, 0xF8 | hw); mc_u32(c, imm)
+    }
+}
+
+fn mc_mov_gpreg_imm(c: ByteBuf, r: i64, imm: i64) {
+    hi := gpreg_hi(r)
+    hw := gpreg_hw(r)
+    if imm == 0 {
+        modrm := 0xC0 | (hw << 3) | hw
+        if hi != 0 { mc_b3(c, 0x45, 0x31, modrm) }
+        else       { mc_b2(c, 0x31, modrm) }
+    } else if imm > 0 and imm <= 2147483647 {
+        if hi != 0 { mc_b2(c, 0x41, 0xB8 | hw) }
+        else       { mc_b1(c, 0xB8 | hw) }
+        mc_u32(c, imm)
+    } else if imm >= -2147483648 and imm < 0 {
+        mc_b3(c, 0x48 | hi, 0xC7, 0xC0 | hw); mc_u32(c, imm)
+    } else {
+        mc_b2(c, 0x48 | hi, 0xB8 | hw); mc_u64(c, imm)
+    }
+}
+
+fn cg_find_hoisted_imm64(cg: CodegenCtx, val: i64) -> i64 {
+    fb := cg_fpromo_base(cg)
+    cnt := ibuf_get(cg.state, fb + 133)
+    mut i := 0
+    while i < cnt {
+        if ibuf_get(cg.state, fb + 135 + i * 2) == val {
+            return ibuf_get(cg.state, fb + 134 + i * 2)
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn unwrap_unsafe_expr_ax(nodes: IntBuf, nid: i64) -> i64 {
+    mut cur := nid
+    while cur > 0 and ast_kind(nodes, cur) == nk_unsafe_block() {
+        ub := ast_get(nodes, cur, 1)
+        if ub > 0 and ast_kind(nodes, ub) == nk_block() and ast_get(nodes, ub, 2) == 0 and ast_get(nodes, ub, 3) > 0 {
+            cur = ast_get(nodes, ub, 3)
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+fn mc_add_gpreg_slot(c: ByteBuf, r: i64, slot: i64) {
+    disp := mc_slot_disp(slot, 0)
+    mc_b2(c, 0x48 | (gpreg_hi(r) << 2), 0x03)
+    if disp >= -128 and disp <= 127 {
+        mc_b2(c, 0x45 | (gpreg_hw(r) << 3), disp & 255)
+    } else {
+        mc_b1(c, 0x85 | (gpreg_hw(r) << 3)); mc_u32(c, disp)
+    }
+}
+
+fn mc_align16_nop(c: ByteBuf) {
+    mut rem := (16 - (buf_len(c) & 15)) & 15
+    while rem > 0 {
+        if rem >= 9 {
+            mc_b4(c, 0x66, 0x0F, 0x1F, 0x84); mc_b1(c, 0x00); mc_u32(c, 0)
+            rem -= 9
+        } else if rem == 8 {
+            mc_b4(c, 0x0F, 0x1F, 0x84, 0x00); mc_u32(c, 0)
+            rem = 0
+        } else if rem == 7 {
+            mc_b3(c, 0x0F, 0x1F, 0x80); mc_u32(c, 0)
+            rem = 0
+        } else if rem == 6 {
+            mc_b4(c, 0x66, 0x0F, 0x1F, 0x44); mc_b2(c, 0x00, 0x00)
+            rem = 0
+        } else if rem == 5 {
+            mc_b4(c, 0x0F, 0x1F, 0x44, 0x00); mc_b1(c, 0x00)
+            rem = 0
+        } else if rem == 4 {
+            mc_b4(c, 0x0F, 0x1F, 0x40, 0x00)
+            rem = 0
+        } else if rem == 3 {
+            mc_b3(c, 0x0F, 0x1F, 0x00)
+            rem = 0
+        } else if rem == 2 {
+            mc_b2(c, 0x66, 0x90)
+            rem = 0
+        } else {
+            mc_b1(c, 0x90)
+            rem = 0
+        }
+    }
+}
+
+fn cg_align16_nop(cg: CodegenCtx) {
+    if ibuf_get(cg.sym, 35) != 4 {
+        mc_align16_nop(cg.code)
+    }
+}
+
+fn cg_fpromo_base(cg: CodegenCtx) -> i64 { return 256 + ibuf_get(cg.sym, 8) }
+fn cg_gpromo_base(cg: CodegenCtx) -> i64 { return 256 + ibuf_get(cg.sym, 8) + 24 }
+
+fn cg_get_gpr_slot(cg: CodegenCtx, r: i64) -> i64 {
+    if r >= 1 and r <= 5 { return ibuf_get(cg.state, 230 + r) }
+    if r == 6 { return ibuf_get(cg.state, cg_fpromo_base(cg) + 115) }
+    if r == 7 { return ibuf_get(cg.state, cg_fpromo_base(cg) + 116) }
+    if r == 8 { return ibuf_get(cg.state, cg_fpromo_base(cg) + 124) }
+    if r == 9 { return ibuf_get(cg.state, cg_fpromo_base(cg) + 125) }
+    if r == 10 { return ibuf_get(cg.state, cg_fpromo_base(cg) + 130) }
+    return 0
+}
+
+fn cg_set_gpr_slot(cg: CodegenCtx, r: i64, slot: i64) {
+    if r >= 1 and r <= 5 { ibuf_set(cg.state, 230 + r, slot) }
+    else if r == 6 { ibuf_set(cg.state, cg_fpromo_base(cg) + 115, slot) }
+    else if r == 7 { ibuf_set(cg.state, cg_fpromo_base(cg) + 116, slot) }
+    else if r == 8 { ibuf_set(cg.state, cg_fpromo_base(cg) + 124, slot) }
+    else if r == 9 { ibuf_set(cg.state, cg_fpromo_base(cg) + 125, slot) }
+    else if r == 10 { ibuf_set(cg.state, cg_fpromo_base(cg) + 130, slot) }
+}
+
+fn cg_slot_reg(cg: CodegenCtx, slot: i64) -> i64 {
+    mask := ibuf_get(cg.state, 98)
+    if slot <= 0 or mask == 0 { return 0 }
+    if ibuf_get(cg.state, 231) == slot { return 1 }
+    if ibuf_get(cg.state, 232) == slot { return 2 }
+    if ibuf_get(cg.state, 233) == slot { return 3 }
+    if ibuf_get(cg.state, 234) == slot { return 4 }
+    if ibuf_get(cg.state, 235) == slot { return 5 }
+    fb := cg_fpromo_base(cg)
+    if (mask & 0xC0) != 0 {
+        if ibuf_get(cg.state, fb + 115) == slot { return 6 }
+        if ibuf_get(cg.state, fb + 116) == slot { return 7 }
+    }
+    if (mask & 0x700) != 0 {
+        if ibuf_get(cg.state, fb + 124) == slot { return 8 }
+        if ibuf_get(cg.state, fb + 125) == slot { return 9 }
+        if ibuf_get(cg.state, fb + 130) == slot { return 10 }
+    }
+    return 0
+}
+
+fn find_promo_reg_by_name(cg: CodegenCtx, soff: i64, slen: i64) -> i64 {
+    mask := ibuf_get(cg.state, 98)
+    if mask == 0 or ibuf_get(cg.state, 22) > 0 { return 0 }
+    fb := cg_fpromo_base(cg)
+    mut r := 1
+    while r <= 10 {
+        if (mask & (1 << r)) != 0 {
+            mut csoff := 0
+            mut cslen := 0
+            if r <= 5 {
+                csoff = ibuf_get(cg.state, 236 + (r - 1) * 2)
+                cslen = ibuf_get(cg.state, 237 + (r - 1) * 2)
+            } else if r <= 7 {
+                csoff = ibuf_get(cg.state, fb + 117 + (r - 6) * 2)
+                cslen = ibuf_get(cg.state, fb + 118 + (r - 6) * 2)
+            } else if r <= 9 {
+                csoff = ibuf_get(cg.state, fb + 126 + (r - 8) * 2)
+                cslen = ibuf_get(cg.state, fb + 127 + (r - 8) * 2)
+            } else {
+                csoff = ibuf_get(cg.state, fb + 131)
+                cslen = ibuf_get(cg.state, fb + 132)
+            }
+            if cslen == slen and pool_str_eq2(cg.pool, csoff, slen, soff) {
+                return r
+            }
+        }
+        r += 1
+    }
+    gb := cg_gpromo_base(cg)
+    ecnt := ibuf_get(cg.state, gb)
+    mut ei := 0
+    while ei < ecnt {
+        bo := gb + 1 + ei * 3
+        er := ibuf_get(cg.state, bo + 2)
+        if er > 0 {
+            if ibuf_get(cg.state, bo + 1) == slen and pool_str_eq2(cg.pool, ibuf_get(cg.state, bo), slen, soff) {
+                return er
+            }
+        }
+        ei += 1
+    }
+    return 0
+}
+
+fn freg_hw(fr: i64) -> i64 {
+    return (5 + fr) & 7 // fr=1..5 -> xreg 6..10 -> hw 6,7,0,1,2
+}
+
+fn freg_hi(fr: i64) -> i64 {
+    if fr <= 2 { return 0 } // 6, 7
+    return 1                // 8..10
+}
+
+fn mc_freg_mem_rbp(c: ByteBuf, pfx: i64, op2: i64, fr: i64, slot: i64) {
+    if pfx != 0 { mc_b1(c, pfx) }
+    if freg_hi(fr) != 0 { mc_b1(c, 0x44) }
+    mc_b2(c, 0x0F, op2)
+    disp := mc_slot_disp(slot, 0)
+    hw := freg_hw(fr)
+    if disp >= -128 and disp <= 127 {
+        mc_b2(c, 0x45 | (hw << 3), disp & 255)
+    } else {
+        mc_b1(c, 0x85 | (hw << 3)); mc_u32(c, disp)
+    }
+}
+
+fn mc_load_freg_ups(c: ByteBuf, slot: i64, fr: i64)  { mc_freg_mem_rbp(c, 0, 0x10, fr, slot) }
+fn mc_store_freg_ups(c: ByteBuf, slot: i64, fr: i64) { mc_freg_mem_rbp(c, 0, 0x11, fr, slot) }
+fn mc_load_freg_sd(c: ByteBuf, slot: i64, fr: i64)   { mc_freg_mem_rbp(c, 0xF2, 0x10, fr, slot) }
+fn mc_store_freg_sd(c: ByteBuf, slot: i64, fr: i64)  { mc_freg_mem_rbp(c, 0xF2, 0x11, fr, slot) }
+
+fn mc_mov_xmm0_freg(c: ByteBuf, fr: i64) {
+    if freg_hi(fr) != 0 { mc_b1(c, 0x41) }
+    mc_b3(c, 0x0F, 0x28, 0xC0 | freg_hw(fr))
+}
+
+fn mc_mov_freg_xmm0(c: ByteBuf, fr: i64) {
+    if freg_hi(fr) != 0 { mc_b1(c, 0x44) }
+    mc_b3(c, 0x0F, 0x28, 0xC0 | (freg_hw(fr) << 3))
+}
+
+fn mc_sse_xmm0_freg_op(c: ByteBuf, pfx: i64, op2: i64, fr: i64) {
+    mc_b1(c, pfx)
+    if freg_hi(fr) != 0 { mc_b1(c, 0x41) }
+    mc_b3(c, 0x0F, op2, 0xC0 | freg_hw(fr))
+}
+
+fn cg_set_freg_slot(cg: CodegenCtx, fr: i64, slot: i64) {
+    if fr >= 1 and fr <= 5 { ibuf_set(cg.state, 162 + fr, slot) }
+    else if fr >= 6 and fr <= 8 { ibuf_set(cg.state, cg_fpromo_base(cg) + (fr - 6), slot) }
+}
+
+fn cg_slot_freg(cg: CodegenCtx, slot: i64) -> i64 {
+    if slot <= 0 or ibuf_get(cg.state, 161) == 0 { return 0 }
+    if ibuf_get(cg.state, 163) == slot { return 1 }
+    if ibuf_get(cg.state, 164) == slot { return 2 }
+    if ibuf_get(cg.state, 165) == slot { return 3 }
+    if ibuf_get(cg.state, 166) == slot { return 4 }
+    if ibuf_get(cg.state, 167) == slot { return 5 }
+    fb := cg_fpromo_base(cg)
+    if ibuf_get(cg.state, fb) == slot { return 6 }
+    if ibuf_get(cg.state, fb + 1) == slot { return 7 }
+    if ibuf_get(cg.state, fb + 2) == slot { return 8 }
+    return 0
+}
+
+fn cg_pop_vars_ax(cg: CodegenCtx, vars: IntBuf, saved_vcnt: i64) {
+    end_vcnt := ibuf_len(vars) / 5
+    mut vi := saved_vcnt
+    while vi < end_vcnt {
+        ibuf_set(vars, vi * 5 + 1, -1)
+        pop_slot := ibuf_get(vars, vi * 5 + 2)
+        if ibuf_get(cg.state, 98) != 0 {
+            pr_pop := cg_slot_reg(cg, pop_slot)
+            if pr_pop > 0 { cg_set_gpr_slot(cg, pr_pop, 0) }
+        }
+        if ibuf_get(cg.state, 161) != 0 {
+            pfr_pop := cg_slot_freg(cg, pop_slot)
+            if pfr_pop > 0 { cg_set_freg_slot(cg, pfr_pop, 0) }
+        }
+        vi += 1
+    }
+}
+
+fn cg_clear_promo_slots_range(cg: CodegenCtx, start_slot: i64, cnt: i64) {
+    mut s := 0
+    while s < cnt {
+        sl := start_slot + s
+        if ibuf_get(cg.state, 98) != 0 {
+            pr := cg_slot_reg(cg, sl)
+            if pr > 0 { cg_set_gpr_slot(cg, pr, 0) }
+        }
+        if ibuf_get(cg.state, 161) != 0 {
+            pfr := cg_slot_freg(cg, sl)
+            if pfr > 0 { cg_set_freg_slot(cg, pfr, 0) }
+        }
+        s += 1
+    }
+}
+
+fn find_promo_freg_by_name(cg: CodegenCtx, soff: i64, slen: i64) -> i64 {
+    fmask := ibuf_get(cg.state, 161)
+    if fmask == 0 or ibuf_get(cg.state, 22) > 0 { return 0 }
+    fb := cg_fpromo_base(cg)
+    mut fr := 1
+    while fr <= 8 {
+        if (fmask & (1 << fr)) != 0 {
+            mut csoff := 0
+            mut cslen := 0
+            if fr <= 5 {
+                csoff = ibuf_get(cg.state, 246 + (fr - 1) * 2)
+                cslen = ibuf_get(cg.state, 247 + (fr - 1) * 2)
+            } else {
+                csoff = ibuf_get(cg.state, fb + 8 + (fr - 6) * 2)
+                cslen = ibuf_get(cg.state, fb + 9 + (fr - 6) * 2)
+            }
+            if cslen == slen and pool_str_eq2(cg.pool, csoff, slen, soff) {
+                return fr
+            }
+        }
+        fr += 1
+    }
+    return 0
+}
+
+fn emit_restore_callee_regs_ax(cg: CodegenCtx) {
+    if ibuf_get(cg.state, 22) > 0 { return }
+    // Restore XMM6..13 while RBP is still valid (GPRs are popped AFTER `MOV RSP, RBP; POP RBP`!)
+    fmask := ibuf_get(cg.state, 161)
+    if fmask != 0 {
+        fsave := ibuf_get(cg.state, 162)
+        mut fidx := 0
+        mut fr := 1
+        while fr <= 8 {
+            if (fmask & (1 << fr)) != 0 {
+                mc_load_freg_ups(cg.code, fsave + fidx * 2 + 1, fr)
+                fidx += 1
+            }
+            fr += 1
+        }
+    }
+}
+
+fn emit_pop_callee_gprs_ax(cg: CodegenCtx) {
+    if ibuf_get(cg.state, 22) > 0 { return }
+    mask := ibuf_get(cg.state, 98)
+    if mask == 0 { return }
+    c := cg.code
+    mut r := cg_max_gpr(cg)
+    while r >= 1 {
+        if (mask & (1 << r)) != 0 {
+            if r == 1 { mc_b1(c, 0x5B) }                 // POP RBX
+            else if r == 2 { mc_b2(c, 0x41, 0x5C) }      // POP R12
+            else if r == 3 { mc_b2(c, 0x41, 0x5D) }      // POP R13
+            else if r == 4 { mc_b2(c, 0x41, 0x5E) }      // POP R14
+            else if r == 5 { mc_b2(c, 0x41, 0x5F) }      // POP R15
+            else if r == 6 { mc_b1(c, 0x5E) }            // POP RSI
+            else if r == 7 { mc_b1(c, 0x5F) }            // POP RDI
+        }
+        r -= 1
+    }
+}
+
+fn emit_epilogue_frame_ax(cg: CodegenCtx) {
+    emit_restore_callee_regs_ax(cg)
+    mc_b4(cg.code, 0x48, 0x89, 0xEC, 0x5D) // MOV RSP, RBP; POP RBP
+    emit_pop_callee_gprs_ax(cg)
+}
+
+fn cg_can_share_epilogue(cg: CodegenCtx) -> bool {
+    if ibuf_get(cg.state, 22) > 0 { return false }
+    if ibuf_get(cg.state, 161) != 0 { return true }
+    return ibuf_get(cg.state, 99) >= 1
+}
+
+// Phase 11A: Intra-function canonical epilogue sharing (100% Win64 SEH compliant: jumps to own fn epilogue!)
+fn emit_epilogue_ret_ax(cg: CodegenCtx) {
+    if cg_can_share_epilogue(cg) {
+        jpos := mc_jmp32(cg.code)
+        cg_log_br(cg.fixups, 21, jpos, 0, 0)
+        return
+    }
+    emit_epilogue_frame_ax(cg)
+    mc_b1(cg.code, 0xC3)
+}
+
+fn emit_rax_op_gpreg(cg: CodegenCtx, op: i64, r: i64) {
+    c := cg.code
+    shd := ibuf_get(cg.state, 0)
+    hi := gpreg_hi(r)
+    hw := gpreg_hw(r)
+    if op == op_add() or op == op_wrap_add() {
+        mc_b3(c, 0x48 | hi, 0x03, 0xC0 | hw)
+        if op == op_add() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_sub() or op == op_wrap_sub() {
+        mc_b3(c, 0x48 | hi, 0x2B, 0xC0 | hw)
+        if op == op_sub() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_mul() or op == op_wrap_mul() {
+        mc_b4(c, 0x48 | hi, 0x0F, 0xAF, 0xC0 | hw)
+        if op == op_mul() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_bit_and() {
+        mc_b3(c, 0x48 | hi, 0x23, 0xC0 | hw)
+    } else if op == op_bit_or() {
+        mc_b3(c, 0x48 | hi, 0x0B, 0xC0 | hw)
+    } else if op == op_bit_xor() {
+        mc_b3(c, 0x48 | hi, 0x33, 0xC0 | hw)
+    } else if op == op_shl() {
+        mc_mov_rcx_gpreg(c, r)
+        mc_b3(c, 0x48, 0xD3, 0xE0)
+    } else if op == op_shr() {
+        mc_mov_rcx_gpreg(c, r)
+        mc_b3(c, 0x48, 0xD3, 0xF8)
+    } else {
+        mc_cmp_rax_gpreg(c, r)
+        emit_rax_cmp_setcc(c, op)
+    }
+}
+
+fn emit_gpreg_addsub_imm(cg: CodegenCtx, r: i64, is_add: bool, imm: i64) {
+    c := cg.code
+    hi := gpreg_hi(r)
+    hw := gpreg_hw(r)
+    mut modrm_base := 0xE8
+    if is_add { modrm_base = 0xC0 }
+    if imm >= -128 and imm <= 127 {
+        mc_b4(c, 0x48 | hi, 0x83, modrm_base | hw, imm & 255)
+    } else {
+        mc_b3(c, 0x48 | hi, 0x81, modrm_base | hw); mc_u32(c, imm)
+    }
+    if ibuf_get(cg.state, 0) != 0 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+}
+
+fn scan_cand_find(pool: ByteBuf, cands: IntBuf, soff: i64, slen: i64) -> i64 {
+    cnt := ibuf_len(cands) / 7
+    mut i := 0
+    while i < cnt {
+        b := i * 7
+        if ibuf_get(cands, b + 1) == slen and pool_str_eq2(pool, ibuf_get(cands, b), slen, soff) {
+            return b
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn scan_push_cand(cands: IntBuf, soff: i64, slen: i64, ok: i64, w: i64, fp: i64, be: i64) {
+    if ibuf_len(cands) + 7 <= 8192 {
+        ibuf_push(cands, soff)
+        ibuf_push(cands, slen)
+        ibuf_push(cands, ok)
+        ibuf_push(cands, w)
+        ibuf_push(cands, fp)
+        ibuf_push(cands, be)
+        ibuf_push(cands, fp) // last_use (tightened live-interval end)
+    }
+}
+
+fn scan_extend_loop_lu(cands: IntBuf, lstart: i64, lend: i64) {
+    mut ci := 0
+    while ci < ibuf_len(cands) {
+        if ibuf_get(cands, ci) >= 0 and ibuf_get(cands, ci + 4) < lstart and ibuf_get(cands, ci + 6) >= lstart {
+            ibuf_set(cands, ci + 6, lend)
+        }
+        ci += 7
+    }
+}
+
+fn scan_touch_all_open(cg: CodegenCtx, cands: IntBuf) {
+    pos := scan_pos_next(cg)
+    mut ci := 0
+    while ci < ibuf_len(cands) {
+        if ibuf_get(cands, ci) >= 0 {
+            be := ibuf_get(cands, ci + 5)
+            if be <= 0 or be == 999999999 {
+                ibuf_set(cands, ci + 6, pos)
+            }
+        }
+        ci += 7
+    }
+}
+
+fn scan_pos_next(cg: CodegenCtx) -> i64 {
+    idx := cg_fpromo_base(cg) + 121
+    p := ibuf_get(cg.state, idx) + 1
+    ibuf_set(cg.state, idx, p)
+    return p
+}
+
+fn scan_infer_int_bool(cg: CodegenCtx, cands: IntBuf, raw_nid: i64) -> bool {
+    nid := unwrap_unsafe_expr_ax(cg.nodes, raw_nid)
+    if nid <= 0 { return false }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_int() or k == nk_bool() { return true }
+    p := cg.pool
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(cg.nodes, nid, 1)
+        slen := ast_get(cg.nodes, nid, 2)
+        cb := scan_cand_find(p, cands, soff, slen)
+        if cb >= 0 { return ibuf_get(cands, cb + 2) == 1 }
+        goff := ct_find_global_const(p, cg.sym, soff, slen)
+        if goff >= 0 {
+            cty := ibuf_get(cg.sym, goff + 2)
+            return cty == ty_int() or cty == ty_bool()
+        }
+        return false
+    }
+    if k == nk_unary() {
+        return scan_infer_int_bool(cg, cands, ast_get(cg.nodes, nid, 2))
+    }
+    if k == nk_binary() {
+        op := ast_get(cg.nodes, nid, 1)
+        if op == op_or() or op == op_and() or (op >= op_eq() and op <= op_gte()) {
+            return scan_infer_int_bool(cg, cands, ast_get(cg.nodes, nid, 2)) and scan_infer_int_bool(cg, cands, ast_get(cg.nodes, nid, 3))
+        }
+        return scan_infer_int_bool(cg, cands, ast_get(cg.nodes, nid, 2)) and scan_infer_int_bool(cg, cands, ast_get(cg.nodes, nid, 3))
+    }
+    if k == nk_call() {
+        cs := ast_get(cg.nodes, nid, 1)
+        cl := ast_get(cg.nodes, nid, 2)
+        if pool_str_eq_lit(p, cs, cl, "ushr64") or pool_str_eq_lit(p, cs, cl, "popcnt64") or pool_str_eq_lit(p, cs, cl, "clz64") or pool_str_eq_lit(p, cs, cl, "ctz64") or pool_str_eq_lit(p, cs, cl, "bswap32") or pool_str_eq_lit(p, cs, cl, "bswap64") or pool_str_eq_lit(p, cs, cl, "rotr32") or pool_str_eq_lit(p, cs, cl, "rotl32") or pool_str_eq_lit(p, cs, cl, "rotr64") or pool_str_eq_lit(p, cs, cl, "rotl64") or pool_str_eq_lit(p, cs, cl, "mulhi_u64") or pool_str_eq_lit(p, cs, cl, "min_i64") or pool_str_eq_lit(p, cs, cl, "max_i64") or pool_str_eq_lit(p, cs, cl, "cmov_i64") or pool_str_eq_lit(p, cs, cl, "f64_to_bits") or pool_str_eq_lit(p, cs, cl, "mem_alloc_raw") or pool_str_eq_lit(p, cs, cl, "ptr_read_u32") or pool_str_eq_lit(p, cs, cl, "simd_eq_mask32") or pool_str_eq_lit(p, cs, cl, "simd_highbit_mask32") or pool_str_eq_lit(p, cs, cl, "simd_find_byte") or pool_str_eq_lit(p, cs, cl, "simd_count_byte") or pool_str_eq_lit(p, cs, cl, "ptr_read_u8") or pool_str_eq_lit(p, cs, cl, "ptr_read_i64") or pool_str_eq_lit(p, cs, cl, "mem_alloc_aligned") or pool_str_eq_lit(p, cs, cl, "str_len") or pool_str_eq_lit(p, cs, cl, "clock_ns") or pool_str_eq_lit(p, cs, cl, "ibuf_get") or pool_str_eq_lit(p, cs, cl, "buf_get") or pool_str_eq_lit(p, cs, cl, "ibuf_len") or pool_str_eq_lit(p, cs, cl, "buf_len") or pool_str_eq_lit(p, cs, cl, "str_byte") {
+            return true
+        }
+        if find_struct_idx(p, cg.sym, cs, cl) >= 0 { return false }
+        fidx := find_fn_idx(p, cg.sym, cs, cl)
+        if fidx >= 0 {
+            fo := ibuf_get(cg.sym, 7) + fidx * 10
+            rty := ibuf_get(cg.sym, fo + 5)
+            return rty == ty_int() or rty == ty_bool()
+        }
+    }
+    return false
+}
+
+fn scan_infer_dual(cg: CodegenCtx, cands: IntBuf, raw_nid: i64) -> bool {
+    nid := unwrap_unsafe_expr_ax(cg.nodes, raw_nid)
+    if nid <= 0 { return false }
+    k := ast_kind(cg.nodes, nid)
+    p := cg.pool
+    if k == nk_unary() {
+        return ast_get(cg.nodes, nid, 1) == uop_neg() and scan_infer_dual(cg, cands, ast_get(cg.nodes, nid, 2))
+    }
+    if k == nk_binary() {
+        op := ast_get(cg.nodes, nid, 1)
+        if op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() or op == op_mul() or op == op_wrap_mul() or op == op_div() {
+            return scan_infer_dual(cg, cands, ast_get(cg.nodes, nid, 2)) or scan_infer_dual(cg, cands, ast_get(cg.nodes, nid, 3))
+        }
+        return false
+    }
+    if k == nk_cast() {
+        tn := ast_get(cg.nodes, nid, 2)
+        if tn > 0 and ast_kind(cg.nodes, tn) == nk_ty_named() {
+            return pool_str_eq_lit(p, ast_get(cg.nodes, tn, 1), ast_get(cg.nodes, tn, 2), "dual_f32")
+        }
+        return false
+    }
+    if k == nk_call() {
+        cs := ast_get(cg.nodes, nid, 1)
+        cl := ast_get(cg.nodes, nid, 2)
+        if pool_str_eq_lit(p, cs, cl, "dual_f32") or pool_str_eq_lit(p, cs, cl, "dual_var") or pool_str_eq_lit(p, cs, cl, "dual_const") or pool_str_eq_lit(p, cs, cl, "__ax_to_dual") or pool_str_eq_lit(p, cs, cl, "dual_sqrt") or pool_str_eq_lit(p, cs, cl, "dual_abs") or pool_str_eq_lit(p, cs, cl, "dual_min") or pool_str_eq_lit(p, cs, cl, "dual_max") or pool_str_eq_lit(p, cs, cl, "ptr_read_dual_f32") {
+            return true
+        }
+        if (pool_str_eq_lit(p, cs, cl, "sqrt_f64") or pool_str_eq_lit(p, cs, cl, "abs_f64")) and ast_get(cg.nodes, nid, 4) == 1 {
+            return scan_infer_dual(cg, cands, ast_get(cg.nodes, ibuf_get(cg.extra, ast_get(cg.nodes, nid, 3)), 4))
+        }
+        fidx := find_fn_idx(p, cg.sym, cs, cl)
+        if fidx >= 0 {
+            return ibuf_get(cg.sym, ibuf_get(cg.sym, 7) + fidx * 10 + 5) == ty_dual_f32()
+        }
+    }
+    return false
+}
+
+fn scan_infer_f64(cg: CodegenCtx, cands: IntBuf, raw_nid: i64) -> bool {
+    nid := unwrap_unsafe_expr_ax(cg.nodes, raw_nid)
+    if nid <= 0 { return false }
+    if scan_infer_dual(cg, cands, nid) { return false }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_float() { return true }
+    p := cg.pool
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(cg.nodes, nid, 1)
+        slen := ast_get(cg.nodes, nid, 2)
+        cb := scan_cand_find(p, cands, soff, slen)
+        if cb >= 0 { return ibuf_get(cands, cb + 2) == 2 }
+        goff := ct_find_global_const(p, cg.sym, soff, slen)
+        if goff >= 0 { return ibuf_get(cg.sym, goff + 2) == ty_float() }
+        return false
+    }
+    if k == nk_unary() {
+        return ast_get(cg.nodes, nid, 1) == uop_neg() and scan_infer_f64(cg, cands, ast_get(cg.nodes, nid, 2))
+    }
+    if k == nk_binary() {
+        op := ast_get(cg.nodes, nid, 1)
+        if op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() or op == op_mul() or op == op_wrap_mul() or op == op_div() {
+            l := ast_get(cg.nodes, nid, 2); r := ast_get(cg.nodes, nid, 3)
+            if scan_infer_dual(cg, cands, l) or scan_infer_dual(cg, cands, r) { return false }
+            return scan_infer_f64(cg, cands, l) or scan_infer_f64(cg, cands, r)
+        }
+        return false
+    }
+    if k == nk_cast() {
+        tn := ast_get(cg.nodes, nid, 2)
+        if tn > 0 and ast_kind(cg.nodes, tn) == nk_ty_named() {
+            return pool_str_eq_lit(p, ast_get(cg.nodes, tn, 1), ast_get(cg.nodes, tn, 2), "f64")
+        }
+        return false
+    }
+    if k == nk_call() {
+        cs := ast_get(cg.nodes, nid, 1)
+        cl := ast_get(cg.nodes, nid, 2)
+        if pool_str_eq_lit(p, cs, cl, "sqrt_f64") and ast_get(cg.nodes, nid, 4) == 1 {
+            return not scan_infer_dual(cg, cands, ast_get(cg.nodes, ibuf_get(cg.extra, ast_get(cg.nodes, nid, 3)), 4))
+        }
+        if pool_str_eq_lit(p, cs, cl, "ptr_read_f32") or pool_str_eq_lit(p, cs, cl, "ptr_read_f64") or pool_str_eq_lit(p, cs, cl, "dlpack_dot_f32") { return true }
+        if find_struct_idx(p, cg.sym, cs, cl) >= 0 { return false }
+        fidx := find_fn_idx(p, cg.sym, cs, cl)
+        if fidx >= 0 {
+            fo := ibuf_get(cg.sym, 7) + fidx * 10
+            return ibuf_get(cg.sym, fo + 5) == ty_float()
+        }
+    }
+    return false
+}
+
+fn scan_infer_buf(cg: CodegenCtx, cands: IntBuf, raw_nid: i64) -> bool {
+    nid := unwrap_unsafe_expr_ax(cg.nodes, raw_nid)
+    if nid <= 0 { return false }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_ident() {
+        cb := scan_cand_find(cg.pool, cands, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if cb >= 0 { return ibuf_get(cands, cb + 2) == 4 }
+        return false
+    }
+    if k == nk_field() {
+        base_e := ast_get(cg.nodes, nid, 1)
+        if base_e > 0 and ast_kind(cg.nodes, base_e) == nk_ident() {
+            f_off := ibuf_get(cg.sym, 7) + ibuf_get(cg.state, 3) * 10
+            p_base := ibuf_get(cg.sym, f_off + 3)
+            p_cnt := ibuf_get(cg.sym, f_off + 4)
+            bs := ast_get(cg.nodes, base_e, 1); bl := ast_get(cg.nodes, base_e, 2)
+            mut pi := 0
+            while pi < p_cnt {
+                po := p_base + pi * 6
+                if ibuf_get(cg.sym, po + 1) == bl and pool_str_eq2(cg.pool, ibuf_get(cg.sym, po), bl, bs) {
+                    pty := ibuf_get(cg.sym, po + 3)
+                    if ty_tag(pty) == 10 {
+                        fs := ast_get(cg.nodes, nid, 2); fl := ast_get(cg.nodes, nid, 3)
+                        fo := find_struct_field(cg.pool, cg.sym, ty_pay(pty), fs | (fl << 32))
+                        if fo >= 0 {
+                            fty := ibuf_get(cg.sym, fo + 3)
+                            return fty == ty_intbuf() or fty == ty_bytebuf()
+                        }
+                    }
+                    return false
+                }
+                pi += 1
+            }
+        }
+    }
+    return false
+}
+
+fn scan_is_immut_const_e(cg: CodegenCtx, cands: IntBuf, nid: i64) -> bool {
+    if nid <= 0 { return false }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_int() { return true }
+    if k == nk_ident() or k == nk_move_ident() {
+        cb := scan_cand_find(cg.pool, cands, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if cb >= 0 { return ibuf_get(cands, cb + 2) == 1 and ibuf_get(cands, cb + 3) == -3 }
+        return false
+    }
+    if k == nk_binary() and ibuf_get(cg.state, 0) == 0 {
+        op := ast_get(cg.nodes, nid, 1)
+        if op == op_add() or op == op_sub() or op == op_mul() or op == op_bit_and() or op == op_bit_or() or op == op_bit_xor() or op == op_shl() or op == op_shr() {
+            return scan_is_immut_const_e(cg, cands, ast_get(cg.nodes, nid, 2)) and scan_is_immut_const_e(cg, cands, ast_get(cg.nodes, nid, 3))
+        }
+    }
+    return false
+}
+
+fn ldepth_weight_ax(d: i64) -> i64 {
+    if d <= 0 { return 1 }
+    if d == 1 { return 64 }
+    if d == 2 { return 1024 }
+    return 16384
+}
+
+fn ast_uses_ident_ax(cg: CodegenCtx, nid: i64, soff: i64, slen: i64) -> bool {
+    if nid <= 0 { return false }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        return ast_get(cg.nodes, nid, 2) == slen and pool_str_eq2(cg.pool, ast_get(cg.nodes, nid, 1), slen, soff)
+    }
+    if k == nk_int() or k == nk_float() or k == nk_bool() or k == nk_str() or k == nk_break() or k == nk_continue() { return false }
+    if k == nk_var_decl() { return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 5), soff, slen) }
+    if k == nk_assign() { return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 2), soff, slen) or ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 3), soff, slen) }
+    if k == nk_binary() { return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 2), soff, slen) or ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 3), soff, slen) }
+    if k == nk_unary() { return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 2), soff, slen) }
+    if k == nk_expr_stmt() or k == nk_return() or k == nk_cast() { return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 1), soff, slen) }
+    if k == nk_if() or k == nk_if_expr() {
+        return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 1), soff, slen) or ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 2), soff, slen) or ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 3), soff, slen)
+    }
+    if k == nk_while() {
+        return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 1), soff, slen) or ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 2), soff, slen)
+    }
+    if k == nk_unsafe_block() {
+        return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 1), soff, slen)
+    }
+    if k == nk_block() {
+        off := ast_get(cg.nodes, nid, 1); cnt := ast_get(cg.nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            if ast_uses_ident_ax(cg, ibuf_get(cg.extra, off + i), soff, slen) { return true }
+            i += 1
+        }
+        return ast_uses_ident_ax(cg, ast_get(cg.nodes, nid, 3), soff, slen)
+    }
+    if k == nk_call() {
+        aoff := ast_get(cg.nodes, nid, 3); acnt := ast_get(cg.nodes, nid, 4)
+        mut i := 0
+        while i < acnt {
+            if ast_uses_ident_ax(cg, ast_get(cg.nodes, ibuf_get(cg.extra, aoff + i), 4), soff, slen) { return true }
+            i += 1
+        }
+        return false
+    }
+    return true // Conservative for any other AST node
+}
+
+fn match_load_cmp_store_3_ax(cg: CodegenCtx, st_a: i64, st_b: i64, st_c: i64) -> bool {
+    // Match `v := ptr_read_i64(A, src); if v <cmp> key { break }; ptr_write_i64(A, dst, v)`
+    if ast_kind(cg.nodes, st_a) != nk_var_decl() or ast_get(cg.nodes, st_a, 3) != 0 or ast_get(cg.nodes, st_a, 4) > 0 or (ast_get(cg.nodes, st_a, 6) & 1) != 0 { return false }
+    if ast_kind(cg.nodes, st_b) != nk_if() or ast_get(cg.nodes, st_b, 3) > 0 { return false }
+    if ast_kind(cg.nodes, st_c) != nk_expr_stmt() { return false }
+    vs := ast_get(cg.nodes, st_a, 1); vl := ast_get(cg.nodes, st_a, 2)
+    ie := ast_get(cg.nodes, st_a, 5)
+    if ie <= 0 or ast_kind(cg.nodes, ie) != nk_call() or ast_get(cg.nodes, ie, 4) != 2 { return false }
+    if not pool_str_eq_lit(cg.pool, ast_get(cg.nodes, ie, 1), ast_get(cg.nodes, ie, 2), "ptr_read_i64") { return false }
+    cb := ast_get(cg.nodes, st_b, 1); tbb := ast_get(cg.nodes, st_b, 2)
+    if cb <= 0 or tbb <= 0 or ast_kind(cg.nodes, cb) != nk_binary() { return false }
+    op_b := ast_get(cg.nodes, cb, 1)
+    if op_b < op_eq() or op_b > op_gte() { return false }
+    if ast_kind(cg.nodes, tbb) != nk_block() or ast_get(cg.nodes, tbb, 2) != 1 { return false }
+    if ast_kind(cg.nodes, ibuf_get(cg.extra, ast_get(cg.nodes, tbb, 1))) != nk_break() { return false }
+    bl := ast_get(cg.nodes, cb, 2)
+    if bl <= 0 or ast_kind(cg.nodes, bl) != nk_ident() or ast_get(cg.nodes, bl, 2) != vl or not pool_str_eq2(cg.pool, ast_get(cg.nodes, bl, 1), vl, vs) { return false }
+    wr := ast_get(cg.nodes, st_c, 1)
+    if wr <= 0 or ast_kind(cg.nodes, wr) != nk_call() or ast_get(cg.nodes, wr, 4) != 3 { return false }
+    if not pool_str_eq_lit(cg.pool, ast_get(cg.nodes, wr, 1), ast_get(cg.nodes, wr, 2), "ptr_write_i64") { return false }
+    wa := ast_get(cg.nodes, wr, 3)
+    ve := ast_get(cg.nodes, ibuf_get(cg.extra, wa + 2), 4)
+    if ve <= 0 or ast_kind(cg.nodes, ve) != nk_ident() or ast_get(cg.nodes, ve, 2) != vl or not pool_str_eq2(cg.pool, ast_get(cg.nodes, ve, 1), vl, vs) { return false }
+    return true
+}
+
+fn scan_walk_ast_ax(cg: CodegenCtx, cands: IntBuf, nid: i64, ldepth: i64) {
+    if nid <= 0 { return }
+    nodes := cg.nodes
+    extra := cg.extra
+    k := ast_kind(nodes, nid)
+    if k == nk_secret_str() {
+        ibuf_set(cg.state, 97, 1)
+        return
+    }
+    if k == nk_ident() or k == nk_move_ident() {
+        cb := scan_cand_find(cg.pool, cands, ast_get(nodes, nid, 1), ast_get(nodes, nid, 2))
+        if cb >= 0 and ibuf_get(cands, cb + 3) >= 0 {
+            if k == nk_move_ident() and ibuf_get(cands, cb + 2) == 4 {
+                ibuf_set(cands, cb + 3, -1)
+            } else {
+                w := ldepth_weight_ax(ldepth)
+                ibuf_set(cands, cb + 3, ibuf_get(cands, cb + 3) + w)
+                ibuf_set(cands, cb + 6, scan_pos_next(cg))
+            }
+        }
+        return
+    }
+    if k == nk_block() or k == nk_unsafe_block() {
+        if k == nk_unsafe_block() {
+            ub := ast_get(nodes, nid, 1)
+            scan_walk_ast_ax(cg, cands, ub, ldepth)
+            return
+        }
+        fb := cg_fpromo_base(cg)
+        prev_blk := ibuf_get(cg.state, fb + 123)
+        my_blk := scan_pos_next(cg)
+        ibuf_set(cg.state, fb + 123, my_blk)
+        off := ast_get(nodes, nid, 1)
+        cnt := ast_get(nodes, nid, 2)
+        tail_e := ast_get(nodes, nid, 3)
+        mut i := 0
+        while i < cnt {
+            st_i := ibuf_get(extra, off + i)
+            if i + 2 < cnt and match_load_cmp_store_3_ax(cg, st_i, ibuf_get(extra, off + i + 1), ibuf_get(extra, off + i + 2)) {
+                vs := ast_get(nodes, st_i, 1); vl := ast_get(nodes, st_i, 2)
+                mut dead_after := not ast_uses_ident_ax(cg, tail_e, vs, vl)
+                mut j := i + 3
+                while dead_after and j < cnt {
+                    if ast_uses_ident_ax(cg, ibuf_get(extra, off + j), vs, vl) { dead_after = false }
+                    j += 1
+                }
+                if dead_after {
+                    // `v` stays in scratch RCX via `try_emit_load_cmp_store_3_ax`: walk operands, don't waste a GPR!
+                    scan_walk_ast_ax(cg, cands, ast_get(nodes, st_i, 5), ldepth)
+                    st_b := ibuf_get(extra, off + i + 1)
+                    scan_walk_ast_ax(cg, cands, ast_get(nodes, ast_get(nodes, st_b, 1), 3), ldepth)
+                    st_c := ibuf_get(extra, off + i + 2)
+                    wa := ast_get(nodes, ast_get(nodes, st_c, 1), 3)
+                    scan_walk_ast_ax(cg, cands, ast_get(nodes, ibuf_get(extra, wa), 4), ldepth)
+                    scan_walk_ast_ax(cg, cands, ast_get(nodes, ibuf_get(extra, wa + 1), 4), ldepth)
+                    i += 3
+                    continue
+                }
+            }
+            scan_walk_ast_ax(cg, cands, st_i, ldepth)
+            i += 1
+        }
+        if tail_e > 0 {
+            scan_walk_ast_ax(cg, cands, tail_e, ldepth)
+        }
+        bend := scan_pos_next(cg)
+        mut ci := 0
+        while ci < ibuf_len(cands) {
+            if ibuf_get(cands, ci + 5) == 0 - my_blk {
+                ibuf_set(cands, ci + 5, bend)
+            }
+            ci += 7
+        }
+        ibuf_set(cg.state, fb + 123, prev_blk)
+        return
+    }
+    if k == nk_var_decl() {
+        vsoff := ast_get(nodes, nid, 1)
+        vslen := ast_get(nodes, nid, 2)
+        ty_nid := ast_get(nodes, nid, 4)
+        init_e := ast_get(nodes, nid, 5)
+        ptag := ast_get(nodes, nid, 6)
+        if (ptag & 1) != 0 { ibuf_set(cg.state, 97, 1) }
+        scan_walk_ast_ax(cg, cands, init_e, ldepth)
+        mut ok_scalar := 0
+        if (ptag & 1) == 0 {
+            if ty_nid > 0 {
+                if ast_kind(nodes, ty_nid) == nk_ty_named() {
+                    ts := ast_get(nodes, ty_nid, 1)
+                    tl := ast_get(nodes, ty_nid, 2)
+                    if pool_str_eq_lit(cg.pool, ts, tl, "i64") or pool_str_eq_lit(cg.pool, ts, tl, "bool") or pool_str_eq_lit(cg.pool, ts, tl, "isize") or pool_str_eq_lit(cg.pool, ts, tl, "usize") {
+                        ok_scalar = 1
+                    } else if pool_str_eq_lit(cg.pool, ts, tl, "f64") {
+                        ok_scalar = 2
+                    } else if ast_get(nodes, nid, 3) == 0 and (pool_str_eq_lit(cg.pool, ts, tl, "ByteBuf") or pool_str_eq_lit(cg.pool, ts, tl, "IntBuf")) {
+                        ok_scalar = 4
+                    }
+                }
+            } else if scan_infer_int_bool(cg, cands, init_e) {
+                ok_scalar = 1
+            } else if scan_infer_f64(cg, cands, init_e) {
+                ok_scalar = 2
+            } else if ast_get(nodes, nid, 3) == 0 and scan_infer_buf(cg, cands, init_e) {
+                ok_scalar = 4
+            }
+        }
+        cur_blk := ibuf_get(cg.state, cg_fpromo_base(cg) + 123)
+        cb := scan_cand_find(cg.pool, cands, vsoff, vslen)
+        if cb >= 0 {
+            if ibuf_get(cands, cb + 5) > 0 and ok_scalar != 0 and ibuf_get(cands, cb + 2) == ok_scalar and ibuf_get(cands, cb + 3) >= 0 and ibuf_len(cands) + 7 <= 8192 {
+                // Disjoint sibling block: save prior tightened live interval as continuation record!
+                mut eff_prev := ibuf_get(cands, cb + 6)
+                if ibuf_get(cands, cb + 5) < eff_prev { eff_prev = ibuf_get(cands, cb + 5) }
+                scan_push_cand(cands, 0 - 1 - cb, -1, 0, -1, ibuf_get(cands, cb + 4), eff_prev)
+                nfp := scan_pos_next(cg)
+                ibuf_set(cands, cb + 4, nfp)
+                ibuf_set(cands, cb + 5, 0 - cur_blk)
+                ibuf_set(cands, cb + 6, nfp)
+                ibuf_set(cands, cb + 3, ibuf_get(cands, cb + 3) + ldepth_weight_ax(ldepth))
+            } else {
+                ibuf_set(cands, cb + 2, 0)
+                ibuf_set(cands, cb + 3, -1) // Disqualify nested shadowing / type mismatch
+            }
+        } else {
+            mut init_w := -1
+            if ast_get(nodes, nid, 3) == 0 and (ptag & 1) == 0 and ok_scalar == 1 and scan_is_immut_const_e(cg, cands, init_e) {
+                // Keep `ok_scalar = 1` so derived vars infer i64, but mark `weight = -3` (constant-folded, needs 0 GPRs!)
+                init_w = -3
+            } else if ok_scalar != 0 {
+                init_w = ldepth_weight_ax(ldepth)
+            }
+            scan_push_cand(cands, vsoff, vslen, ok_scalar, init_w, scan_pos_next(cg), 0 - cur_blk)
+            if ok_scalar == 0 { scan_push_call_barrier(cg, cands) }
+        }
+        return
+    }
+    if k == nk_tuple_destruct() {
+        noff := ast_get(nodes, nid, 1)
+        ncnt := ast_get(nodes, nid, 2)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 3), ldepth)
+        scan_push_call_barrier(cg, cands)
+        mut i := 0
+        while i < ncnt {
+            ns := ibuf_get(extra, noff + i * 2)
+            nl := ibuf_get(extra, noff + i * 2 + 1)
+            cb := scan_cand_find(cg.pool, cands, ns, nl)
+            if cb >= 0 { ibuf_set(cands, cb + 3, -1) }
+            else { scan_push_cand(cands, ns, nl, 0, -1, 0, 999999999) }
+            i += 1
+        }
+        return
+    }
+    if k == nk_assign() {
+        aop := ast_get(nodes, nid, 1)
+        tgt := ast_get(nodes, nid, 2)
+        rhs := ast_get(nodes, nid, 3)
+        scan_walk_ast_ax(cg, cands, rhs, ldepth)
+        tk := ast_kind(nodes, tgt)
+        if tk == nk_ident() or tk == nk_move_ident() {
+            cb := scan_cand_find(cg.pool, cands, ast_get(nodes, tgt, 1), ast_get(nodes, tgt, 2))
+            if cb >= 0 and ibuf_get(cands, cb + 3) >= 0 {
+                if ibuf_get(cands, cb + 2) == 4 {
+                    ibuf_set(cands, cb + 3, -1)
+                } else {
+                    cur_blk_a := ibuf_get(cg.state, cg_fpromo_base(cg) + 123)
+                    if aop == aop_eq() and ldepth == 0 and (ast_kind(nodes, rhs) == nk_int() or ast_kind(nodes, rhs) == nk_bool()) and ibuf_get(cands, cb + 5) == 0 - cur_blk_a and ibuf_len(cands) + 7 <= 8192 {
+                        // Unconditional top-level literal kill (`u = 0`): split live range so dead gap frees the GPR!
+                        scan_push_cand(cands, 0 - 1 - cb, -1, 0, -1, ibuf_get(cands, cb + 4), ibuf_get(cands, cb + 6))
+                        nfp := scan_pos_next(cg)
+                        ibuf_set(cands, cb + 4, nfp)
+                        ibuf_set(cands, cb + 6, nfp)
+                    } else {
+                        ibuf_set(cands, cb + 6, scan_pos_next(cg))
+                    }
+                    if aop == aop_eq() or aop == aop_add() or aop == aop_sub() or aop == aop_mul() {
+                        ibuf_set(cands, cb + 3, ibuf_get(cands, cb + 3) + ldepth_weight_ax(ldepth))
+                    }
+                }
+            }
+        } else {
+            scan_walk_ast_ax(cg, cands, tgt, ldepth)
+            scan_push_call_barrier(cg, cands)
+        }
+        return
+    }
+    if k == nk_if() or k == nk_if_expr() {
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 1), ldepth)
+        tb := ast_get(nodes, nid, 2)
+        eb := ast_get(nodes, nid, 3)
+        scan_walk_ast_ax(cg, cands, tb, ldepth)
+        scan_walk_ast_ax(cg, cands, eb, ldepth)
+        return
+    }
+    if k == nk_while() {
+        if ast_get(nodes, nid, 4) != 0 {
+            scan_push_call_barrier(cg, cands)
+        }
+        lstart := scan_pos_next(cg)
+        mut next_d := ldepth + 1
+        if ldepth >= 1 {
+            cond := ast_get(nodes, nid, 1)
+            if cond > 0 and ast_kind(nodes, cond) == nk_binary() {
+                cop := ast_get(nodes, cond, 1)
+                crhs := ast_get(nodes, cond, 3)
+                if (cop == op_lt() or cop == op_lte()) and crhs > 0 and ast_kind(nodes, crhs) == nk_int() {
+                    lim := ast_get(nodes, crhs, 1)
+                    if lim >= 0 and lim <= 32 { next_d = ldepth }
+                }
+            }
+        }
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 1), next_d)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 2), next_d)
+        scan_extend_loop_lu(cands, lstart, scan_pos_next(cg))
+        return
+    }
+    if k == nk_for_range() or k == nk_par_for_range() {
+        vs := ast_get(nodes, nid, 1); vl := ast_get(nodes, nid, 2)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 3), ldepth)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 4), ldepth)
+        mut for_cb := -1
+        if k == nk_par_for_range() {
+            scan_push_call_barrier(cg, cands)
+            cb := scan_cand_find(cg.pool, cands, vs, vl)
+            if cb >= 0 { ibuf_set(cands, cb + 3, -1) }
+            else { scan_push_cand(cands, vs, vl, 0, -1, 0, 999999999) }
+        } else {
+            cb := scan_cand_find(cg.pool, cands, vs, vl)
+            if cb >= 0 {
+                if ibuf_get(cands, cb + 5) > 0 and ibuf_get(cands, cb + 2) == 1 and ibuf_get(cands, cb + 3) >= 0 and ibuf_len(cands) + 7 <= 8192 {
+                    mut eff_prev := ibuf_get(cands, cb + 6)
+                    if ibuf_get(cands, cb + 5) < eff_prev { eff_prev = ibuf_get(cands, cb + 5) }
+                    scan_push_cand(cands, 0 - 1 - cb, -1, 0, -1, ibuf_get(cands, cb + 4), eff_prev)
+                    p0 := scan_pos_next(cg)
+                    ibuf_set(cands, cb + 4, p0)
+                    ibuf_set(cands, cb + 5, 0 - p0)
+                    ibuf_set(cands, cb + 6, p0)
+                    ibuf_set(cands, cb + 3, ibuf_get(cands, cb + 3) + ldepth_weight_ax(ldepth + 1) * 2)
+                    for_cb = cb
+                } else {
+                    ibuf_set(cands, cb + 3, -1)
+                }
+            } else {
+                p0 := scan_pos_next(cg)
+                w := ldepth_weight_ax(ldepth + 1) * 2
+                for_cb = ibuf_len(cands)
+                scan_push_cand(cands, vs, vl, 1, w, p0, 0 - p0)
+            }
+        }
+        lstart := scan_pos_next(cg)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 5), ldepth + 1)
+        lend := scan_pos_next(cg)
+        if for_cb >= 0 {
+            ibuf_set(cands, for_cb + 5, lend)
+            ibuf_set(cands, for_cb + 6, lend)
+        }
+        scan_extend_loop_lu(cands, lstart, lend)
+        return
+    }
+    if k == nk_for_each() or k == nk_par_for_each() {
+        ibuf_set(cg.state, 96, 1)
+        scan_push_call_barrier(cg, cands)
+        vs := ast_get(nodes, nid, 1); vl := ast_get(nodes, nid, 2)
+        cb := scan_cand_find(cg.pool, cands, vs, vl)
+        if cb >= 0 { ibuf_set(cands, cb + 3, -1) }
+        else { scan_push_cand(cands, vs, vl, 0, -1, 0, 999999999) }
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 3), ldepth)
+        lstart := scan_pos_next(cg)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 4), ldepth + 1)
+        scan_extend_loop_lu(cands, lstart, scan_pos_next(cg))
+        return
+    }
+    if k == nk_return() or k == nk_expr_stmt() or k == nk_comptime_expr() or k == nk_await() or k == nk_spawn() or k == nk_cast() {
+        if k == nk_await() or k == nk_spawn() { scan_push_call_barrier(cg, cands) }
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 1), ldepth)
+        if k == nk_return() { scan_push_call_barrier(cg, cands) }
+        return
+    }
+    if k == nk_unary() or k == nk_or_return() {
+        if k == nk_unary() { scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 2), ldepth) }
+        else {
+            scan_push_call_barrier(cg, cands)
+            scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 1), ldepth)
+            scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 2), ldepth)
+        }
+        return
+    }
+    if k == nk_binary() {
+        bl := ast_get(nodes, nid, 2); br := ast_get(nodes, nid, 3)
+        scan_walk_ast_ax(cg, cands, bl, ldepth)
+        scan_walk_ast_ax(cg, cands, br, ldepth)
+        if not (scan_infer_int_bool(cg, cands, bl) or scan_infer_f64(cg, cands, bl)) {
+            scan_push_call_barrier(cg, cands)
+            if ldepth > 0 { ibuf_set(cg.state, 96, 1) }
+        }
+        return
+    }
+    if k == nk_in_range() {
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 2), ldepth)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 3), ldepth)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 4), ldepth)
+        return
+    }
+    if k == nk_table_alloc() {
+        scan_push_call_barrier(cg, cands)
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 3), ldepth)
+        return
+    }
+    if k == nk_field() or k == nk_tuple_idx() or k == nk_index() {
+        scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 1), ldepth)
+        if k == nk_index() { scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 2), ldepth) }
+        scan_push_call_barrier(cg, cands)
+        return
+    }
+    if k == nk_call() or k == nk_method_call() {
+        mut is_safe_inline := false
+        if k == nk_call() {
+            cs := ast_get(nodes, nid, 1); cl := ast_get(nodes, nid, 2)
+            if pool_str_eq_lit(cg.pool, cs, cl, "ushr64") or pool_str_eq_lit(cg.pool, cs, cl, "popcnt64") or pool_str_eq_lit(cg.pool, cs, cl, "clz64") or pool_str_eq_lit(cg.pool, cs, cl, "ctz64") or pool_str_eq_lit(cg.pool, cs, cl, "bswap32") or pool_str_eq_lit(cg.pool, cs, cl, "bswap64") or pool_str_eq_lit(cg.pool, cs, cl, "rotr32") or pool_str_eq_lit(cg.pool, cs, cl, "rotl32") or pool_str_eq_lit(cg.pool, cs, cl, "rotr64") or pool_str_eq_lit(cg.pool, cs, cl, "rotl64") or pool_str_eq_lit(cg.pool, cs, cl, "mulhi_u64") or pool_str_eq_lit(cg.pool, cs, cl, "min_i64") or pool_str_eq_lit(cg.pool, cs, cl, "max_i64") or pool_str_eq_lit(cg.pool, cs, cl, "cmov_i64") or pool_str_eq_lit(cg.pool, cs, cl, "f64_from_bits") or pool_str_eq_lit(cg.pool, cs, cl, "f64_to_bits") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_read_u32") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_write_u32") or pool_str_eq_lit(cg.pool, cs, cl, "prefetch_t0") or pool_str_eq_lit(cg.pool, cs, cl, "simd_eq_mask32") or pool_str_eq_lit(cg.pool, cs, cl, "simd_highbit_mask32") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_read_u8") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_read_i64") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_write_u8") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_write_i64") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_read_f32") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_write_f32") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_write_f64") or pool_str_eq_lit(cg.pool, cs, cl, "ptr_read_f64") or pool_str_eq_lit(cg.pool, cs, cl, "sqrt_f64") or pool_str_eq_lit(cg.pool, cs, cl, "ibuf_get") or pool_str_eq_lit(cg.pool, cs, cl, "buf_get") or pool_str_eq_lit(cg.pool, cs, cl, "ibuf_len") or pool_str_eq_lit(cg.pool, cs, cl, "buf_len") or pool_str_eq_lit(cg.pool, cs, cl, "str_len") or pool_str_eq_lit(cg.pool, cs, cl, "buf_put_u32") or pool_str_eq_lit(cg.pool, cs, cl, "buf_put_u64") or pool_str_eq_lit(cg.pool, cs, cl, "buf_fill_u32") or pool_str_eq_lit(cg.pool, cs, cl, "atomic_load_i64") or pool_str_eq_lit(cg.pool, cs, cl, "atomic_store_i64") or pool_str_eq_lit(cg.pool, cs, cl, "atomic_store_rel_i64") or pool_str_eq_lit(cg.pool, cs, cl, "abs_f64") {
+                is_safe_inline = true
+            } else if (ldepth > 0 or not cg_is_win64(cg)) and not (pool_str_eq_lit(cg.pool, cs, cl, "mem_find_u16") or pool_str_eq_lit(cg.pool, cs, cl, "mem_parse_u64") or pool_str_eq_lit(cg.pool, cs, cl, "buf_set") or pool_str_eq_lit(cg.pool, cs, cl, "ibuf_set") or pool_str_eq_lit(cg.pool, cs, cl, "buf_push") or pool_str_eq_lit(cg.pool, cs, cl, "ibuf_push") or pool_str_eq_lit(cg.pool, cs, cl, "str_byte")) {
+                ibuf_set(cg.state, 96, 1)
+            }
+        } else if ldepth > 0 or not cg_is_win64(cg) {
+            ibuf_set(cg.state, 96, 1)
+        }
+        mut aoff := 0; mut acnt := 0
+        if k == nk_call() { aoff = ast_get(nodes, nid, 3); acnt = ast_get(nodes, nid, 4) }
+        else { scan_walk_ast_ax(cg, cands, ast_get(nodes, nid, 1), ldepth); aoff = ast_get(nodes, nid, 4); acnt = ast_get(nodes, nid, 5) }
+        if k == nk_call() and acnt == 1 {
+            cs_f := ast_get(nodes, nid, 1); cl_f := ast_get(nodes, nid, 2)
+            if pool_str_eq_lit(cg.pool, cs_f, cl_f, "buf_free") or pool_str_eq_lit(cg.pool, cs_f, cl_f, "buf_to_owned_str") {
+                ae_f := ast_get(nodes, ibuf_get(extra, aoff), 4)
+                if ast_kind(nodes, ae_f) == nk_ident() or ast_kind(nodes, ae_f) == nk_move_ident() {
+                    cb_f := scan_cand_find(cg.pool, cands, ast_get(nodes, ae_f, 1), ast_get(nodes, ae_f, 2))
+                    if cb_f >= 0 and ibuf_get(cands, cb_f + 2) == 4 { ibuf_set(cands, cb_f + 3, -1) }
+                }
+            }
+        }
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            ae := ast_get(nodes, ca, 4)
+            if ast_get(nodes, ca, 1) == pmode_mut() and (ast_kind(nodes, ae) == nk_ident() or ast_kind(nodes, ae) == nk_move_ident()) {
+                cb := scan_cand_find(cg.pool, cands, ast_get(nodes, ae, 1), ast_get(nodes, ae, 2))
+                if cb >= 0 {
+                    if ibuf_get(cands, cb + 2) == 3 {
+                        if ibuf_get(cands, cb + 3) >= 0 {
+                            ibuf_set(cands, cb + 3, ibuf_get(cands, cb + 3) + ldepth_weight_ax(ldepth))
+                            ibuf_set(cands, cb + 6, scan_pos_next(cg))
+                        }
+                    } else {
+                        ibuf_set(cands, cb + 3, -1)
+                    }
+                }
+            } else {
+                scan_walk_ast_ax(cg, cands, ae, ldepth)
+            }
+            i += 1
+        }
+        if not is_safe_inline {
+            scan_push_call_barrier(cg, cands)
+        }
+        return
+    }
+    if k == nk_tuple() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt { scan_walk_ast_ax(cg, cands, ibuf_get(extra, off + i), ldepth); i += 1 }
+        scan_push_call_barrier(cg, cands)
+        return
+    }
+    if k == nk_fstr() {
+        scan_push_call_barrier(cg, cands)
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            scan_walk_ast_ax(cg, cands, ibuf_get(extra, off + i), ldepth)
+            i += 1
+        }
+        return
+    }
+    if k != nk_int() and k != nk_float() and k != nk_bool() and k != nk_str() and k != nk_dec() and k != nk_break() and k != nk_continue() {
+        scan_touch_all_open(cg, cands)
+        scan_push_call_barrier(cg, cands)
+        if ldepth > 0 { ibuf_set(cg.state, 96, 1) }
+    }
+}
+
+fn scan_push_call_barrier(cg: CodegenCtx, cands: IntBuf) {
+    if ibuf_get(cg.state, 96) != 0 or ibuf_get(cg.state, 97) != 0 { return }
+    if ibuf_len(cands) + 7 <= 8192 {
+        scan_push_cand(cands, -2, -2, 0, -1, scan_pos_next(cg), 0)
+    } else {
+        ibuf_set(cg.state, 96, 1)
+    }
+}
+
+fn scan_has_call_in_range(cands: IntBuf, fp: i64, be: i64) -> bool {
+    mut i := 0
+    while i < ibuf_len(cands) {
+        if ibuf_get(cands, i) == -2 and ibuf_get(cands, i + 1) == -2 {
+            cp := ibuf_get(cands, i + 4)
+            if cp >= fp and cp <= be { return true }
+        }
+        i += 7
+    }
+    return false
+}
+
+fn scan_promo_vars_ax(cg: CodegenCtx, p_base: i64, p_cnt: i64, body_nid: i64, cands: IntBuf, r_ivs: IntBuf) {
+    ibuf_set(cg.state, 96, 0)
+    ibuf_set(cg.state, 97, 0)
+    ibuf_set(cg.state, 98, 0)
+    ibuf_set(cg.state, 99, 0)
+    ibuf_set(cg.state, 161, 0)
+    ibuf_set(cg.state, 162, 0)
+    mut zi := 0
+    while zi < 15 { ibuf_set(cg.state, 231 + zi, 0); zi += 1 }
+    zi = 0
+    while zi < 5 { ibuf_set(cg.state, 163 + zi, 0); zi += 1 }
+    zi = 0
+    while zi < 10 { ibuf_set(cg.state, 246 + zi, 0); zi += 1 }
+    fb := cg_fpromo_base(cg)
+    zi = 0
+    while zi < 140 { ibuf_set(cg.state, fb + zi, 0); zi += 1 }
+    if body_nid <= 0 { return }
+
+    ibuf_truncate(cands, 0)
+    ibuf_truncate(r_ivs, 0)
+    mut pi := 0
+    while pi < p_cnt {
+        po := p_base + pi * 6
+        pmode := ibuf_get(cg.sym, po + 2)
+        pty := ibuf_get(cg.sym, po + 3)
+        mut ok := 0
+        mut w := -1
+        if pmode == pmode_indir() or pmode == pmode_mut_indir() {
+            ok = 3; w = 2
+        } else if pmode != pmode_mut() {
+            if pty == ty_int() or pty == ty_bool() {
+                ok = 1; w = 1
+            } else if pty == ty_float() {
+                ok = 2; w = 1
+            } else if pty == ty_intbuf() or pty == ty_bytebuf() {
+                ok = 4; w = 2
+            }
+        }
+        scan_push_cand(cands, ibuf_get(cg.sym, po), ibuf_get(cg.sym, po + 1), ok, w, 0, 999999999)
+        pi += 1
+    }
+
+    scan_walk_ast_ax(cg, cands, body_nid, 0)
+
+    // Phase 4 + Phase 10 + Phase 13: Expanded Linear-Scan GPR promotion & disjoint-interval coalescing (scalars + `pmode_indir` ptrs!)
+    max_gpr := cg_max_gpr(cg)
+    allow_vol := ibuf_get(cg.state, 96) == 0 and ibuf_get(cg.state, 97) == 0 and (ibuf_get(cg.state, 18) & fnflag_frame_arena()) == 0
+    min_gpr_w := 2
+    cnt := ibuf_len(cands) / 7
+    gb := cg_gpromo_base(cg)
+    mut mask := 0
+    mut prim_cnt := 0
+    mut total_pick := 0
+    while total_pick < 30 {
+        mut best_b := -1
+        mut best_w := min_gpr_w
+        mut i := 0
+        while i < cnt {
+            b := i * 7
+            w := ibuf_get(cands, b + 3)
+            ck := ibuf_get(cands, b + 2)
+            if (ck == 1 or ck == 3 or ck == 4) and w > best_w {
+                best_w = w
+                best_b = b
+            }
+            i += 1
+        }
+        if best_b < 0 { break }
+        ibuf_set(cands, best_b + 3, -2)
+        fp := ibuf_get(cands, best_b + 4)
+        mut be := ibuf_get(cands, best_b + 6) // tightened loop-extended last_use!
+        blk_e := ibuf_get(cands, best_b + 5)
+        if blk_e > 0 and blk_e < be { be = blk_e }
+        if be < fp { be = fp }
+        cont_tag := 0 - 1 - best_b
+        mut can_vol := allow_vol and fp > 0 and ibuf_get(cands, best_b + 2) == 1 and not scan_has_call_in_range(cands, fp, be)
+        if can_vol {
+            mut cv := 0
+            while cv < ibuf_len(cands) {
+                if ibuf_get(cands, cv) == cont_tag {
+                    cfp := ibuf_get(cands, cv + 4)
+                    mut cbe := ibuf_get(cands, cv + 5)
+                    if cbe <= 0 { cbe = 999999999 }
+                    if scan_has_call_in_range(cands, cfp, cbe) { can_vol = false; break }
+                }
+                cv += 7
+            }
+        }
+        mut chosen_r := 0
+        mut try_idx := 0
+        mut max_try := max_gpr
+        if can_vol { max_try = max_gpr + 3 }
+        while try_idx < max_try {
+            // Allocate callee-saved GPRs (1..max_gpr) FIRST: never clobbered by inline builtins/ptr_write/AVX2
+            // and never shrink expr-tree depth (max_d stays 3!). Only spill into volatile R11(9), R10(8), R8(10) last!
+            mut r := try_idx + 1
+            if can_vol and try_idx >= max_gpr {
+                if try_idx == max_gpr { r = 9 }
+                else if try_idx == max_gpr + 1 { r = 8 }
+                else { r = 10 }
+            }
+            mut fits := true
+            mut iv := 0
+            while iv < ibuf_len(r_ivs) {
+                if ibuf_get(r_ivs, iv) == r {
+                    af := ibuf_get(r_ivs, iv + 1)
+                    ae := ibuf_get(r_ivs, iv + 2)
+                    if not (be < af or ae < fp) {
+                        fits = false
+                        break
+                    }
+                    mut ci := 0
+                    while ci < ibuf_len(cands) {
+                        if ibuf_get(cands, ci) == cont_tag {
+                            cfp := ibuf_get(cands, ci + 4)
+                            mut cbe := ibuf_get(cands, ci + 5)
+                            if cbe <= 0 { cbe = 999999999 }
+                            if not (cbe < af or ae < cfp) {
+                                fits = false
+                                break
+                            }
+                        }
+                        ci += 7
+                    }
+                    if not fits { break }
+                }
+                iv += 3
+            }
+            if fits {
+                chosen_r = r
+                break
+            }
+            try_idx += 1
+        }
+        if chosen_r > 0 {
+            ibuf_push(r_ivs, chosen_r)
+            ibuf_push(r_ivs, fp)
+            ibuf_push(r_ivs, be)
+            mut ci2 := 0
+            while ci2 < ibuf_len(cands) {
+                if ibuf_get(cands, ci2) == cont_tag {
+                    ibuf_push(r_ivs, chosen_r)
+                    ibuf_push(r_ivs, ibuf_get(cands, ci2 + 4))
+                    mut cbe2 := ibuf_get(cands, ci2 + 5)
+                    if cbe2 <= 0 { cbe2 = 999999999 }
+                    ibuf_push(r_ivs, cbe2)
+                }
+                ci2 += 7
+            }
+            if (mask & (1 << chosen_r)) == 0 {
+                if chosen_r <= 5 {
+                    ibuf_set(cg.state, 236 + (chosen_r - 1) * 2, ibuf_get(cands, best_b))
+                    ibuf_set(cg.state, 237 + (chosen_r - 1) * 2, ibuf_get(cands, best_b + 1))
+                } else if chosen_r <= 7 {
+                    ibuf_set(cg.state, fb + 117 + (chosen_r - 6) * 2, ibuf_get(cands, best_b))
+                    ibuf_set(cg.state, fb + 118 + (chosen_r - 6) * 2, ibuf_get(cands, best_b + 1))
+                } else if chosen_r <= 9 {
+                    ibuf_set(cg.state, fb + 126 + (chosen_r - 8) * 2, ibuf_get(cands, best_b))
+                    ibuf_set(cg.state, fb + 127 + (chosen_r - 8) * 2, ibuf_get(cands, best_b + 1))
+                } else {
+                    ibuf_set(cg.state, fb + 131, ibuf_get(cands, best_b))
+                    ibuf_set(cg.state, fb + 132, ibuf_get(cands, best_b + 1))
+                }
+                mask = mask | (1 << chosen_r)
+                prim_cnt += 1
+            } else {
+                ecnt := ibuf_get(cg.state, gb)
+                if ecnt < 30 {
+                    eo := gb + 1 + ecnt * 3
+                    ibuf_set(cg.state, eo, ibuf_get(cands, best_b))
+                    ibuf_set(cg.state, eo + 1, ibuf_get(cands, best_b + 1))
+                    ibuf_set(cg.state, eo + 2, chosen_r)
+                    ibuf_set(cg.state, gb, ecnt + 1)
+                }
+            }
+            total_pick += 1
+        } else if prim_cnt >= max_gpr {
+            // Still check remaining disjoint inner-loop candidates even if top-level saturated!
+            total_pick += 1
+        }
+    }
+    ibuf_set(cg.state, 98, mask)
+
+    // Pick top 8 loop-hot `f64` variables -> `XMM6..XMM13` (only when loop calls cannot clobber XMM6..13!)
+    if ibuf_get(cg.state, 96) == 0 {
+        mut fmask := 0
+        mut freg := 1
+        while freg <= 8 {
+            mut best_b := -1
+            mut best_w := 64
+            mut i := 0
+            while i < cnt {
+                b := i * 7
+                w := ibuf_get(cands, b + 3)
+                if ibuf_get(cands, b + 2) == 2 and w > best_w {
+                    best_w = w
+                    best_b = b
+                }
+                i += 1
+            }
+            if best_b < 0 { break }
+            ibuf_set(cands, best_b + 3, -2)
+            if freg <= 5 {
+                ibuf_set(cg.state, 246 + (freg - 1) * 2, ibuf_get(cands, best_b))
+                ibuf_set(cg.state, 247 + (freg - 1) * 2, ibuf_get(cands, best_b + 1))
+            } else {
+                ibuf_set(cg.state, fb + 8 + (freg - 6) * 2, ibuf_get(cands, best_b))
+                ibuf_set(cg.state, fb + 9 + (freg - 6) * 2, ibuf_get(cands, best_b + 1))
+            }
+            fmask = fmask | (1 << freg)
+            freg += 1
+        }
+        ibuf_set(cg.state, 161, fmask)
+    }
+}
+
+fn emit_rax_op_slot(cg: CodegenCtx, op: i64, rslot: i64) {
+    rr := cg_slot_reg(cg, rslot)
+    if rr > 0 {
+        emit_rax_op_gpreg(cg, op, rr)
+        return
+    }
+    c := cg.code
+    shd := ibuf_get(cg.state, 0)
+    if op == op_add() or op == op_wrap_add() {
+        mc_rbp_slot(c, 0x480300, rslot, 0)
+        if op == op_add() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_sub() or op == op_wrap_sub() {
+        mc_rbp_slot(c, 0x482B00, rslot, 0)
+        if op == op_sub() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_mul() or op == op_wrap_mul() {
+        mc_load_rcx(c, rslot, 0)
+        mc_b4(c, 0x48, 0x0F, 0xAF, 0xC1)
+        if op == op_mul() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_bit_and() {
+        mc_rbp_slot(c, 0x482300, rslot, 0)
+    } else if op == op_bit_or() {
+        mc_rbp_slot(c, 0x480B00, rslot, 0)
+    } else if op == op_bit_xor() {
+        mc_rbp_slot(c, 0x483300, rslot, 0)
+    } else if op == op_shl() {
+        mc_load_rcx(c, rslot, 0)
+        mc_b3(c, 0x48, 0xD3, 0xE0)
+    } else if op == op_shr() {
+        mc_load_rcx(c, rslot, 0)
+        mc_b3(c, 0x48, 0xD3, 0xF8)
+    } else {
+        mc_cmp_rax_slot(c, rslot, 0)
+        emit_rax_cmp_setcc(c, op)
+    }
+}
+
+fn emit_rax_op_rcx(cg: CodegenCtx, op: i64) {
+    c := cg.code
+    shd := ibuf_get(cg.state, 0)
+    if op == op_add() or op == op_wrap_add() {
+        mc_b3(c, 0x48, 0x01, 0xC8)
+        if op == op_add() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_sub() or op == op_wrap_sub() {
+        mc_b3(c, 0x48, 0x29, 0xC8)
+        if op == op_sub() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_mul() or op == op_wrap_mul() {
+        mc_b4(c, 0x48, 0x0F, 0xAF, 0xC1)
+        if op == op_mul() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_bit_and() {
+        mc_b3(c, 0x48, 0x21, 0xC8)
+    } else if op == op_bit_or() {
+        mc_b3(c, 0x48, 0x09, 0xC8)
+    } else if op == op_bit_xor() {
+        mc_b3(c, 0x48, 0x31, 0xC8)
+    } else if op == op_shl() {
+        mc_b3(c, 0x48, 0xD3, 0xE0)
+    } else if op == op_shr() {
+        mc_b3(c, 0x48, 0xD3, 0xF8)
+    } else {
+        mc_b3(c, 0x48, 0x39, 0xC8)
+        emit_rax_cmp_setcc(c, op)
+    }
+}
+
+fn local_scalar_slot_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        vb := cg_var_find(cg.pool, vars, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if vb >= 0 {
+            vty := ibuf_get(vars, vb + 3)
+            if vty == ty_int() or vty == ty_bool() {
+                return ibuf_get(vars, vb + 2)
+            }
+        }
+    } else if k == nk_field() {
+        fl := resolve_lval_ax(cg, vars, nid)
+        if fl != 0 {
+            fty := fl & 0xFFFFFFFF
+            if fty == ty_int() or fty == ty_bool() {
+                return ushr64(fl, 44) + (ushr64(fl, 32) & 0xFFF)
+            }
+        }
+    }
+    return 0
+}
+
+fn is_pure_i64_op_ax(op: i64) -> bool {
+    if op == op_add() or op == op_wrap_add() or op == op_sub() or op == op_wrap_sub() or op == op_mul() or op == op_wrap_mul() {
+        return true
+    }
+    if op == op_bit_and() or op == op_bit_or() or op == op_bit_xor() or op == op_shl() or op == op_shr() {
+        return true
+    }
+    return op >= op_eq() and op <= op_gte()
+}
+
+// Returns `ty_int()` or `ty_bool()` iff `nid` evaluates purely as an unboxed 64-bit value with zero temp-slot allocations needed for `RAX` emission.
+fn pure_i64_ty_ax(cg: CodegenCtx, vars: IntBuf, raw_nid: i64) -> i64 {
+    nid := unwrap_unsafe_expr_ax(cg.nodes, raw_nid)
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_int() { return ty_int() }
+    if k == nk_bool() { return ty_bool() }
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(cg.nodes, nid, 1)
+        slen := ast_get(cg.nodes, nid, 2)
+        vb := cg_var_find(cg.pool, vars, soff, slen)
+        if vb >= 0 {
+            vty := ibuf_get(vars, vb + 3)
+            if vty == ty_int() or vty == ty_bool() { return vty }
+            return 0
+        }
+        goff := ct_find_global_const(cg.pool, cg.sym, soff, slen)
+        if goff >= 0 {
+            cty := ibuf_get(cg.sym, goff + 2)
+            if cty == ty_int() or cty == ty_bool() { return cty }
+        }
+        return 0
+    }
+    if k == nk_unary() {
+        uop := ast_get(cg.nodes, nid, 1)
+        sty := pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, nid, 2))
+        if sty == 0 { return 0 }
+        if uop == uop_neg() {
+            if sty == ty_int() { return ty_int() }
+            return 0
+        }
+        return ty_bool()
+    }
+    if k == nk_binary() {
+        op := ast_get(cg.nodes, nid, 1)
+        if op == op_div() or op == op_mod() {
+            rn := ast_get(cg.nodes, nid, 3)
+            if is_folded_const_int_ax(cg, vars, rn) {
+                dv := eval_folded_const_int_ax(cg, vars, rn)
+                if dv >= 1 and dv <= 0x3FFFFFFFFFFFFFFF {
+                    if pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, nid, 2)) == ty_int() {
+                        return ty_int()
+                    }
+                }
+            }
+            return 0
+        }
+        if not is_pure_i64_op_ax(op) { return 0 }
+        lty := pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, nid, 2))
+        if lty == 0 { return 0 }
+        rty := pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, nid, 3))
+        if rty == 0 { return 0 }
+        if op >= op_eq() and op <= op_gte() {
+            if lty == rty { return ty_bool() }
+            return 0
+        }
+        if op == op_bit_and() or op == op_bit_or() or op == op_bit_xor() {
+            if lty == rty { return lty }
+            return 0
+        }
+        if lty == ty_int() and rty == ty_int() { return ty_int() }
+        return 0
+    }
+    if k == nk_field() {
+        fsoff := ast_get(cg.nodes, nid, 2)
+        fslen := ast_get(cg.nodes, nid, 3)
+        base_e := ast_get(cg.nodes, nid, 1)
+        if pool_str_eq_lit(cg.pool, fsoff, fslen, "len") and (local_str_slot_ax(cg, vars, base_e) > 0 or resolve_indir_str_ax(cg, vars, base_e) != 0) {
+            return ty_int()
+        }
+        fl := resolve_lval_ax(cg, vars, nid)
+        if fl != 0 {
+            fty := fl & 0xFFFFFFFF
+            if fty == ty_int() or fty == ty_bool() { return fty }
+        }
+        ifl := resolve_indir_field_ax(cg, vars, nid)
+        if ifl != 0 {
+            ifty := ifl & 0xFFFFFFFF
+            if ifty == ty_int() or ifty == ty_bool() { return ifty }
+        }
+        return 0
+    }
+    if k == nk_index() {
+        be := ast_get(cg.nodes, nid, 1)
+        if (local_buf_slot_ax(cg, vars, be) > 0 or resolve_indir_buf_ax(cg, vars, be) != 0) and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, nid, 2)) == ty_int() {
+            return ty_int()
+        }
+        return 0
+    }
+    if k == nk_call() {
+        csoff := ast_get(cg.nodes, nid, 1)
+        cslen := ast_get(cg.nodes, nid, 2)
+        aoff := ast_get(cg.nodes, nid, 3)
+        acnt := ast_get(cg.nodes, nid, 4)
+        p := cg.pool
+        if cg_var_find(p, vars, csoff, cslen) >= 0 { return 0 }
+        if pool_str_eq_lit(p, csoff, cslen, "ushr64") and acnt == 2 {
+            c0 := ibuf_get(cg.extra, aoff)
+            c1 := ibuf_get(cg.extra, aoff + 1)
+            if ast_get(cg.nodes, c0, 2) < 0 and ast_get(cg.nodes, c1, 2) < 0 {
+                e0 := ast_get(cg.nodes, c0, 4)
+                e1 := ast_get(cg.nodes, c1, 4)
+                if pure_i64_ty_ax(cg, vars, e0) == ty_int() and is_folded_const_int_ax(cg, vars, e1) {
+                    sh := eval_folded_const_int_ax(cg, vars, e1)
+                    if sh >= 0 and sh <= 63 { return ty_int() }
+                }
+            }
+            return 0
+        }
+        if (pool_str_eq_lit(p, csoff, cslen, "popcnt64") or pool_str_eq_lit(p, csoff, cslen, "clz64") or pool_str_eq_lit(p, csoff, cslen, "ctz64") or pool_str_eq_lit(p, csoff, cslen, "bswap32") or pool_str_eq_lit(p, csoff, cslen, "bswap64")) and acnt == 1 {
+            c0 := ibuf_get(cg.extra, aoff)
+            if ast_get(cg.nodes, c0, 2) < 0 and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c0, 4)) == ty_int() {
+                return ty_int()
+            }
+            return 0
+        }
+        if (pool_str_eq_lit(p, csoff, cslen, "ptr_read_u8") or pool_str_eq_lit(p, csoff, cslen, "ptr_read_u32") or pool_str_eq_lit(p, csoff, cslen, "ptr_read_i64") or pool_str_eq_lit(p, csoff, cslen, "atomic_load_i64")) and acnt == 2 {
+            c0 := ibuf_get(cg.extra, aoff)
+            c1 := ibuf_get(cg.extra, aoff + 1)
+            if ast_get(cg.nodes, c0, 2) < 0 and ast_get(cg.nodes, c1, 2) < 0 {
+                if pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c0, 4)) == ty_int() and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c1, 4)) == ty_int() {
+                    return ty_int()
+                }
+            }
+            return 0
+        }
+        if (pool_str_eq_lit(p, csoff, cslen, "ibuf_len") or pool_str_eq_lit(p, csoff, cslen, "buf_len")) and acnt == 1 {
+            c0 := ibuf_get(cg.extra, aoff)
+            e0 := ast_get(cg.nodes, c0, 4)
+            if ast_get(cg.nodes, c0, 2) < 0 and (local_buf_slot_ax(cg, vars, e0) > 0 or resolve_indir_buf_ax(cg, vars, e0) != 0) {
+                return ty_int()
+            }
+            return 0
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "str_len") and acnt == 1 {
+            c0 := ibuf_get(cg.extra, aoff)
+            e0 := ast_get(cg.nodes, c0, 4)
+            if ast_get(cg.nodes, c0, 2) < 0 and (local_str_slot_ax(cg, vars, e0) > 0 or resolve_indir_str_ax(cg, vars, e0) != 0) {
+                return ty_int()
+            }
+            return 0
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "len") and acnt == 1 {
+            c0 := ibuf_get(cg.extra, aoff)
+            if ast_get(cg.nodes, c0, 2) < 0 {
+                e0 := ast_get(cg.nodes, c0, 4)
+                if local_str_slot_ax(cg, vars, e0) > 0 or local_buf_slot_ax(cg, vars, e0) > 0 or resolve_indir_str_ax(cg, vars, e0) != 0 or resolve_indir_buf_ax(cg, vars, e0) != 0 {
+                    return ty_int()
+                }
+            }
+            return 0
+        }
+        if (pool_str_eq_lit(p, csoff, cslen, "ibuf_get") or pool_str_eq_lit(p, csoff, cslen, "buf_get")) and acnt == 2 {
+            c0 := ibuf_get(cg.extra, aoff)
+            c1 := ibuf_get(cg.extra, aoff + 1)
+            e0 := ast_get(cg.nodes, c0, 4)
+            if ast_get(cg.nodes, c0, 2) < 0 and ast_get(cg.nodes, c1, 2) < 0 {
+                if (local_buf_slot_ax(cg, vars, e0) > 0 or resolve_indir_buf_ax(cg, vars, e0) != 0) and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c1, 4)) == ty_int() {
+                    return ty_int()
+                }
+            }
+            return 0
+        }
+        if pool_str_eq_lit(p, csoff, cslen, "str_byte") and acnt == 2 {
+            c0 := ibuf_get(cg.extra, aoff)
+            c1 := ibuf_get(cg.extra, aoff + 1)
+            e0 := ast_get(cg.nodes, c0, 4)
+            if ast_get(cg.nodes, c0, 2) < 0 and ast_get(cg.nodes, c1, 2) < 0 {
+                if (local_str_slot_ax(cg, vars, e0) > 0 or resolve_indir_str_ax(cg, vars, e0) != 0) and pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, c1, 4)) == ty_int() {
+                    return ty_int()
+                }
+            }
+            return 0
+        }
+        if find_struct_idx(p, cg.sym, csoff, cslen) >= 0 { return 0 }
+        fidx := find_fn_idx(p, cg.sym, csoff, cslen)
+        if fidx < 0 { return 0 }
+        if acnt == 0 and is_const_fn_idx(cg.sym, fidx) {
+            cty := const_fn_ty(cg.sym, fidx)
+            if cty == ty_int() or cty == ty_bool() { return cty }
+            return 0
+        }
+        // Single-arg fast_abi self-recursive / non-inlined scalar call `f(x)` straight into RAX
+        if acnt == 1 and fidx == ibuf_get(cg.state, 3) {
+            f_off := ibuf_get(cg.sym, 7) + fidx * 10
+            p_base := ibuf_get(cg.sym, f_off + 3)
+            p_cnt := ibuf_get(cg.sym, f_off + 4)
+            r_ty := ibuf_get(cg.sym, f_off + 5)
+            fast_abi := ibuf_get(cg.sym, f_off + 8)
+            fn_flags := ibuf_get(cg.sym, f_off + 9)
+            if fast_abi == 1 and p_cnt == 1 and (fn_flags & (fnflag_extern() | fnflag_comptime() | fnflag_async())) == 0 {
+                if (r_ty == ty_int() or r_ty == ty_bool()) and ibuf_get(cg.sym, p_base + 2) != pmode_mut() {
+                    p_ty := ibuf_get(cg.sym, p_base + 3)
+                    ca := ibuf_get(cg.extra, aoff)
+                    if ast_get(cg.nodes, ca, 2) < 0 and (p_ty == ty_int() or p_ty == ty_bool()) {
+                        if pure_i64_ty_ax(cg, vars, ast_get(cg.nodes, ca, 4)) == p_ty {
+                            return r_ty
+                        }
+                    }
+                }
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+fn local_buf_slot_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        vb := cg_var_find(cg.pool, vars, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if vb >= 0 {
+            vty := ibuf_get(vars, vb + 3)
+            if vty == ty_intbuf() or vty == ty_bytebuf() {
+                vs := ibuf_get(vars, vb + 2)
+                if vs > 0 { return vs }
+            }
+        }
+    } else if k == nk_field() {
+        fl := resolve_lval_ax(cg, vars, nid)
+        if fl != 0 {
+            fty := fl & 0xFFFFFFFF
+            if fty == ty_intbuf() or fty == ty_bytebuf() {
+                return ushr64(fl, 44) + (ushr64(fl, 32) & 0xFFF)
+            }
+        }
+    }
+    return 0
+}
+
+fn local_buf_ty_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        vb := cg_var_find(cg.pool, vars, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if vb >= 0 {
+            vty := ibuf_get(vars, vb + 3)
+            if vty == ty_intbuf() or vty == ty_bytebuf() { return vty }
+        }
+    } else if k == nk_field() or k == nk_tuple_idx() {
+        fl := resolve_lval_ax(cg, vars, nid)
+        if fl != 0 {
+            fty := fl & 0xFFFFFFFF
+            if fty == ty_intbuf() or fty == ty_bytebuf() { return fty }
+        }
+        ifl := resolve_indir_field_ax(cg, vars, nid)
+        if ifl != 0 {
+            ifty := ifl & 0xFFFFFFFF
+            if ifty == ty_intbuf() or ifty == ty_bytebuf() { return ifty }
+        }
+    }
+    return 0
+}
+
+fn local_str_slot_ax(cg: CodegenCtx, vars: IntBuf, nid: i64) -> i64 {
+    if nid <= 0 { return 0 }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_ident() or k == nk_move_ident() {
+        vb := cg_var_find(cg.pool, vars, ast_get(cg.nodes, nid, 1), ast_get(cg.nodes, nid, 2))
+        if vb >= 0 {
+            vty := ibuf_get(vars, vb + 3)
+            if vty == ty_str() or ty_tag(vty) == 12 {
+                vs := ibuf_get(vars, vb + 2)
+                if vs > 0 { return vs }
+            }
+        }
+    } else if k == nk_field() {
+        fl := resolve_lval_ax(cg, vars, nid)
+        if fl != 0 {
+            fty := fl & 0xFFFFFFFF
+            if fty == ty_str() or ty_tag(fty) == 12 {
+                return ushr64(fl, 44) + (ushr64(fl, 32) & 0xFFF)
+            }
+        }
+    }
+    return 0
+}
+
+fn expr_has_real_call_ax(cg: CodegenCtx, raw_nid: i64) -> bool {
+    nid := unwrap_unsafe_expr_ax(cg.nodes, raw_nid)
+    if nid <= 0 { return false }
+    k := ast_kind(cg.nodes, nid)
+    if k == nk_field() { return false }
+    if k == nk_index() { return expr_has_real_call_ax(cg, ast_get(cg.nodes, nid, 2)) }
+    if k == nk_unary() {
+        return expr_has_real_call_ax(cg, ast_get(cg.nodes, nid, 2))
+    }
+    if k == nk_binary() {
+        return expr_has_real_call_ax(cg, ast_get(cg.nodes, nid, 2)) or expr_has_real_call_ax(cg, ast_get(cg.nodes, nid, 3))
+    }
+    if k == nk_call() {
+        csoff := ast_get(cg.nodes, nid, 1)
+        cslen := ast_get(cg.nodes, nid, 2)
+        aoff := ast_get(cg.nodes, nid, 3)
+        acnt := ast_get(cg.nodes, nid, 4)
+        p := cg.pool
+        if pool_str_eq_lit(p, csoff, cslen, "ushr64") or pool_str_eq_lit(p, csoff, cslen, "popcnt64") or pool_str_eq_lit(p, csoff, cslen, "clz64") or pool_str_eq_lit(p, csoff, cslen, "ctz64") or pool_str_eq_lit(p, csoff, cslen, "bswap32") or pool_str_eq_lit(p, csoff, cslen, "bswap64") or pool_str_eq_lit(p, csoff, cslen, "rotr32") or pool_str_eq_lit(p, csoff, cslen, "rotl32") or pool_str_eq_lit(p, csoff, cslen, "rotr64") or pool_str_eq_lit(p, csoff, cslen, "rotl64") or pool_str_eq_lit(p, csoff, cslen, "mulhi_u64") or pool_str_eq_lit(p, csoff, cslen, "min_i64") or pool_str_eq_lit(p, csoff, cslen, "max_i64") or pool_str_eq_lit(p, csoff, cslen, "cmov_i64") or pool_str_eq_lit(p, csoff, cslen, "ptr_read_u32") or pool_str_eq_lit(p, csoff, cslen, "simd_eq_mask32") or pool_str_eq_lit(p, csoff, cslen, "simd_highbit_mask32") or pool_str_eq_lit(p, csoff, cslen, "ptr_read_u8") or pool_str_eq_lit(p, csoff, cslen, "ptr_read_i64") or pool_str_eq_lit(p, csoff, cslen, "atomic_load_i64") or pool_str_eq_lit(p, csoff, cslen, "ibuf_len") or pool_str_eq_lit(p, csoff, cslen, "buf_len") or pool_str_eq_lit(p, csoff, cslen, "ibuf_get") or pool_str_eq_lit(p, csoff, cslen, "buf_get") or pool_str_eq_lit(p, csoff, cslen, "str_byte") or pool_str_eq_lit(p, csoff, cslen, "str_len") or pool_str_eq_lit(p, csoff, cslen, "len") {
+            mut i := 0
+            while i < acnt {
+                ca := ibuf_get(cg.extra, aoff + i)
+                if expr_has_real_call_ax(cg, ast_get(cg.nodes, ca, 4)) { return true }
+                i += 1
+            }
+            return false
+        }
+        return true
+    }
+    return false
+}
+
+fn emit_rax_op_r9p(cg: CodegenCtx, op: i64, depth: i64) {
+    c := cg.code
+    shd := ibuf_get(cg.state, 0)
+    mr := 0xC1 + depth // R9=0xC1, R10=0xC2, R11=0xC3
+    if op == op_add() or op == op_wrap_add() {
+        mc_b3(c, 0x49, 0x03, mr)
+        if op == op_add() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_mul() or op == op_wrap_mul() {
+        mc_b4(c, 0x49, 0x0F, 0xAF, mr)
+        if op == op_mul() and shd == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    } else if op == op_bit_and() {
+        mc_b3(c, 0x49, 0x23, mr)
+    } else if op == op_bit_or() {
+        mc_b3(c, 0x49, 0x0B, mr)
+    } else if op == op_bit_xor() {
+        mc_b3(c, 0x49, 0x33, mr)
+    } else if op >= op_eq() and op <= op_gte() {
+        mc_b3(c, 0x49, 0x39, mr) // CMP R(9+depth), RAX (1-insn lhs - rhs!)
+        emit_rax_cmp_setcc(c, op)
+    } else {
+        mc_b3(c, 0x48, 0x89, 0xC1) // RCX = rhs
+        mc_b3(c, 0x49, 0x8B, mr)   // RAX = R(9+depth) (lhs)
+        emit_rax_op_rcx(cg, op)
+    }
+}
+
+// Fuses `RAX <op>= [base_reg + idx_reg*8 (+ disp8)]` for `ptr_read_i64(ptr_var, idx_var)` in promoted GPRs (0 spill, 0 load!).
+fn try_emit_rax_op_ptr_read_i64(cg: CodegenCtx, vars: IntBuf, op: i64, mem_nid: i64) -> bool {
+    if mem_nid <= 0 or ast_kind(cg.nodes, mem_nid) != nk_call() or ast_get(cg.nodes, mem_nid, 4) != 2 { return false }
+    if not pool_str_eq_lit(cg.pool, ast_get(cg.nodes, mem_nid, 1), ast_get(cg.nodes, mem_nid, 2), "ptr_read_i64") { return false }
+    mut opc := 0
+    if op == op_bit_xor() { opc = 0x33 }
+    else if op == op_add() or op == op_wrap_add() { opc = 0x03 }
+    else if op == op_sub() or op == op_wrap_sub() { opc = 0x2B }
+    else if op == op_bit_and() { opc = 0x23 }
+    else if op == op_bit_or() { opc = 0x0B }
+    else { return false }
+    aoff := ast_get(cg.nodes, mem_nid, 3)
+    e0 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff), 4)
+    e1 := ast_get(cg.nodes, ibuf_get(cg.extra, aoff + 1), 4)
+    isl := local_scalar_slot_ax(cg, vars, e1)
+    pr_p := cg_slot_reg(cg, local_scalar_slot_ax(cg, vars, e0))
+    pr_i := cg_slot_reg(cg, isl)
+    if pr_p <= 0 or pr_i <= 0 { return false }
+    c := cg.code
+    b_hw := gpreg_hw(pr_p); b_hi := gpreg_hi(pr_p)
+    x_hw := gpreg_hw(pr_i); x_hi := gpreg_hi(pr_i)
+    mut disp := 0
+    uoff := ibuf_get(cg.state, 24)
+    if uoff > 0 and isl == ibuf_get(cg.state, cg_fpromo_base(cg) + 122) {
+        disp = uoff * 8
+    }
+    mut modrm := 0x04
+    if b_hw == 5 or disp != 0 { modrm = 0x44 }
+    mc_b4(c, 0x48 | (x_hi << 1) | b_hi, opc, modrm, (3 << 6) | (x_hw << 3) | b_hw)
+    if b_hw == 5 or disp != 0 { mc_b1(c, disp & 255) }
+    if (op == op_add() or op == op_sub()) and ibuf_get(cg.state, 0) == 1 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+    return true
+}
+
+// Phase 16B: Conservative 64-bit arithmetic interval bound classes for proven-safe `--shield` `JO` elimination!
+//   0 = unknown ([-2^63, 2^63-1])
+//   1 = tiny    ([0, 255], |v| <= 255)
+//   2 = small   ([-2^30, 2^30])
+//   3 = medium  ([-2^48, 2^48], e.g. buffer/string lengths & bounded loop IVs)
+//   4 = wide    ([-2^60, 2^60], sum/diff of any two class 1..4 values NEVER overflows i64!)
+fn expr_bound_class_ax(cg: CodegenCtx, vars: IntBuf, raw_e: i64, max_vb: i64, depth: i64) -> i64 {
+    if depth > 4 { return 0 }
+    enid := unwrap_unsafe_expr_ax(cg.nodes, raw_e)
+    if enid <= 0 { return 0 }
+    if is_folded_const_int_ax(cg, vars, enid) {
+        v := eval_folded_const_int_ax(cg, vars, enid)
+        if v >= 0 and v <= 255 { return 1 }
+        if v >= -1073741824 and v <= 1073741824 { return 2 }
+        if v >= -281474976710656 and v <= 281474976710656 { return 3 }
+        if v >= -1152921504606846976 and v <= 1152921504606846976 { return 4 }
+        return 0
+    }
+    k := ast_kind(cg.nodes, enid)
+    if k == nk_bool() { return 1 }
+    if k == nk_ident() or k == nk_move_ident() {
+        soff := ast_get(cg.nodes, enid, 1)
+        slen := ast_get(cg.nodes, enid, 2)
+        vb := cg_var_find(cg.pool, vars, soff, slen)
+        if vb >= 0 and vb < max_vb {
+            vty := ibuf_get(vars, vb + 3)
+            if vty == ty_bool() { return 1 }
+            if vty != ty_int() { return 0 }
+            vsl := ibuf_get(vars, vb + 2)
+            fb := cg_fpromo_base(cg)
+            if vsl > 0 and vsl == ibuf_get(cg.state, fb + 148) {
+                return ibuf_get(cg.state, fb + 149)
+            }
+            snid := ibuf_get(vars, vb + 4)
+            if snid > 0 and ast_kind(cg.nodes, snid) == nk_var_decl() and ast_get(cg.nodes, snid, 3) == 0 and (ast_get(cg.nodes, snid, 6) & 1) == 0 {
+                // `max_vb = vb` strictly forbids any later inner-block variable from shadowing!
+                return expr_bound_class_ax(cg, vars, ast_get(cg.nodes, snid, 5), vb, depth + 1)
+            }
+        }
+        return 0
+    }
+    if k == nk_unary() {
+        uop := ast_get(cg.nodes, enid, 1)
+        if uop == uop_not() { return 1 }
+        if uop == uop_neg() {
+            cx := expr_bound_class_ax(cg, vars, ast_get(cg.nodes, enid, 2), max_vb, depth + 1)
+            if cx == 1 { return 2 }
+            return cx
+        }
+        return 0
+    }
+    if k == nk_index() {
+        if local_buf_ty_ax(cg, vars, ast_get(cg.nodes, enid, 1)) == ty_bytebuf() { return 1 }
+        return 0
+    }
+    if k == nk_field() {
+        base_e := ast_get(cg.nodes, enid, 1)
+        if pool_str_eq_lit(cg.pool, ast_get(cg.nodes, enid, 2), ast_get(cg.nodes, enid, 3), "len") and (local_str_slot_ax(cg, vars, base_e) > 0 or resolve_indir_str_ax(cg, vars, base_e) != 0) {
+            return 3
+        }
+        return 0
+    }
+    if k == nk_call() {
+        cs := ast_get(cg.nodes, enid, 1); cl := ast_get(cg.nodes, enid, 2)
+        acnt := ast_get(cg.nodes, enid, 4)
+        p := cg.pool
+        if acnt == 2 and (pool_str_eq_lit(p, cs, cl, "buf_get") or pool_str_eq_lit(p, cs, cl, "str_byte") or pool_str_eq_lit(p, cs, cl, "ptr_read_u8")) {
+            return 1
+        }
+        if acnt == 1 and pool_str_eq_lit(p, cs, cl, "popcnt64") { return 1 }
+        if acnt == 1 and (pool_str_eq_lit(p, cs, cl, "ibuf_len") or pool_str_eq_lit(p, cs, cl, "buf_len") or pool_str_eq_lit(p, cs, cl, "str_len") or pool_str_eq_lit(p, cs, cl, "len")) {
+            return 3
+        }
+        if acnt == 2 and pool_str_eq_lit(p, cs, cl, "ushr64") {
+            e1 := ast_get(cg.nodes, ibuf_get(cg.extra, ast_get(cg.nodes, enid, 3) + 1), 4)
+            if is_folded_const_int_ax(cg, vars, e1) {
+                sh := eval_folded_const_int_ax(cg, vars, e1)
+                if sh >= 56 and sh <= 63 { return 1 }
+                if sh >= 34 and sh <= 63 { return 2 }
+                if sh >= 16 and sh <= 63 { return 3 }
+                if sh >= 4 and sh <= 63 { return 4 }
+            }
+        }
+        return 0
+    }
+    if k == nk_binary() {
+        op := ast_get(cg.nodes, enid, 1)
+        lhs := ast_get(cg.nodes, enid, 2)
+        rhs := ast_get(cg.nodes, enid, 3)
+        if op >= op_eq() and op <= op_gte() { return 1 }
+        if op == op_bit_and() {
+            mut m := -1
+            if is_folded_const_int_ax(cg, vars, rhs) { m = eval_folded_const_int_ax(cg, vars, rhs) }
+            else if is_folded_const_int_ax(cg, vars, lhs) { m = eval_folded_const_int_ax(cg, vars, lhs) }
+            if m >= 0 {
+                if m <= 255 { return 1 }
+                if m <= 1073741824 { return 2 }
+                if m <= 281474976710656 { return 3 }
+                if m <= 1152921504606846976 { return 4 }
+            }
+            return 0
+        }
+        if op == op_shr() and is_folded_const_int_ax(cg, vars, rhs) {
+            sh := eval_folded_const_int_ax(cg, vars, rhs)
+            if sh >= 34 and sh <= 63 { return 2 }
+            if sh >= 16 and sh <= 63 { return 3 }
+            if sh >= 4 and sh <= 63 { return 4 }
+            return 0
+        }
+        if op == op_mod() and is_folded_const_int_ax(cg, vars, rhs) {
+            mut dv := eval_folded_const_int_ax(cg, vars, rhs)
+            if dv < 0 and dv > (-9223372036854775807) { dv = 0 - dv }
+            if dv >= 1 {
+                if dv <= 1073741824 { return 2 }
+                if dv <= 281474976710656 { return 3 }
+                if dv <= 1152921504606846976 { return 4 }
+            }
+            return 0
+        }
+        if op == op_div() and is_folded_const_int_ax(cg, vars, rhs) {
+            mut dv := eval_folded_const_int_ax(cg, vars, rhs)
+            if dv < 0 and dv > (-9223372036854775807) { dv = 0 - dv }
+            if dv >= 1 {
+                cl := expr_bound_class_ax(cg, vars, lhs, max_vb, depth + 1)
+                if cl >= 1 and cl <= 3 { return cl }
+                if dv >= 16384 { return 3 }
+                if dv >= 8 { return 4 }
+            }
+            return 0
+        }
+        if op == op_add() or op == op_sub() {
+            cl := expr_bound_class_ax(cg, vars, lhs, max_vb, depth + 1)
+            cr := expr_bound_class_ax(cg, vars, rhs, max_vb, depth + 1)
+            if cl >= 1 and cr >= 1 {
+                if cl == 1 and cr == 1 { return 2 }
+                if cl <= 2 and cr <= 2 { return 3 }
+                if cl <= 3 and cr <= 3 { return 4 }
+            }
+            return 0
+        }
+        if op == op_mul() {
+            cl := expr_bound_class_ax(cg, vars, lhs, max_vb, depth + 1)
+            cr := expr_bound_class_ax(cg, vars, rhs, max_vb, depth + 1)
+            if cl == 1 and cr == 1 { return 2 }
+            if cl >= 1 and cl <= 2 and cr >= 1 and cr <= 2 { return 4 }
+            if (cl == 1 and cr == 3) or (cl == 3 and cr == 1) { return 4 }
+            return 0
+        }
+    }
+    return 0
+}
+
+fn binop_no_ovf_ax(cg: CodegenCtx, vars: IntBuf, op: i64, lhs: i64, rhs: i64) -> bool {
+    if ibuf_get(cg.state, 0) == 0 or ibuf_get(cg.sym, 35) == 0 { return false }
+    if op == op_add() or op == op_sub() {
+        cl := expr_bound_class_ax(cg, vars, lhs, 999999999, 0)
+        if cl == 0 { return false }
+        cr := expr_bound_class_ax(cg, vars, rhs, 999999999, 0)
+        return cr >= 1
+    }
+    if op == op_mul() {
+        cl := expr_bound_class_ax(cg, vars, lhs, 999999999, 0)
+        if cl == 0 or cl == 4 { return false }
+        cr := expr_bound_class_ax(cg, vars, rhs, 999999999, 0)
+        if cr == 0 or cr == 4 { return false }
+        if cl <= 2 and cr <= 2 { return true }
+        return (cl == 1 and cr == 3) or (cl == 3 and cr == 1)
+    }
+    return false
+}
+
+fn cg_outline_buf_ops(cg: CodegenCtx, kind: i64) -> bool {
+    ol := ibuf_get(cg.sym, 35)
+    if ol == 4 { return true } // -Os: outline all non-RCE buf/ibuf get/set/push!
+    if ol == 0 { return false }
+    ld := ibuf_get(cg.state, cg_fpromo_base(cg) + 154)
+    if ld == 0 and ol == 2 and kind >= 1 { return true }
+    return false
+}
+
+fn cg_call_buf_helper(cg: CodegenCtx, hid: i64) {
+    cg_mark_helper_used(cg, h_sec_trap())
+    cg_call_fn(cg, hid)
+}
+
+fn emit_int_expr_to_rdx_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, e1: i64, depth: i64) {
+    c := cg.code
+    if is_folded_const_int_ax(cg, vars, e1) {
+        mc_mov_reg_imm(c, 1, eval_folded_const_int_ax(cg, vars, e1))
+        return
+    }
+    sl := local_scalar_slot_ax(cg, vars, e1)
+    if sl > 0 {
+        pr := cg_slot_reg(cg, sl)
+        if pr > 0 { mc_mov_rdx_gpreg(c, pr) }
+        else { mc_load_rdx(c, sl, 0) }
+        return
+    }
+    emit_int_expr_depth_ax(cg, vars, drops, breaks, e1, depth)
+    mc_b3(c, 0x48, 0x89, 0xC2) // MOV RDX, RAX
+}
+
+fn emit_loop_body_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, body_nid: i64) {
+    ld_idx := cg_fpromo_base(cg) + 154
+    prev_ld := ibuf_get(cg.state, ld_idx)
+    ibuf_set(cg.state, ld_idx, prev_ld + 1)
+    emit_block_ax(cg, vars, drops, breaks, body_nid)
+    ibuf_set(cg.state, ld_idx, prev_ld)
+}
+
+// Phase 16A: Match `rce_iv` or `rce_iv + k` (`0 <= k <= rce_k_bound`), returning `k` or `-1`!
+fn rce_match_idx_offset_ax(cg: CodegenCtx, vars: IntBuf, idx_nid: i64, rce_iv: i64, max_k: i64) -> i64 {
+    idx_sl := local_scalar_slot_ax(cg, vars, idx_nid)
+    if idx_sl == rce_iv { return 0 }
+    if max_k > 0 and idx_nid > 0 and ast_kind(cg.nodes, idx_nid) == nk_binary() {
+        iop := ast_get(cg.nodes, idx_nid, 1)
+        if iop == op_add() or iop == op_wrap_add() {
+            il := ast_get(cg.nodes, idx_nid, 2)
+            ir := ast_get(cg.nodes, idx_nid, 3)
+            if local_scalar_slot_ax(cg, vars, il) == rce_iv and is_folded_const_int_ax(cg, vars, ir) {
+                kv := eval_folded_const_int_ax(cg, vars, ir)
+                if kv >= 0 and kv <= max_k { return kv }
+            }
+            if local_scalar_slot_ax(cg, vars, ir) == rce_iv and is_folded_const_int_ax(cg, vars, il) {
+                kv := eval_folded_const_int_ax(cg, vars, il)
+                if kv >= 0 and kv <= max_k { return kv }
+            }
+        }
+    }
+    return -1
+}
+
+fn try_emit_rce_buf_load_ax(cg: CodegenCtx, vars: IntBuf, bsl: i64, idx_nid: i64, is_ib: bool) -> bool {
+    if bsl <= 0 or ibuf_get(cg.state, 24) != 0 { return false }
+    fb := cg_fpromo_base(cg)
+    rce_iv := ibuf_get(cg.state, fb + 140)
+    rce_bsl := ibuf_get(cg.state, fb + 141)
+    if rce_iv <= 0 or bsl != rce_bsl { return false }
+    k_off := rce_match_idx_offset_ax(cg, vars, idx_nid, rce_iv, ibuf_get(cg.state, fb + 142))
+    if k_off < 0 { return false }
+    if is_ib and k_off > 13 { return false }
+    if not is_ib and k_off > 111 { return false }
+    disp := if is_ib { 16 + k_off * 8 } else { 16 + k_off }
+    c := cg.code
+    rce_br := ibuf_get(cg.state, fb + 153)
+    pr_b := if rce_br == 0 { cg_slot_reg(cg, bsl) } else { 0 }
+    mut b_hw := 1
+    mut b_hi := 0
+    if rce_br == 8 { b_hw = 2; b_hi = 1 }
+    else if rce_br == 9 { b_hw = 3; b_hi = 1 }
+    else if pr_b > 0 { b_hw = gpreg_hw(pr_b); b_hi = gpreg_hi(pr_b) }
+    pr_i := cg_slot_reg(cg, rce_iv)
+    if pr_i > 0 and gpreg_hw(pr_i) != 4 {
+        if rce_br == 0 and pr_b == 0 { mc_load_rcx(c, bsl, 0) }
+        if is_ib {
+            mc_b4(c, 0x48 | (gpreg_hi(pr_i) << 1) | b_hi, 0x8B, 0x44, 0xC0 | (gpreg_hw(pr_i) << 3) | b_hw)
+            mc_b1(c, disp)
+        } else {
+            mut rx := 0x40 | (gpreg_hi(pr_i) << 1) | b_hi
+            if rx != 0x40 { mc_b1(c, rx) }
+            mc_b4(c, 0x0F, 0xB6, 0x44, (gpreg_hw(pr_i) << 3) | b_hw)
+            mc_b1(c, disp)
+        }
+        return true
+    }
+    if pr_i > 0 { mc_mov_rdx_gpreg(c, pr_i) }
+    else { mc_load_rdx(c, rce_iv, 0) }
+    if rce_br == 0 and pr_b == 0 { mc_load_rcx(c, bsl, 0) }
+    if is_ib {
+        mc_b4(c, 0x48 | b_hi, 0x8B, 0x44, 0xD0 | b_hw); mc_b1(c, disp)
+    } else {
+        if b_hi != 0 { mc_b1(c, 0x41) }
+        mc_b4(c, 0x0F, 0xB6, 0x44, 0x10 | b_hw); mc_b1(c, disp)
+    }
+    return true
+}
+
+// Phase 16A: Proven-safe RCE buffer store (`ibuf_set(b, i[+k], v)`, `buf_set(b, i[+k], v)`, `b[i[+k]] = v`)!
+fn try_emit_rce_buf_store_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, bsl: i64, idx_nid: i64, val_nid: i64, is_ib: bool) -> bool {
+    if bsl <= 0 or ibuf_get(cg.state, 24) != 0 { return false }
+    fb := cg_fpromo_base(cg)
+    rce_iv := ibuf_get(cg.state, fb + 140)
+    rce_bsl := ibuf_get(cg.state, fb + 141)
+    if rce_iv <= 0 or bsl != rce_bsl { return false }
+    k_off := rce_match_idx_offset_ax(cg, vars, idx_nid, rce_iv, ibuf_get(cg.state, fb + 142))
+    if k_off < 0 { return false }
+    if is_ib and k_off > 13 { return false }
+    if not is_ib and k_off > 111 { return false }
+    disp := if is_ib { 16 + k_off * 8 } else { 16 + k_off }
+    c := cg.code
+    rce_br := ibuf_get(cg.state, fb + 153)
+    pr_b := if rce_br == 0 { cg_slot_reg(cg, bsl) } else { 0 }
+    mut b_hw := 1
+    mut b_hi := 0
+    if rce_br == 8 { b_hw = 2; b_hi = 1 }
+    else if rce_br == 9 { b_hw = 3; b_hi = 1 }
+    else if pr_b > 0 { b_hw = gpreg_hw(pr_b); b_hi = gpreg_hi(pr_b) }
+    pr_i := cg_slot_reg(cg, rce_iv)
+    if not is_ib and is_folded_const_int_ax(cg, vars, val_nid) {
+        imm8 := eval_folded_const_int_ax(cg, vars, val_nid) & 255
+        if pr_i > 0 and gpreg_hw(pr_i) != 4 {
+            if rce_br == 0 and pr_b == 0 { mc_load_rcx(c, bsl, 0) }
+            rx := 0x40 | (gpreg_hi(pr_i) << 1) | b_hi
+            if rx != 0x40 { mc_b1(c, rx) }
+            mc_b4(c, 0xC6, 0x44, (gpreg_hw(pr_i) << 3) | b_hw, disp); mc_b1(c, imm8)
+            return true
+        }
+        if pr_i > 0 { mc_mov_rdx_gpreg(c, pr_i) }
+        else { mc_load_rdx(c, rce_iv, 0) }
+        if rce_br == 0 and pr_b == 0 { mc_load_rcx(c, bsl, 0) }
+        if b_hi != 0 { mc_b1(c, 0x41) }
+        mc_b4(c, 0xC6, 0x44, 0x10 | b_hw, disp); mc_b1(c, imm8)
+        return true
+    }
+    if is_folded_const_int_ax(cg, vars, val_nid) {
+        mc_mov_reg_imm(c, 2, eval_folded_const_int_ax(cg, vars, val_nid)) // MOV R8, imm
+    } else {
+        emit_int_expr_to_rax(cg, vars, drops, breaks, val_nid)
+        mc_b3(c, 0x49, 0x89, 0xC0) // MOV R8, RAX
+    }
+    if pr_i > 0 and gpreg_hw(pr_i) != 4 {
+        if rce_br == 0 and pr_b == 0 { mc_load_rcx(c, bsl, 0) }
+        if is_ib {
+            mc_b4(c, 0x4C | (gpreg_hi(pr_i) << 1) | b_hi, 0x89, 0x44, 0xC0 | (gpreg_hw(pr_i) << 3) | b_hw)
+            mc_b1(c, disp)
+        } else {
+            mc_b4(c, 0x44 | (gpreg_hi(pr_i) << 1) | b_hi, 0x88, 0x44, (gpreg_hw(pr_i) << 3) | b_hw)
+            mc_b1(c, disp)
+        }
+        return true
+    }
+    if pr_i > 0 { mc_mov_rdx_gpreg(c, pr_i) }
+    else { mc_load_rdx(c, rce_iv, 0) }
+    if rce_br == 0 and pr_b == 0 { mc_load_rcx(c, bsl, 0) }
+    if is_ib { mc_b4(c, 0x4C | b_hi, 0x89, 0x44, 0xD0 | b_hw); mc_b1(c, disp) }
+    else     { mc_b4(c, 0x44 | b_hi, 0x88, 0x44, 0x10 | b_hw); mc_b1(c, disp) }
+    return true
+}
