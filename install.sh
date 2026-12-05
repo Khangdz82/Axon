@@ -18,8 +18,13 @@ if ! printf '%s' "${AXON_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za
     echo "[-] Invalid AXON_VERSION format: ${AXON_VERSION}" >&2
     exit 1
 fi
-if ! printf '%s' "${AXON_REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+if ! printf '%s' "${AXON_REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s' "${AXON_REPO}" | grep -Fq '..'; then
     echo "[-] Invalid AXON_REPO format: ${AXON_REPO}" >&2
+    exit 1
+fi
+# Strict validation of AXON_ROOT against shell metacharacters & newlines (CWE-78)
+if [ -z "${AXON_ROOT}" ] || printf '%s' "${AXON_ROOT}" | grep -Eq '["`$;|&<>'\''\\[:cntrl:]]'; then
+    echo "[-] Invalid AXON_HOME path (contains disallowed shell metacharacters): ${AXON_ROOT}" >&2
     exit 1
 fi
 
@@ -52,16 +57,22 @@ esac
 echo "[*] Installing Axon v${AXON_VERSION} (${TARGET}) to ${AXON_ROOT}..."
 mkdir -p "${INSTALL_BIN}" "${INSTALL_STD}"
 
+# Require explicit `--local` to install from CWD (prevents CWD binary hijack on curl|sh — CWE-426)
 INSTALLED_LOCAL=0
-if [ -f "./bin/axc" ] && [ -d "./std" ]; then
-    cp "./bin/axc" "${AXC_BIN}"
-    INSTALLED_LOCAL=1
-elif [ "${TARGET}" = "linux-x64" ] && [ -f "./bin/axc-linux-x64" ] && [ -d "./std" ]; then
-    cp "./bin/axc-linux-x64" "${AXC_BIN}"
-    INSTALLED_LOCAL=1
-elif [ "${TARGET}" = "macos-arm64" ] && [ -f "./bin/axc-macos-arm64" ] && [ -d "./std" ]; then
-    cp "./bin/axc-macos-arm64" "${AXC_BIN}"
-    INSTALLED_LOCAL=1
+if [ "${1:-}" = "--local" ]; then
+    if [ -f "./bin/axc" ] && [ -d "./std" ]; then
+        cp "./bin/axc" "${AXC_BIN}"
+        INSTALLED_LOCAL=1
+    elif [ "${TARGET}" = "linux-x64" ] && [ -f "./bin/axc-linux-x64" ] && [ -d "./std" ]; then
+        cp "./bin/axc-linux-x64" "${AXC_BIN}"
+        INSTALLED_LOCAL=1
+    elif [ "${TARGET}" = "macos-arm64" ] && [ -f "./bin/axc-macos-arm64" ] && [ -d "./std" ]; then
+        cp "./bin/axc-macos-arm64" "${AXC_BIN}"
+        INSTALLED_LOCAL=1
+    else
+        echo "[-] --local specified but ./bin/axc* or ./std not found in current directory" >&2
+        exit 1
+    fi
 fi
 
 if [ "${INSTALLED_LOCAL}" = "1" ]; then
@@ -126,7 +137,7 @@ chmod +x "${AXC_BIN}"
 SHELL_PROFILE="${HOME}/.bashrc"
 [ -f "${HOME}/.zshrc" ] && SHELL_PROFILE="${HOME}/.zshrc"
 if ! printf '%s' "${PATH}" | grep -Fq "${INSTALL_BIN}" && ! grep -Fq "${INSTALL_BIN}" "${SHELL_PROFILE}" 2>/dev/null; then
-    printf '\nexport PATH="%s:$PATH"\n' "${INSTALL_BIN}" >> "${SHELL_PROFILE}"
+    printf '\nexport PATH='\''%s'\'':"$PATH"\n' "${INSTALL_BIN}" >> "${SHELL_PROFILE}"
     echo "[+] Added ${INSTALL_BIN} to PATH in ${SHELL_PROFILE}"
 fi
 

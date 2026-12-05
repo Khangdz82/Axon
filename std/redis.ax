@@ -203,6 +203,8 @@ fn redis_decode_from_buf(raw: ByteBuf, cursor: IntBuf, depth: i64 = 0) -> RedisR
         if nb < 0 { return ok(RedisReply(5, 0, "", svec_new(2, 16))) }
         cur := eol + 2
         if nb > 16777216 or cur + 2 > blen or nb > (blen - cur - 2) { return err(422) }
+        // Verify exact trailing `\r\n` after bulk payload (blocks framing desync CWE-436)
+        if ptr_read_u8(bp, cur + nb) != 13 or ptr_read_u8(bp, cur + nb + 1) != 10 { return err(400) }
         val_s := if nb > 0 { "" + buf_slice_str(raw, cur, cur + nb) } else { "" }
         ibuf_set(cursor, 0, cur + nb + 2)
         return ok(RedisReply(4, nb, val_s, svec_new(2, 16)))
@@ -325,8 +327,11 @@ fn _redis_recv_line(sock: TcpStream) -> str ! i64 {
     return err(-402)
 }
 
-fn redis_recv_reply(sock: TcpStream, depth: i64 = 0) -> RedisReply ! i64 {
+fn _redis_recv_reply_budget(sock: TcpStream, depth: i64, budget: IntBuf) -> RedisReply ! i64 {
     if depth > 32 { return err(-402) }
+    rem_b := ibuf_get(budget, 0)
+    if rem_b <= 0 { return err(-402) }
+    ibuf_set(budget, 0, rem_b - 1)
     p_b := tcp_recv_exact(sock, 1) or return err(-401)
     prefix := buf_get(p_b, 0)
     buf_free(move p_b)
@@ -334,31 +339,39 @@ fn redis_recv_reply(sock: TcpStream, depth: i64 = 0) -> RedisReply ! i64 {
 
     if prefix == 43 or prefix == 44 { return ok(RedisReply(1, 0, line, svec_new(2, 16))) }
     if prefix == 45 { return ok(RedisReply(2, -1, line, svec_new(2, 16))) }
-    if prefix == 58 { return ok(RedisReply(3, _redis_parse_i64_line(line), line, svec_new(2, 16))) }
+    if prefix == 58 {
+        iv := parse_i64(line) or return err(-402)
+        return ok(RedisReply(3, iv, line, svec_new(2, 16)))
+    }
     if prefix == 35 {
         iv := if str_len(line) > 0 and str_byte(line, 0) == 116 { 1 } else { 0 }
         return ok(RedisReply(3, iv, if iv == 1 { "true" } else { "false" }, svec_new(2, 16)))
     }
     if prefix == 95 { return ok(RedisReply(5, 0, "", svec_new(2, 16))) }
     if prefix == 36 {
-        nb := _redis_parse_i64_line(line)
+        nb := parse_i64(line) or return err(-402)
         if nb < 0 { return ok(RedisReply(5, 0, "", svec_new(2, 16))) }
         if nb > 16777216 { return err(-402) }
         body := tcp_recv_exact(sock, nb + 2) or return err(-401)
+        if buf_get(body, nb) != 13 or buf_get(body, nb + 1) != 10 {
+            buf_free(move body)
+            return err(-402)
+        }
         val_s := if nb > 0 { "" + buf_slice_str(body, 0, nb) } else { "" }
         buf_free(move body)
         return ok(RedisReply(4, nb, val_s, svec_new(2, 16)))
     }
     if prefix == 42 or prefix == 37 {
-        raw_cnt := _redis_parse_i64_line(line)
+        raw_cnt := parse_i64(line) or return err(-402)
         if raw_cnt < 0 { return ok(RedisReply(5, 0, "", svec_new(2, 16))) }
         if raw_cnt > 65536 { return err(-402) }
         elem_cnt := if prefix == 37 { raw_cnt * 2 } else { raw_cnt }
+        if elem_cnt > ibuf_get(budget, 0) { return err(-402) }
         mut items := svec_new(if elem_cnt < 256 { elem_cnt + 4 } else { 256 }, 1024)
         mut i := 0
         mut ok_all := true
         while i < elem_cnt {
-            sub := redis_recv_reply(sock, depth + 1) or RedisReply(-1, 0, "", svec_new(1, 4))
+            sub := _redis_recv_reply_budget(sock, depth + 1, budget) or RedisReply(-1, 0, "", svec_new(1, 4))
             if sub.kind < 0 {
                 redis_reply_free(move sub)
                 ok_all = false
@@ -375,6 +388,14 @@ fn redis_recv_reply(sock: TcpStream, depth: i64 = 0) -> RedisReply ! i64 {
         return ok(RedisReply(6, elem_cnt, "", items))
     }
     return err(-403)
+}
+
+fn redis_recv_reply(sock: TcpStream, depth: i64 = 0) -> RedisReply ! i64 {
+    budget := ibuf_new(2)
+    ibuf_push(budget, 65536) // Shared total-element budget blocks nested amplification DoS (CWE-400)
+    res := _redis_recv_reply_budget(sock, depth, budget)
+    buf_free(move budget)
+    return res
 }
 
 fn redis_exec_raw(conn: RedisConn, pkt: ByteBuf) -> RedisReply ! i64 {
@@ -395,9 +416,11 @@ fn redis_connect(host: str, port: i64 = 6379, username: str = "", password: str 
         } else {
             redis_encode_cmd2("AUTH", password)
         }
-        rep := redis_exec_raw(conn, auth_pkt) or return err(-401)
+        rep := redis_exec_raw(conn, auth_pkt) or RedisReply(-1, 0, "", svec_new(1, 4))
+        if buf_len(auth_pkt) > 0 { unsafe { mem_set((auth_pkt as i64) + 16, 0, buf_len(auth_pkt)) } }
         buf_free(move auth_pkt)
-        ok_auth := rep.kind != 2
+        // Strict AUTH success check: require exact `+OK` simple string (CWE-287)
+        ok_auth := rep.kind == 1 and str_eq(rep.str_val, "OK")
         redis_reply_free(move rep)
         if not ok_auth {
             tcp_close(sock)
@@ -618,8 +641,10 @@ fn redis_connect_tls(host: str, port: i64 = 6380, username: str = "", password: 
     if str_len(password) > 0 {
         pkt := if str_len(username) > 0 { redis_encode_cmd3("AUTH", username, password) } else { redis_encode_cmd2("AUTH", password) }
         rep := redis_tls_exec_raw(conn, pkt) or buf_new(0)
+        if buf_len(pkt) > 0 { unsafe { mem_set((pkt as i64) + 16, 0, buf_len(pkt)) } }
         buf_free(move pkt)
-        ok_auth := buf_len(rep) >= 3 and buf_get(rep, 0) == 43 // "+OK..."
+        // Require exact `+OK\r\n` reply on TLS AUTH (CWE-287)
+        ok_auth := buf_len(rep) == 5 and str_eq(buf_slice_str(rep, 0, 5), "+OK\r\n")
         buf_free(move rep)
         if not ok_auth {
             tls_close(conn.tls); tls_ctx_free(conn.ctx)

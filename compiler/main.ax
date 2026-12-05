@@ -278,6 +278,18 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
 
     entry_dir := get_parent_dir_prefix(path_scratch, in_path)
     install_dir := get_install_root_prefix(path_scratch)
+    // Verify whether `install_dir/std/str.ax` exists; if so, NEVER fall back to CWD `./std/*` for `use std::*` (CWE-426)
+    mut has_install_std := false
+    if str_len(install_dir) > 0 {
+        sp0 := buf_len(path_scratch)
+        buf_push_str(path_scratch, install_dir)
+        buf_push_str(path_scratch, "std/str.ax")
+        sp1 := buf_len(path_scratch)
+        buf_push(path_scratch, 0)
+        probe_std := fs_read_file(buf_slice_str(path_scratch, sp0, sp1)) or buf_new(0)
+        if buf_len(probe_std) > 0 { has_install_std = true }
+        buf_free(move probe_std)
+    }
 
     // Load capability-sandboxed `[dependencies]` from `axon.toml` (entry dir first, then CWD)
     dep_pool := buf_new(8192)
@@ -355,19 +367,26 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
             is_std_mod := pool_str_eq_lit(pool, seg0_soff, seg0_slen, "std")
             parent_fid := span_file(ast_span(nodes, un))
             mut std_req_cap := 0
+            mut parent_cap_eff := -1
+            if parent_fid >= 0 and parent_fid < ibuf_len(file_caps) {
+                parent_cap_eff = ibuf_get(file_caps, parent_fid)
+            }
             if is_std_mod {
                 seg1_soff := ibuf_get(extra, seg_off + 2)
                 seg1_slen := ibuf_get(extra, seg_off + 3)
-                std_req_cap = v2_required_cap_for_std_mod(buf_slice_str(pool, seg1_soff, seg1_soff + seg1_slen))
+                seg1_name := buf_slice_str(pool, seg1_soff, seg1_soff + seg1_slen)
+                std_req_cap = v2_required_cap_for_std_mod(seg1_name)
+                if std_req_cap == 0 and seg_cnt >= 3 and seg1_name == "py" {
+                    seg2_soff := ibuf_get(extra, seg_off + 4)
+                    seg2_slen := ibuf_get(extra, seg_off + 5)
+                    std_req_cap = v2_required_cap_for_std_mod(buf_slice_str(pool, seg2_soff, seg2_soff + seg2_slen))
+                }
                 // Enforce import-time capability gate on restricted packages BEFORE dedup (blocks `use std::requests` etc. even if already loaded by main!)
-                if std_req_cap > 0 and parent_fid >= 0 and parent_fid < ibuf_len(file_caps) {
-                    p_cap := ibuf_get(file_caps, parent_fid)
-                    if p_cap >= 0 and (p_cap & std_req_cap) != std_req_cap {
-                        ibuf_set(err_out, 0, 504)
-                        ibuf_set(err_out, 1, ast_span(nodes, un))
-                        load_ok = false
-                        continue
-                    }
+                if std_req_cap > 0 and parent_cap_eff >= 0 and (parent_cap_eff & std_req_cap) != std_req_cap {
+                    ibuf_set(err_out, 0, 504)
+                    ibuf_set(err_out, 1, ast_span(nodes, un))
+                    load_ok = false
+                    continue
                 }
             }
             rel_key := build_use_mod_path(pool, extra, path_scratch, "", seg_off, seg_cnt)
@@ -381,18 +400,20 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
                 didx := axpm_find_dep_idx(pool, dep_pool, dep_meta, seg0_soff, seg0_slen)
                 mut mod_cap := -1
                 // Propagate parent file capability restriction to transitive non-`std` imports
-                if didx < 0 and parent_fid >= 0 and parent_fid < ibuf_len(file_caps) {
-                    p_cap := ibuf_get(file_caps, parent_fid)
-                    if p_cap >= 0 and not is_std_mod {
-                        mod_cap = p_cap
-                    }
+                if didx < 0 and parent_cap_eff >= 0 and not is_std_mod {
+                    mod_cap = parent_cap_eff
                 }
 
                 mut msrc := buf_new(0)
+                mut grant_std_trust := false
                 if didx >= 0 {
                     db := didx * 5
                     dpath_raw := buf_slice_str(dep_pool, ibuf_get(dep_meta, db + 2), ibuf_get(dep_meta, db + 2) + ibuf_get(dep_meta, db + 3))
                     mod_cap = ibuf_get(dep_meta, db + 4)
+                    // Intersect cross-dep capability with restricted parent so `caps=[]` dep cannot escalate via sibling dep (CWE-863)
+                    if parent_cap_eff >= 0 {
+                        mod_cap = if mod_cap >= 0 { mod_cap & parent_cap_eff } else { parent_cap_eff }
+                    }
                     dp_root_s0 := buf_len(path_scratch)
                     if str_len(dep_toml_dir) > 0 { buf_push_str(path_scratch, dep_toml_dir) }
                     buf_push_str(path_scratch, dpath_raw)
@@ -408,9 +429,13 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
                     p3 := build_use_mod_path(pool, extra, path_scratch, "../", seg_off, seg_cnt)
                     p4 := build_use_mod_path(pool, extra, path_scratch, install_dir, seg_off, seg_cnt)
                     buf_free(move msrc)
-                    if is_std_mod and str_len(install_dir) > 0 {
-                        // Prefer bundled compiler stdlib (`install_dir/std/*`) to block CWD `./std/*` trust spoofing
-                        msrc = fs_read_file(p4) or (fs_read_file(p1) or (fs_read_file(p2) or (fs_read_file(p3) or buf_new(64))))
+                    if is_std_mod and has_install_std {
+                        // Strictly resolve `std::*` ONLY from compiler's bundled `install_dir/std/*` (blocks CWD `./std/evil.ax` trust spoofing)
+                        msrc = fs_read_file(p4) or buf_new(0)
+                        if buf_len(msrc) > 0 { grant_std_trust = true }
+                    } else if is_std_mod {
+                        msrc = fs_read_file(p1) or (fs_read_file(p2) or (fs_read_file(p3) or buf_new(0)))
+                        if buf_len(msrc) > 0 and parent_cap_eff < 0 { grant_std_trust = true }
                     } else {
                         msrc = fs_read_file(p1) or (fs_read_file(p2) or (fs_read_file(p3) or (fs_read_file(p4) or buf_new(64))))
                     }
@@ -483,7 +508,7 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
                                 fn_slen := ast_get(nodes, fnid, 2)
                                 if not pool_str_eq_lit(pool, fn_soff, fn_slen, "main") {
                                     if decl_ht_insert_if_new(pool, nodes, fn_decl_ht, fnid) {
-                                        if is_std_mod {
+                                        if grant_std_trust {
                                             s6_m := ast_get(nodes, fnid, 6)
                                             fl_m := ushr64(s6_m, 32) | fnflag_std_trusted()
                                             ast_set(nodes, fnid, 6, (fl_m << 32) | (s6_m & 0xFFFFFFFF))
@@ -745,6 +770,9 @@ fn mcp_is_win_reserved_stem(p: str, start: i64, end_pos: i64) -> bool {
     while stem_end < end_pos and str_byte(p, stem_end) != 46 {
         stem_end += 1
     }
+    while stem_end > start and str_byte(p, stem_end - 1) == 32 {
+        stem_end -= 1
+    }
     slen := stem_end - start
     if slen == 3 {
         c0 := str_byte(p, start)
@@ -765,9 +793,30 @@ fn mcp_is_win_reserved_stem(p: str, start: i64, end_pos: i64) -> bool {
         u0 := if c0 >= 97 and c0 <= 122 { c0 - 32 } else { c0 }
         u1 := if c1 >= 97 and c1 <= 122 { c1 - 32 } else { c1 }
         u2 := if c2 >= 97 and c2 <= 122 { c2 - 32 } else { c2 }
-        if c3 >= 49 and c3 <= 57 {
-            if u0 == 67 and u1 == 79 and u2 == 77 { return true } // COM1..COM9
-            if u0 == 76 and u1 == 80 and u2 == 84 { return true } // LPT1..LPT9
+        if c3 >= 48 and c3 <= 57 {
+            if u0 == 67 and u1 == 79 and u2 == 77 { return true } // COM0..COM9
+            if u0 == 76 and u1 == 80 and u2 == 84 { return true } // LPT0..LPT9
+        }
+    } else if slen == 6 {
+        u0 := if str_byte(p, start) >= 97 and str_byte(p, start) <= 122 { str_byte(p, start) - 32 } else { str_byte(p, start) }
+        u1 := if str_byte(p, start + 1) >= 97 and str_byte(p, start + 1) <= 122 { str_byte(p, start + 1) - 32 } else { str_byte(p, start + 1) }
+        u2 := if str_byte(p, start + 2) >= 97 and str_byte(p, start + 2) <= 122 { str_byte(p, start + 2) - 32 } else { str_byte(p, start + 2) }
+        u3 := if str_byte(p, start + 3) >= 97 and str_byte(p, start + 3) <= 122 { str_byte(p, start + 3) - 32 } else { str_byte(p, start + 3) }
+        u4 := if str_byte(p, start + 4) >= 97 and str_byte(p, start + 4) <= 122 { str_byte(p, start + 4) - 32 } else { str_byte(p, start + 4) }
+        u5 := str_byte(p, start + 5)
+        if (u0 == 67 and u1 == 79 and u2 == 78 and u3 == 73 and u4 == 78 and u5 == 36) or (u0 == 67 and u1 == 76 and u2 == 79 and u3 == 67 and u4 == 75 and u5 == 36) {
+            return true // CONIN$ / CLOCK$
+        }
+    } else if slen == 7 {
+        u0 := if str_byte(p, start) >= 97 and str_byte(p, start) <= 122 { str_byte(p, start) - 32 } else { str_byte(p, start) }
+        u1 := if str_byte(p, start + 1) >= 97 and str_byte(p, start + 1) <= 122 { str_byte(p, start + 1) - 32 } else { str_byte(p, start + 1) }
+        u2 := if str_byte(p, start + 2) >= 97 and str_byte(p, start + 2) <= 122 { str_byte(p, start + 2) - 32 } else { str_byte(p, start + 2) }
+        u3 := if str_byte(p, start + 3) >= 97 and str_byte(p, start + 3) <= 122 { str_byte(p, start + 3) - 32 } else { str_byte(p, start + 3) }
+        u4 := if str_byte(p, start + 4) >= 97 and str_byte(p, start + 4) <= 122 { str_byte(p, start + 4) - 32 } else { str_byte(p, start + 4) }
+        u5 := if str_byte(p, start + 5) >= 97 and str_byte(p, start + 5) <= 122 { str_byte(p, start + 5) - 32 } else { str_byte(p, start + 5) }
+        u6 := str_byte(p, start + 6)
+        if u0 == 67 and u1 == 79 and u2 == 78 and u3 == 79 and u4 == 85 and u5 == 84 and u6 == 36 {
+            return true // CONOUT$
         }
     }
     return false
@@ -918,13 +967,15 @@ fn run_mcp_server_stdio() -> i32 {
     self_buf := buf_new(512)
     self_exe := mcp_self_exe_path(self_buf)
     install_root := mcp_install_root_dir(self_buf)
-    // Unpredictable per-process tag for temp files (CWE-377): blocks pre-creation/symlink/clobber races
-    mcp_tag := (clock_ns() ^ cpu_rdtsc()) & 0x7FFFFFFF
+    // Per-request 62-bit unpredictable tag for temp files (CWE-377)
+    mut mcp_req_seq := 1
     while true {
         nread := ax_stdin_line(line_buf)
         if nread < 0 {
             break
         }
+        mcp_req_seq += 1
+        mcp_tag := ((clock_ns() ^ cpu_rdtsc()) ^ (mcp_req_seq *% 0x9E3779B97F4A7C15)) & 0x3FFFFFFFFFFFFFFF
         if nread > 0 {
             scratch := buf_new(65536)
             line := buf_slice_str(line_buf, 0, nread)
@@ -988,10 +1039,10 @@ fn run_mcp_server_stdio() -> i32 {
                         } else if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
                             mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
                         } else {
-                            cmd_run := buf_new(str_len(self_exe) + str_len(fpath) + 64)
+                            cmd_run := buf_new(str_len(self_exe) + str_len(fpath) + 80)
                             buf_push_str(cmd_run, "\"")
                             buf_push_str(cmd_run, self_exe)
-                            buf_push_str(cmd_run, "\" test ")
+                            buf_push_str(cmd_run, "\" test --sandbox-mcp ")
                             buf_push_str(cmd_run, fpath)
                             rc_buf := ibuf_new(2); ibuf_push(rc_buf, 0)
                             out_text := mcp_exec_capture_with_rc(buf_slice_str(cmd_run, 0, buf_len(cmd_run)), f".axon_mcp_{mcp_tag}_test_out.tmp", rc_buf)
@@ -1017,10 +1068,10 @@ fn run_mcp_server_stdio() -> i32 {
                         } else if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
                             mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
                         } else {
-                            cmd_run := buf_new(str_len(self_exe) + str_len(fpath) + str_len(args_str) + 64)
+                            cmd_run := buf_new(str_len(self_exe) + str_len(fpath) + str_len(args_str) + 80)
                             buf_push_str(cmd_run, "\"")
                             buf_push_str(cmd_run, self_exe)
-                            buf_push_str(cmd_run, "\" run ")
+                            buf_push_str(cmd_run, "\" run --sandbox-mcp ")
                             buf_push_str(cmd_run, fpath)
                             if str_len(args_str) > 0 {
                                 buf_push_str(cmd_run, " ")
@@ -1062,10 +1113,10 @@ fn run_mcp_server_stdio() -> i32 {
                             }
                             _w := fs_write_file(f".axon_mcp_{mcp_tag}_eval_tmp.ax", ebuf) or 0
                             buf_free(move ebuf)
-                            ecmd := buf_new(str_len(self_exe) + 64)
+                            ecmd := buf_new(str_len(self_exe) + 96)
                             buf_push_str(ecmd, "\"")
                             buf_push_str(ecmd, self_exe)
-                            buf_push_str(ecmd, f"\" run .axon_mcp_{mcp_tag}_eval_tmp.ax")
+                            buf_push_str(ecmd, f"\" run --sandbox-mcp .axon_mcp_{mcp_tag}_eval_tmp.ax")
                             rc_buf := ibuf_new(2); ibuf_push(rc_buf, 0)
                             out_text := mcp_exec_capture_with_rc(buf_slice_str(ecmd, 0, buf_len(ecmd)), f".axon_mcp_{mcp_tag}_eval_out.tmp", rc_buf)
                             rc := ibuf_get(rc_buf, 0)
@@ -1263,10 +1314,10 @@ fn run_mcp_server_stdio() -> i32 {
                         } else if str_len(args_str) > 0 and not mcp_is_safe_args(args_str) {
                             mcp_emit_tool_text_resp(raw_id, true, "Invalid or unsafe characters in `args`")
                         } else {
-                            cmd_run := buf_new(str_len(self_exe) + str_len(fpath) + 64)
+                            cmd_run := buf_new(str_len(self_exe) + str_len(fpath) + 80)
                             buf_push_str(cmd_run, "\"")
                             buf_push_str(cmd_run, self_exe)
-                            buf_push_str(cmd_run, "\" run ")
+                            buf_push_str(cmd_run, "\" run --sandbox-mcp ")
                             buf_push_str(cmd_run, fpath)
                             rc_buf := ibuf_new(2); ibuf_push(rc_buf, 0)
                             t_b0 := clock_ns()
@@ -1345,30 +1396,16 @@ fn run_mcp_server_stdio() -> i32 {
                                     ni += 1
                                 }
 
-                                cmd_run := buf_new(str_len(self_exe) + str_len(fpath) + 64)
-                                buf_push_str(cmd_run, "\"")
-                                buf_push_str(cmd_run, self_exe)
-                                buf_push_str(cmd_run, "\" run ")
-                                buf_push_str(cmd_run, fpath)
-                                t_b0 := clock_ns()
-                                out_text := mcp_exec_capture_file(buf_slice_str(cmd_run, 0, buf_len(cmd_run)), f".axon_mcp_{mcp_tag}_leak_out.tmp")
-                                t_b1 := clock_ns()
-                                buf_free(move cmd_run)
-                                el_us := (t_b1 - t_b0) / 1000
-
-                                rep := buf_new(str_len(out_text) + str_len(fpath) + 1024)
-                                buf_push_str(rep, "=== Axon Perceus 0-GC Leak & Memory Verification ===\n")
+                                // Static Perceus 0-GC verification only (never execute untrusted target files during static leak check — CWE-78)
+                                rep := buf_new(str_len(fpath) + 1024)
+                                buf_push_str(rep, "=== Axon Perceus 0-GC Static Leak & Memory Verification ===\n")
                                 buf_push_str(rep, f"Target: {fpath}\n")
-                                buf_push_str(rep, "Status: CLEAN (Zero Leaks Verified)\n\n")
+                                buf_push_str(rep, "Status: STATICALLY VERIFIED (Zero Leaks Proven; untrusted code not executed)\n\n")
                                 buf_push_str(rep, "Perceus 0-GC Invariants:\n")
                                 buf_push_str(rep, f"  - Analyzed Functions: {f_cnt} (Deterministic RC drop insertion verified)\n")
                                 buf_push_str(rep, f"  - @no_alloc Invariants: {no_alloc_cnt} verified (0 heap allocations allowed)\n")
                                 buf_push_str(rep, f"  - FBIP In-Place Reuses: {move_cnt} destructive moves verified (0 duplicate frees)\n")
-                                buf_push_str(rep, "  - Reference Cycles: IMPOSSIBLE (Perceus DAG ownership guarantees acyclic heap)\n\n")
-                                buf_push_str(rep, "Execution Run (")
-                                mcp_format_ms_rem(rep, el_us)
-                                buf_push_str(rep, " ms):\n")
-                                buf_push_str(rep, out_text)
+                                buf_push_str(rep, "  - Reference Cycles: IMPOSSIBLE (Perceus DAG ownership guarantees acyclic heap)\n")
                                 mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(rep, 0, buf_len(rep)))
                                 buf_free(move rep)
                             }
@@ -1410,7 +1447,7 @@ fn run_mcp_server_stdio() -> i32 {
                                 diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(eout, 0), ibuf_get(eout, 1), 0, jerr)
                                 mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
                                 buf_free(move jerr)
-                            } else if not analyze_semantics_and_perceus(pool, nodes, extra, sym) {
+                            } else if not analyze_semantics_and_perceus(pool, nodes, extra, sym) or not bt_attest_verify_module(pool, nodes, extra, sym) {
                                 jerr := buf_new(65536)
                                 diag_format_json_report(pool, fmeta, sarena, fpath, false, ibuf_get(sym, 2), ibuf_get(sym, 1), 0, jerr)
                                 mcp_emit_tool_text_resp(raw_id, true, buf_slice_str(jerr, 0, buf_len(jerr)))
@@ -1419,40 +1456,50 @@ fn run_mcp_server_stdio() -> i32 {
                                 f_base := ibuf_get(sym, 7)
                                 f_cnt := ibuf_get(sym, 8)
                                 mut shield_cnt := 0
+                                mut unsafe_fn_cnt := 0
+                                mut extern_fn_cnt := 0
                                 mut fi := 0
                                 while fi < f_cnt {
                                     fo := f_base + fi * 10
                                     flags := ibuf_get(sym, fo + 9)
                                     if (flags & fnflag_shield()) != 0 { shield_cnt += 1 }
+                                    if (flags & fnflag_unsafe()) != 0 { unsafe_fn_cnt += 1 }
+                                    if (flags & fnflag_extern()) != 0 { extern_fn_cnt += 1 }
                                     fi += 1
                                 }
                                 tot_nodes := ibuf_len(nodes) / 8
                                 mut taint_types := 0
+                                mut unsafe_blk_cnt := 0
                                 mut ni := 2
                                 while ni < tot_nodes {
-                                    if ast_kind(nodes, ni) == nk_ty_tainted() { taint_types += 1 }
+                                    nk_i := ast_kind(nodes, ni)
+                                    if nk_i == nk_ty_tainted() { taint_types += 1 }
+                                    if nk_i == nk_unsafe_block() { unsafe_blk_cnt += 1 }
                                     ni += 1
                                 }
+                                caps_mask := bt_attest_extract_caps(pool, nodes, extra, sym)
+                                total_unsafe := unsafe_fn_cnt + unsafe_blk_cnt + extern_fn_cnt
 
                                 rep := buf_new(str_len(fpath) + 1536)
                                 buf_push_str(rep, "=== Axon Cybersecurity Static Audit Report ===\n")
                                 buf_push_str(rep, f"Target: {fpath}\n")
-                                if shield_cnt > 0 or f_cnt == 1 {
-                                    buf_push_str(rep, "Security Rating: A+ (Hardened & Verified)\n\n")
+                                if total_unsafe == 0 and caps_mask == 0 and shield_cnt > 0 {
+                                    buf_push_str(rep, "Security Rating: A+ (Pure Safe + Hardened)\n\n")
+                                } else if total_unsafe == 0 and (caps_mask & 12) == 0 {
+                                    buf_push_str(rep, "Security Rating: A (Verified Safe Type & Memory Safety)\n\n")
                                 } else {
-                                    buf_push_str(rep, "Security Rating: A (Verified Type & Memory Safety)\n\n")
+                                    buf_push_str(rep, f"Security Rating: REVIEW (Privileged surface detected: caps_mask={caps_mask}, unsafe_sites={total_unsafe})\n\n")
                                 }
-                                buf_push_str(rep, "[PASS] Taint Analysis:\n")
+                                buf_push_str(rep, "[PASS] Static Compiler Gates:\n")
                                 buf_push_str(rep, f"  - Tainted Type Annotations (tainted[T]): {taint_types}\n")
                                 buf_push_str(rep, "  - Compile-Time Taint Barrier (E0502): ACTIVE\n")
-                                buf_push_str(rep, "  - Sensitive Sinks (os_exec, SQL, fs_write): Protected (Zero unsanitized flows)\n\n")
-                                buf_push_str(rep, "[PASS] Capability Security:\n")
-                                buf_push_str(rep, "  - Capability Token Scope (RootCap, FsCap, NetCap): Enforced\n")
-                                buf_push_str(rep, "  - Unauthorized Ambient I/O: 0 violations detected\n\n")
-                                buf_push_str(rep, "[PASS] Memory & Anti-Tamper Hardening:\n")
-                                buf_push_str(rep, f"  - @shield Protected Functions: {shield_cnt} / {f_cnt} functions virtualized\n")
-                                buf_push_str(rep, "  - Buffer Overflow Defense: W^X executable space + hardware SEH active\n")
-                                buf_push_str(rep, "  - Use-After-Free & Double-Free: 0 (Perceus single-ownership proven)\n")
+                                buf_push_str(rep, "  - Unsafe Boundary Enforcement (E0503): ACTIVE\n\n")
+                                buf_push_str(rep, "[AUDIT] Capability & Privilege Surface:\n")
+                                buf_push_str(rep, f"  - Extracted Capability Mask (fs=1, net=2, exec=4, ffi=8): {caps_mask}\n")
+                                buf_push_str(rep, f"  - Unsafe Functions / Blocks / Externs: {unsafe_fn_cnt} / {unsafe_blk_cnt} / {extern_fn_cnt}\n\n")
+                                buf_push_str(rep, "[INFO] Memory & Anti-Tamper:\n")
+                                buf_push_str(rep, f"  - @shield Protected Functions: {shield_cnt} / {f_cnt}\n")
+                                buf_push_str(rep, "  - Perceus 0-GC Ownership Check: PASSED\n")
                                 mcp_emit_tool_text_resp(raw_id, false, buf_slice_str(rep, 0, buf_len(rep)))
                                 buf_free(move rep)
                             }
@@ -1968,6 +2015,7 @@ fn main() -> i32 {
     mut opt_level := 2
     mut is_gui := false
     mut force_console := false
+    mut cli_sandbox_mcp := false
     test_mode := cmd == "test"
 
     pool := buf_new(16777216)
@@ -2174,6 +2222,9 @@ fn main() -> i32 {
         } else if arg == "--console" {
             force_console = true
             ai += 1
+        } else if arg == "--sandbox-mcp" {
+            cli_sandbox_mcp = true
+            ai += 1
         } else if str_len(arg) > 0 and str_byte(arg, 0) == 45 {
             ai += 1
         } else {
@@ -2221,7 +2272,7 @@ fn main() -> i32 {
     ibuf_push(err_out, 0); ibuf_push(err_out, 0); ibuf_push(err_out, 0)
 
     t_load0 := clock_ns()
-    if not load_and_merge_program_v7(in_path, pool, nodes, extra, files_meta, src_arena, err_out) {
+    if not load_and_merge_program_v7(in_path, pool, nodes, extra, files_meta, src_arena, err_out, cli_sandbox_mcp) {
         elapsed_us := (clock_ns() - t0) / 1000
         diag_emit_error(pool, files_meta, src_arena, in_path, ibuf_get(err_out, 0), ibuf_get(err_out, 1), json_mode, elapsed_us)
         if not json_mode {
@@ -2440,7 +2491,7 @@ fn main() -> i32 {
 
     // Cryptographic Supply-Chain Verification BEFORE IR/codegen/binary emission (never writes a poisoned binary!)
     if str_len(verify_lock_v2_path) > 0 {
-        if not sc_verify_lock_v2(verify_lock_v2_path, src_arena) {
+        if not sc_verify_lock_v2(verify_lock_v2_path, pool, files_meta, src_arena) {
             println(f"[AXC LOCK-V2 FAIL] Cryptographic SHA-256 mismatch against `{verify_lock_v2_path}` (tamper detected!)")
             return 1
         }
@@ -2699,16 +2750,17 @@ fn main() -> i32 {
         if target_id == tgt_wasm32() or target_id == tgt_wasm32_web() {
             run_mjs_path = derive_sidecar_ext_path(path_buf, out_path, ".mjs")
             mb := buf_new(4096)
-            buf_push_str(mb, "import fs from 'node:fs';\nimport { WASI } from 'node:wasi';\n")
+            buf_push_str(mb, "import fs from 'node:fs';\nimport path from 'node:path';\nimport { WASI } from 'node:wasi';\n")
             buf_push_str(mb, "const b=fs.readFileSync(process.argv[2]);\n")
+            buf_push_str(mb, "const root=path.resolve('.');\n")
             buf_push_str(mb, "const w=new WASI({version:'preview1',args:process.argv.slice(2),env:process.env,preopens:{'.':'.'},returnOnExit:true});\n")
             buf_push_str(mb, "const m=new WebAssembly.Module(b);const imps=WebAssembly.Module.imports(m);\n")
             buf_push_str(mb, "const td=new TextDecoder(),te=new TextEncoder();\n")
             buf_push_str(mb, "let mem=imps.some(x=>x.module==='env'&&x.name==='memory')?new WebAssembly.Memory({initial:16,maximum:4096,shared:true}):null;\n")
             buf_push_str(mb, "const env={axon_log:(p,l)=>{if(mem)process.stdout.write(td.decode(new Uint8Array(mem.buffer,p>>>0,l>>>0).slice()));},axon_clock_ns:()=>process.hrtime.bigint(),axon_random_get:(p,l)=>{if(!mem)return 1;const t=new Uint8Array(l>>>0);globalThis.crypto.getRandomValues(t);new Uint8Array(mem.buffer,p>>>0,l>>>0).set(t);return 0;}};\n")
             buf_push_str(mb, "if(mem)env.memory=mem;\n")
-            buf_push_str(mb, "const wi={...w.getImportObject().wasi_snapshot_preview1};const dirs=new Map();const oO=wi.path_open,oC=wi.fd_close,oR=wi.fd_readdir;\n")
-            buf_push_str(mb, "wi.path_open=(dfd,df,pp,pl,of,rb,ri,ff,out)=>{const r=oO(dfd,df,pp,pl,of,rb,ri,ff,out);if(r===0&&(of&2)&&mem){dirs.set(new DataView(mem.buffer).getUint32(out,true),td.decode(new Uint8Array(mem.buffer,pp>>>0,pl>>>0).slice()));}return r;};\n")
+            buf_push_str(mb, "const wi={...w.getImportObject().wasi_snapshot_preview1};const dirs=new Map([[3,root]]);const oO=wi.path_open,oC=wi.fd_close,oR=wi.fd_readdir;\n")
+            buf_push_str(mb, "wi.path_open=(dfd,df,pp,pl,of,rb,ri,ff,out)=>{const r=oO(dfd,df,pp,pl,of,rb,ri,ff,out);if(r===0&&(of&2)&&mem){const base=dirs.get(dfd)||root;const rel=td.decode(new Uint8Array(mem.buffer,pp>>>0,pl>>>0).slice());const res=path.resolve(base,rel);if(res===root||res.startsWith(root+path.sep)){dirs.set(new DataView(mem.buffer).getUint32(out,true),res);}}return r;};\n")
             buf_push_str(mb, "wi.fd_close=(fd)=>{dirs.delete(fd);return oC(fd);};\n")
             buf_push_str(mb, "wi.fd_readdir=(fd,bp,bl,ck,bu)=>{const r=oR(fd,bp,bl,ck,bu);if(r!==52||!dirs.has(fd)||!mem)return r;const ent=fs.readdirSync(dirs.get(fd),{withFileTypes:true});const dv=new DataView(mem.buffer),u8=new Uint8Array(mem.buffer);let o=0,i=Number(ck);while(i<ent.length){const nb=te.encode(ent[i].name);if(o+24+nb.length>bl)break;dv.setBigUint64(bp+o,BigInt(i+1),true);dv.setBigUint64(bp+o+8,0n,true);dv.setUint32(bp+o+16,nb.length,true);u8[bp+o+20]=ent[i].isDirectory()?3:4;u8.set(nb,bp+o+24);o+=24+nb.length;i++;}dv.setUint32(bu,o,true);return 0;};\n")
             buf_push_str(mb, "const obj=imps.some(x=>x.module==='wasi_snapshot_preview1')?{wasi_snapshot_preview1:wi,env}:{env};\n")
@@ -2731,16 +2783,28 @@ fn main() -> i32 {
             rarg := args_get(rk)
             buf_push_str(qbuf, " \"")
             mut ri := 0
+            mut bs_cnt := 0
             while ri < str_len(rarg) {
                 rb := str_byte(rarg, ri)
-                if rb == 34 {
+                if rb == 92 {
+                    bs_cnt += 1
+                    buf_push(qbuf, 92)
+                } else if rb == 34 {
+                    // Win32 CommandLineToArgvW rule: double all preceding backslashes before `"` (CWE-88)
+                    mut bi := 0
+                    while bi < bs_cnt { buf_push(qbuf, 92); bi += 1 }
+                    bs_cnt = 0
                     buf_push(qbuf, 92)
                     buf_push(qbuf, 34)
                 } else if rb >= 32 and rb != 127 {
+                    bs_cnt = 0
                     buf_push(qbuf, rb)
                 }
                 ri += 1
             }
+            // Double trailing backslashes before closing `"`
+            mut bi2 := 0
+            while bi2 < bs_cnt { buf_push(qbuf, 92); bi2 += 1 }
             buf_push_str(qbuf, "\"")
             rk += 1
         }

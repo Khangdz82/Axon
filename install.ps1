@@ -1,10 +1,11 @@
-# Axon Self-Hosted Multi-OS Native Toolchain Installer (Windows x64)
+﻿# Axon Self-Hosted Multi-OS Native Toolchain Installer (Windows x64)
 # Usage:
 #   Local checkout : .\install.ps1
 #   One-liner      : irm https://raw.githubusercontent.com/Khangdz82/Axon/master/install.ps1 | iex
 #   Uninstall      : .\install.ps1 -Uninstall
 param(
     [switch]$Uninstall,
+    [switch]$Local,
     [string]$Version = "1.2.1",
     [string]$Repo = "Khangdz82/Axon"
 )
@@ -13,7 +14,7 @@ $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$') {
     throw "Invalid Version format: $Version"
 }
-if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Repo.Contains('..')) {
     throw "Invalid Repo format: $Repo"
 }
 
@@ -44,12 +45,13 @@ Write-Host "[*] Installing Axon v$Version (win-x64) Self-Hosted Native Toolchain
 New-Item -ItemType Directory -Path $InstallBin -Force | Out-Null
 New-Item -ItemType Directory -Path $InstallStd -Force | Out-Null
 
+# Require explicit `-Local` to install from local checkout/CWD (prevents CWD binary hijack on `irm ... | iex` — CWE-426)
 $LocalRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $CurrentAxc = Join-Path $LocalRoot "bin\axc.exe"
 $LocalStd = Join-Path $LocalRoot "std"
 $ZipPkg = Join-Path $LocalRoot "dist\axon-v$Version-win-x64.zip"
 
-if ((Test-Path -LiteralPath $CurrentAxc) -and (Test-Path -LiteralPath $LocalStd)) {
+if ($Local -and (Test-Path -LiteralPath $CurrentAxc) -and (Test-Path -LiteralPath $LocalStd)) {
     Copy-Item -LiteralPath $CurrentAxc -Destination $AxcExe -Force
     $CurrentJit = Join-Path $LocalRoot "bin\axc_jit.dll"
     if (Test-Path -LiteralPath $CurrentJit) {
@@ -62,9 +64,11 @@ if ((Test-Path -LiteralPath $CurrentAxc) -and (Test-Path -LiteralPath $LocalStd)
         $p = Join-Path $LocalRoot $extra
         if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $AxonRoot -Force }
     }
-} elseif (Test-Path -LiteralPath $ZipPkg) {
+} elseif ($Local -and (Test-Path -LiteralPath $ZipPkg)) {
     Write-Host "[*] Extracting local package ($ZipPkg)..." -ForegroundColor Cyan
     Expand-Archive -LiteralPath $ZipPkg -DestinationPath $AxonRoot -Force
+} elseif ($Local) {
+    throw "-Local specified but neither bin\axc.exe + std\ nor $ZipPkg found in $LocalRoot"
 } else {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $ArchiveName = "axon-v$Version-win-x64.zip"

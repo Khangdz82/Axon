@@ -98,13 +98,25 @@ fn pg_encode_startup(user: str, database: str) -> ByteBuf {
     return pkt
 }
 
+// Helper: backpatch 4-byte big-endian message length at `len_off` (prevents NUL-stripping wire desync CWE-131)
+fn _pg_patch_be32(pkt: ByteBuf, len_off: i64, val: i64) {
+    unsafe {
+    pp := (pkt as i64) + 16 + len_off
+    ptr_write_u8(pp, 0, (val >> 24) & 255)
+    ptr_write_u8(pp, 1, (val >> 16) & 255)
+    ptr_write_u8(pp, 2, (val >> 8) & 255)
+    ptr_write_u8(pp, 3, val & 255)
+    }
+}
+
 // Build Simple Query message (`['Q'][len:4][sql\0]`)
 fn pg_encode_query(sql: str) -> ByteBuf {
     n := str_len(sql)
     pkt := buf_new(n + 16)
     buf_push(pkt, 81) // 'Q'
-    _pg_push_be32(pkt, n + 5)
+    _pg_push_be32(pkt, 0)
     _pg_push_cstr(pkt, sql)
+    _pg_patch_be32(pkt, 1, buf_len(pkt) - 1)
     return pkt
 }
 
@@ -113,8 +125,9 @@ fn pg_encode_password(pw: str) -> ByteBuf {
     n := str_len(pw)
     pkt := buf_new(n + 16)
     buf_push(pkt, 112) // 'p'
-    _pg_push_be32(pkt, n + 5)
+    _pg_push_be32(pkt, 0)
     _pg_push_cstr(pkt, pw)
+    _pg_patch_be32(pkt, 1, buf_len(pkt) - 1)
     return pkt
 }
 
@@ -193,10 +206,11 @@ fn pg_encode_sasl_initial(mechanism: str, client_first_msg: str) -> ByteBuf {
     cl := str_len(client_first_msg)
     pkt := buf_new(ml + cl + 24)
     buf_push(pkt, 112) // 'p'
-    _pg_push_be32(pkt, 4 + ml + 1 + 4 + cl)
+    _pg_push_be32(pkt, 0)
     _pg_push_cstr(pkt, mechanism)
     _pg_push_be32(pkt, cl)
     if cl > 0 { buf_push_str(pkt, client_first_msg) }
+    _pg_patch_be32(pkt, 1, buf_len(pkt) - 1)
     return pkt
 }
 
@@ -209,14 +223,44 @@ fn pg_encode_sasl_response(client_final_msg: str) -> ByteBuf {
     return pkt
 }
 
+// Pure SCRAM-SHA-256 authentication state-machine verifier (CWE-287 / CWE-345):
+// `stage`: 0=init, 1=after SASL(10), 2=after SASLContinue(11), 3=after verified SASLFinal(12)
+// Returns new stage >= 0 on valid transition, or negative error code on protocol/bypass attack.
+fn pg_scram_next_stage(stage: i64, auth_kind: i64, exp_sig_len: i64, sig_matched: bool) -> i64 {
+    if auth_kind == 10 {
+        if stage != 0 { return -308 }
+        return 1
+    }
+    if auth_kind == 11 {
+        if stage != 1 { return -308 }
+        return 2
+    }
+    if auth_kind == 12 {
+        if stage != 2 or exp_sig_len <= 0 or not sig_matched { return -308 }
+        return 3
+    }
+    if auth_kind == 0 {
+        // Reject AuthenticationOk if SCRAM started (stage 1 or 2) without completing ServerSignature verification (stage 3)!
+        if stage != 0 and stage != 3 { return -308 }
+        return stage
+    }
+    return -303
+}
+
+fn _pg_wipe_buf(b: ByteBuf) {
+    n := buf_len(b)
+    if n > 0 { unsafe { mem_set((b as i64) + 16, 0, n) } }
+}
+
 // Computes RFC 5802 / PostgreSQL 14-17 `SCRAM-SHA-256` `client-final-message` + expected `ServerSignature`!
 fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: str, server_first: str, out_server_sig: ByteBuf) -> str ! i64 {
-    // Parse `r=<r_full>,s=<salt_b64>,i=<iters>`
+    // Parse `r=<r_full>,s=<salt_b64>,i=<iters>` with strict digit validation & DoS cap (CWE-400 / CWE-190)
     ranges := str_split_ranges(server_first, 44)
     cnt := str_split_count(ranges)
     mut r_full := ""
     mut s_b64 := ""
     mut iters := 0
+    mut bad_iter := false
     mut k := 0
     while k < cnt {
         part := str_split_at(server_first, ranges, k)
@@ -226,11 +270,18 @@ fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: s
             if tag == 114 { r_full = val }
             else if tag == 115 { s_b64 = val }
             else if tag == 105 {
-                mut p := 0
-                while p < str_len(val) {
-                    ch := str_byte(val, p)
-                    if ch >= 48 and ch <= 57 { iters = iters * 10 + (ch - 48) }
-                    p += 1
+                vlen := str_len(val)
+                if vlen <= 0 or vlen > 7 {
+                    bad_iter = true
+                } else {
+                    mut p := 0
+                    iters = 0
+                    while p < vlen {
+                        ch := str_byte(val, p)
+                        if ch < 48 or ch > 57 { bad_iter = true; break }
+                        iters = iters * 10 + (ch - 48)
+                        p += 1
+                    }
                 }
             }
         }
@@ -238,14 +289,15 @@ fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: s
     }
     buf_free(move ranges)
     cn_len := str_len(client_nonce)
-    if str_len(r_full) <= cn_len or str_len(s_b64) == 0 or iters < 1 { return err(-306) }
+    // Enforce RFC 7677 / PG minimum 4096 iterations, <= 1,000,000 DoS ceiling, and >= 16-char client nonce
+    if bad_iter or cn_len < 16 or str_len(r_full) <= cn_len or str_len(s_b64) == 0 or iters < 4096 or iters > 1000000 { return err(-306) }
     if not str_eq(str_slice(r_full, 0, cn_len), client_nonce) { return err(-307) }
 
     salt_b := _pg_b64_decode_bytes(s_b64) or return err(-306)
     pw_b := buf_new(str_len(password) + 8)
     if str_len(password) > 0 { buf_push_str(pw_b, password) }
     salted_pw := pbkdf2_hmac_sha256_bytes(pw_b, salt_b, iters, 32)
-    buf_free(move pw_b); buf_free(move salt_b)
+    _pg_wipe_buf(pw_b); buf_free(move pw_b); buf_free(move salt_b)
 
     ck_label := buf_new(16); buf_push_str(ck_label, "Client Key")
     client_key := hmac_sha256_raw(salted_pw, ck_label)
@@ -268,7 +320,7 @@ fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: s
     buf_push_str(auth_b, auth_str)
 
     client_sig := hmac_sha256_raw(stored_key, auth_b)
-    buf_free(move stored_key)
+    _pg_wipe_buf(stored_key); buf_free(move stored_key)
 
     proof := buf_new(36)
     mut bi := 0
@@ -276,17 +328,18 @@ fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: s
         buf_push(proof, buf_get(client_key, bi) ^ buf_get(client_sig, bi))
         bi += 1
     }
+    _pg_wipe_buf(client_key); _pg_wipe_buf(client_sig)
     buf_free(move client_key); buf_free(move client_sig)
     proof_b64 := _pg_b64_encode_bytes(proof)
-    buf_free(move proof)
+    _pg_wipe_buf(proof); buf_free(move proof)
 
     svk_label := buf_new(16); buf_push_str(svk_label, "Server Key")
     server_key := hmac_sha256_raw(salted_pw, svk_label)
-    buf_free(move svk_label); buf_free(move salted_pw)
+    _pg_wipe_buf(salted_pw); buf_free(move svk_label); buf_free(move salted_pw)
     server_sig := hmac_sha256_raw(server_key, auth_b)
-    buf_free(move server_key); buf_free(move auth_b)
+    _pg_wipe_buf(server_key); buf_free(move server_key); buf_free(move auth_b)
     exp_v := _pg_b64_encode_bytes(server_sig)
-    buf_free(move server_sig)
+    _pg_wipe_buf(server_sig); buf_free(move server_sig)
     buf_truncate(out_server_sig, 0)
     buf_push_str(out_server_sig, exp_v)
 
@@ -301,12 +354,14 @@ fn pg_encode_extended_query(sql: str, param_buf: ByteBuf, param_offs: IntBuf, pa
     if pcnt > 65535 { pcnt = 65535 }
     pkt := buf_new(str_len(sql) + buf_len(param_buf) + pcnt * 8 + 128)
 
-    // 1. Parse ('P'): stmt="", sql, 0 param oids
+    // 1. Parse ('P'): stmt="", sql, 0 param oids (backpatch exact length after NUL-stripping)
     buf_push(pkt, 80) // 'P'
-    _pg_push_be32(pkt, 4 + 1 + str_len(sql) + 1 + 2)
+    parse_len_off := buf_len(pkt)
+    _pg_push_be32(pkt, 0)
     buf_push(pkt, 0) // unnamed statement
     _pg_push_cstr(pkt, sql)
     _pg_push_be16(pkt, 0)
+    _pg_patch_be32(pkt, parse_len_off, buf_len(pkt) - parse_len_off)
 
     // 2. Bind ('B'): portal="", stmt="", 0 param formats, pcnt params, 0 result formats
     pbuf_len := buf_len(param_buf)
@@ -385,6 +440,7 @@ fn pg_connect(host: str, port: i64, user: str, password: str, database: str) -> 
     mut skey := 0
     mut tx := 73 // 'I' idle
     mut authed := false
+    mut scram_stage := 0
     mut guard := 0
     while guard < 128 {
         guard += 1
@@ -401,14 +457,28 @@ fn pg_connect(host: str, port: i64, user: str, password: str, database: str) -> 
             }
             auth_kind := _pg_read_be32(payload, 0)
             if auth_kind == 0 {
+                // Enforce SCRAM mutual auth state machine (CWE-287): reject AuthenticationOk if SASLFinal (12) was skipped!
+                if pg_scram_next_stage(scram_stage, 0, buf_len(scram_exp_sig), false) < 0 {
+                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    return err(-308)
+                }
                 authed = true
             } else if auth_kind == 3 {
-                // AuthenticationCleartextPassword
+                // Refuse cleartext downgrade if SCRAM already began (CWE-757)
+                if scram_stage != 0 {
+                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    return err(-308)
+                }
                 pw_pkt := pg_encode_password(password)
                 _ := tcp_send_bytes(sock, pw_pkt) or -1
-                buf_free(move pw_pkt)
+                _pg_wipe_buf(pw_pkt); buf_free(move pw_pkt)
             } else if auth_kind == 10 {
-                // AuthenticationSASL (`SCRAM-SHA-256`) — fail closed if OS CSPRNG unavailable (CWE-330)
+                // AuthenticationSASL (`SCRAM-SHA-256`) — enforce state 0 -> 1 & fail closed if OS CSPRNG unavailable (CWE-330)
+                ns10 := pg_scram_next_stage(scram_stage, 10, 0, false)
+                if ns10 < 0 {
+                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    return err(-308)
+                }
                 rnd_b := os_csprng_bytes(18) or buf_new(0)
                 if buf_len(rnd_b) < 18 {
                     buf_free(move rnd_b); buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
@@ -420,25 +490,35 @@ fn pg_connect(host: str, port: i64, user: str, password: str, database: str) -> 
                 init_pkt := pg_encode_sasl_initial("SCRAM-SHA-256", "n,," + scram_cfb)
                 _ := tcp_send_bytes(sock, init_pkt) or -1
                 buf_free(move init_pkt)
+                scram_stage = ns10
             } else if auth_kind == 11 {
-                // AuthenticationSASLContinue
+                // AuthenticationSASLContinue: enforce state 1 -> 2
+                ns11 := pg_scram_next_stage(scram_stage, 11, 0, false)
+                if ns11 < 0 {
+                    buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
+                    return err(-308)
+                }
                 sf_str := if buf_len(payload) > 4 { "" + buf_slice_str(payload, 4, buf_len(payload)) } else { "" }
                 cf_msg := pg_scram_compute_final(password, scram_nonce, scram_cfb, sf_str, scram_exp_sig) or ""
-                if str_len(cf_msg) == 0 {
+                if str_len(cf_msg) == 0 or buf_len(scram_exp_sig) == 0 {
                     buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
                     return err(-306)
                 }
                 resp_pkt := pg_encode_sasl_response(cf_msg)
                 _ := tcp_send_bytes(sock, resp_pkt) or -1
                 buf_free(move resp_pkt)
+                scram_stage = ns11
             } else if auth_kind == 12 {
-                // AuthenticationSASLFinal (`v=<server_sig_b64>`)
+                // AuthenticationSASLFinal (`v=<server_sig_b64>`): enforce state 2 -> 3 & non-empty expected signature!
                 fin_str := if buf_len(payload) > 4 { "" + buf_slice_str(payload, 4, buf_len(payload)) } else { "" }
                 exp_v := "v=" + buf_slice_str(scram_exp_sig, 0, buf_len(scram_exp_sig))
-                if not ct_eq_str(fin_str, exp_v) {
+                sig_ok := buf_len(scram_exp_sig) > 0 and ct_eq_str(fin_str, exp_v)
+                ns12 := pg_scram_next_stage(scram_stage, 12, buf_len(scram_exp_sig), sig_ok)
+                if ns12 < 0 {
                     buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
                     return err(-308)
                 }
+                scram_stage = ns12
             } else {
                 buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
                 return err(-303)
