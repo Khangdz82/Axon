@@ -1,4 +1,4 @@
-# Axon Repository & Compiler Architecture (`v1.2.2`)
+# Axon Repository & Compiler Architecture (`v1.2.3`)
 
 ## Top-Level Layout
 

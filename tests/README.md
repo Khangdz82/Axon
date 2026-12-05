@@ -6,8 +6,8 @@ Automated verification suites for the self-hosted compiler, standard library, se
 
 | Directory | Count | Contract |
 | :--- | :---: | :--- |
-| [`pass/`](pass/) | 171 | Valid `.ax` programs verified with `axc check`, `axc test`, or `axc run` |
-| [`fail_compile/`](fail_compile/) | 172 | Negative compile-time gates — every file MUST fail `axc check` with a non-zero exit code (`E0001`–`E0727`) |
+| [`pass/`](pass/) | 173 | Valid `.ax` programs verified with `axc check`, `axc test`, or `axc run` |
+| [`fail_compile/`](fail_compile/) | 173 | Negative compile-time gates — every file MUST fail `axc check` with a non-zero exit code (`E0001`–`E0727`) |
 | [`wasm/`](wasm/) | 8 | WebAssembly 2.0 + SIMD128 + W3C Threads + WASI runtime suite (`node tests/wasm/run_all_wasm_tests.mjs`) |
 | [`audit/`](audit/) | 3 | Parser stress fuzzer, MCP JSON-RPC fuzzer, and Perceus memory-leak soak harness |
 | [`fixtures/`](fixtures/) | 1 | Non-`.ax` test fixtures (`c_demo_header.h` for `@cImport` / JIT FFI tests) |

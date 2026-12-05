@@ -4,6 +4,27 @@ All notable changes to the Axon programming language and toolchain are documente
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-05
+
+### Added
+- **Default `-O3` Hardened `AxMIR` + E-Graph + Linear-Scan RegAlloc v2 Pipeline (`compiler/middle/mir*.ax`, `compiler/codegen/mir_x86_64.ax`, `compiler/codegen/mir_arm64.ax`):**
+  - Enabled `AxMIR` + E-Graph + RegAlloc v2 by default at `-O3` (silent unless `--mir-codegen` is explicitly passed; `-Os` stays compact).
+  - Fixed-point loop liveness (`lchanged`, up to 16 passes) in `mir_regalloc.ax` for arbitrary 3+-deep nested loops, `O(1)` 4096-slot hash-table E-Graph with per-eclass constant tracking, algebraic identity `mop_copy` extraction across both x86-64 & AArch64 MIR backends, 16-byte loop-header alignment, and 4-cycle Granlund-Montgomery constant signed `div`/`mod` lowering (`tests/pass/opt_mir_egraph_nested_loops.ax`).
+- **General x86-64 Optimizations — 12/12 Undefeated Sweep vs Rust `-O3 native` & C/C++20 (`compiler/codegen/x86_64/`):**
+  - Constrained-before-unconstrained GPR coloring (`prefer_vol_first` in `reg_scan.ax`), 1-instruction memory-operand ALU fusion (`ADD`/`SUB pr, [br + ir*8]` in `stmt.ax`), general `while true` exit-block sinking, general non-faulting `PREFETCHT0` loop data prefetching, and 8× pure-ALU loop unrolling (`loops_opt.ax`).
+  - Live `v1.2.3` results: **`fair_suite`** **`3.19x` / `2.57x`** GeoMean vs Rust (`5.57x` / `4.67x` vs C++20; even `-Os --strip` at `11.5 KB` beats Rust `-O3 native` at `1.56x` / `1.08x`), **`suite_hard`** **`2.20x`** vs Rust & **`2.86x`** vs C (`hashmap` cut `6.41 -> 3.48 ms`, `dijkstra` `0.84 -> 0.79 ms`, `arx` `6.03 ms` tie, `nbody` `1.92 ms`, `matmul64` `0.28 ms`, `knapsack` `0.51 ms`), and **`suite_30`** **30/30 wins** (`75.49 ms` vs `1,387.77 ms` = **`18.38x`** aggregate, **`8.93x`** GeoMean, `leaks: 0`).
+- **True ARM64 Self-Hosting & Native Ad-Hoc Mach-O `LC_CODE_SIGNATURE` (`compiler/codegen/arm64.ax`, `compiler/codegen/arm64_rt.ax`, `compiler/linker/unix_bare.ax`):**
+  - Added `compiler/codegen/arm64_rt.ax` (`1,073` LOC): 33 outlined dual-OS (`macos-arm64` Darwin BSD & `linux-arm64` ELF64) runtime helpers covering 8-class O(1) slab/`mmap` allocator, bounds-trapped `ByteBuf`/`IntBuf`, strings, `f"..."` formatting, `fs_read_file`/`fs_write_file`, and `CNTVCT_EL0`/`CNTFRQ_EL0` `clock_ns`.
+  - Completed ARM64 AST lowering: struct constructors (positional & named), `ok`/`err` + `or return` with `mut` writeback, short-circuit `and`/`or`/`if`-expr, `break`/`continue`, `f"..."` interpolation, LL/SC `atomic_add_i64`/`atomic_cas_i64`, `BTI c` entry landing pad, and 16 MiB `LC_MAIN` stack.
+  - Emitted native Apple XNU AMFI-compliant **`LC_CODE_SIGNATURE` (`0x1D`)** (`CS_SuperBlob` + `CS_CodeDirectory` v`0x20400`, `CS_ADHOC | CS_LINKER_SIGNED`, 4 KB SHA-256 page digests via shared `compiler/security/sha256.ax`) directly in `unix_bare.ax` — Apple Silicon binaries execute immediately with **zero external `codesign`**.
+  - Upgraded `.github/workflows/ci-protect.yml` (`verify-macos-arm64`) to run `codesign -v`, full `fail_compile` gates, native unsigned-toolchain execution, and **3-Stage Deterministic Self-Hosting on Apple Silicon** (`SHA256(Stage2) == SHA256(Stage3)`).
+- **Linux Zero-Libc Direct Kernel Syscall Capability Sandbox (`std/cap.ax`, `std/sandbox.ax`, `compiler/codegen/intrinsics_domain.ax`, `compiler/codegen/arm64.ax`):**
+  - Added compiler intrinsics `sys_target_os()` (safe, `1=win-x64, 2=linux-x64, 3=macos-x64, 4=linux-arm64, 5=macos-arm64, 6=wasm32`) and `sys_linux_syscall6(nr, a1..a6)` (strictly `unsafe`-gated `E0503` + `exec|ffi` `E0504`, Linux-guarded `SYSCALL`/`SVC #0`, `-ENOSYS` on non-Linux).
+  - Implemented zero-libc Linux `readlinkat`, atomic TOCTOU-free `openat2(437)` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` + iterative `O_NOFOLLOW` fallback for kernels `< 5.6`, `cap_enforce_kernel_sandbox`, and direct kernel `PR_SET_NO_NEW_PRIVS` + **Landlock ABI v1–v3** (`444`/`445`/`446`) process confinement (`tests/pass/sec_linux_syscall_sandbox.ax`, `tests/fail_compile/unsafe_linux_syscall_outside.ax`).
+
+### Changed
+- Standardized toolchain, compiler (`75` files, `120,001` LOC), stdlib (`229` modules, `142,806` LOC), test suite (`173` `pass`, `173` `fail_compile`), manifests, installers, and multi-OS binaries (`win-x64`, `linux-x64`, `macos-arm64`, `axc_jit.dll`, `axc.wasm`) to **`v1.2.3`**.
+
 ## [1.2.2] - 2026-12-05
 
 ### Added

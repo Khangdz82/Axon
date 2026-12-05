@@ -1,4 +1,4 @@
-# Axon `std::py::*` — 50-Library Python & AI High-Performance Ecosystem (`v1.2.2`)
+# Axon `std::py::*` — 50-Library Python & AI High-Performance Ecosystem (`v1.2.3`)
 
 **Implementation:** **50 Pure-Axon libraries** (`std/py/*.ax`), **zero Python/C/CRT fallbacks**, Perceus 0-GC deterministic memory safety, `--shield` overflow-hardened, hardware AVX2+FMA3 (`VFMADD231PD` / `avx_gemm_f32`), zero symbol collisions across all 50 `std/py/*.ax` libraries and 168 core `std/*.ax` modules (`218` modules total).
 

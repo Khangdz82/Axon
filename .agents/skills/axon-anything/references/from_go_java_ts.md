@@ -2,7 +2,7 @@
 
 ## 1. Backend, Auth & Database Mapping
 
-| Go / Java / TypeScript | Pure Axon (`v1.2.2`) |
+| Go / Java / TypeScript | Pure Axon (`v1.2.3`) |
 |---|---|
 | `if err != nil { return err }` / `try-catch` | `res := op() or return` (on `T ! i64` functions) |
 | `&&`, `||`, `!` | `and`, `or`, `not` |

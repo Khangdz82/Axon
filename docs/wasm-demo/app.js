@@ -1,4 +1,4 @@
-// Axon v1.2.2 WebAssembly 2.0 Studio — Interactive Controller
+// Axon v1.2.3 WebAssembly 2.0 Studio — Interactive Controller
 import { instantiate as initStudio } from "./dist/axon_studio.mjs";
 import { inspectWasmBinary } from "./wasm_xray.js";
 

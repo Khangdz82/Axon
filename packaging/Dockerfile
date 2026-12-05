@@ -1,4 +1,4 @@
-# Minimal Axon v1.2.2 Native Compiler Container (Zero LLVM, Zero GCC)
+# Minimal Axon v1.2.3 Native Compiler Container (Zero LLVM, Zero GCC)
 FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.title="Axon Programming Language"

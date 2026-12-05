@@ -6,7 +6,7 @@
 param(
     [switch]$Uninstall,
     [switch]$Local,
-    [string]$Version = "1.2.2",
+    [string]$Version = "1.2.3",
     [string]$Repo = "Khangdz82/Axon"
 )
 $ErrorActionPreference = "Stop"

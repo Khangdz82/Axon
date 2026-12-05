@@ -6,7 +6,7 @@
 #   Uninstall      : ./install.sh --uninstall
 set -euo pipefail
 
-AXON_VERSION="${AXON_VERSION:-1.2.2}"
+AXON_VERSION="${AXON_VERSION:-1.2.3}"
 AXON_REPO="${AXON_REPO:-Khangdz82/Axon}"
 AXON_ROOT="${AXON_HOME:-${HOME}/.axon}"
 INSTALL_BIN="${AXON_ROOT}/bin"

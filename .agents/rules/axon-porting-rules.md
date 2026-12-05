@@ -1,6 +1,6 @@
 # Axon Porting Rules for AI Coding Agents (`.agents/rules/axon-porting-rules.md`)
 
-> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`axc` v1.2.2 — 143 Native `std/*.ax` Modules):**
+> **MANDATORY ZERO-FALLBACK, ZERO-DRIFT CONTRACT (`axc` v1.2.3 — 143 Native `std/*.ax` Modules):**
 > When translating, migrating, or porting ANY codebase or algorithm from **Python, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, or Lua** into Axon (`.ax`), you MUST write **100% pure Axon** using Axon's built-in 143 `std/*.ax` modules and `std::ffi`.
 > - **NEVER** shell out to Python/Node/C helper scripts to implement ported logic.
 > - **NEVER** modify or delete legacy source files in place during migration (always work on an isolated branch and keep legacy code as the read-only oracle).

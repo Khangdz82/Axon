@@ -1,4 +1,4 @@
-; Axon v1.2.2 Tree-sitter Highlight Queries (GitHub Linguist / Neovim / Zed / Helix)
+; Axon v1.2.3 Tree-sitter Highlight Queries (GitHub Linguist / Neovim / Zed / Helix)
 
 (line_comment) @comment
 (block_comment) @comment

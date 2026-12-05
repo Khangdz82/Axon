@@ -1,6 +1,6 @@
 # Learn Axon from Zero to Expert (`docs/guides/LEARN_AXON_HUMAN.md`)
 
-> Complete hands-on textbook & curriculum for developers learning **Axon (`.ax` v1.2.2)** — from your first 5-line script to zero-GC systems engineering, full-stack web/JWT/WebSockets/SQL, native HTML5/Tailwind desktop apps, and AVX2/GPU AI compute.
+> Complete hands-on textbook & curriculum for developers learning **Axon (`.ax` v1.2.3)** — from your first 5-line script to zero-GC systems engineering, full-stack web/JWT/WebSockets/SQL, native HTML5/Tailwind desktop apps, and AVX2/GPU AI compute.
 
 ---
 

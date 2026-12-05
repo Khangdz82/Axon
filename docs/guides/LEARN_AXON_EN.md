@@ -1,6 +1,6 @@
 # The Official Axon Programming Guide — From Zero to Expert (`LEARN_AXON_EN.md`)
 
-> **Axon Flow Syntax Edition (`v1.2.2`)** — A sleek, distinctive native language that is **easier to learn than Python**, eliminates indentation bugs, compiles in ~15 ms to bare-metal **AVX2 / FMA3 / NEON / WASM-SIMD128** machine code with **Perceus 0-GC**, enforces **fail-closed compile-time security**, and ships a **143-module (`3,208`-API) pure-Axon standard library**.
+> **Axon Flow Syntax Edition (`v1.2.3`)** — A sleek, distinctive native language that is **easier to learn than Python**, eliminates indentation bugs, compiles in ~15 ms to bare-metal **AVX2 / FMA3 / NEON / WASM-SIMD128** machine code with **Perceus 0-GC**, enforces **fail-closed compile-time security**, and ships a **143-module (`3,208`-API) pure-Axon standard library**.
 
 ---
 

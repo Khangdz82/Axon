@@ -1,4 +1,4 @@
-; Axon v1.2.2 Locals / Scoping Queries
+; Axon v1.2.3 Locals / Scoping Queries
 (function_declaration) @local.scope
 (block) @local.scope
 (for_statement) @local.scope

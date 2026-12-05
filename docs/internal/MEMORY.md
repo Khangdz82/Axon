@@ -1,4 +1,4 @@
-# MEMORY.md — Persistent Architecture, Compiler, `AxIR`, Perceus, Perf & Security Reference (`axc` v1.2.2)
+# MEMORY.md — Persistent Architecture, Compiler, `AxIR`, Perceus, Perf & Security Reference (`axc` v1.2.3)
 
 > Canonical engineering memory bank for **Humans** and **AI Coding Agents** working on the Axon compiler (`compiler/`), standard library (`std/`), `axon-anything` porting suite, and native applications.
 
@@ -7,7 +7,7 @@
 ## 1. Golden Project Invariants
 
 1. **100% Pure Axon Self-Hosting:** Every compiler pass ([`compiler/`](../../compiler/) — **`35` files, `101,603` LOC**) and standard library module ([`std/`](../../std/) — **`218` files (`168` core + `50` `std/py`), `133,810` LOC**) is written in pure `.ax` with zero C/C++/Rust/LLVM/Python runtime or build dependencies and **zero build/run temp garbage** (`0` `.o`/`.obj`/`target/` or leaked `.axon_run_*` files).
-2. **Deterministic 3-Stage Bootstrap Gate (`axc v1.2.2`):** Any edit to `compiler/*.ax` MUST pass:
+2. **Deterministic 3-Stage Bootstrap Gate (`axc v1.2.3`):** Any edit to `compiler/*.ax` MUST pass:
    ```powershell
    .\bin\axc.exe build compiler/main.ax -O2 -o _s1.exe
    .\_s1.exe build compiler/main.ax -O2 --verify-ir -o _s2.exe
@@ -83,7 +83,7 @@
 
 Because `load_and_merge_program_v7` merges imported modules into a single flat namespace, **new modules MUST use module-prefixed helper names** (`la_*`, `num_*`, `prob_*`, `bi_*`, `rat_*`, `df_*`, `stats_*`, `ml_*`, `os_auth_*`, `auth_*`, `redis_*`, `kv_*`, `dbp_*`, `lumina_*`, `s3d_*`, `svg_*`, `js_vm_*`, `tw_*`, `ui_aot_*`) to guarantee `0` symbol collisions when modules are imported together.
 
-Key `v1.2.2` additions:
+Key `v1.2.3` additions:
 - **Math:** `linalg.ax`, `numeric.ax` (Reverse-Communication `BrentSolver`/`Rk4State`/`LbfgsState` + `Simplex`), `prob.ax`, `bigint.ax` (base-$10^9$ limbs).
 - **Data Science:** `dataframe.ax` (CSV/JSONL/`AXDF` IPC), `stats.ax` (Welford/Quickselect/`OLS`/`Holt-Winters`), `ml.ax` (Flat-Arena `CartTree`/`RandomForest`/`GBDT`/`PCA`/`Lasso`/`KMeans++`/`DBSCAN`).
 - **OS Auth & Security:** `os_auth.ax` (`std::ffi` Win32 `bcrypt`/`advapi32`/`crypt32` + Unix `libc` with graceful static fallback), `auth.ax` (RFC 9106 `Argon2id` `v=19`, `BLAKE2b`, `PBKDF2`, `HKDF`, `TOTP`, `PKCE`, `RBAC`).
@@ -183,7 +183,7 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 # 1. Fast static JSON check (< 35 ms)
 .\bin\axc.exe check --json path/to/file.ax
 
-# 2. Comprehensive v1.2.2 core, security & UI/Web verification suites
+# 2. Comprehensive v1.2.3 core, security & UI/Web verification suites
 .\bin\axc.exe run tests/pass/stdlib_ds_math_auth_db_ir.ax
 .\bin\axc.exe run --shield tests/pass/stdlib_ds_math_auth_db_ir.ax
 .\bin\axc.exe run --simd=scalar tests/pass/stdlib_ds_math_auth_db_ir.ax
@@ -191,7 +191,7 @@ Verified `-O3` median-of-5 Wave 1–8 benchmark aggregate on `perf/full-stdlib-h
 .\bin\axc.exe run tests/pass/ui_css3_layout_table_gpu_suite.ax
 .\bin\axc.exe run tests/pass/ui_html5_controls_tailwind_suite.ax
 
-# 3. `axon-anything` v1.2.2 porting harness (8-Stage Zero-Drift, 10x-Speedup Pipeline)
+# 3. `axon-anything` v1.2.3 porting harness (8-Stage Zero-Drift, 10x-Speedup Pipeline)
 #    Workflow: ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL
 #    Refs: .agents/skills/axon-anything/{SKILL.md, references/{stdlib_map_143,parity_and_semantics,perf_10x_playbook}.md}
 .\bin\axc.exe run .agents/skills/axon-anything/scripts/axon_anything.ax -- analyze <source_dir_or_file>
