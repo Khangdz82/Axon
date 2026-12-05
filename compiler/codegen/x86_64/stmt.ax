@@ -1767,6 +1767,63 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             if lty == ty_float() and (aop == aop_eq() or aop == aop_add() or aop == aop_sub() or aop == aop_mul()) and pure_f64_ty_ax(cg, vars, rhs) {
                 mut pfr := 0
                 if sub_off == 0 { pfr = cg_slot_freg(cg, bslot) }
+                // Direct 1-insn XMM-to-XMM `x = x <op> y` / `x <op>= y` when `x` (and optionally `y`) are promoted to XMM6..XMM13!
+                if pfr > 0 {
+                    mut eff_fop := 0
+                    mut other_f := 0
+                    if aop == aop_add() { eff_fop = 0x58; other_f = rhs }
+                    else if aop == aop_sub() { eff_fop = 0x5C; other_f = rhs }
+                    else if aop == aop_mul() { eff_fop = 0x59; other_f = rhs }
+                    else if aop == aop_eq() and ast_kind(cg.nodes, rhs) == nk_binary() {
+                        bop_f := ast_get(cg.nodes, rhs, 1)
+                        fl_n := ast_get(cg.nodes, rhs, 2); fr_n := ast_get(cg.nodes, rhs, 3)
+                        if bop_f == op_add() or bop_f == op_sub() or bop_f == op_mul() {
+                            if local_f64_slot_ax(cg, vars, fl_n) == bslot {
+                                if bop_f == op_add() { eff_fop = 0x58 } else if bop_f == op_sub() { eff_fop = 0x5C } else { eff_fop = 0x59 }
+                                other_f = fr_n
+                            } else if (bop_f == op_add() or bop_f == op_mul()) and local_f64_slot_ax(cg, vars, fr_n) == bslot {
+                                if bop_f == op_add() { eff_fop = 0x58 } else { eff_fop = 0x59 }
+                                other_f = fl_n
+                            }
+                        }
+                    }
+                    if eff_fop != 0 and other_f > 0 {
+                        pfr_y := cg_slot_freg(cg, local_f64_slot_ax(cg, vars, other_f))
+                        dst_x := 5 + pfr
+                        d_hi := dst_x >> 3; d_hw := dst_x & 7
+                        if pfr_y > 0 {
+                            src_x := 5 + pfr_y
+                            s_hi := src_x >> 3; s_hw := src_x & 7
+                            if ibuf_get(cg.state, 22) == 0 and ibuf_get(cg.state, 25) == 1 {
+                                if d_hi == 0 and s_hi == 0 { mc_vex2(c, dst_x, 0, 3, eff_fop, 0xC0 | (d_hw << 3) | s_hw) }
+                                else                       { mc_vex3(c, d_hi, 0, s_hi, 1, 0, dst_x, 0, 3, eff_fop); mc_b1(c, 0xC0 | (d_hw << 3) | s_hw) }
+                            } else {
+                                mc_b1(c, 0xF2)
+                                rex_f := 0x40 | (d_hi << 2) | s_hi
+                                if rex_f != 0x40 { mc_b1(c, rex_f) }
+                                mc_b3(c, 0x0F, eff_fop, 0xC0 | (d_hw << 3) | s_hw)
+                            }
+                        } else {
+                            emit_f64_expr_to_xmm0(cg, vars, other_f)
+                            if ibuf_get(cg.state, 22) == 0 and ibuf_get(cg.state, 25) == 1 {
+                                if d_hi == 0 { mc_vex2(c, dst_x, 0, 3, eff_fop, 0xC0 | (d_hw << 3)) }
+                                else         { mc_vex3(c, 1, 0, 0, 1, 0, dst_x, 0, 3, eff_fop); mc_b1(c, 0xC0 | (d_hw << 3)) }
+                            } else {
+                                mc_b1(c, 0xF2)
+                                if d_hi != 0 { mc_b1(c, 0x44) }
+                                mc_b3(c, 0x0F, eff_fop, 0xC0 | (d_hw << 3))
+                            }
+                        }
+                        if (ibuf_get(cg.state, 18) & fnflag_nan_guard()) != 0 {
+                            mc_mov_xmm0_freg(c, pfr)
+                            ibuf_set(cg.state, 20, span_line(ast_span(cg.nodes, snid)))
+                            mc_b4(c, 0x66, 0x48, 0x0F, 0x7E); mc_b1(c, 0xC0)
+                            emit_nan_guard_rax(cg)
+                        }
+                        if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
+                        return
+                    }
+                }
                 if ibuf_get(cg.state, 25) == 1 and pfr > 0 and aop == aop_eq() {
                     emit_f64_to_hw_vex(cg, vars, rhs, 5 + pfr)
                     if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
@@ -1815,6 +1872,22 @@ fn emit_stmt_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, sni
             }
             mut pfr_fb := 0
             if sub_off == 0 { pfr_fb = cg_slot_freg(cg, bslot) }
+            // Fast path: callee-saved GPR target (`pr <= cg_max_gpr(cg)`) survives calls/inlines directly in register!
+            // Eliminates flush->stack, reload->RAX, dead store->stack on `sum += call(...)` / `x = call(...)`!
+            if pr > 0 and pr <= cg_max_gpr(cg) and (lty == ty_int() or (lty == ty_bool() and aop == aop_eq())) and (aop == aop_eq() or aop == aop_add() or aop == aop_sub() or aop == aop_mul()) {
+                rr_pr := emit_expr_ax(cg, vars, drops, breaks, rhs)
+                mc_load_rax(c, er_slot(rr_pr), 0)
+                if aop == aop_eq() {
+                    mc_mov_gpreg_rax(c, pr)
+                } else {
+                    if aop == aop_add() { mc_b3(c, 0x48 | gpreg_hi(pr), 0x01, 0xC0 | gpreg_hw(pr)) }
+                    else if aop == aop_sub() { mc_b3(c, 0x48 | gpreg_hi(pr), 0x29, 0xC0 | gpreg_hw(pr)) }
+                    else { mc_b4(c, 0x48 | (gpreg_hi(pr) << 2), 0x0F, 0xAF, 0xC0 | (gpreg_hw(pr) << 3)) }
+                    if ibuf_get(cg.state, 0) != 0 { cg_jmp_fn(cg, 0x80, h_sec_trap()) }
+                }
+                if ibuf_len(drops) == saved_drops { ibuf_set(cg.state, 4, saved_slot) }
+                return
+            }
             if pr > 0 and aop != aop_eq() {
                 mc_store_gpreg(c, bslot, pr)
             }
@@ -3326,6 +3399,139 @@ fn try_emit_load_cmp_store_3_ax(cg: CodegenCtx, vars: IntBuf, breaks: IntBuf, st
     return true
 }
 
+// Phase 18: Branchless `CMOVcc` lowering for 2- or 3-statement pure scalar early-return guard chains:
+//   `if cmp0 { return e0 }; [if cmp1 { return e1 };] return e_def`
+// Eliminates branch mispredictions AND inline `JMP inline_end` BB splits for `min`/`max`/`clamp`/`abs`!
+fn try_emit_cmov_return_chain_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, off: i64, start_i: i64, cnt: i64) -> bool {
+    rem := cnt - start_i
+    if ibuf_get(cg.sym, 35) == 0 or (rem != 2 and rem != 3) or ibuf_len(drops) != 0 { return false }
+    if (ibuf_get(cg.state, 18) & (fnflag_c_abi() | fnflag_nan_guard())) != 0 { return false }
+    iret_dst := ibuf_get(cg.state, 22)
+    is_inl := iret_dst > 0 and ibuf_get(cg.state, 24) == 1 and (ibuf_get(cg.state, 23) == ty_int() or ibuf_get(cg.state, 23) == ty_bool()) and ibuf_get(cg.state, cg_fpromo_base(cg) + 156) == 0
+    is_fn := iret_dst == 0 and ibuf_get(cg.state, 9) == 1 and ibuf_get(cg.state, 8) == 1 and (ibuf_get(cg.state, 7) == ty_int() or ibuf_get(cg.state, 7) == ty_bool()) and ibuf_get(cg.state, 168) == 0
+    if not is_inl and not is_fn { return false }
+
+    st_last := ibuf_get(cg.extra, off + cnt - 1)
+    if st_last <= 0 or ast_kind(cg.nodes, st_last) != nk_return() { return false }
+    e_def := ast_get(cg.nodes, st_last, 1)
+    if e_def <= 0 or not can_cmov_pure_val_ax(cg, vars, e_def) { return false }
+
+    st0 := ibuf_get(cg.extra, off + start_i)
+    if st0 <= 0 or ast_kind(cg.nodes, st0) != nk_if() or ast_get(cg.nodes, st0, 3) != 0 { return false }
+    cn0 := ast_get(cg.nodes, st0, 1); tb0 := ast_get(cg.nodes, st0, 2)
+    if cn0 <= 0 or ast_kind(cg.nodes, cn0) != nk_binary() { return false }
+    cop0 := ast_get(cg.nodes, cn0, 1)
+    if cop0 < op_eq() or cop0 > op_gte() { return false }
+    cl0 := ast_get(cg.nodes, cn0, 2); cr0 := ast_get(cg.nodes, cn0, 3)
+    if not can_cmov_pure_val_ax(cg, vars, cl0) or not can_cmov_pure_val_ax(cg, vars, cr0) { return false }
+    pt0 := pure_i64_ty_ax(cg, vars, cl0)
+    if pt0 == 0 or pure_i64_ty_ax(cg, vars, cr0) != pt0 { return false }
+    if tb0 <= 0 or ast_kind(cg.nodes, tb0) != nk_block() or ast_get(cg.nodes, tb0, 2) != 1 or ast_get(cg.nodes, tb0, 3) > 0 { return false }
+    r0 := ibuf_get(cg.extra, ast_get(cg.nodes, tb0, 1))
+    if r0 <= 0 or ast_kind(cg.nodes, r0) != nk_return() { return false }
+    e0 := ast_get(cg.nodes, r0, 1)
+    if e0 <= 0 or not can_cmov_pure_val_ax(cg, vars, e0) { return false }
+
+    mut cop1 := 0; mut cl1 := 0; mut cr1 := 0; mut e1 := 0
+    if rem == 3 {
+        st1 := ibuf_get(cg.extra, off + start_i + 1)
+        if st1 <= 0 or ast_kind(cg.nodes, st1) != nk_if() or ast_get(cg.nodes, st1, 3) != 0 { return false }
+        cn1 := ast_get(cg.nodes, st1, 1); tb1 := ast_get(cg.nodes, st1, 2)
+        if cn1 <= 0 or ast_kind(cg.nodes, cn1) != nk_binary() { return false }
+        cop1 = ast_get(cg.nodes, cn1, 1)
+        if cop1 < op_eq() or cop1 > op_gte() { return false }
+        cl1 = ast_get(cg.nodes, cn1, 2); cr1 = ast_get(cg.nodes, cn1, 3)
+        if not can_cmov_pure_val_ax(cg, vars, cl1) or not can_cmov_pure_val_ax(cg, vars, cr1) { return false }
+        pt1 := pure_i64_ty_ax(cg, vars, cl1)
+        if pt1 == 0 or pure_i64_ty_ax(cg, vars, cr1) != pt1 { return false }
+        if tb1 <= 0 or ast_kind(cg.nodes, tb1) != nk_block() or ast_get(cg.nodes, tb1, 2) != 1 or ast_get(cg.nodes, tb1, 3) > 0 { return false }
+        r1 := ibuf_get(cg.extra, ast_get(cg.nodes, tb1, 1))
+        if r1 <= 0 or ast_kind(cg.nodes, r1) != nk_return() { return false }
+        e1 = ast_get(cg.nodes, r1, 1)
+        if e1 <= 0 or not can_cmov_pure_val_ax(cg, vars, e1) { return false }
+    }
+
+    c := cg.code
+    if rem == 2 {
+        inv0 := emit_cmp_i64_flags_ax(cg, vars, drops, breaks, cop0, cl0, cr0)
+        cc0 := ((inv0 ^ 1) - 0x80) + 0x40
+        mc_load_cmov_op_keep_flags(cg, vars, e_def, false) // RAX = default
+        mc_load_cmov_op_keep_flags(cg, vars, e0, true)     // RCX = e0
+        mc_b4(c, 0x48, 0x0F, cc0, 0xC1)                    // CMOVcc0 RAX, RCX
+    } else {
+        // Reverse-order evaluation preserves exact short-circuit priority (`cmp0` overrides `cmp1` overrides `e_def`)!
+        // Shared-subject fast path (`if v < lo { return lo }; if v > hi { return hi }; return v`):
+        // Keeps `v` live in `RAX` across BOTH compares while accumulating result in `RDX` -> ZERO stack reloads!
+        v_sl := local_scalar_slot_ax(cg, vars, e_def)
+        shared_v := v_sl > 0 and local_scalar_slot_ax(cg, vars, cl0) == v_sl and local_scalar_slot_ax(cg, vars, cl1) == v_sl and is_folded_const_int_ax(cg, vars, cr0) and is_folded_const_int_ax(cg, vars, cr1)
+        if shared_v {
+            imm1 := eval_folded_const_int_ax(cg, vars, cr1)
+            imm0 := eval_folded_const_int_ax(cg, vars, cr0)
+            if imm1 >= -2147483648 and imm1 <= 2147483647 and imm0 >= -2147483648 and imm0 <= 2147483647 {
+                pr_v := cg_slot_reg(cg, v_sl)
+                if pr_v > 0 { mc_mov_rax_gpreg(c, pr_v) } else { mc_load_rax(c, v_sl, 0) }
+                mc_b3(c, 0x48, 0x89, 0xC2) // MOV RDX, RAX (RDX = default v, RAX stays = v!)
+                mut inv1 := 0x85
+                if cop1 == op_neq() { inv1 = 0x84 } else if cop1 == op_lt() { inv1 = 0x8D } else if cop1 == op_lte() { inv1 = 0x8F } else if cop1 == op_gt() { inv1 = 0x8E } else if cop1 == op_gte() { inv1 = 0x8C }
+                if imm1 == 0 { mc_b3(c, 0x48, 0x85, 0xC0) }
+                else if imm1 >= -128 and imm1 <= 127 { mc_b4(c, 0x48, 0x83, 0xF8, imm1 & 255) }
+                else { mc_b2(c, 0x48, 0x3D); mc_u32(c, imm1) }
+                cc1 := ((inv1 ^ 1) - 0x80) + 0x40
+                mc_load_cmov_op_keep_flags(cg, vars, e1, true)
+                mc_b4(c, 0x48, 0x0F, cc1, 0xD1) // CMOVcc1 RDX, RCX
+                mut inv0 := 0x85
+                if cop0 == op_neq() { inv0 = 0x84 } else if cop0 == op_lt() { inv0 = 0x8D } else if cop0 == op_lte() { inv0 = 0x8F } else if cop0 == op_gt() { inv0 = 0x8E } else if cop0 == op_gte() { inv0 = 0x8C }
+                if imm0 == 0 { mc_b3(c, 0x48, 0x85, 0xC0) }
+                else if imm0 >= -128 and imm0 <= 127 { mc_b4(c, 0x48, 0x83, 0xF8, imm0 & 255) }
+                else { mc_b2(c, 0x48, 0x3D); mc_u32(c, imm0) }
+                cc0 := ((inv0 ^ 1) - 0x80) + 0x40
+                mc_load_cmov_op_keep_flags(cg, vars, e0, true)
+                mc_b4(c, 0x48, 0x0F, cc0, 0xD1) // CMOVcc0 RDX, RCX
+                mc_b3(c, 0x48, 0x89, 0xD0)      // MOV RAX, RDX
+            } else {
+                inv1 := emit_cmp_i64_flags_ax(cg, vars, drops, breaks, cop1, cl1, cr1)
+                cc1 := ((inv1 ^ 1) - 0x80) + 0x40
+                mc_load_cmov_op_keep_flags(cg, vars, e_def, false)
+                mc_load_cmov_op_keep_flags(cg, vars, e1, true)
+                mc_b4(c, 0x48, 0x0F, cc1, 0xC1)
+                mc_b3(c, 0x48, 0x89, 0xC2)
+                inv0 := emit_cmp_i64_flags_ax(cg, vars, drops, breaks, cop0, cl0, cr0)
+                cc0 := ((inv0 ^ 1) - 0x80) + 0x40
+                mc_load_cmov_op_keep_flags(cg, vars, e0, true)
+                mc_b4(c, 0x48, 0x0F, cc0, 0xD1)
+                mc_b3(c, 0x48, 0x89, 0xD0)
+            }
+        } else {
+            inv1 := emit_cmp_i64_flags_ax(cg, vars, drops, breaks, cop1, cl1, cr1)
+            cc1 := ((inv1 ^ 1) - 0x80) + 0x40
+            mc_load_cmov_op_keep_flags(cg, vars, e_def, false) // RAX = default
+            mc_load_cmov_op_keep_flags(cg, vars, e1, true)     // RCX = e1
+            mc_b4(c, 0x48, 0x0F, cc1, 0xC1)                    // CMOVcc1 RAX, RCX
+            mc_b3(c, 0x48, 0x89, 0xC2)                         // MOV RDX, RAX (safe non-promoted scratch)
+            inv0 := emit_cmp_i64_flags_ax(cg, vars, drops, breaks, cop0, cl0, cr0)
+            cc0 := ((inv0 ^ 1) - 0x80) + 0x40
+            mc_load_cmov_op_keep_flags(cg, vars, e0, true)     // RCX = e0
+            mc_b4(c, 0x48, 0x0F, cc0, 0xD1)                    // CMOVcc0 RDX, RCX
+            mc_b3(c, 0x48, 0x89, 0xD0)                         // MOV RAX, RDX
+        }
+    }
+    if is_inl {
+        mc_store_rax(c, iret_dst, 0)
+        depth_r := ibuf_get(cg.state, 25) - 1
+        jpos_r := mc_jmp32(c)
+        if depth_r >= 0 and depth_r < 4 {
+            jcnt_r := ibuf_get(cg.state, 30 + depth_r)
+            if jcnt_r < 16 {
+                ibuf_set(cg.state, 34 + depth_r * 16 + jcnt_r, jpos_r)
+                ibuf_set(cg.state, 30 + depth_r, jcnt_r + 1)
+            }
+        }
+    } else {
+        emit_epilogue_ret_ax(cg)
+    }
+    return true
+}
+
 fn emit_block_slice_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntBuf, off: i64, cnt: i64) {
     saved_vcnt := ibuf_len(vars) / 5
     saved_slot := ibuf_get(cg.state, 4)
@@ -3333,7 +3539,11 @@ fn emit_block_slice_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, breaks: IntB
     mut i := 0
     while i < cnt {
         mut handled := false
-        if i + 2 < cnt {
+        if (cnt - i == 2 or cnt - i == 3) and try_emit_cmov_return_chain_ax(cg, vars, drops, breaks, off, i, cnt) {
+            i = cnt
+            handled = true
+        }
+        if not handled and i + 2 < cnt {
             st_a := ibuf_get(cg.extra, off + i)
             st_b := ibuf_get(cg.extra, off + i + 1)
             st_c := ibuf_get(cg.extra, off + i + 2)
