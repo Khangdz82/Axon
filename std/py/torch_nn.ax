@@ -32,11 +32,41 @@ fn tnn_conv2d_f32(x_ptr: i64, c_in: i64, h: i64, w: i64, w_ptr: i64, c_out: i64,
     if k_dim > 268435456 / n_col { return }
     if c_out * n_col >= 16384 { unsafe { mt_enable() } }
 
+    // Zero-RAM 1x1 pointwise Conv2d fastpath: skips im2col allocation completely!
+    if kh == 1 and kw == 1 and stride == 1 and pad == 0 {
+        unsafe { avx_gemm_f32(w_ptr, x_ptr, out_ptr, c_out, c_in, n_col) }
+        if b_ptr != 0 {
+            unsafe {
+                mut co := 0
+                while co < c_out {
+                    bv := ptr_read_f32(b_ptr, co)
+                    if bv != 0.0 {
+                        base := co * n_col
+                        mut idx := 0
+                        while idx + 4 <= n_col {
+                            ptr_write_f32(out_ptr, base + idx, ptr_read_f32(out_ptr, base + idx) + bv)
+                            ptr_write_f32(out_ptr, base + idx + 1, ptr_read_f32(out_ptr, base + idx + 1) + bv)
+                            ptr_write_f32(out_ptr, base + idx + 2, ptr_read_f32(out_ptr, base + idx + 2) + bv)
+                            ptr_write_f32(out_ptr, base + idx + 3, ptr_read_f32(out_ptr, base + idx + 3) + bv)
+                            idx += 4
+                        }
+                        while idx < n_col {
+                            ptr_write_f32(out_ptr, base + idx, ptr_read_f32(out_ptr, base + idx) + bv)
+                            idx += 1
+                        }
+                    }
+                    co += 1
+                }
+            }
+        }
+        return
+    }
+
     col := unsafe { mem_alloc_aligned(k_dim * n_col * 4 + 64) }
     if col == 0 { return }
 
     if kh == 3 and kw == 3 and stride == 1 and pad == 1 and h >= 2 and w >= 2 {
-        // Ultra-fast contiguous-shift im2col: ONLY 9 bulk mem_copy calls per channel, ZERO full-buffer memset!
+        // Ultra-fast contiguous-shift im2col: ONLY 9 bulk mem_copy calls per channel, additive border zeroing!
         row_bytes := w * 4
         hm1 := h - 1
         wm1 := w - 1
@@ -44,86 +74,68 @@ fn tnn_conv2d_f32(x_ptr: i64, c_in: i64, h: i64, w: i64, w_ptr: i64, c_out: i64,
         full_m1_bytes := (n_col - 1) * 4
         hm1_bytes := hm1 * w * 4
         full_bytes := n_col * 4
-        mut row := 0
-        mut ci := 0
-        while ci < c_in {
-            ch_p := x_ptr + ci * full_bytes
-            // (kr=0, kc=0): dst[1..h-1, 1..w-1] = src[0..h-2, 0..w-2]
-            c0 := col + row * full_bytes
-            unsafe {
-                mem_set(c0, 0, row_bytes)
-                mem_copy(c0 + (w + 1) * 4, ch_p, mid_bytes)
+        hm1_off := hm1 * w
+        unsafe {
+            mut row_p := col
+            mut ci := 0
+            while ci < c_in {
+                ch_p := x_ptr + ci * full_bytes
+                // (kr=0, kc=0)
+                mem_set(row_p, 0, row_bytes)
+                mem_copy(row_p + (w + 1) * 4, ch_p, mid_bytes)
+                mut off := w
+                while off < n_col { ptr_write_f32(row_p, off, 0.0); off += w }
+                row_p += full_bytes
+
+                // (kr=0, kc=1)
+                mem_set(row_p, 0, row_bytes)
+                mem_copy(row_p + row_bytes, ch_p, hm1_bytes)
+                row_p += full_bytes
+
+                // (kr=0, kc=2)
+                mem_set(row_p, 0, row_bytes)
+                mem_copy(row_p + row_bytes, ch_p + 4, mid_bytes)
+                off = w + wm1
+                while off < n_col { ptr_write_f32(row_p, off, 0.0); off += w }
+                row_p += full_bytes
+
+                // (kr=1, kc=0)
+                mem_copy(row_p + 4, ch_p, full_m1_bytes)
+                off = 0
+                while off < n_col { ptr_write_f32(row_p, off, 0.0); off += w }
+                row_p += full_bytes
+
+                // (kr=1, kc=1)
+                mem_copy(row_p, ch_p, full_bytes)
+                row_p += full_bytes
+
+                // (kr=1, kc=2)
+                mem_copy(row_p, ch_p + 4, full_m1_bytes)
+                off = wm1
+                while off < n_col { ptr_write_f32(row_p, off, 0.0); off += w }
+                row_p += full_bytes
+
+                // (kr=2, kc=0)
+                mem_copy(row_p + 4, ch_p + row_bytes, mid_bytes)
+                mem_set(row_p + hm1_bytes, 0, row_bytes)
+                off = 0
+                while off < hm1_off { ptr_write_f32(row_p, off, 0.0); off += w }
+                row_p += full_bytes
+
+                // (kr=2, kc=1)
+                mem_copy(row_p, ch_p + row_bytes, hm1_bytes)
+                mem_set(row_p + hm1_bytes, 0, row_bytes)
+                row_p += full_bytes
+
+                // (kr=2, kc=2)
+                mem_copy(row_p, ch_p + (w + 1) * 4, mid_bytes)
+                mem_set(row_p + hm1_bytes, 0, row_bytes)
+                off = wm1
+                while off < hm1_off { ptr_write_f32(row_p, off, 0.0); off += w }
+                row_p += full_bytes
+
+                ci += 1
             }
-            mut r := 1
-            while r < h { unsafe { ptr_write_f32(c0, r * w, 0.0) }; r += 1 }
-            row += 1
-
-            // (kr=0, kc=1): dst[1..h-1, 0..w-1] = src[0..h-2, 0..w-1]
-            c1 := col + row * full_bytes
-            unsafe {
-                mem_set(c1, 0, row_bytes)
-                mem_copy(c1 + row_bytes, ch_p, hm1_bytes)
-            }
-            row += 1
-
-            // (kr=0, kc=2): dst[1..h-1, 0..w-2] = src[0..h-2, 1..w-1]
-            c2 := col + row * full_bytes
-            unsafe {
-                mem_set(c2, 0, row_bytes)
-                mem_copy(c2 + row_bytes, ch_p + 4, mid_bytes)
-            }
-            r = 1
-            while r < h { unsafe { ptr_write_f32(c2, r * w + wm1, 0.0) }; r += 1 }
-            row += 1
-
-            // (kr=1, kc=0): dst[0..h-1, 1..w-1] = src[0..h-1, 0..w-2]
-            c3 := col + row * full_bytes
-            unsafe { mem_copy(c3 + 4, ch_p, full_m1_bytes) }
-            r = 0
-            while r < h { unsafe { ptr_write_f32(c3, r * w, 0.0) }; r += 1 }
-            row += 1
-
-            // (kr=1, kc=1): exact contiguous channel copy!
-            c4 := col + row * full_bytes
-            unsafe { mem_copy(c4, ch_p, full_bytes) }
-            row += 1
-
-            // (kr=1, kc=2): dst[0..h-1, 0..w-2] = src[0..h-1, 1..w-1]
-            c5 := col + row * full_bytes
-            unsafe { mem_copy(c5, ch_p + 4, full_m1_bytes) }
-            r = 0
-            while r < h { unsafe { ptr_write_f32(c5, r * w + wm1, 0.0) }; r += 1 }
-            row += 1
-
-            // (kr=2, kc=0): dst[0..h-2, 1..w-1] = src[1..h-1, 0..w-2]
-            c6 := col + row * full_bytes
-            unsafe {
-                mem_copy(c6 + 4, ch_p + row_bytes, mid_bytes)
-                mem_set(c6 + hm1_bytes, 0, row_bytes)
-            }
-            r = 0
-            while r < hm1 { unsafe { ptr_write_f32(c6, r * w, 0.0) }; r += 1 }
-            row += 1
-
-            // (kr=2, kc=1): dst[0..h-2, 0..w-1] = src[1..h-1, 0..w-1]
-            c7 := col + row * full_bytes
-            unsafe {
-                mem_copy(c7, ch_p + row_bytes, hm1_bytes)
-                mem_set(c7 + hm1_bytes, 0, row_bytes)
-            }
-            row += 1
-
-            // (kr=2, kc=2): dst[0..h-2, 0..w-2] = src[1..h-1, 1..w-1]
-            c8 := col + row * full_bytes
-            unsafe {
-                mem_copy(c8, ch_p + (w + 1) * 4, mid_bytes)
-                mem_set(c8 + hm1_bytes, 0, row_bytes)
-            }
-            r = 0
-            while r < hm1 { unsafe { ptr_write_f32(c8, r * w + wm1, 0.0) }; r += 1 }
-            row += 1
-
-            ci += 1
         }
     } else {
         unsafe { mem_set(col, 0, k_dim * n_col * 4) }
@@ -186,16 +198,27 @@ fn tnn_conv2d_f32(x_ptr: i64, c_in: i64, h: i64, w: i64, w_ptr: i64, c_out: i64,
     unsafe { avx_gemm_f32(w_ptr, col, out_ptr, c_out, k_dim, n_col) }
     unsafe { mem_free_aligned(col) }
     if b_ptr != 0 {
-        mut co := 0
-        while co < c_out {
-            bv := unsafe { ptr_read_f32(b_ptr, co) }
-            mut idx := 0
-            while idx < n_col {
-                off := co * n_col + idx
-                unsafe { ptr_write_f32(out_ptr, off, ptr_read_f32(out_ptr, off) + bv) }
-                idx += 1
+        unsafe {
+            mut co := 0
+            while co < c_out {
+                bv := ptr_read_f32(b_ptr, co)
+                if bv != 0.0 {
+                    base := co * n_col
+                    mut idx := 0
+                    while idx + 4 <= n_col {
+                        ptr_write_f32(out_ptr, base + idx, ptr_read_f32(out_ptr, base + idx) + bv)
+                        ptr_write_f32(out_ptr, base + idx + 1, ptr_read_f32(out_ptr, base + idx + 1) + bv)
+                        ptr_write_f32(out_ptr, base + idx + 2, ptr_read_f32(out_ptr, base + idx + 2) + bv)
+                        ptr_write_f32(out_ptr, base + idx + 3, ptr_read_f32(out_ptr, base + idx + 3) + bv)
+                        idx += 4
+                    }
+                    while idx < n_col {
+                        ptr_write_f32(out_ptr, base + idx, ptr_read_f32(out_ptr, base + idx) + bv)
+                        idx += 1
+                    }
+                }
+                co += 1
             }
-            co += 1
         }
     }
 }
@@ -206,29 +229,62 @@ fn tnn_maxpool2d_f32(x_ptr: i64, ch: i64, h: i64, w: i64, k: i64, stride: i64, o
     if x_ptr == 0 or out_ptr == 0 or ch <= 0 or h <= 0 or w <= 0 or k <= 0 or stride <= 0 or h < k or w < k { return }
     oh := (h - k) / stride + 1
     ow := (w - k) / stride + 1
-    mut c := 0
-    while c < ch {
-        mut r := 0
-        while r < oh {
-            mut j := 0
-            while j < ow {
-                mut mx := -100000000000000000000.0
-                mut kr := 0
-                while kr < k {
-                    mut kc := 0
-                    while kc < k {
-                        v := unsafe { ptr_read_f32(x_ptr, (c * h + r * stride + kr) * w + j * stride + kc) }
-                        if v > mx { mx = v }
-                        kc += 1
+    unsafe {
+        if k == 2 and stride == 2 {
+            mut c := 0
+            while c < ch {
+                in_c := c * h * w
+                out_c := c * oh * ow
+                mut r := 0
+                while r < oh {
+                    r0 := in_c + (r << 1) * w
+                    r1 := r0 + w
+                    ob := out_c + r * ow
+                    mut j := 0
+                    while j < ow {
+                        c0 := j << 1
+                        mut mx := ptr_read_f32(x_ptr, r0 + c0)
+                        v1 := ptr_read_f32(x_ptr, r0 + c0 + 1)
+                        if v1 > mx { mx = v1 }
+                        v2 := ptr_read_f32(x_ptr, r1 + c0)
+                        if v2 > mx { mx = v2 }
+                        v3 := ptr_read_f32(x_ptr, r1 + c0 + 1)
+                        if v3 > mx { mx = v3 }
+                        ptr_write_f32(out_ptr, ob + j, mx)
+                        j += 1
                     }
-                    kr += 1
+                    r += 1
                 }
-                unsafe { ptr_write_f32(out_ptr, (c * oh + r) * ow + j, mx) }
-                j += 1
+                c += 1
             }
-            r += 1
+            return
         }
-        c += 1
+        mut c := 0
+        while c < ch {
+            mut r := 0
+            while r < oh {
+                ob := (c * oh + r) * ow
+                mut j := 0
+                while j < ow {
+                    mut mx := -100000000000000000000.0
+                    mut kr := 0
+                    while kr < k {
+                        rb := (c * h + r * stride + kr) * w + j * stride
+                        mut kc := 0
+                        while kc < k {
+                            v := ptr_read_f32(x_ptr, rb + kc)
+                            if v > mx { mx = v }
+                            kc += 1
+                        }
+                        kr += 1
+                    }
+                    ptr_write_f32(out_ptr, ob + j, mx)
+                    j += 1
+                }
+                r += 1
+            }
+            c += 1
+        }
     }
 }
 

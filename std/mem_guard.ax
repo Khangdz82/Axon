@@ -28,22 +28,30 @@ fn leak_guard_new(max_tracked: i64 = 4096) -> LeakGuard {
     while cap < max_tracked * 2 and cap < 262144 {
         cap = cap * 2
     }
-    tbl := mem_alloc_aligned(cap * 16 + 64)
-    meta := mem_alloc_aligned(128)
-    slab := mem_alloc_aligned(524288 + 64)
-    fstack := mem_alloc_aligned(512 * 8 + 64)
-    if tbl == 0 or meta == 0 or slab == 0 or fstack == 0 {
-        if tbl != 0 { mem_free_aligned(tbl) }
-        if meta != 0 { mem_free_aligned(meta) }
-        if slab != 0 { mem_free_aligned(slab) }
-        if fstack != 0 { mem_free_aligned(fstack) }
+    mut mag_cap := max_tracked
+    if mag_cap < 64 { mag_cap = 64 }
+    if mag_cap > 512 { mag_cap = 512 }
+    // Single aligned slab for meta (128B) + fstack (i64[mag_cap]) + mag_sz (i64[mag_cap]) + hash table (cap*16)
+    // Magazine payload slab is allocated lazily on first <=1024B alloc (saves 512KB when unused!)
+    mag_arr_bytes := ((mag_cap * 8) + 63) & (-64)
+    tbl_bytes := cap * 16
+    base := mem_alloc_aligned(128 + mag_arr_bytes * 2 + tbl_bytes + 64)
+    if base == 0 {
         return LeakGuard(table_ptr = 0, meta_ptr = 0)
     }
-    mem_set(tbl, 0, cap << 4)
-    mem_set(meta, 0, 96)
+    meta := base
+    fstack := base + 128
+    mag_sz := fstack + mag_arr_bytes
+    tbl := mag_sz + mag_arr_bytes
+    mem_set(meta, 0, 128)
+    mem_set(mag_sz, 0, mag_cap * 8)
+    mem_set(tbl, 0, tbl_bytes)
     ptr_write_i64(meta, 6, cap)
-    ptr_write_i64(meta, 7, slab)
+    ptr_write_i64(meta, 7, 0)         // lazy magazine slab
     ptr_write_i64(meta, 8, fstack)
+    ptr_write_i64(meta, 11, mag_cap)
+    ptr_write_i64(meta, 12, mag_sz)
+    ptr_write_i64(meta, 13, 1)        // single-slab flag
     return LeakGuard(table_ptr = tbl, meta_ptr = meta)
     }
 }
@@ -57,27 +65,43 @@ fn leak_guard_alloc(g: LeakGuard, size_bytes: i64) -> i64 {
     active := ptr_read_i64(meta, 0)
     if active * 4 >= cap * 3 { return 0 } // Load factor cap (75%)
 
-    mut p := 0
-    mut from_mag := false
+    // O(1) zero-hash, zero-probe magazine fast path for <= 1024B allocations!
     if size_bytes <= 1024 {
-        ftop := ptr_read_i64(meta, 9)
-        if ftop > 0 {
-            p = ptr_read_i64(ptr_read_i64(meta, 8), ftop - 1)
-            ptr_write_i64(meta, 9, ftop - 1)
-            from_mag = true
-        } else {
-            bump := ptr_read_i64(meta, 10)
-            if bump < 512 {
-                p = ptr_read_i64(meta, 7) + bump * 1024
-                ptr_write_i64(meta, 10, bump + 1)
-                from_mag = true
+        mut slab := ptr_read_i64(meta, 7)
+        mag_cap := ptr_read_i64(meta, 11)
+        if slab == 0 and mag_cap > 0 {
+            slab = mem_alloc_aligned((mag_cap << 10) + 64)
+            if slab != 0 { ptr_write_i64(meta, 7, slab) }
+        }
+        if slab != 0 {
+            mut idx := -1
+            ftop := ptr_read_i64(meta, 9)
+            if ftop > 0 {
+                idx = ptr_read_i64(ptr_read_i64(meta, 8), ftop - 1)
+                ptr_write_i64(meta, 9, ftop - 1)
+            } else {
+                bump := ptr_read_i64(meta, 10)
+                if bump < mag_cap {
+                    idx = bump
+                    ptr_write_i64(meta, 10, bump + 1)
+                }
+            }
+            if idx >= 0 {
+                ptr_write_i64(ptr_read_i64(meta, 12), idx, size_bytes)
+                new_bytes := ptr_read_i64(meta, 1) + size_bytes
+                ptr_write_i64(meta, 0, active + 1)
+                ptr_write_i64(meta, 1, new_bytes)
+                ptr_write_i64(meta, 2, ptr_read_i64(meta, 2) + 1)
+                if new_bytes > ptr_read_i64(meta, 4) {
+                    ptr_write_i64(meta, 4, new_bytes)
+                }
+                return slab + (idx << 10)
             }
         }
     }
-    if p == 0 {
-        p = mem_alloc_aligned(size_bytes)
-        if p == 0 { return 0 }
-    }
+
+    p := mem_alloc_aligned(size_bytes)
+    if p == 0 { return 0 }
 
     mask := cap - 1
     mut slot := ushr64((ushr64(p, 10) ^ ushr64(p, 6) ^ p) *% 0x9E3779B97F4A7C15, 48) & mask
@@ -88,9 +112,8 @@ fn leak_guard_alloc(g: LeakGuard, size_bytes: i64) -> i64 {
         if cur_p == 0 or cur_p == -1 {
             ptr_write_i64(tbl, s2, p)
             ptr_write_i64(tbl, s2 + 1, size_bytes)
-            new_act := active + 1
             new_bytes := ptr_read_i64(meta, 1) + size_bytes
-            ptr_write_i64(meta, 0, new_act)
+            ptr_write_i64(meta, 0, active + 1)
             ptr_write_i64(meta, 1, new_bytes)
             ptr_write_i64(meta, 2, ptr_read_i64(meta, 2) + 1)
             if new_bytes > ptr_read_i64(meta, 4) {
@@ -101,15 +124,7 @@ fn leak_guard_alloc(g: LeakGuard, size_bytes: i64) -> i64 {
         slot = (slot + 1) & mask
         probes += 1
     }
-    if from_mag {
-        ftop := ptr_read_i64(meta, 9)
-        if ftop >= 0 and ftop < 512 {
-            ptr_write_i64(ptr_read_i64(meta, 8), ftop, p)
-            ptr_write_i64(meta, 9, ftop + 1)
-        }
-    } else {
-        mem_free_aligned(p)
-    }
+    mem_free_aligned(p)
     return 0
     }
 }
@@ -119,6 +134,37 @@ fn leak_guard_free(g: LeakGuard, p: i64) -> bool {
     tbl := g.table_ptr
     meta := g.meta_ptr
     if tbl == 0 or meta == 0 or p <= 0 { return false }
+
+    // O(1) direct-index magazine free + double-free / interior-pointer check (0 hashing, 0 probing!)
+    slab := ptr_read_i64(meta, 7)
+    if slab != 0 {
+        mag_cap := ptr_read_i64(meta, 11)
+        off := p - slab
+        if off >= 0 and off < (mag_cap << 10) {
+            if (off & 1023) != 0 {
+                ptr_write_i64(meta, 5, ptr_read_i64(meta, 5) + 1)
+                return false
+            }
+            idx := off >> 10
+            mag_sz := ptr_read_i64(meta, 12)
+            sz := ptr_read_i64(mag_sz, idx)
+            if sz == 0 {
+                ptr_write_i64(meta, 5, ptr_read_i64(meta, 5) + 1)
+                return false
+            }
+            ptr_write_i64(mag_sz, idx, 0)
+            ptr_write_i64(meta, 0, ptr_read_i64(meta, 0) - 1)
+            ptr_write_i64(meta, 1, ptr_read_i64(meta, 1) - sz)
+            ptr_write_i64(meta, 3, ptr_read_i64(meta, 3) + 1)
+            ftop := ptr_read_i64(meta, 9)
+            if ftop >= 0 and ftop < mag_cap {
+                ptr_write_i64(ptr_read_i64(meta, 8), ftop, idx)
+                ptr_write_i64(meta, 9, ftop + 1)
+            }
+            return true
+        }
+    }
+
     cap := ptr_read_i64(meta, 6)
     mask := cap - 1
     mut slot := ushr64((ushr64(p, 10) ^ ushr64(p, 6) ^ p) *% 0x9E3779B97F4A7C15, 48) & mask
@@ -140,16 +186,7 @@ fn leak_guard_free(g: LeakGuard, p: i64) -> bool {
             ptr_write_i64(meta, 0, ptr_read_i64(meta, 0) - 1)
             ptr_write_i64(meta, 1, ptr_read_i64(meta, 1) - sz)
             ptr_write_i64(meta, 3, ptr_read_i64(meta, 3) + 1)
-            slab := ptr_read_i64(meta, 7)
-            if slab != 0 and p >= slab and p < slab + 524288 {
-                ftop := ptr_read_i64(meta, 9)
-                if ftop >= 0 and ftop < 512 {
-                    ptr_write_i64(ptr_read_i64(meta, 8), ftop, p)
-                    ptr_write_i64(meta, 9, ftop + 1)
-                }
-            } else {
-                mem_free_aligned(p)
-            }
+            mem_free_aligned(p)
             return true
         }
         slot = (slot + 1) & mask
@@ -212,26 +249,36 @@ fn leak_guard_is_clean(g: LeakGuard) -> bool {
 fn leak_guard_sweep_leaks(g: LeakGuard) -> i64 {
     unsafe {
     if g.table_ptr == 0 or g.meta_ptr == 0 { return 0 }
-    cap := ptr_read_i64(g.meta_ptr, 6)
-    slab := ptr_read_i64(g.meta_ptr, 7)
+    meta := g.meta_ptr
+    cap := ptr_read_i64(meta, 6)
     mut swept := 0
+    mag_cap := ptr_read_i64(meta, 11)
+    mag_sz := ptr_read_i64(meta, 12)
+    if mag_sz != 0 and mag_cap > 0 {
+        mut mi := 0
+        while mi < mag_cap {
+            if ptr_read_i64(mag_sz, mi) > 0 {
+                ptr_write_i64(mag_sz, mi, 0)
+                swept += 1
+            }
+            mi += 1
+        }
+    }
     mut i := 0
     while i < cap {
         p := ptr_read_i64(g.table_ptr, i * 2)
         if p > 0 {
-            if slab == 0 or p < slab or p >= slab + 524288 {
-                mem_free_aligned(p)
-            }
+            mem_free_aligned(p)
             ptr_write_i64(g.table_ptr, i * 2, 0)
             ptr_write_i64(g.table_ptr, i * 2 + 1, 0)
             swept += 1
         }
         i += 1
     }
-    ptr_write_i64(g.meta_ptr, 0, 0)
-    ptr_write_i64(g.meta_ptr, 1, 0)
-    ptr_write_i64(g.meta_ptr, 9, 0)
-    ptr_write_i64(g.meta_ptr, 10, 0)
+    ptr_write_i64(meta, 0, 0)
+    ptr_write_i64(meta, 1, 0)
+    ptr_write_i64(meta, 9, 0)
+    ptr_write_i64(meta, 10, 0)
     return swept
     }
 }
@@ -241,8 +288,13 @@ fn leak_guard_destroy(move g: LeakGuard) {
     _ := leak_guard_sweep_leaks(g)
     if g.meta_ptr != 0 {
         slab := ptr_read_i64(g.meta_ptr, 7)
-        fstack := ptr_read_i64(g.meta_ptr, 8)
+        single := ptr_read_i64(g.meta_ptr, 13)
         if slab != 0 { mem_free_aligned(slab) }
+        if single == 1 {
+            mem_free_aligned(g.meta_ptr)
+            return
+        }
+        fstack := ptr_read_i64(g.meta_ptr, 8)
         if fstack != 0 { mem_free_aligned(fstack) }
         mem_free_aligned(g.meta_ptr)
     }
@@ -274,17 +326,17 @@ fn obj_pool_new(slot_bytes: i64, capacity: i64) -> ObjectPool {
     if sb > 1073741824 / cap {
         return ObjectPool(slab_ptr = 0, free_stack_ptr = 0, in_use_ptr = 0, meta_ptr = 0)
     }
-    slab := mem_alloc_aligned(sb * cap + 64)
-    fstack := mem_alloc_aligned(cap * 8 + 64)
-    inuse := mem_alloc_aligned(cap + 64)
-    meta := mem_alloc_aligned(64)
-    if slab == 0 or fstack == 0 or inuse == 0 or meta == 0 {
-        if slab != 0 { mem_free_aligned(slab) }
-        if fstack != 0 { mem_free_aligned(fstack) }
-        if inuse != 0 { mem_free_aligned(inuse) }
-        if meta != 0 { mem_free_aligned(meta) }
+    // Single aligned slab with +64B L1D cache-line color skew to avoid 4KB/32KB set aliasing (4 allocs -> 1 alloc)
+    slab_bytes := (((sb * cap) + 63) & (-64)) + 64
+    fstack_bytes := (((cap * 8) + 63) & (-64)) + 64
+    base := mem_alloc_aligned(64 + slab_bytes + fstack_bytes + cap + 64)
+    if base == 0 {
         return ObjectPool(slab_ptr = 0, free_stack_ptr = 0, in_use_ptr = 0, meta_ptr = 0)
     }
+    meta := base
+    slab := base + 64
+    fstack := slab + slab_bytes
+    inuse := fstack + fstack_bytes
     mem_set(inuse, 0, cap)
     mut i := 0
     while i < cap {
@@ -302,13 +354,14 @@ fn obj_pool_new(slot_bytes: i64, capacity: i64) -> ObjectPool {
 @no_alloc
 fn obj_pool_acquire(p: ObjectPool) -> i64 {
     unsafe {
-    if p.meta_ptr == 0 { return -1 }
-    top := ptr_read_i64(p.meta_ptr, 2)
+    meta := p.meta_ptr
+    if meta == 0 { return -1 }
+    top := ptr_read_i64(meta, 2)
     if top <= 0 { return -1 }
     ntop := top - 1
     idx := ptr_read_i64(p.free_stack_ptr, ntop)
-    ptr_write_i64(p.meta_ptr, 2, ntop)
-    ptr_write_i64(p.meta_ptr, 3, ptr_read_i64(p.meta_ptr, 3) + 1)
+    ptr_write_i64(meta, 2, ntop)
+    ptr_write_i64(meta, 3, ptr_read_i64(meta, 3) + 1)
     ptr_write_u8(p.in_use_ptr, idx, 1)
     return idx
     }
@@ -317,21 +370,23 @@ fn obj_pool_acquire(p: ObjectPool) -> i64 {
 @no_alloc
 fn obj_pool_ptr(p: ObjectPool, idx: i64) -> i64 {
     unsafe {
-    if p.meta_ptr == 0 or idx < 0 or idx >= ptr_read_i64(p.meta_ptr, 1) { return 0 }
-    return p.slab_ptr + idx * ptr_read_i64(p.meta_ptr, 0)
+    meta := p.meta_ptr
+    if meta == 0 or idx < 0 or idx >= ptr_read_i64(meta, 1) { return 0 }
+    return p.slab_ptr + idx * ptr_read_i64(meta, 0)
     }
 }
 
 @no_alloc
 fn obj_pool_release(p: ObjectPool, idx: i64) -> bool {
     unsafe {
-    if p.meta_ptr == 0 or idx < 0 or idx >= ptr_read_i64(p.meta_ptr, 1) { return false }
+    meta := p.meta_ptr
+    if meta == 0 or idx < 0 or idx >= ptr_read_i64(meta, 1) { return false }
     if ptr_read_u8(p.in_use_ptr, idx) == 0 { return false } // Double-release blocked!
     ptr_write_u8(p.in_use_ptr, idx, 0)
-    top := ptr_read_i64(p.meta_ptr, 2)
+    top := ptr_read_i64(meta, 2)
     ptr_write_i64(p.free_stack_ptr, top, idx)
-    ptr_write_i64(p.meta_ptr, 2, top + 1)
-    ptr_write_i64(p.meta_ptr, 3, ptr_read_i64(p.meta_ptr, 3) - 1)
+    ptr_write_i64(meta, 2, top + 1)
+    ptr_write_i64(meta, 3, ptr_read_i64(meta, 3) - 1)
     return true
     }
 }
@@ -346,9 +401,15 @@ fn obj_pool_active_count(p: ObjectPool) -> i64 {
 
 fn obj_pool_free(move p: ObjectPool) {
     unsafe {
+    if p.meta_ptr != 0 {
+        if p.slab_ptr == p.meta_ptr + 64 {
+            mem_free_aligned(p.meta_ptr)
+            return
+        }
+        mem_free_aligned(p.meta_ptr)
+    }
     if p.slab_ptr != 0 { mem_free_aligned(p.slab_ptr) }
     if p.free_stack_ptr != 0 { mem_free_aligned(p.free_stack_ptr) }
     if p.in_use_ptr != 0 { mem_free_aligned(p.in_use_ptr) }
-    if p.meta_ptr != 0 { mem_free_aligned(p.meta_ptr) }
     }
 }
