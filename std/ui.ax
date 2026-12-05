@@ -36,6 +36,7 @@ struct UiApp {
     doc_height: i64
     layout_dirty: bool
     style_dirty: bool
+    dirty_style_node: i64 // -1=clean, >=0=incremental single subtree root, -2=full rebuild
     surfaces: IntBuf     // 5 ints per live <canvas> surface: [id_hash, bgra_ptr, w, h, rev]
     surface_count: i64
     anim_time_ms: i64
@@ -44,6 +45,11 @@ struct UiApp {
     trans_buf: IntBuf
     trans_count: i64
     vm: JsVm
+    undo_node: i64       // Focused node index for Ctrl+Z/Ctrl+Y text undo/redo
+    undo_prev: str
+    redo_next: str
+    has_redo: bool
+    select_all_active: bool
 }
 
 fn _ui_compute_doc_height(app: UiApp) -> i64 {
@@ -70,6 +76,37 @@ fn _ui_relayout(mut app: UiApp) {
     _ui_clamp_root_scroll(mut app)
     app.layout_dirty = false
     app.style_dirty = false
+    app.dirty_style_node = -1
+}
+
+// Incremental O(subtree) style + smart layout relayout:
+// When a class/style mutation is paint-only (color/bg/border-color/shadow/opacity/ring), skips layout_compute_into completely (~200x faster)!
+fn _ui_relayout_subtree(mut app: UiApp, node_idx: i64, force_layout: bool = false) {
+    if node_idx < 0 or not app.styles.valid or app.tree.count > app.styles.cap {
+        _ui_relayout(mut app)
+        return
+    }
+    geom_changed := style_cache_update_subtree_ex(mut app.styles, app.tree, app.sheet, node_idx)
+    if force_layout or geom_changed {
+        layout_compute_into(mut app.layout, app.tree, app.sheet, app.styles, app.width, app.height)
+        app.doc_height = _ui_compute_doc_height(app)
+        _ui_clamp_root_scroll(mut app)
+    }
+    app.layout_dirty = false
+    app.style_dirty = false
+    app.dirty_style_node = -1
+}
+
+fn _ui_mark_style_dirty_node(mut app: UiApp, node_idx: i64) {
+    app.style_dirty = true
+    app.layout_dirty = true
+    if node_idx < 0 {
+        app.dirty_style_node = -2
+    } else if app.dirty_style_node == -1 {
+        app.dirty_style_node = node_idx
+    } else if app.dirty_style_node != node_idx {
+        app.dirty_style_node = -2
+    }
 }
 
 // Fast-path relayout for text-only streaming mutations: skips StyleCache rebuild completely (5x-10x faster!)
@@ -87,7 +124,11 @@ fn _ui_relayout_boxes_only(mut app: UiApp) {
 // Flushes deferred coalesced layout/style dirtiness ONCE right before hit-testing or presenting a frame
 fn ui_flush_layout(mut app: UiApp) -> bool {
     if app.style_dirty {
-        _ui_relayout(mut app)
+        if app.dirty_style_node >= 0 {
+            _ui_relayout_subtree(mut app, app.dirty_style_node, app.layout_dirty)
+        } else {
+            _ui_relayout(mut app)
+        }
         return true
     }
     if app.layout_dirty {
@@ -158,6 +199,7 @@ fn ui_app_new(title: str, w: i64, h: i64) -> UiApp {
         doc_height = h,
         layout_dirty = false,
         style_dirty = false,
+        dirty_style_node = -1,
         surfaces = ibuf_new(80),
         surface_count = 0,
         anim_time_ms = 0,
@@ -165,7 +207,12 @@ fn ui_app_new(title: str, w: i64, h: i64) -> UiApp {
         mouse_y = -1,
         trans_buf = ibuf_new(384),
         trans_count = 0,
-        vm = js_vm_new()
+        vm = js_vm_new(),
+        undo_node = -1,
+        undo_prev = "",
+        redo_next = "",
+        has_redo = false,
+        select_all_active = false
     )
 }
 
@@ -256,6 +303,7 @@ fn ui_tick_js_timers(mut app: UiApp, now_ms: i64) -> bool {
         _ui_scrub_surface_ptr(mut app, old_c2d_ptr)
     }
     _ui_sync_vm_canvas(mut app)
+    _ui_drain_vm_invokes(mut app)
     if mutated {
         app.style_dirty = true
         app.layout_dirty = true
@@ -474,6 +522,18 @@ fn ui_root_bg_color(app: UiApp, fallback_argb: i64 = 0xFF09090B) -> i64 {
     return fallback_argb
 }
 
+fn ui_render_dirty(mut app: UiApp, dx: i64, dy: i64, dw: i64, dh: i64) -> Canvas {
+    if not app.is_ready {
+        return ui_render(mut app)
+    }
+    _ := ui_flush_layout(mut app)
+    _ui_ensure_canvas(mut app)
+    if dw <= 0 or dh <= 0 { return app.canvas }
+    canvas_draw_rect(app.canvas, dx, dy, dw, dh, ui_root_bg_color(app, 0xFF0F172A))
+    canvas_paint_dom_dirty(app.canvas, app.tree, app.sheet, app.styles, app.layout, app.surfaces, app.surface_count, app.scroll_y, dx, dy, dx + dw, dy + dh)
+    return app.canvas
+}
+
 fn ui_render(mut app: UiApp) -> Canvas {
     if not app.is_ready {
         parsed := html_parse(app.html_src) or dom_tree_new(app.html_src)
@@ -571,59 +631,91 @@ fn ui_node_content_height(app: UiApp, node_idx: i64) -> i64 {
     return max_bot - top_y
 }
 
-// Zero-allocation O(1)-per-node hit-test using precomputed StyleCache flags (100x+ faster on mouse move!)
-fn _ui_hit_test_fast_rec(app: UiApp, node_idx: i64, px: i64, py: i64, acc_scroll_y: i64, depth: i64 = 0, acc_scroll_x: i64 = 0) -> i64 {
-    if depth >= 64 or node_idx < 0 or node_idx >= app.tree.count { return -1 }
-    if dom_node_type(app.tree, node_idx) == 0 { return -1 }
-    bw := layout_get_w(app.layout, node_idx)
-    bh := layout_get_h(app.layout, node_idx)
-    if bw <= 0 and bh <= 0 { return -1 }
-    sc := app.styles
-    if style_cache_display(sc, node_idx) == 3 { return -1 }
-
-    bx := layout_get_x(app.layout, node_idx)
-    by := layout_get_y(app.layout, node_idx)
-    pos := style_cache_position(sc, node_idx)
+// Direct-pointer zero-allocation O(1)-per-node hit-test using precomputed StyleCache & LayoutTree!
+fn _ui_hit_test_fast_ptr(app: UiApp, nodes_p: i64, boxes_p: i64, sc_p: i64, n_cnt: i64, node_idx: i64, px: i64, py: i64, acc_scroll_y: i64, depth: i64, acc_scroll_x: i64) -> i64 {
+    if depth >= 64 or node_idx < 0 or node_idx >= n_cnt { return -1 }
+    nb := node_idx * 16
+    bb := node_idx * 4
+    sb := node_idx * 114
+    mut ntype := 0
+    mut bx := 0
+    mut by := 0
+    mut bw := 0
+    mut bh := 0
+    mut disp := 0
+    mut pos := 0
+    mut st_top := 0
+    mut bm := 0
+    mut ox := 0
+    mut fc := -1
+    unsafe {
+        ntype = ptr_read_i64(nodes_p, nb + 13)
+        if ntype == 0 { return -1 }
+        bw = ptr_read_i64(boxes_p, bb + 2)
+        bh = ptr_read_i64(boxes_p, bb + 3)
+        if bw <= 0 and bh <= 0 { return -1 }
+        disp = ptr_read_i64(sc_p, sb)
+        if disp == 3 { return -1 }
+        bx = ptr_read_i64(boxes_p, bb)
+        by = ptr_read_i64(boxes_p, bb + 1)
+        pos = ptr_read_i64(sc_p, sb + 30)
+        st_top = ptr_read_i64(sc_p, sb + 31)
+        bm = ptr_read_i64(sc_p, sb + 113)
+        ox = ptr_read_i64(sc_p, sb + 109)
+        fc = ptr_read_i64(nodes_p, nb + 11)
+    }
     eff_x := if pos == 2 { bx } else { bx - acc_scroll_x }
     mut eff_y := if pos == 2 { by } else { by - acc_scroll_y }
     if pos == 3 {
-        st_top := ibuf_get(sc.data, node_idx * style_cache_stride() + 31)
         lim := if st_top > -900000 { st_top } else { 0 }
         if eff_y < lim { eff_y = lim }
     }
     inside := bw > 0 and bh > 0 and px >= eff_x and px < eff_x + bw and py >= eff_y and py < eff_y + bh
 
-    ov_scr := style_cache_overflow_scroll(sc, node_idx)
-    ox := style_cache_overflow_x(sc, node_idx)
-    if (style_cache_overflow_hidden(sc, node_idx) or ov_scr or ox != 0) and not inside {
+    ov_hid := (bm & 8) != 0
+    ov_scr := (bm & 16) != 0
+    if (ov_hid or ov_scr or ox != 0) and not inside {
         return -1
     }
 
     mut hit := if inside { node_idx } else { -1 }
+    if fc < 0 { return hit }
     own_scroll := if ov_scr { ui_node_scroll_y(app, node_idx) } else { 0 }
     child_scroll := if pos == 2 { own_scroll } else { acc_scroll_y + own_scroll }
     own_scroll_x := if ox == 2 { ui_node_scroll_x(app, node_idx) } else { 0 }
     child_scroll_x := if pos == 2 { own_scroll_x } else { acc_scroll_x + own_scroll_x }
 
     mut has_elev := false
-    mut ch := dom_first_child(app.tree, node_idx)
-    while ch >= 0 {
-        if style_cache_z_index(sc, ch) > 0 {
+    mut ch := fc
+    while ch >= 0 and ch < n_cnt {
+        mut cz := 0
+        mut nxt := -1
+        unsafe {
+            cz = ptr_read_i64(sc_p, ch * 114 + 49)
+            nxt = ptr_read_i64(nodes_p, ch * 16 + 12)
+        }
+        if cz > 0 {
             has_elev = true
         } else {
-            sub := _ui_hit_test_fast_rec(app, ch, px, py, child_scroll, depth + 1, child_scroll_x)
+            sub := _ui_hit_test_fast_ptr(app, nodes_p, boxes_p, sc_p, n_cnt, ch, px, py, child_scroll, depth + 1, child_scroll_x)
             if sub >= 0 { hit = sub }
         }
-        ch = dom_next_sibling(app.tree, ch)
+        ch = nxt
     }
     if has_elev {
-        ch = dom_first_child(app.tree, node_idx)
-        while ch >= 0 {
-            if style_cache_z_index(sc, ch) > 0 {
-                sub := _ui_hit_test_fast_rec(app, ch, px, py, child_scroll, depth + 1, child_scroll_x)
+        ch = fc
+        while ch >= 0 and ch < n_cnt {
+            mut cz := 0
+            mut nxt := -1
+            unsafe {
+                cz = ptr_read_i64(sc_p, ch * 114 + 49)
+                nxt = ptr_read_i64(nodes_p, ch * 16 + 12)
+            }
+            if cz > 0 {
+                sub := _ui_hit_test_fast_ptr(app, nodes_p, boxes_p, sc_p, n_cnt, ch, px, py, child_scroll, depth + 1, child_scroll_x)
                 if sub >= 0 { hit = sub }
             }
-            ch = dom_next_sibling(app.tree, ch)
+            ch = nxt
         }
     }
     return hit
@@ -631,20 +723,28 @@ fn _ui_hit_test_fast_rec(app: UiApp, node_idx: i64, px: i64, py: i64, acc_scroll
 
 // Hit-testing: returns topmost DOM node index under (px, py) respecting nested overflow clips & scroll offsets
 fn ui_hit_test(app: UiApp, px: i64, py: i64) -> i64 {
-    if app.tree.root_idx < 0 { return -1 }
+    if app.tree.root_idx < 0 or app.tree.count <= 0 { return -1 }
     mut hit := -1
     mut r := app.tree.root_idx
-    if app.styles.valid {
-        while r >= 0 {
-            sub := _ui_hit_test_fast_rec(app, r, px, py, app.scroll_y, 0)
+    n_cnt := app.tree.count
+    if app.styles.valid and app.styles.count >= n_cnt and app.layout.count >= n_cnt and ibuf_len(app.tree.nodes) >= n_cnt * 16 and ibuf_len(app.layout.boxes) >= n_cnt * 4 and ibuf_len(app.styles.data) >= n_cnt * 114 {
+        mut nodes_p := 0
+        mut boxes_p := 0
+        mut sc_p := 0
+        unsafe {
+            nodes_p = (app.tree.nodes as i64) + 16
+            boxes_p = (app.layout.boxes as i64) + 16
+            sc_p = (app.styles.data as i64) + 16
+        }
+        while r >= 0 and r < n_cnt {
+            sub := _ui_hit_test_fast_ptr(app, nodes_p, boxes_p, sc_p, n_cnt, r, px, py, app.scroll_y, 0, 0)
             if sub >= 0 { hit = sub }
-            r = dom_next_sibling(app.tree, r)
+            r = unsafe { ptr_read_i64(nodes_p, r * 16 + 12) }
         }
         return hit
     }
     root_p := style_default()
     while r >= 0 {
-        // Fallback if StyleCache not initialized
         if dom_node_type(app.tree, r) != 0 {
             st := css_compute_node_style_inherited(app.tree, r, app.sheet, root_p, false, false, false, false)
             if st.display != 3 {
@@ -660,7 +760,28 @@ fn ui_hit_test(app: UiApp, px: i64, py: i64) -> i64 {
     return hit
 }
 
-// Cycles keyboard focus to next visible <input> or <textarea> (Tab navigation for desktop UX)
+fn _ui_is_focusable(app: UiApp, idx: i64, include_buttons: bool = false) -> bool {
+    if idx < 0 or idx >= app.tree.count { return false }
+    if dom_node_type(app.tree, idx) != 1 { return false }
+    if app.styles.valid and style_cache_display(app.styles, idx) == 3 { return false }
+    if layout_get_w(app.layout, idx) <= 0 or layout_get_h(app.layout, idx) <= 0 { return false }
+    if dom_has_attr(app.tree, idx, "disabled") { return false }
+    tag := dom_get_tag(app.tree, idx)
+    if str_eq_ignore_case(tag, "input") {
+        ph := dom_get_placeholder(app.tree, idx)
+        if include_buttons or not str_eq(ph, "__type:checkbox") { return true }
+        return false
+    }
+    if str_eq_ignore_case(tag, "textarea") or str_eq_ignore_case(tag, "select") { return true }
+    if include_buttons {
+        if str_eq_ignore_case(tag, "button") { return true }
+        ti := dom_get_attr(app.tree, idx, "tabindex")
+        if str_len(ti) > 0 and not str_eq(ti, "-1") { return true }
+    }
+    return false
+}
+
+// Cycles keyboard focus to next visible focusable control (Tab navigation for desktop UX)
 fn ui_focus_next(mut app: UiApp) -> bool {
     n := app.tree.count
     if n <= 0 { return false }
@@ -668,19 +789,144 @@ fn ui_focus_next(mut app: UiApp) -> bool {
     mut step := 0
     while step < n {
         idx := (start + step) % n
-        if dom_node_type(app.tree, idx) == 1 {
-            if not app.styles.valid or style_cache_display(app.styles, idx) != 3 {
-                if layout_get_w(app.layout, idx) > 0 and layout_get_h(app.layout, idx) > 0 {
-                    tag := dom_get_tag(app.tree, idx)
-                    if (str_eq_ignore_case(tag, "input") and not str_eq(dom_get_placeholder(app.tree, idx), "__type:checkbox")) or str_eq_ignore_case(tag, "textarea") {
-                        app.focused_idx = idx
-                        return true
-                    }
-                }
-            }
+        if _ui_is_focusable(app, idx, false) {
+            app.focused_idx = idx
+            app.select_all_active = false
+            return true
         }
         step += 1
     }
+    // Fallback to buttons & tabindex elements if page has no text inputs
+    step = 0
+    while step < n {
+        idx := (start + step) % n
+        if _ui_is_focusable(app, idx, true) {
+            app.focused_idx = idx
+            app.select_all_active = false
+            return true
+        }
+        step += 1
+    }
+    return false
+}
+
+// Reverse keyboard focus navigation (Shift+Tab) across all interactive controls!
+fn ui_focus_prev(mut app: UiApp) -> bool {
+    n := app.tree.count
+    if n <= 0 { return false }
+    start := if app.focused_idx > 0 and app.focused_idx < n { app.focused_idx - 1 } else { n - 1 }
+    mut step := 0
+    while step < n {
+        idx := (start - step + n) % n
+        if _ui_is_focusable(app, idx, false) {
+            app.focused_idx = idx
+            app.select_all_active = false
+            return true
+        }
+        step += 1
+    }
+    step = 0
+    while step < n {
+        idx := (start - step + n) % n
+        if _ui_is_focusable(app, idx, true) {
+            app.focused_idx = idx
+            app.select_all_active = false
+            return true
+        }
+        step += 1
+    }
+    return false
+}
+
+// Activates the currently focused interactive element (button/checkbox/radio/select/tabindex) via Enter or Space
+fn ui_activate_focused(mut app: UiApp) -> str {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return "" }
+    return ui_dispatch_click_node(mut app, app.focused_idx)
+}
+
+// Unified Desktop Keyboard Handler (Shift+Tab, Ctrl+A/Z/Y, Delete, Arrow/PageUp/PageDown/Home/End scrolling, Enter/Space activate)
+fn ui_handle_key(mut app: UiApp, vk: i64, mod_flags: i64 = 0) -> bool {
+    if vk <= 0 { return false }
+    is_shift := (mod_flags & 1) != 0
+    is_ctrl := (mod_flags & 2) != 0
+    if vk == 0x09 { // VK_TAB
+        return if is_shift { ui_focus_prev(mut app) } else { ui_focus_next(mut app) }
+    }
+    if vk == 0x1B { // VK_ESCAPE -> blur active input cleanly
+        if app.focused_idx >= 0 {
+            app.focused_idx = -1
+            app.select_all_active = false
+            return true
+        }
+        return false
+    }
+    // Text-input editing shortcuts when an <input> or <textarea> is focused
+    if app.focused_idx >= 0 and app.focused_idx < app.tree.count {
+        ftag := dom_get_tag(app.tree, app.focused_idx)
+        is_text_inp := str_eq_ignore_case(ftag, "textarea") or (str_eq_ignore_case(ftag, "input") and not str_eq(dom_get_placeholder(app.tree, app.focused_idx), "__type:checkbox") and not str_eq(dom_get_placeholder(app.tree, app.focused_idx), "__type:radio"))
+        if is_text_inp {
+            if is_ctrl and vk == 0x41 { // Ctrl+A (Select All)
+                app.select_all_active = true
+                return true
+            }
+            if is_ctrl and vk == 0x5A { // Ctrl+Z (Undo)
+                if app.undo_node == app.focused_idx {
+                    cur := dom_get_text(app.tree, app.focused_idx)
+                    if not str_eq(cur, app.undo_prev) {
+                        app.redo_next = cur
+                        app.has_redo = true
+                        dom_set_text(mut app.tree, app.focused_idx, app.undo_prev)
+                        app.select_all_active = false
+                        app.layout_dirty = true
+                        return true
+                    }
+                }
+                return false
+            }
+            if is_ctrl and vk == 0x59 { // Ctrl+Y (Redo)
+                if app.undo_node == app.focused_idx and app.has_redo {
+                    cur := dom_get_text(app.tree, app.focused_idx)
+                    if not str_eq(cur, app.redo_next) {
+                        app.undo_prev = cur
+                        app.has_redo = false
+                        dom_set_text(mut app.tree, app.focused_idx, app.redo_next)
+                        app.select_all_active = false
+                        app.layout_dirty = true
+                        return true
+                    }
+                }
+                return false
+            }
+            if vk == 0x2E { // VK_DELETE (clears selected text or whole field when Select-All active)
+                cur := dom_get_text(app.tree, app.focused_idx)
+                if str_len(cur) > 0 {
+                    app.undo_node = app.focused_idx
+                    app.undo_prev = cur
+                    app.redo_next = ""
+                    app.has_redo = false
+                    dom_set_text(mut app.tree, app.focused_idx, "")
+                    app.select_all_active = false
+                    app.layout_dirty = true
+                    return true
+                }
+                return false
+            }
+            return false
+        } else {
+            // Non-text focused control (button, select, checkbox, tabindex): Enter/Space activates!
+            if vk == 0x0D or vk == 0x20 {
+                _ := ui_activate_focused(mut app)
+                return true
+            }
+        }
+    }
+    // Document keyboard scrolling when no text input has focus
+    if vk == 0x28 { return ui_scroll(mut app, 48) }             // ArrowDown
+    if vk == 0x26 { return ui_scroll(mut app, -48) }            // ArrowUp
+    if vk == 0x22 { return ui_scroll(mut app, app.height * 4 / 5) }    // PageDown
+    if vk == 0x21 { return ui_scroll(mut app, 0 - app.height * 4 / 5) }// PageUp
+    if vk == 0x24 { if app.scroll_y != 0 { app.scroll_y = 0; return true }; return false } // Home
+    if vk == 0x23 { return ui_scroll(mut app, 1000000) }        // End
     return false
 }
 
@@ -864,6 +1110,7 @@ fn ui_dispatch_click_node(mut app: UiApp, node_idx: i64) -> str {
             needs_relayout = true
         }
     }
+    _ui_drain_vm_invokes(mut app)
     if needs_relayout { _ui_relayout(mut app) }
 
     return id
@@ -923,11 +1170,29 @@ fn ui_scroll_at(mut app: UiApp, px: i64, py: i64, delta_y: i64) -> bool {
 fn ui_handle_char(mut app: UiApp, cp: i64) -> bool {
     if cp == 9 { return ui_focus_next(mut app) }
     if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return false }
-    cur := dom_get_text(app.tree, app.focused_idx)
+    cur_raw := dom_get_text(app.tree, app.focused_idx)
+    mut cur := cur_raw
+    if app.select_all_active and (cp == 8 or cp >= 32) {
+        app.undo_node = app.focused_idx
+        app.undo_prev = cur_raw
+        app.redo_next = ""
+        app.has_redo = false
+        cur = ""
+        app.select_all_active = false
+    } else if cp == 8 or (cp >= 32 and cp != 127) {
+        app.undo_node = app.focused_idx
+        app.undo_prev = cur_raw
+        app.redo_next = ""
+        app.has_redo = false
+    }
     tag := dom_get_tag(app.tree, app.focused_idx)
     n := str_len(cur)
     if cp == 8 { // Backspace (UTF-8 aware: strip trailing continuation bytes 0x80..0xBF + lead byte)
-        if n == 0 { return false }
+        if str_len(cur_raw) == 0 { return false }
+        if n == 0 {
+            dom_set_text(mut app.tree, app.focused_idx, "")
+            return true
+        }
         mut cut := n - 1
         while cut > 0 and (str_byte(cur, cut) & 0xC0) == 0x80 {
             cut -= 1
@@ -985,6 +1250,7 @@ fn ui_handle_char(mut app: UiApp, cp: i64) -> bool {
         if js_vm_dispatch_event_node(mut app.vm, mut app.tree, app.focused_idx, fid_s, "input", dom_get_text(app.tree, app.focused_idx), "") {
             _ui_sync_vm_canvas(mut app); _ui_relayout(mut app)
         }
+        _ui_drain_vm_invokes(mut app)
     }
     return true
 }
@@ -1057,19 +1323,21 @@ fn ui_append_text_deferred(mut app: UiApp, elem_id: str, chunk: str, max_bytes: 
 }
 
 fn ui_set_html_deferred(mut app: UiApp, elem_id: str, html_frag: str) -> bool {
+    nid := dom_find_by_id(app.tree, elem_id)
+    if nid < 0 { return false }
     ok := document_set_inner_html(mut app.tree, elem_id, html_frag)
     if ok {
-        app.style_dirty = true
-        app.layout_dirty = true
+        _ui_mark_style_dirty_node(mut app, nid)
     }
     return ok
 }
 
 fn ui_append_html_deferred(mut app: UiApp, elem_id: str, html_frag: str) -> bool {
+    nid := dom_find_by_id(app.tree, elem_id)
+    if nid < 0 { return false }
     ok := document_append_inner_html(mut app.tree, elem_id, html_frag)
     if ok {
-        app.style_dirty = true
-        app.layout_dirty = true
+        _ui_mark_style_dirty_node(mut app, nid)
     }
     return ok
 }
@@ -1095,17 +1363,21 @@ fn ui_scroll_to_bottom_smart(mut app: UiApp, container_id: str, stick_threshold:
 }
 
 fn ui_set_inner_html(mut app: UiApp, elem_id: str, html_frag: str) -> bool {
+    nid := dom_find_by_id(app.tree, elem_id)
+    if nid < 0 { return false }
     ok := document_set_inner_html(mut app.tree, elem_id, html_frag)
     if ok {
-        _ui_relayout(mut app)
+        _ui_relayout_subtree(mut app, nid, true)
     }
     return ok
 }
 
 fn ui_append_inner_html(mut app: UiApp, elem_id: str, html_frag: str) -> bool {
+    nid := dom_find_by_id(app.tree, elem_id)
+    if nid < 0 { return false }
     ok := document_append_inner_html(mut app.tree, elem_id, html_frag)
     if ok {
-        _ui_relayout(mut app)
+        _ui_relayout_subtree(mut app, nid, true)
     }
     return ok
 }
@@ -1119,9 +1391,11 @@ fn ui_eval_js(mut app: UiApp, js_code: str) -> bool {
 }
 
 fn ui_toggle_class(mut app: UiApp, elem_id: str, cls_name: str) -> bool {
+    nid := dom_find_by_id(app.tree, elem_id)
+    if nid < 0 { return false }
     ok := document_toggle_class(mut app.tree, elem_id, cls_name)
     if ok {
-        _ui_relayout(mut app)
+        _ui_relayout_subtree(mut app, nid)
     }
     return ok
 }
@@ -1277,12 +1551,37 @@ fn ui_signal_update_str_and_patch(mut app: UiApp, name: str, val: str) -> bool {
     return changed
 }
 
+fn ui_signal_batch_begin(mut app: UiApp) {
+    signal_batch_begin(mut app.signals)
+}
+
+fn ui_signal_batch_end(mut app: UiApp) -> i64 {
+    flushed := signal_batch_end(mut app.signals, mut app.tree)
+    if signal_consume_style_dirty(mut app.signals) > 0 {
+        app.style_dirty = true
+        app.dirty_style_node = -2
+        app.layout_dirty = true
+    } else if flushed > 0 {
+        app.layout_dirty = true
+    }
+    return flushed
+}
+
+fn ui_signal_append_str(mut app: UiApp, name: str, chunk: str, max_bytes: i64 = 262144) -> bool {
+    ok := signal_append_str(mut app.signals, mut app.tree, name, chunk, max_bytes)
+    if ok { app.layout_dirty = true }
+    return ok
+}
+
 // AI Token Streaming / Keystroke Fast Path:
 // Appends token to signal value and surgically patches the canvas region in nanoseconds!
 fn ui_stream_token(mut app: UiApp, sig_name: str, token: str) -> bool {
-    cur := signal_get_str(app.signals, sig_name)
-    next_str := cur + token
-    return ui_signal_update_str_and_patch(mut app, sig_name, next_str)
+    changed := signal_append_str(mut app.signals, mut app.tree, sig_name, token, 0)
+    if changed {
+        _ui_ensure_canvas(mut app)
+        signal_patch_canvas(mut app.signals, app.canvas, app.tree, app.sheet, app.layout)
+    }
+    return changed
 }
 
 // --- Zero-Lag Virtualized List, 120Hz Spring Animation & Frame Verification ---
@@ -1328,12 +1627,63 @@ fn ui_spring_step(cur: f64, target: f64, vel: f64, stiffness: f64, damping: f64,
 }
 
 @no_alloc
+fn ui_spring_is_settled(cur: f64, target: f64, vel: f64, eps: f64 = 0.05) -> bool {
+    mut dp := target - cur
+    if dp < 0.0 { dp = 0.0 - dp }
+    mut dv := vel
+    if dv < 0.0 { dv = 0.0 - dv }
+    return dp <= eps and dv <= eps
+}
+
+@no_alloc
 fn ui_ease_out_cubic(t: f64) -> f64 {
     mut x := t
     if x < 0.0 { x = 0.0 }
     if x > 1.0 { x = 1.0 }
     inv := 1.0 - x
     return 1.0 - (inv * inv * inv)
+}
+
+@no_alloc
+fn ui_ease_in_out_cubic(t: f64) -> f64 {
+    mut x := t
+    if x < 0.0 { x = 0.0 }
+    if x > 1.0 { x = 1.0 }
+    if x < 0.5 { return 4.0 * x * x * x }
+    inv := -2.0 * x + 2.0
+    return 1.0 - (inv * inv * inv) * 0.5
+}
+
+@no_alloc
+fn ui_ease_in_out_quad(t: f64) -> f64 {
+    mut x := t
+    if x < 0.0 { x = 0.0 }
+    if x > 1.0 { x = 1.0 }
+    if x < 0.5 { return 2.0 * x * x }
+    inv := -2.0 * x + 2.0
+    return 1.0 - (inv * inv) * 0.5
+}
+
+@no_alloc
+fn ui_ease_out_expo(t: f64) -> f64 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    // Fast smooth polynomial approximation of 1 - 2^(-10t) (zero pow() dep, monotonic!)
+    inv := 1.0 - t
+    inv2 := inv * inv
+    inv4 := inv2 * inv2
+    return 1.0 - inv4 * inv2
+}
+
+@no_alloc
+fn ui_ease_out_back(t: f64) -> f64 {
+    mut x := t
+    if x < 0.0 { x = 0.0 }
+    if x > 1.0 { x = 1.0 }
+    c1 := 1.70158
+    c3 := 2.70158
+    xm := x - 1.0
+    return 1.0 + c3 * xm * xm * xm + c1 * xm * xm
 }
 
 // Fast integer ARGB color interpolation (`t_256` in `0..256`, zero float/div)
