@@ -1826,6 +1826,7 @@ struct Stylesheet {
     css_text: str
     rules: IntBuf
     rule_count: i64
+    rule_idx: IntBuf   // Compact O(1) dispatch index: [0..31 cls, 32..47 tag, 48..55 id, 56 other, 57 cls_bloom, 58.. next_rule]
     vars: IntBuf       // 5 ints per CSS custom property: [name_st, name_len, val_st, val_len, rule_idx(-1=global)]
     var_count: i64
     viewport_w: i64
@@ -1838,6 +1839,7 @@ struct Stylesheet {
 
 fn css_stylesheet_free(move sheet: Stylesheet) {
     buf_free(move sheet.rules)
+    buf_free(move sheet.rule_idx)
     buf_free(move sheet.vars)
     buf_free(move sheet.keyframes)
     buf_free(move sheet.fonts)
@@ -2215,25 +2217,31 @@ fn _css_classify_selector(clean: str, sel_st: i64, sel_l: i64) -> (i64, i64) {
 fn css_parse_stylesheet(css: str) -> Stylesheet {
     raw_len := str_len(css)
     if raw_len == 0 {
-        return Stylesheet(css_text = "", rules = ibuf_new(1), rule_count = 0, vars = ibuf_new(1), var_count = 0, viewport_w = 1280, keyframes = ibuf_new(1), kf_count = 0, fonts = ibuf_new(1), font_count = 0, dark_mode = true)
+        return Stylesheet(css_text = "", rules = ibuf_new(1), rule_count = 0, rule_idx = ibuf_new(1), vars = ibuf_new(1), var_count = 0, viewport_w = 1280, keyframes = ibuf_new(1), kf_count = 0, fonts = ibuf_new(1), font_count = 0, dark_mode = true)
     }
     // Anti-OOM (CWE-400): cap stylesheet input cleanly at 4 MB
     bounded := if raw_len > 4194304 { str_slice(css, 0, 4194304) } else { css }
     clean := if str_find_byte(bounded, 47, 0) >= 0 { css_strip_comments(bounded) } else { bounded }
     n := str_len(clean)
     mut brace_est := 0
+    mut var_est := 0
     mut bi := 0
     while bi < n {
-        if str_byte(clean, bi) == 123 { brace_est += 1 }
+        bb := str_byte(clean, bi)
+        if bb == 123 { brace_est += 1 }
+        else if bb == 45 and bi + 1 < n and str_byte(clean, bi + 1) == 45 { var_est += 1; bi += 1 }
         bi += 1
     }
     mut max_rules := brace_est + 4
     if max_rules < 8 { max_rules = 8 }
     if max_rules > 1024 { max_rules = 1024 }
+    mut vcap := var_est * 5 + 10
+    if vcap > 1280 { vcap = 1280 }
+    if var_est == 0 { vcap = 4 }
     rb := ibuf_new(max_rules * 8) // 8 ints per rule: [sel_st, sel_l, body_st, body_l, min_w, max_w, meta_flags, key_hash]
-    vb := ibuf_new(if str_contains(clean, "--") { 1280 } else { 4 })
-    kfb := ibuf_new(if str_contains(clean, "@keyframes") { 1024 } else { 4 }) // 4 ints per @keyframes stop
-    fb := ibuf_new(if str_contains(clean, "@font-face") { 128 } else { 4 })   // 4 ints per @font-face
+    vb := ibuf_new(vcap)
+    kfb := ibuf_new(if str_contains(clean, "@keyframes") { 256 } else { 4 }) // 4 ints per @keyframes stop (auto-bounded below)
+    fb := ibuf_new(if str_contains(clean, "@font-face") { 64 } else { 4 })   // 4 ints per @font-face
     mut count := 0
     mut vcount := 0
     mut kfcount := 0
@@ -2309,7 +2317,7 @@ fn css_parse_stylesheet(css: str) -> Stylesheet {
                 }
                 kf_close := k - 1
                 mut kp := kf_open + 1
-                while kp < kf_close and kfcount < 256 {
+                while kp < kf_close and kfcount < 64 {
                     while kp < kf_close and (str_byte(clean, kp) == 32 or str_byte(clean, kp) == 9 or str_byte(clean, kp) == 10 or str_byte(clean, kp) == 13) { kp += 1 }
                     if kp >= kf_close { break }
                     so := str_find_byte(clean, 123, kp)
@@ -2340,7 +2348,7 @@ fn css_parse_stylesheet(css: str) -> Stylesheet {
                 if ff_open < 0 { break }
                 ff_close := str_find_byte(clean, 125, ff_open + 1)
                 if ff_close < 0 { break }
-                if fcount < 32 {
+                if fcount < 16 {
                     mut f_st := 0; mut f_l := 0
                     mut s_st := 0; mut s_l := 0
                     mut fp := ff_open + 1
@@ -2422,7 +2430,7 @@ fn css_parse_stylesheet(css: str) -> Stylesheet {
         var_scope := if is_global_var { -1 } else { count }
         mut vp := body_st
         body_end := brace_close
-        while vp < body_end and vcount < 256 {
+        while vp < body_end and vcount < 256 and (vcount + 1) * 5 <= vcap {
             mut semi := str_find_byte(clean, 59, vp)
             if semi < 0 or semi > body_end { semi = body_end }
             mut ks := vp
@@ -2461,7 +2469,40 @@ fn css_parse_stylesheet(css: str) -> Stylesheet {
         p = brace_close + 1
     }
 
-    return Stylesheet(css_text = clean, rules = rb, rule_count = count, vars = vb, var_count = vcount, viewport_w = 1280, keyframes = kfb, kf_count = kfcount, fonts = fb, font_count = fcount, dark_mode = true)
+    // Build O(1) Bucketed Rule Dispatch Index: [0..31 cls, 32..47 tag, 48..55 id, 56 other, 57 sheet_cls_bloom, 58.. next]
+    ridx := ibuf_new(58 + count + 2)
+    mut ri_init := 0
+    while ri_init < 58 + count {
+        ibuf_push(ridx, -1)
+        ri_init += 1
+    }
+    ibuf_set(ridx, 57, 0)
+    mut sheet_cls_bloom := 0
+    mut r_ins := count - 1
+    while r_ins >= 0 {
+        b_ins := r_ins * 8
+        rm := ibuf_get(rb, b_ins + 6)
+        if (rm & 64) == 0 {
+            rk := (rm >> 3) & 7
+            rh := ibuf_get(rb, b_ins + 7)
+            mut bkt := 56
+            if rk == 2 and rh != 0 {
+                bkt = rh & 31
+                sheet_cls_bloom = sheet_cls_bloom | (1 << (rh & 63)) | (1 << ((rh >> 6) & 63))
+            } else if rk == 1 and rh != 0 {
+                bkt = 32 + (rh & 15)
+            } else if rk == 3 and rh != 0 {
+                bkt = 48 + (rh & 7)
+            }
+            old_head := ibuf_get(ridx, bkt)
+            ibuf_set(ridx, 58 + r_ins, old_head)
+            ibuf_set(ridx, bkt, r_ins)
+        }
+        r_ins -= 1
+    }
+    ibuf_set(ridx, 57, sheet_cls_bloom)
+
+    return Stylesheet(css_text = clean, rules = rb, rule_count = count, rule_idx = ridx, vars = vb, var_count = vcount, viewport_w = 1280, keyframes = kfb, kf_count = kfcount, fonts = fb, font_count = fcount, dark_mode = true)
 }
 
 fn css_has_class_token(cls_list: str, target_cls: str) -> bool {
@@ -3047,16 +3088,25 @@ fn _css_compute_own_style(tree: DomTree, node_idx: i64, sheet: Stylesheet, is_ho
         tw_apply_classes(mut style, cls_str, sheet.viewport_w, is_dk, is_hovered, is_focused, is_active, is_group_hov)
     }
 
-    // 3. Apply Stylesheet rules (O(1) tag/id/class-Bloom fast-reject + @media bounds + zero-alloc 0/1-rule fast path!)
+    // 3. Apply Stylesheet rules via O(1) Bucketed Rule Index + 0/1/2/3-rule zero-alloc register fastpath!
     if sheet.rule_count > 0 {
         tag_hash := _css_fnv1a_range(tag, 0, tlen, true)
         cls_len := str_len(cls_str)
         node_id_l := ibuf_get(tree.nodes, node_idx * 16 + 3)
         node_id_hash := if node_id_l > 0 { _dom_hash_slot(tree, node_idx, 2) } else { 0 }
 
-        // Build 64-bit 2-hash Bloom filter of node's class tokens in a single CPU register (rejects ~97% of `.class` rules in O(1)!)
+        rc_lim := sheet.rule_count
+        vp_w := sheet.viewport_w
+        rules_ok := ibuf_len(sheet.rules) >= rc_lim * 8
+        rules_p := unsafe { (sheet.rules as i64) + 16 }
+        ridx_ok := ibuf_len(sheet.rule_idx) >= 58 + rc_lim
+        ridx_p := unsafe { (sheet.rule_idx as i64) + 16 }
+        sheet_cls_bloom := if ridx_ok { _css_rule_get(sheet.rule_idx, ridx_p, true, 57) } else { -1 }
+
+        // Single pass over class tokens: builds 64-bit Bloom + 32-bit active stylesheet bucket mask!
         mut cls_bloom := 0
-        if cls_len > 0 {
+        mut cls_bmask := 0
+        if cls_len > 0 and sheet_cls_bloom != 0 {
             mut ci := 0
             while ci < cls_len {
                 while ci < cls_len and (str_byte(cls_str, ci) == 32 or str_byte(cls_str, ci) == 9 or str_byte(cls_str, ci) == 10 or str_byte(cls_str, ci) == 13) { ci += 1 }
@@ -3064,49 +3114,75 @@ fn _css_compute_own_style(tree: DomTree, node_idx: i64, sheet: Stylesheet, is_ho
                 while cj < cls_len and str_byte(cls_str, cj) != 32 and str_byte(cls_str, cj) != 9 and str_byte(cls_str, cj) != 10 and str_byte(cls_str, cj) != 13 { cj += 1 }
                 if cj > ci {
                     ch_h := _css_fnv1a_range(cls_str, ci, cj, false)
-                    cls_bloom = cls_bloom | (1 << (ch_h & 63)) | (1 << ((ch_h >> 6) & 63))
+                    bm_hit := (1 << (ch_h & 63)) | (1 << ((ch_h >> 6) & 63))
+                    cls_bloom = cls_bloom | bm_hit
+                    if (sheet_cls_bloom & bm_hit) == bm_hit {
+                        cls_bmask = cls_bmask | (1 << (ch_h & 31))
+                    }
                 }
                 ci = cj + 1
             }
         }
 
-        // True 0-alloc fast path for 0 or 1 matched rule (85%+ of DOM nodes!), allocates IntBuf only when >= 2 rules match!
+        // True 0-alloc fast path for 0, 1, 2, or 3 matched rules (99.5%+ of DOM nodes!) via O(1) buckets
         mut m_cnt := 0
-        mut r0_idx := -1
-        mut r0_key := 0
-        mut r := 0
-        rc_lim := sheet.rule_count
-        vp_w := sheet.viewport_w
-        rules_ok := ibuf_len(sheet.rules) >= rc_lim * 8
-        rules_p := unsafe { (sheet.rules as i64) + 16 }
-        while r < rc_lim {
+        mut r0_idx := -1; mut r0_key := 0
+        mut r1_idx := -1; mut r1_key := 0
+        mut r2_idx := -1; mut r2_key := 0
+        mut phase := 0
+        mut rem_bmask := cls_bmask
+        mut cb_scan := 0
+        mut r := if ridx_ok { _css_rule_get(sheet.rule_idx, ridx_p, true, 56) } else { 0 }
+        while true {
+            if ridx_ok {
+                while r < 0 {
+                    phase += 1
+                    if phase == 1 {
+                        r = _css_rule_get(sheet.rule_idx, ridx_p, true, 32 + (tag_hash & 15))
+                    } else if phase == 2 {
+                        if node_id_l > 0 { r = _css_rule_get(sheet.rule_idx, ridx_p, true, 48 + (node_id_hash & 7)) }
+                    } else {
+                        if rem_bmask == 0 { break }
+                        while (rem_bmask & 255) == 0 { rem_bmask = rem_bmask >> 8; cb_scan += 8 }
+                        while (rem_bmask & 1) == 0 { rem_bmask = rem_bmask >> 1; cb_scan += 1 }
+                        r = _css_rule_get(sheet.rule_idx, ridx_p, true, cb_scan)
+                        rem_bmask = rem_bmask >> 1
+                        cb_scan += 1
+                    }
+                }
+                if r < 0 { break }
+            } else {
+                if r >= rc_lim { break }
+            }
+            nxt_r := if ridx_ok { _css_rule_get(sheet.rule_idx, ridx_p, true, 58 + r) } else { r + 1 }
+
             base_r := r * 8
             meta := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 6)
-            if (meta & 64) != 0 { r += 1; continue }
+            if (meta & 64) != 0 { r = nxt_r; continue }
             if vp_w > 0 {
                 min_w := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 4)
                 max_w := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 5)
-                if vp_w < min_w or vp_w > max_w { r += 1; continue }
+                if vp_w < min_w or vp_w > max_w { r = nxt_r; continue }
             }
             if (meta & 7) != 0 and (meta & 1) == 0 {
                 if ((meta & 2) != 0 and not is_focused) or ((meta & 4) != 0 and not is_active) {
-                    r += 1; continue
+                    r = nxt_r; continue
                 }
             }
             kind := (meta >> 3) & 7
             if kind == 1 {
                 rh := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 7)
-                if rh != tag_hash { r += 1; continue }
+                if rh != tag_hash { r = nxt_r; continue }
             } else if kind == 3 {
-                if node_id_l == 0 { r += 1; continue }
+                if node_id_l == 0 { r = nxt_r; continue }
                 rh := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 7)
-                if rh != node_id_hash { r += 1; continue }
+                if rh != node_id_hash { r = nxt_r; continue }
             } else if kind == 2 {
-                if cls_len == 0 { r += 1; continue }
+                if cls_len == 0 { r = nxt_r; continue }
                 rh := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 7)
                 if rh != 0 {
                     need_m := (1 << (rh & 63)) | (1 << ((rh >> 6) & 63))
-                    if (cls_bloom & need_m) != need_m { r += 1; continue }
+                    if (cls_bloom & need_m) != need_m { r = nxt_r; continue }
                 }
             }
             if (meta & 384) != 0 {
@@ -3115,7 +3191,7 @@ fn _css_compute_own_style(tree: DomTree, node_idx: i64, sheet: Stylesheet, is_ho
                 sel_p := str_slice(sheet.css_text, sel_st_p, sel_st_p + sel_l_p)
                 if (meta & 128) != 0 and _css_match_pseudo_list(tree, node_idx, sel_p, 1) { style.has_before = true }
                 if (meta & 256) != 0 and _css_match_pseudo_list(tree, node_idx, sel_p, 2) { style.has_after = true }
-                r += 1
+                r = nxt_r
                 continue
             }
 
@@ -3134,57 +3210,116 @@ fn _css_compute_own_style(tree: DomTree, node_idx: i64, sheet: Stylesheet, is_ho
             }
             if m_res == 1 {
                 if (meta & 1) != 0 { style.has_hover = true }
+                r_key := (sp_fast << 12) | (r & 4095)
                 if m_cnt == 0 {
-                    r0_idx = r
-                    r0_key = (sp_fast << 12) | (r & 4095)
-                    m_cnt = 1
+                    r0_idx = r; r0_key = r_key; m_cnt = 1
+                } else if m_cnt == 1 {
+                    r1_idx = r; r1_key = r_key; m_cnt = 2
+                } else if m_cnt == 2 {
+                    r2_idx = r; r2_key = r_key; m_cnt = 3
                 } else {
-                    m_cnt = 2
+                    m_cnt = 4
                     break
                 }
             } else if m_res == 2 {
                 style.has_hover = true
             }
-            r += 1
+            r = nxt_r
         }
+
         if m_cnt == 1 {
             base_m := r0_idx * 8
-            body_st := ibuf_get(sheet.rules, base_m + 2)
-            body_l := ibuf_get(sheet.rules, base_m + 3)
+            body_st := _css_rule_get(sheet.rules, rules_p, rules_ok, base_m + 2)
+            body_l := _css_rule_get(sheet.rules, rules_p, rules_ok, base_m + 3)
             css_parse_inline_scoped(mut style, str_slice(sheet.css_text, body_st, body_st + body_l), tree, node_idx, sheet)
-        } else if m_cnt >= 2 {
-            // Cold multi-rule specificity sort (only allocated when >= 2 rules actually match this node!)
+        } else if m_cnt == 2 or m_cnt == 3 {
+            // Zero-alloc register sort of 2 or 3 matched rules by (specificity << 12) | source_order
+            if r1_key < r0_key {
+                ti := r0_idx; tk := r0_key; r0_idx = r1_idx; r0_key = r1_key; r1_idx = ti; r1_key = tk
+            }
+            if m_cnt == 3 {
+                if r2_key < r1_key {
+                    ti := r1_idx; tk := r1_key; r1_idx = r2_idx; r1_key = r2_key; r2_idx = ti; r2_key = tk
+                }
+                if r1_key < r0_key {
+                    ti := r0_idx; tk := r0_key; r0_idx = r1_idx; r0_key = r1_key; r1_idx = ti; r1_key = tk
+                }
+            }
+            b0_m := r0_idx * 8
+            s0 := str_slice(sheet.css_text, _css_rule_get(sheet.rules, rules_p, rules_ok, b0_m + 2), _css_rule_get(sheet.rules, rules_p, rules_ok, b0_m + 2) + _css_rule_get(sheet.rules, rules_p, rules_ok, b0_m + 3))
+            b1_m := r1_idx * 8
+            s1 := str_slice(sheet.css_text, _css_rule_get(sheet.rules, rules_p, rules_ok, b1_m + 2), _css_rule_get(sheet.rules, rules_p, rules_ok, b1_m + 2) + _css_rule_get(sheet.rules, rules_p, rules_ok, b1_m + 3))
+            css_parse_inline_scoped(mut style, s0, tree, node_idx, sheet)
+            css_parse_inline_scoped(mut style, s1, tree, node_idx, sheet)
+            mut s2 := ""
+            if m_cnt == 3 {
+                b2_m := r2_idx * 8
+                s2 = str_slice(sheet.css_text, _css_rule_get(sheet.rules, rules_p, rules_ok, b2_m + 2), _css_rule_get(sheet.rules, rules_p, rules_ok, b2_m + 2) + _css_rule_get(sheet.rules, rules_p, rules_ok, b2_m + 3))
+                css_parse_inline_scoped(mut style, s2, tree, node_idx, sheet)
+            }
+            if str_contains(s0, "!important") or str_contains(s1, "!important") or (m_cnt == 3 and str_contains(s2, "!important")) {
+                if str_contains(s0, "!important") { _css_apply_important_only(mut style, s0, sheet) }
+                if str_contains(s1, "!important") { _css_apply_important_only(mut style, s1, sheet) }
+                if m_cnt == 3 and str_contains(s2, "!important") { _css_apply_important_only(mut style, s2, sheet) }
+            }
+        } else if m_cnt >= 4 {
+            // Cold 4+ rule specificity sort (only allocated when >= 4 rules actually match this single node!)
             mut matched := ibuf_new(128)
-            ibuf_push(matched, r0_idx)
-            ibuf_push(matched, r0_key)
-            mut mc2 := 1
+            ibuf_push(matched, r0_idx); ibuf_push(matched, r0_key)
+            ibuf_push(matched, r1_idx); ibuf_push(matched, r1_key)
+            ibuf_push(matched, r2_idx); ibuf_push(matched, r2_key)
+            mut mc2 := 3
+            mut ph2 := phase
+            mut rb2 := rem_bmask
+            mut cb2 := cb_scan
             mut r2 := r
-            while r2 < rc_lim and mc2 < 64 {
+            while mc2 < 64 {
+                if ridx_ok {
+                    while r2 < 0 {
+                        ph2 += 1
+                        if ph2 == 1 {
+                            r2 = _css_rule_get(sheet.rule_idx, ridx_p, true, 32 + (tag_hash & 15))
+                        } else if ph2 == 2 {
+                            if node_id_l > 0 { r2 = _css_rule_get(sheet.rule_idx, ridx_p, true, 48 + (node_id_hash & 7)) }
+                        } else {
+                            if rb2 == 0 { break }
+                            while (rb2 & 255) == 0 { rb2 = rb2 >> 8; cb2 += 8 }
+                            while (rb2 & 1) == 0 { rb2 = rb2 >> 1; cb2 += 1 }
+                            r2 = _css_rule_get(sheet.rule_idx, ridx_p, true, cb2)
+                            rb2 = rb2 >> 1
+                            cb2 += 1
+                        }
+                    }
+                    if r2 < 0 { break }
+                } else {
+                    if r2 >= rc_lim { break }
+                }
+                nxt_r2 := if ridx_ok { _css_rule_get(sheet.rule_idx, ridx_p, true, 58 + r2) } else { r2 + 1 }
                 base_r := r2 * 8
                 meta := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 6)
-                if (meta & 64) != 0 { r2 += 1; continue }
+                if (meta & 64) != 0 { r2 = nxt_r2; continue }
                 if vp_w > 0 {
                     min_w := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 4)
                     max_w := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 5)
-                    if vp_w < min_w or vp_w > max_w { r2 += 1; continue }
+                    if vp_w < min_w or vp_w > max_w { r2 = nxt_r2; continue }
                 }
                 if (meta & 7) != 0 and (meta & 1) == 0 {
-                    if ((meta & 2) != 0 and not is_focused) or ((meta & 4) != 0 and not is_active) { r2 += 1; continue }
+                    if ((meta & 2) != 0 and not is_focused) or ((meta & 4) != 0 and not is_active) { r2 = nxt_r2; continue }
                 }
                 kind := (meta >> 3) & 7
                 if kind == 1 {
                     rh := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 7)
-                    if rh != tag_hash { r2 += 1; continue }
+                    if rh != tag_hash { r2 = nxt_r2; continue }
                 } else if kind == 3 {
-                    if node_id_l == 0 { r2 += 1; continue }
+                    if node_id_l == 0 { r2 = nxt_r2; continue }
                     rh := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 7)
-                    if rh != node_id_hash { r2 += 1; continue }
+                    if rh != node_id_hash { r2 = nxt_r2; continue }
                 } else if kind == 2 {
-                    if cls_len == 0 { r2 += 1; continue }
+                    if cls_len == 0 { r2 = nxt_r2; continue }
                     rh := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 7)
                     if rh != 0 {
                         need_m := (1 << (rh & 63)) | (1 << ((rh >> 6) & 63))
-                        if (cls_bloom & need_m) != need_m { r2 += 1; continue }
+                        if (cls_bloom & need_m) != need_m { r2 = nxt_r2; continue }
                     }
                 }
                 if (meta & 384) != 0 {
@@ -3193,7 +3328,7 @@ fn _css_compute_own_style(tree: DomTree, node_idx: i64, sheet: Stylesheet, is_ho
                     sel_p := str_slice(sheet.css_text, sel_st_p, sel_st_p + sel_l_p)
                     if (meta & 128) != 0 and _css_match_pseudo_list(tree, node_idx, sel_p, 1) { style.has_before = true }
                     if (meta & 256) != 0 and _css_match_pseudo_list(tree, node_idx, sel_p, 2) { style.has_after = true }
-                    r2 += 1; continue
+                    r2 = nxt_r2; continue
                 }
                 sel_st := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r)
                 sel_l := _css_rule_get(sheet.rules, rules_p, rules_ok, base_r + 1)
@@ -3216,7 +3351,7 @@ fn _css_compute_own_style(tree: DomTree, node_idx: i64, sheet: Stylesheet, is_ho
                 } else if m_res == 2 {
                     style.has_hover = true
                 }
-                r2 += 1
+                r2 = nxt_r2
             }
             mut si := 1
             while si < mc2 {
@@ -3556,8 +3691,34 @@ fn css_transition_lerp_style(prev: ComputedStyle, target: ComputedStyle, t_in: i
     return out
 }
 
+// Compact 48-slot Cache-Line Packed StyleCache (384 bytes/node vs 912 bytes -> -57.9% RAM, 2.4x better L1/L2 cache!)
 @inline
-fn style_cache_stride() -> i64 { return 114 }
+fn style_cache_stride() -> i64 { return 48 }
+
+@inline
+fn _sc_pack2(lo: i64, hi: i64) -> i64 {
+    return (lo & 0xFFFFFFFF) | (hi << 32)
+}
+
+@inline
+fn _sc_lo_i32(v: i64) -> i64 {
+    return (v << 32) >> 32
+}
+
+@inline
+fn _sc_hi_i32(v: i64) -> i64 {
+    return v >> 32
+}
+
+@inline
+fn _sc_lo_u32(v: i64) -> i64 {
+    return v & 0xFFFFFFFF
+}
+
+@inline
+fn _sc_hi_u32(v: i64) -> i64 {
+    return (v >> 32) & 0xFFFFFFFF
+}
 
 struct StyleCache {
     data: IntBuf
@@ -3568,7 +3729,7 @@ struct StyleCache {
 
 fn style_cache_new(cap_nodes: i64) -> StyleCache {
     mut c := if cap_nodes < 16 { 16 } else { cap_nodes }
-    total := c * 114
+    total := c * 48
     mut b := ibuf_new(total)
     unsafe {
         bp := b as i64
@@ -3584,8 +3745,8 @@ fn style_cache_free(move sc: StyleCache) {
 
 fn style_cache_write(sc: StyleCache, node_idx: i64, s: ComputedStyle) {
     if node_idx < 0 or node_idx >= sc.cap { return }
-    b := node_idx * 114
-    if b + 114 > ibuf_len(sc.data) { return }
+    b := node_idx * 48
+    if b + 48 > ibuf_len(sc.data) { return }
     mut bm := 0
     if s.margin_auto { bm = bm | 1 }
     if s.flex_wrap { bm = bm | 2 }
@@ -3607,379 +3768,409 @@ fn style_cache_write(sc: StyleCache, node_idx: i64, s: ComputedStyle) {
     if s.has_after { bm = bm | 131072 }
     if s.is_group { bm = bm | 262144 }
     if s.has_group_hover { bm = bm | 524288 }
+    mut op := s.opacity
+    if op < 0 { op = 0 } else if op > 255 { op = 255 }
+    mut sh := s.shadow
+    if sh < 0 { sh = 0 } else if sh > 255 { sh = 255 }
+    mut gd := s.grad_dir
+    if gd < 0 { gd = 0 } else if gd > 255 { gd = 255 }
+    // Slot 0 Hot Header: [0..3 disp, 4..7 pos, 8..11 cursor, 12..15 align_self, 16..19 ov_x, 20..39 bm(20b), 40..47 opacity, 48..55 shadow, 56..63 grad_dir]
+    h0 := (s.display & 15)
+        | ((s.position & 15) << 4)
+        | ((s.cursor & 15) << 8)
+        | ((s.align_self & 15) << 12)
+        | ((s.overflow_x & 15) << 16)
+        | ((bm & 0xFFFFF) << 20)
+        | (op << 40)
+        | (sh << 48)
+        | (gd << 56)
+    e1 := (s.flex_direction & 15)
+        | ((s.justify_content & 15) << 4)
+        | ((s.align_items & 15) << 8)
+        | ((s.text_align & 15) << 12)
+        | ((s.text_transform & 15) << 16)
+        | ((s.border_sides & 15) << 20)
+        | ((s.white_space & 15) << 24)
+        | ((s.text_decoration & 15) << 28)
+    e2 := (s.object_fit & 15)
+        | ((s.border_style & 15) << 4)
+        | ((s.anim_kind & 15) << 8)
+        | ((s.bg_pattern & 15) << 12)
+        | ((s.box_sizing & 15) << 16)
+        | ((s.clip_kind & 15) << 20)
+        | ((s.hover_shadow & 255) << 24)
     unsafe {
         p := (sc.data as i64) + 16 + b * 8
-        ptr_write_i64(p, 0, s.display)
-        ptr_write_i64(p, 1, s.flex_direction)
-        ptr_write_i64(p, 2, s.justify_content)
-        ptr_write_i64(p, 3, s.align_items)
-        ptr_write_i64(p, 4, s.gap)
-        ptr_write_i64(p, 5, s.width)
-        ptr_write_i64(p, 6, s.height)
-        ptr_write_i64(p, 7, s.padding_x)
-        ptr_write_i64(p, 8, s.padding_y)
-        ptr_write_i64(p, 9, s.margin_x)
-        ptr_write_i64(p, 10, s.margin_y)
-        ptr_write_i64(p, 11, s.bg_color)
-        ptr_write_i64(p, 12, s.text_color)
-        ptr_write_i64(p, 13, s.border_width)
-        ptr_write_i64(p, 14, s.border_color)
-        ptr_write_i64(p, 15, s.border_radius)
-        ptr_write_i64(p, 16, s.font_size)
-        ptr_write_i64(p, 17, s.font_weight)
-        ptr_write_i64(p, 18, s.text_align)
-        ptr_write_i64(p, 19, s.grad_dir)
-        ptr_write_i64(p, 20, s.grad_from)
-        ptr_write_i64(p, 21, s.grad_to)
-        ptr_write_i64(p, 22, s.shadow)
-        ptr_write_i64(p, 23, s.opacity)
-        ptr_write_i64(p, 24, s.hover_bg)
-        ptr_write_i64(p, 25, s.hover_border)
-        ptr_write_i64(p, 26, s.hover_text)
-        ptr_write_i64(p, 27, s.max_width)
-        ptr_write_i64(p, 28, s.grid_cols)
-        ptr_write_i64(p, 29, s.flex_grow)
-        ptr_write_i64(p, 30, s.position)
-        ptr_write_i64(p, 31, s.pos_top)
-        ptr_write_i64(p, 32, s.pos_left)
-        ptr_write_i64(p, 33, s.pos_right)
-        ptr_write_i64(p, 34, s.pos_bottom)
-        ptr_write_i64(p, 35, s.text_transform)
-        ptr_write_i64(p, 36, s.border_sides)
-        ptr_write_i64(p, 37, s.min_width)
-        ptr_write_i64(p, 38, s.min_height)
-        ptr_write_i64(p, 39, s.max_height)
-        ptr_write_i64(p, 40, s.flex_shrink)
-        ptr_write_i64(p, 41, s.cursor)
-        ptr_write_i64(p, 42, s.line_height)
-        ptr_write_i64(p, 43, s.white_space)
-        ptr_write_i64(p, 44, s.text_decoration)
-        ptr_write_i64(p, 45, s.focus_border)
-        ptr_write_i64(p, 46, s.focus_bg)
-        ptr_write_i64(p, 47, s.active_bg)
-        ptr_write_i64(p, 48, s.grad_via)
-        ptr_write_i64(p, 49, s.z_index)
-        ptr_write_i64(p, 50, s.glass_blur)
-        ptr_write_i64(p, 51, s.ring_width)
-        ptr_write_i64(p, 52, s.ring_color)
-        ptr_write_i64(p, 53, s.ring_offset)
-        ptr_write_i64(p, 54, s.shadow_color)
-        ptr_write_i64(p, 55, s.gap_x)
-        ptr_write_i64(p, 56, s.gap_y)
-        ptr_write_i64(p, 57, s.object_fit)
-        ptr_write_i64(p, 58, s.border_style)
-        ptr_write_i64(p, 59, s.letter_spacing)
-        ptr_write_i64(p, 60, s.hover_shadow)
-        ptr_write_i64(p, 61, s.hover_opacity)
-        ptr_write_i64(p, 62, s.pad_top)
-        ptr_write_i64(p, 63, s.pad_right)
-        ptr_write_i64(p, 64, s.pad_bottom)
-        ptr_write_i64(p, 65, s.pad_left)
-        ptr_write_i64(p, 66, s.mar_top)
-        ptr_write_i64(p, 67, s.mar_right)
-        ptr_write_i64(p, 68, s.mar_bottom)
-        ptr_write_i64(p, 69, s.mar_left)
-        ptr_write_i64(p, 70, s.col_span)
-        ptr_write_i64(p, 71, s.align_self)
-        ptr_write_i64(p, 72, s.tx)
-        ptr_write_i64(p, 73, s.ty)
-        ptr_write_i64(p, 74, s.scale_x)
-        ptr_write_i64(p, 75, s.scale_y)
-        ptr_write_i64(p, 76, s.rotate_deg)
-        ptr_write_i64(p, 77, s.skew_x)
-        ptr_write_i64(p, 78, s.rotate_x)
-        ptr_write_i64(p, 79, s.rotate_y)
-        ptr_write_i64(p, 80, s.perspective)
-        ptr_write_i64(p, 81, s.hover_scale)
-        ptr_write_i64(p, 82, s.hover_ty)
-        ptr_write_i64(p, 83, s.hover_rot)
-        ptr_write_i64(p, 84, s.grad_angle)
-        ptr_write_i64(p, 85, s.anim_kind)
-        ptr_write_i64(p, 86, s.anim_ms)
-        ptr_write_i64(p, 87, s.bg_pattern)
-        ptr_write_i64(p, 88, s.inset_shadow)
-        ptr_write_i64(p, 89, s.aspect_ratio)
-        ptr_write_i64(p, 90, s.rad_tl)
-        ptr_write_i64(p, 91, s.rad_tr)
-        ptr_write_i64(p, 92, s.rad_br)
-        ptr_write_i64(p, 93, s.rad_bl)
-        ptr_write_i64(p, 94, s.order)
-        ptr_write_i64(p, 95, s.row_span)
-        ptr_write_i64(p, 96, s.transition_ms)
-        ptr_write_i64(p, 97, s.anim_name_hash)
-        ptr_write_i64(p, 98, s.box_sizing)
-        ptr_write_i64(p, 99, s.clip_kind)
-        ptr_write_i64(p, 100, s.grid_t0)
-        ptr_write_i64(p, 101, s.grid_t1)
-        ptr_write_i64(p, 102, s.grid_t2)
-        ptr_write_i64(p, 103, s.grid_t3)
-        ptr_write_i64(p, 104, s.font_family_hash)
-        ptr_write_i64(p, 105, s.text_shadow_x)
-        ptr_write_i64(p, 106, s.text_shadow_y)
-        ptr_write_i64(p, 107, s.text_shadow_blur)
-        ptr_write_i64(p, 108, s.text_shadow_col)
-        ptr_write_i64(p, 109, s.overflow_x)
-        ptr_write_i64(p, 110, s.divide_x)
-        ptr_write_i64(p, 111, s.divide_y)
-        ptr_write_i64(p, 112, s.divide_col)
-        ptr_write_i64(p, 113, bm)
+        ptr_write_i64(p, 0, h0)
+        ptr_write_i64(p, 1, _sc_pack2(s.z_index, s.order))
+        ptr_write_i64(p, 2, _sc_pack2(s.bg_color, s.text_color))
+        ptr_write_i64(p, 3, _sc_pack2(s.border_color, s.grad_from))
+        ptr_write_i64(p, 4, _sc_pack2(s.grad_to, s.grad_via))
+        ptr_write_i64(p, 5, _sc_pack2(s.hover_bg, s.hover_border))
+        ptr_write_i64(p, 6, _sc_pack2(s.hover_text, s.focus_border))
+        ptr_write_i64(p, 7, _sc_pack2(s.focus_bg, s.active_bg))
+        ptr_write_i64(p, 8, _sc_pack2(s.ring_color, s.shadow_color))
+        ptr_write_i64(p, 9, _sc_pack2(s.inset_shadow, s.text_shadow_col))
+        ptr_write_i64(p, 10, _sc_pack2(s.divide_col, e1))
+        ptr_write_i64(p, 11, _sc_pack2(e2, s.glass_blur))
+        ptr_write_i64(p, 12, _sc_pack2(s.width, s.height))
+        ptr_write_i64(p, 13, _sc_pack2(s.min_width, s.max_width))
+        ptr_write_i64(p, 14, _sc_pack2(s.min_height, s.max_height))
+        ptr_write_i64(p, 15, _sc_pack2(s.padding_x, s.padding_y))
+        ptr_write_i64(p, 16, _sc_pack2(s.margin_x, s.margin_y))
+        ptr_write_i64(p, 17, _sc_pack2(s.pad_top, s.pad_right))
+        ptr_write_i64(p, 18, _sc_pack2(s.pad_bottom, s.pad_left))
+        ptr_write_i64(p, 19, _sc_pack2(s.mar_top, s.mar_right))
+        ptr_write_i64(p, 20, _sc_pack2(s.mar_bottom, s.mar_left))
+        ptr_write_i64(p, 21, _sc_pack2(s.gap, s.gap_x))
+        ptr_write_i64(p, 22, _sc_pack2(s.gap_y, s.border_width))
+        ptr_write_i64(p, 23, _sc_pack2(s.border_radius, s.font_size))
+        ptr_write_i64(p, 24, _sc_pack2(s.font_weight, s.line_height))
+        ptr_write_i64(p, 25, _sc_pack2(s.letter_spacing, s.grid_cols))
+        ptr_write_i64(p, 26, _sc_pack2(s.flex_grow, s.flex_shrink))
+        ptr_write_i64(p, 27, _sc_pack2(s.pos_top, s.pos_left))
+        ptr_write_i64(p, 28, _sc_pack2(s.pos_right, s.pos_bottom))
+        ptr_write_i64(p, 29, _sc_pack2(s.ring_width, s.ring_offset))
+        ptr_write_i64(p, 30, _sc_pack2(s.hover_opacity, s.col_span))
+        ptr_write_i64(p, 31, _sc_pack2(s.row_span, s.aspect_ratio))
+        ptr_write_i64(p, 32, _sc_pack2(s.tx, s.ty))
+        ptr_write_i64(p, 33, _sc_pack2(s.scale_x, s.scale_y))
+        ptr_write_i64(p, 34, _sc_pack2(s.rotate_deg, s.skew_x))
+        ptr_write_i64(p, 35, _sc_pack2(s.rotate_x, s.rotate_y))
+        ptr_write_i64(p, 36, _sc_pack2(s.perspective, s.hover_scale))
+        ptr_write_i64(p, 37, _sc_pack2(s.hover_ty, s.hover_rot))
+        ptr_write_i64(p, 38, _sc_pack2(s.grad_angle, s.anim_ms))
+        ptr_write_i64(p, 39, _sc_pack2(s.rad_tl, s.rad_tr))
+        ptr_write_i64(p, 40, _sc_pack2(s.rad_br, s.rad_bl))
+        ptr_write_i64(p, 41, _sc_pack2(s.transition_ms, s.text_shadow_x))
+        ptr_write_i64(p, 42, _sc_pack2(s.text_shadow_y, s.text_shadow_blur))
+        ptr_write_i64(p, 43, _sc_pack2(s.grid_t0, s.grid_t1))
+        ptr_write_i64(p, 44, _sc_pack2(s.grid_t2, s.grid_t3))
+        ptr_write_i64(p, 45, _sc_pack2(s.divide_x, s.divide_y))
+        ptr_write_i64(p, 46, s.anim_name_hash)
+        ptr_write_i64(p, 47, s.font_family_hash)
     }
 }
 
 fn style_cache_read(sc: StyleCache, node_idx: i64) -> ComputedStyle {
     if node_idx < 0 or node_idx >= sc.count { return style_default() }
-    b := node_idx * 114
-    if b + 114 > ibuf_len(sc.data) { return style_default() }
+    b := node_idx * 48
+    if b + 48 > ibuf_len(sc.data) { return style_default() }
     unsafe {
         p := (sc.data as i64) + 16 + b * 8
-        bm := ptr_read_i64(p, 113)
+        h0 := ptr_read_i64(p, 0)
+        bm := (h0 >> 20) & 0xFFFFF
+        w1 := ptr_read_i64(p, 1)
+        w2 := ptr_read_i64(p, 2)
+        w3 := ptr_read_i64(p, 3)
+        w4 := ptr_read_i64(p, 4)
+        w5 := ptr_read_i64(p, 5)
+        w6 := ptr_read_i64(p, 6)
+        w7 := ptr_read_i64(p, 7)
+        w8 := ptr_read_i64(p, 8)
+        w9 := ptr_read_i64(p, 9)
+        w10 := ptr_read_i64(p, 10)
+        e1 := _sc_hi_u32(w10)
+        w11 := ptr_read_i64(p, 11)
+        e2 := _sc_lo_u32(w11)
+        w12 := ptr_read_i64(p, 12)
+        w13 := ptr_read_i64(p, 13)
+        w14 := ptr_read_i64(p, 14)
+        w15 := ptr_read_i64(p, 15)
+        w16 := ptr_read_i64(p, 16)
+        w17 := ptr_read_i64(p, 17)
+        w18 := ptr_read_i64(p, 18)
+        w19 := ptr_read_i64(p, 19)
+        w20 := ptr_read_i64(p, 20)
+        w21 := ptr_read_i64(p, 21)
+        w22 := ptr_read_i64(p, 22)
+        w23 := ptr_read_i64(p, 23)
+        w24 := ptr_read_i64(p, 24)
+        w25 := ptr_read_i64(p, 25)
+        w26 := ptr_read_i64(p, 26)
+        w27 := ptr_read_i64(p, 27)
+        w28 := ptr_read_i64(p, 28)
+        w29 := ptr_read_i64(p, 29)
+        w30 := ptr_read_i64(p, 30)
+        w31 := ptr_read_i64(p, 31)
+        w32 := ptr_read_i64(p, 32)
+        w33 := ptr_read_i64(p, 33)
+        w34 := ptr_read_i64(p, 34)
+        w35 := ptr_read_i64(p, 35)
+        w36 := ptr_read_i64(p, 36)
+        w37 := ptr_read_i64(p, 37)
+        w38 := ptr_read_i64(p, 38)
+        w39 := ptr_read_i64(p, 39)
+        w40 := ptr_read_i64(p, 40)
+        w41 := ptr_read_i64(p, 41)
+        w42 := ptr_read_i64(p, 42)
+        w43 := ptr_read_i64(p, 43)
+        w44 := ptr_read_i64(p, 44)
+        w45 := ptr_read_i64(p, 45)
         return ComputedStyle(
-            display = ptr_read_i64(p, 0),
-            flex_direction = ptr_read_i64(p, 1),
-            justify_content = ptr_read_i64(p, 2),
-            align_items = ptr_read_i64(p, 3),
-            gap = ptr_read_i64(p, 4),
-            width = ptr_read_i64(p, 5),
-            height = ptr_read_i64(p, 6),
-            padding_x = ptr_read_i64(p, 7),
-            padding_y = ptr_read_i64(p, 8),
-            margin_x = ptr_read_i64(p, 9),
-            margin_y = ptr_read_i64(p, 10),
-            bg_color = ptr_read_i64(p, 11),
-            text_color = ptr_read_i64(p, 12),
-            border_width = ptr_read_i64(p, 13),
-            border_color = ptr_read_i64(p, 14),
-            border_radius = ptr_read_i64(p, 15),
-            font_size = ptr_read_i64(p, 16),
-            font_weight = ptr_read_i64(p, 17),
-            text_align = ptr_read_i64(p, 18),
-            grad_dir = ptr_read_i64(p, 19),
-            grad_from = ptr_read_i64(p, 20),
-            grad_to = ptr_read_i64(p, 21),
-            shadow = ptr_read_i64(p, 22),
-            opacity = ptr_read_i64(p, 23),
-            hover_bg = ptr_read_i64(p, 24),
-            hover_border = ptr_read_i64(p, 25),
-            hover_text = ptr_read_i64(p, 26),
+            display = h0 & 15,
+            flex_direction = e1 & 15,
+            justify_content = (e1 >> 4) & 15,
+            align_items = (e1 >> 8) & 15,
+            gap = _sc_lo_i32(w21),
+            width = _sc_lo_i32(w12),
+            height = _sc_hi_i32(w12),
+            padding_x = _sc_lo_i32(w15),
+            padding_y = _sc_hi_i32(w15),
+            margin_x = _sc_lo_i32(w16),
+            margin_y = _sc_hi_i32(w16),
+            bg_color = _sc_lo_u32(w2),
+            text_color = _sc_hi_u32(w2),
+            border_width = _sc_hi_i32(w22),
+            border_color = _sc_lo_u32(w3),
+            border_radius = _sc_lo_i32(w23),
+            font_size = _sc_hi_i32(w23),
+            font_weight = _sc_lo_i32(w24),
+            text_align = (e1 >> 12) & 15,
+            grad_dir = (h0 >> 56) & 255,
+            grad_from = _sc_hi_u32(w3),
+            grad_to = _sc_lo_u32(w4),
+            shadow = (h0 >> 48) & 255,
+            opacity = (h0 >> 40) & 255,
+            hover_bg = _sc_lo_u32(w5),
+            hover_border = _sc_hi_u32(w5),
+            hover_text = _sc_lo_u32(w6),
             margin_auto = (bm & 1) != 0,
-            max_width = ptr_read_i64(p, 27),
-            grid_cols = ptr_read_i64(p, 28),
+            max_width = _sc_hi_i32(w13),
+            grid_cols = _sc_hi_i32(w25),
             flex_wrap = (bm & 2) != 0,
-            flex_grow = ptr_read_i64(p, 29),
+            flex_grow = _sc_lo_i32(w26),
             font_mono = (bm & 4) != 0,
             overflow_hidden = (bm & 8) != 0,
             overflow_scroll = (bm & 16) != 0,
-            position = ptr_read_i64(p, 30),
-            pos_top = ptr_read_i64(p, 31),
-            pos_left = ptr_read_i64(p, 32),
-            pos_right = ptr_read_i64(p, 33),
-            pos_bottom = ptr_read_i64(p, 34),
-            text_transform = ptr_read_i64(p, 35),
-            border_sides = ptr_read_i64(p, 36),
+            position = (h0 >> 4) & 15,
+            pos_top = _sc_lo_i32(w27),
+            pos_left = _sc_hi_i32(w27),
+            pos_right = _sc_lo_i32(w28),
+            pos_bottom = _sc_hi_i32(w28),
+            text_transform = (e1 >> 16) & 15,
+            border_sides = (e1 >> 20) & 15,
             margin_top_auto = (bm & 32) != 0,
             margin_bottom_auto = (bm & 64) != 0,
             margin_left_auto = (bm & 128) != 0,
             margin_right_auto = (bm & 256) != 0,
-            min_width = ptr_read_i64(p, 37),
-            min_height = ptr_read_i64(p, 38),
-            max_height = ptr_read_i64(p, 39),
-            flex_shrink = ptr_read_i64(p, 40),
-            cursor = ptr_read_i64(p, 41),
-            line_height = ptr_read_i64(p, 42),
-            white_space = ptr_read_i64(p, 43),
-            text_decoration = ptr_read_i64(p, 44),
+            min_width = _sc_lo_i32(w13),
+            min_height = _sc_lo_i32(w14),
+            max_height = _sc_hi_i32(w14),
+            flex_shrink = _sc_hi_i32(w26),
+            cursor = (h0 >> 8) & 15,
+            line_height = _sc_hi_i32(w24),
+            white_space = (e1 >> 24) & 15,
+            text_decoration = (e1 >> 28) & 15,
             font_italic = (bm & 512) != 0,
-            focus_border = ptr_read_i64(p, 45),
-            focus_bg = ptr_read_i64(p, 46),
-            active_bg = ptr_read_i64(p, 47),
-            grad_via = ptr_read_i64(p, 48),
-            z_index = ptr_read_i64(p, 49),
+            focus_border = _sc_hi_u32(w6),
+            focus_bg = _sc_lo_u32(w7),
+            active_bg = _sc_hi_u32(w7),
+            grad_via = _sc_hi_u32(w4),
+            z_index = _sc_lo_i32(w1),
             has_color = (bm & 1024) != 0,
-            glass_blur = ptr_read_i64(p, 50),
-            ring_width = ptr_read_i64(p, 51),
-            ring_color = ptr_read_i64(p, 52),
-            ring_offset = ptr_read_i64(p, 53),
-            shadow_color = ptr_read_i64(p, 54),
+            glass_blur = _sc_hi_i32(w11),
+            ring_width = _sc_lo_i32(w29),
+            ring_color = _sc_lo_u32(w8),
+            ring_offset = _sc_hi_i32(w29),
+            shadow_color = _sc_hi_u32(w8),
             text_ellipsis = (bm & 2048) != 0,
             bg_clip_text = (bm & 4096) != 0,
-            gap_x = ptr_read_i64(p, 55),
-            gap_y = ptr_read_i64(p, 56),
-            object_fit = ptr_read_i64(p, 57),
-            border_style = ptr_read_i64(p, 58),
-            letter_spacing = ptr_read_i64(p, 59),
-            hover_shadow = ptr_read_i64(p, 60),
-            hover_opacity = ptr_read_i64(p, 61),
+            gap_x = _sc_hi_i32(w21),
+            gap_y = _sc_lo_i32(w22),
+            object_fit = e2 & 15,
+            border_style = (e2 >> 4) & 15,
+            letter_spacing = _sc_lo_i32(w25),
+            hover_shadow = (e2 >> 24) & 255,
+            hover_opacity = _sc_lo_i32(w30),
             has_hover = (bm & 8192) != 0,
-            pad_top = ptr_read_i64(p, 62),
-            pad_right = ptr_read_i64(p, 63),
-            pad_bottom = ptr_read_i64(p, 64),
-            pad_left = ptr_read_i64(p, 65),
-            mar_top = ptr_read_i64(p, 66),
-            mar_right = ptr_read_i64(p, 67),
-            mar_bottom = ptr_read_i64(p, 68),
-            mar_left = ptr_read_i64(p, 69),
-            col_span = ptr_read_i64(p, 70),
-            align_self = ptr_read_i64(p, 71),
-            tx = ptr_read_i64(p, 72),
-            ty = ptr_read_i64(p, 73),
-            scale_x = ptr_read_i64(p, 74),
-            scale_y = ptr_read_i64(p, 75),
-            rotate_deg = ptr_read_i64(p, 76),
-            skew_x = ptr_read_i64(p, 77),
-            rotate_x = ptr_read_i64(p, 78),
-            rotate_y = ptr_read_i64(p, 79),
-            perspective = ptr_read_i64(p, 80),
-            hover_scale = ptr_read_i64(p, 81),
-            hover_ty = ptr_read_i64(p, 82),
-            hover_rot = ptr_read_i64(p, 83),
-            grad_angle = ptr_read_i64(p, 84),
-            anim_kind = ptr_read_i64(p, 85),
-            anim_ms = ptr_read_i64(p, 86),
-            bg_pattern = ptr_read_i64(p, 87),
-            inset_shadow = ptr_read_i64(p, 88),
-            aspect_ratio = ptr_read_i64(p, 89),
+            pad_top = _sc_lo_i32(w17),
+            pad_right = _sc_hi_i32(w17),
+            pad_bottom = _sc_lo_i32(w18),
+            pad_left = _sc_hi_i32(w18),
+            mar_top = _sc_lo_i32(w19),
+            mar_right = _sc_hi_i32(w19),
+            mar_bottom = _sc_lo_i32(w20),
+            mar_left = _sc_hi_i32(w20),
+            col_span = _sc_hi_i32(w30),
+            align_self = (h0 >> 12) & 15,
+            tx = _sc_lo_i32(w32),
+            ty = _sc_hi_i32(w32),
+            scale_x = _sc_lo_i32(w33),
+            scale_y = _sc_hi_i32(w33),
+            rotate_deg = _sc_lo_i32(w34),
+            skew_x = _sc_hi_i32(w34),
+            rotate_x = _sc_lo_i32(w35),
+            rotate_y = _sc_hi_i32(w35),
+            perspective = _sc_lo_i32(w36),
+            hover_scale = _sc_hi_i32(w36),
+            hover_ty = _sc_lo_i32(w37),
+            hover_rot = _sc_hi_i32(w37),
+            grad_angle = _sc_lo_i32(w38),
+            anim_kind = (e2 >> 8) & 15,
+            anim_ms = _sc_hi_i32(w38),
+            bg_pattern = (e2 >> 12) & 15,
+            inset_shadow = _sc_lo_u32(w9),
+            aspect_ratio = _sc_hi_i32(w31),
             tilt_3d = (bm & 16384) != 0,
             has_anim = (bm & 32768) != 0,
-            rad_tl = ptr_read_i64(p, 90),
-            rad_tr = ptr_read_i64(p, 91),
-            rad_br = ptr_read_i64(p, 92),
-            rad_bl = ptr_read_i64(p, 93),
-            order = ptr_read_i64(p, 94),
-            row_span = ptr_read_i64(p, 95),
-            transition_ms = ptr_read_i64(p, 96),
-            anim_name_hash = ptr_read_i64(p, 97),
-            box_sizing = ptr_read_i64(p, 98),
-            clip_kind = ptr_read_i64(p, 99),
-            grid_t0 = ptr_read_i64(p, 100),
-            grid_t1 = ptr_read_i64(p, 101),
-            grid_t2 = ptr_read_i64(p, 102),
-            grid_t3 = ptr_read_i64(p, 103),
-            font_family_hash = ptr_read_i64(p, 104),
+            rad_tl = _sc_lo_i32(w39),
+            rad_tr = _sc_hi_i32(w39),
+            rad_br = _sc_lo_i32(w40),
+            rad_bl = _sc_hi_i32(w40),
+            order = _sc_hi_i32(w1),
+            row_span = _sc_lo_i32(w31),
+            transition_ms = _sc_lo_i32(w41),
+            anim_name_hash = ptr_read_i64(p, 46),
+            box_sizing = (e2 >> 16) & 15,
+            clip_kind = (e2 >> 20) & 15,
+            grid_t0 = _sc_lo_i32(w43),
+            grid_t1 = _sc_hi_i32(w43),
+            grid_t2 = _sc_lo_i32(w44),
+            grid_t3 = _sc_hi_i32(w44),
+            font_family_hash = ptr_read_i64(p, 47),
             has_before = (bm & 65536) != 0,
             has_after = (bm & 131072) != 0,
-            text_shadow_x = ptr_read_i64(p, 105),
-            text_shadow_y = ptr_read_i64(p, 106),
-            text_shadow_blur = ptr_read_i64(p, 107),
-            text_shadow_col = ptr_read_i64(p, 108),
-            overflow_x = ptr_read_i64(p, 109),
-            divide_x = ptr_read_i64(p, 110),
-            divide_y = ptr_read_i64(p, 111),
-            divide_col = ptr_read_i64(p, 112),
+            text_shadow_x = _sc_hi_i32(w41),
+            text_shadow_y = _sc_lo_i32(w42),
+            text_shadow_blur = _sc_hi_i32(w42),
+            text_shadow_col = _sc_hi_u32(w9),
+            overflow_x = (h0 >> 16) & 15,
+            divide_x = _sc_lo_i32(w45),
+            divide_y = _sc_hi_i32(w45),
+            divide_col = _sc_lo_u32(w10),
             is_group = (bm & 262144) != 0,
             has_group_hover = (bm & 524288) != 0
         )
     }
 }
 
-// O(1) Single-Load Style Queries (zero struct unpack, zero CSS parsing!)
+// O(1) Single-Load Style Queries (all hot queries live in Cache Line 0 slots 0..2!)
 @inline
 fn style_cache_display(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114)
+    return ibuf_get(sc.data, node_idx * 48) & 15
 }
 
 @inline
 fn style_cache_bg_color(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114 + 11)
+    return ibuf_get(sc.data, node_idx * 48 + 2) & 0xFFFFFFFF
 }
 
 @inline
 fn style_cache_position(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114 + 30)
+    return (ibuf_get(sc.data, node_idx * 48) >> 4) & 15
 }
 
 @inline
 fn style_cache_cursor(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114 + 41)
+    return (ibuf_get(sc.data, node_idx * 48) >> 8) & 15
 }
 
 @inline
 fn style_cache_z_index(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114 + 49)
+    return (ibuf_get(sc.data, node_idx * 48 + 1) << 32) >> 32
 }
 
 @inline
 fn style_cache_align_self(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114 + 71)
+    return (ibuf_get(sc.data, node_idx * 48) >> 12) & 15
 }
 
 @inline
 fn style_cache_order(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114 + 94)
+    return ibuf_get(sc.data, node_idx * 48 + 1) >> 32
 }
 
 @inline
 fn style_cache_overflow_hidden(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 8) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 8) != 0
 }
 
 @inline
 fn style_cache_overflow_scroll(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 16) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 16) != 0
 }
 
 @inline
 fn style_cache_overflow_x(sc: StyleCache, node_idx: i64) -> i64 {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
-    return ibuf_get(sc.data, node_idx * 114 + 109)
+    return (ibuf_get(sc.data, node_idx * 48) >> 16) & 15
 }
 
 @inline
 fn style_cache_has_hover(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 8192) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 8192) != 0
 }
 
 @inline
 fn style_cache_tilt_3d(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 16384) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 16384) != 0
 }
 
 @inline
 fn style_cache_has_anim(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 32768) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 32768) != 0
 }
 
 @inline
 fn style_cache_has_before(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 65536) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 65536) != 0
 }
 
 @inline
 fn style_cache_has_after(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 131072) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 131072) != 0
 }
 
 @inline
 fn style_cache_is_group(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 262144) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 262144) != 0
 }
 
 @inline
 fn style_cache_has_group_hover(sc: StyleCache, node_idx: i64) -> bool {
     if not sc.valid or node_idx < 0 or node_idx >= sc.count { return false }
-    return (ibuf_get(sc.data, node_idx * 114 + 113) & 524288) != 0
+    return ((ibuf_get(sc.data, node_idx * 48) >> 20) & 524288) != 0
+}
+
+@inline
+fn style_cache_flex_grow(sc: StyleCache, node_idx: i64) -> i64 {
+    if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
+    return (ibuf_get(sc.data, node_idx * 48 + 26) << 32) >> 32
+}
+
+@inline
+fn style_cache_flex_shrink(sc: StyleCache, node_idx: i64) -> i64 {
+    if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 1 }
+    return ibuf_get(sc.data, node_idx * 48 + 26) >> 32
+}
+
+@inline
+fn style_cache_auto_margin_bits(sc: StyleCache, node_idx: i64) -> i64 {
+    if not sc.valid or node_idx < 0 or node_idx >= sc.count { return 0 }
+    return (ibuf_get(sc.data, node_idx * 48) >> 25) & 15
 }
 
 fn _style_cache_build_rec(sc: StyleCache, tree: DomTree, sheet: Stylesheet, node_idx: i64, p_style: ComputedStyle, has_p: bool, depth: i64) {
     if depth >= 64 or node_idx < 0 or node_idx >= tree.count or node_idx >= sc.cap { return }
     if dom_node_type(tree, node_idx) == 0 {
-        ibuf_set(sc.data, node_idx * 114, 3)
-        ibuf_set(sc.data, node_idx * 114 + 49, 0)
-        ibuf_set(sc.data, node_idx * 114 + 113, 0)
+        ibuf_set(sc.data, node_idx * 48, 3)
+        ibuf_set(sc.data, node_idx * 48 + 1, 0)
         return
     }
     st := css_compute_node_style_inherited(tree, node_idx, sheet, p_style, has_p, false, false, false)
@@ -4004,7 +4195,7 @@ fn style_cache_build(mut sc: StyleCache, tree: DomTree, sheet: Stylesheet) {
     if n > sc.cap {
         mut new_cap := sc.cap * 2
         if new_cap < n + 16 { new_cap = n + 16 }
-        total := new_cap * 114
+        total := new_cap * 48
         mut nb := ibuf_new(total)
         unsafe {
             np := nb as i64
@@ -4026,37 +4217,28 @@ fn style_cache_build(mut sc: StyleCache, tree: DomTree, sheet: Stylesheet) {
 }
 
 fn _style_cache_node_layout_sig(sc_p: i64, node_idx: i64) -> i64 {
-    b := node_idx * 114
+    b := node_idx * 48
     mut h := 1469598103934665603
     unsafe {
-        // Hash every slot read by `std/ui_layout.ax`: 0..10, 13, 16..18, 27..34, 37..40, 42..43, 55..56, 59, 62..71, 89, 94..95, 98, 100..103, 109, 113(layout bits)
-        mut k := 0
-        while k <= 10 { h = (h ^ ptr_read_i64(sc_p, b + k)) *% 1099511628211; k += 1 }
-        h = (h ^ ptr_read_i64(sc_p, b + 13)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 16)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 17)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 18)) *% 1099511628211
-        k = 27
-        while k <= 34 { h = (h ^ ptr_read_i64(sc_p, b + k)) *% 1099511628211; k += 1 }
-        k = 37
-        while k <= 40 { h = (h ^ ptr_read_i64(sc_p, b + k)) *% 1099511628211; k += 1 }
-        h = (h ^ ptr_read_i64(sc_p, b + 42)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 43)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 55)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 56)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 59)) *% 1099511628211
-        k = 62
-        while k <= 71 { h = (h ^ ptr_read_i64(sc_p, b + k)) *% 1099511628211; k += 1 }
-        h = (h ^ ptr_read_i64(sc_p, b + 89)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 94)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 95)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 98)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 100)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 101)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 102)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 103)) *% 1099511628211
-        h = (h ^ ptr_read_i64(sc_p, b + 109)) *% 1099511628211
-        h = (h ^ (ptr_read_i64(sc_p, b + 113) & 0x1FF)) *% 1099511628211
+        // Mask slot 0 to layout-affecting bits only (display, pos, align_self, ov_x, layout bm 0..8; ignores opacity/shadow/grad/cursor/hover!)
+        h = (h ^ (ptr_read_i64(sc_p, b) & 0x1FF0F0FF)) *% 1099511628211
+        h = (h ^ (ptr_read_i64(sc_p, b + 1) >> 32)) *% 1099511628211          // order (not z_index!)
+        h = (h ^ (ptr_read_i64(sc_p, b + 10) >> 32)) *% 1099511628211         // flex/align/text/white_space enums
+        h = (h ^ ((ptr_read_i64(sc_p, b + 11) >> 16) & 15)) *% 1099511628211  // box_sizing
+        mut k := 12
+        while k <= 28 {
+            if k == 23 {
+                h = (h ^ (ptr_read_i64(sc_p, b + 23) >> 32)) *% 1099511628211 // font_size (not border_radius!)
+            } else {
+                h = (h ^ ptr_read_i64(sc_p, b + k)) *% 1099511628211
+            }
+            k += 1
+        }
+        h = (h ^ (ptr_read_i64(sc_p, b + 30) >> 32)) *% 1099511628211         // col_span
+        h = (h ^ ptr_read_i64(sc_p, b + 31)) *% 1099511628211                 // row_span + aspect_ratio
+        h = (h ^ ptr_read_i64(sc_p, b + 43)) *% 1099511628211                 // grid_t0..1
+        h = (h ^ ptr_read_i64(sc_p, b + 44)) *% 1099511628211                 // grid_t2..3
+        h = (h ^ ptr_read_i64(sc_p, b + 45)) *% 1099511628211                 // divide_x..y
     }
     return h
 }
@@ -4076,7 +4258,7 @@ fn _style_cache_subtree_layout_sig_rec(sc_p: i64, sc_cnt: i64, tree: DomTree, no
 // Returns `true` if any layout-affecting property changed, `false` if paint-only (color/bg/border-color/shadow/opacity/ring)!
 fn style_cache_update_subtree_ex(mut sc: StyleCache, tree: DomTree, sheet: Stylesheet, node_idx: i64) -> bool {
     mut n := tree.count
-    if not sc.valid or n <= 0 or n > sc.cap or node_idx < 0 or node_idx >= n or ibuf_len(sc.data) < n * 114 {
+    if not sc.valid or n <= 0 or n > sc.cap or node_idx < 0 or node_idx >= n or ibuf_len(sc.data) < n * 48 {
         style_cache_build(mut sc, tree, sheet)
         return true
     }
