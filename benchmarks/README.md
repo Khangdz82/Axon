@@ -1,4 +1,4 @@
-# Axon Benchmark Suite & Methodology (`v1.2.1`)
+# Axon Benchmark Suite & Methodology (`v1.2.2`)
 
 All published performance numbers in this repository are generated from reproducible scripts, verified for deterministic checksum parity, and accompanied by explicit disclosures of algorithmic and code-generation differences.
 

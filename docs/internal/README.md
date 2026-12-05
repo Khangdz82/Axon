@@ -5,7 +5,7 @@ This directory holds internal maintainer reference notes and historical branch/p
 ## Contents
 
 - [`MEMORY.md`](MEMORY.md) — Internal compiler maintainer reference (architecture invariants, pass catalog, bootstrap checklist).
-- `archive/` — Superseded historical design plans, Vietnamese strategy/optimization notes, and pre-`v1.2.1` benchmark snapshots retained for historical context:
+- `archive/` — Superseded historical design plans, Vietnamese strategy/optimization notes, and pre-`v1.2.2` benchmark snapshots retained for historical context:
   - `BENCHMARK_REPORT_V1_0.md` (superseded by [`benchmarks/BENCHMARK_REPORT.md`](../../benchmarks/BENCHMARK_REPORT.md))
   - `POLYGLOT_SUPREMACY_REPORT.md` (legacy branch snapshot)
   - `IMPOSSIBLE_COMPILER_OPTIMIZATION_PLAN.md` (historical optimization notes)

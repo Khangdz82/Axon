@@ -404,7 +404,7 @@ def main():
     try:
         axc_ver_line = subprocess.check_output([axc, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0].strip()
     except Exception:
-        axc_ver_line = "axc v1.2.1-selfhosted"
+        axc_ver_line = "axc v1.2.2-selfhosted"
 
     import importlib
     def _pkg_ver(mod_name):

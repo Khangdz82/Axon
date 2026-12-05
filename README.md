@@ -1,9 +1,9 @@
-# Axon Programming Language (`.ax`) — v1.2.1
+# Axon Programming Language (`.ax`) — v1.2.2
 
 **Self-hosted multi-OS native systems, WebAssembly 2.0, GPU (`SPIR-V` / `PTX`), and scientific/AI programming language — direct machine-code emission, Perceus deterministic memory management (0-GC), compile-time capability sandboxing (`E0504`), in-process `W^X` JIT, semantic `axc lsp`, and 18-tool `axc mcp`.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release: v1.2.1](https://img.shields.io/badge/Release-v1.2.1-blue.svg)](https://github.com/Khangdz82/Axon/releases/tag/v1.2.1)
+[![Release: v1.2.2](https://img.shields.io/badge/Release-v1.2.2-blue.svg)](https://github.com/Khangdz82/Axon/releases/tag/v1.2.2)
 [![CI Protect](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml)
 [![WASM Studio](https://img.shields.io/badge/Demo-WebAssembly_2.0_Studio-orange.svg)](https://khangdz82.github.io/Axon/)
 [![Compiler: Self-Hosted Axon](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Axon%20(71%20files)-blueviolet.svg)](compiler/README.md)
@@ -24,7 +24,7 @@
 
 ---
 
-## Verified Engineering Status (`v1.2.1`)
+## Verified Engineering Status (`v1.2.2`)
 
 Every metric below is directly reproducible from this repository (measured at commit `6297450` on Intel Core i5-10400F, Windows 10 x64):
 
@@ -51,8 +51,8 @@ Reproduce: `python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --inc
 
 | Language / Toolchain | Cold Build | Binary Size | `sieve2m` | `splitmix20m` | `bytesum64m` | `sort200k`¹ | `matmul192` | `fib35`² | GeoMean vs Rust (`5*` / all-6) | GeoMean vs C++ (`5*` / all-6) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Axon v1.2.1 (`-O3`)** | **`16.0 ms`** | **`20.0 KB`** | **`1.08 ms`** | **`11.20 ms`** | **`3.77 ms`** | **`1.67 ms`** | **`0.63 ms`** | **`2.66 ms`** | **`1.96x` / `2.51x`** | **`3.81x` / `4.69x`** |
-| **Axon v1.2.1 (`-Os --strip`)** | **`16.2 ms`** | **`11.5 KB`** | `4.51 ms` | `20.36 ms` | **`3.74 ms`** | **`1.64 ms`** | `1.91 ms` | **`2.55 ms`** | **`1.05x` / `1.51x`** | **`2.04x` / `2.81x`** |
+| **Axon v1.2.2 (`-O3`)** | **`16.0 ms`** | **`20.0 KB`** | **`1.08 ms`** | **`11.20 ms`** | **`3.77 ms`** | **`1.67 ms`** | **`0.63 ms`** | **`2.66 ms`** | **`1.96x` / `2.51x`** | **`3.81x` / `4.69x`** |
+| **Axon v1.2.2 (`-Os --strip`)** | **`16.2 ms`** | **`11.5 KB`** | `4.51 ms` | `20.36 ms` | **`3.74 ms`** | **`1.64 ms`** | `1.91 ms` | **`2.55 ms`** | **`1.05x` / `1.51x`** | **`2.04x` / `2.81x`** |
 | **Rust 1.100 (`-O3 native`)** | `435.6 ms` | `165.5 KB` | `3.87 ms` | `11.43 ms` | `6.06 ms` | `2.94 ms` | `1.78 ms` | `22.74 ms` | `1.00x` / `1.00x` | `1.94x` / `1.87x` |
 | **C++20 (`MSVC /O2 AVX2`)** | `3,096.7 ms` | `156.0 KB` | `3.72 ms` | `17.24 ms` | `12.18 ms` | `12.41 ms` | `3.95 ms` | `35.41 ms` | `0.52x` / `0.54x` | `1.00x` / `1.00x` |
 | **Go 1.26.4** | `378.4 ms` | `1,659.0 KB` | `6.83 ms` | `41.00 ms` | `36.00 ms` | `13.00 ms` | `5.00 ms` | `43.59 ms` | `0.29x` / `0.32x` | `0.57x` / `0.60x` |

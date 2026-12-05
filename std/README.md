@@ -1,6 +1,6 @@
 # Axon Pure Standard Library (`std/`)
 
-`229` pure-Axon modules (`139,909` LOC): `179` core modules at `std/*.ax` plus `50` Python-ecosystem modules under `std/py/*.ax`.
+`229` pure-Axon modules (`142,491` LOC): `179` core modules at `std/*.ax` plus `50` Python-ecosystem modules under `std/py/*.ax`.
 
 Public import paths (`use std::<module>` and `use std::py::<module>`) stay flat and backward-compatible. Use `axc doc std` for live generated signatures, or see [`docs/STDLIB_ARCHITECTURE.md`](../docs/STDLIB_ARCHITECTURE.md) and [`docs/specs/PY50_CATALOG.md`](../docs/specs/PY50_CATALOG.md).
 

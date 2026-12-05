@@ -85,6 +85,11 @@ def check_version_parity() -> str:
     if scoop_ver != ver:
         err(f"Version mismatch: packaging/scoop/axon.json ({scoop_ver}) != axon.toml ({ver})")
 
+    for ed_rel in ("editors/vscode-axon/package.json", "editors/tree-sitter-axon/package.json"):
+        ed_ver = json.loads((ROOT / ed_rel).read_text(encoding="utf-8")).get("version")
+        if ed_ver != ver:
+            err(f"Version mismatch: {ed_rel} ({ed_ver}) != axon.toml ({ver})")
+
     patterns = [
         ("install.sh", rf'AXON_VERSION="\$\{{AXON_VERSION:-{re.escape(ver)}\}}"'),
         ("install.ps1", rf'\$Version\s*=\s*"{re.escape(ver)}"'),

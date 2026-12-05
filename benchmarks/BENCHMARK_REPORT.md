@@ -1,6 +1,6 @@
-# Axon v1.2.1 Multi-Language Benchmark Report (Wave 5)
+# Axon v1.2.2 Multi-Language Benchmark Report (Wave 5)
 
-Strict, reproducible cross-language benchmark comparing **Axon v1.2.1 (Wave 5)** against **C / C++20 (MSVC `/O2 /arch:AVX2`)**, **Rust 1.100 (`-C opt-level=3 -C target-cpu=native`)**, **Go 1.26**, **C# (.NET 10)**, **Java 21 LTS**, **Node.js (V8)**, **Bun (JSC)**, and **Python 3**.
+Strict, reproducible cross-language benchmark comparing **Axon v1.2.2 (Wave 5)** against **C / C++20 (MSVC `/O2 /arch:AVX2`)**, **Rust 1.100 (`-C opt-level=3 -C target-cpu=native`)**, **Go 1.26**, **C# (.NET 10)**, **Java 21 LTS**, **Node.js (V8)**, **Bun (JSC)**, and **Python 3**.
 
 ## Methodology & Fairness Rules
 
@@ -22,7 +22,7 @@ Strict, reproducible cross-language benchmark comparing **Axon v1.2.1 (Wave 5)**
 
 - **CPU**: `Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz` (6C/12T Comet Lake, AVX2 + FMA3, L1D 32 KB / L2 256 KB / L3 12 MB)
 - **OS**: `Windows-10-10.0.19044-SP0` (`AMD64`)
-- **Axon**: `axc v1.2.1` (Wave 5, 3-stage bit-exact self-bootstrapped), `-O3` and `-Os --strip`
+- **Axon**: `axc v1.2.2` (Wave 5, 3-stage bit-exact self-bootstrapped), `-O3` and `-Os --strip`
 - **C / C++20**: `MSVC 19.51.36247 for x64` (`cl /O2 /EHsc /std:c++20 /arch:AVX2`)
 - **Rust**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` (`-C opt-level=3 -C target-cpu=native -C strip=symbols`)
 - **Go**: `go1.26.4 windows/amd64` (`-ldflags="-s -w"`)
@@ -69,7 +69,7 @@ Reproduce: `python benchmarks/suite_hard/run_hard_benchmarks.py` (1 warmup + 5 i
 
 | Language / Runtime | `nbody` | `matmul64` | `arx` | `dijkstra` | `knapsack` | `hashmap` | GeoMean vs Rust | GeoMean vs C |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Axon v1.2.1 (`-O3`, `21.0 KB`, `15 ms` build)** | **`1.87 ms`** | **`0.28 ms`** | **`6.03 ms`** | **`0.82 ms`** | **`0.50 ms`** | **`4.48 ms`** | **`2.25x`** | **`2.91x`** |
+| **Axon v1.2.2 (`-O3`, `21.0 KB`, `15 ms` build)** | **`1.87 ms`** | **`0.28 ms`** | **`6.03 ms`** | **`0.82 ms`** | **`0.50 ms`** | **`4.48 ms`** | **`2.25x`** | **`2.91x`** |
 | **Rust (`rustc -O3 native`)** | `9.21 ms` | `1.09 ms` | `6.05 ms` | `0.88 ms` | `2.12 ms` | `6.67 ms` | `1.00x` | `1.29x` |
 | **C (`MSVC /O2 AVX2`)** | `9.44 ms` | `3.38 ms` | `6.11 ms` | `1.33 ms` | `2.14 ms` | `6.34 ms` | `0.77x` | `1.00x` |
 | **Go 1.26** | `16.55 ms` | `4.13 ms` | `5.84 ms` | `1.51 ms` | `2.51 ms` | `7.00 ms` | `0.64x` | `0.83x` |
@@ -83,8 +83,8 @@ Reproduce: `python benchmarks/suite_hard/run_hard_benchmarks.py` (1 warmup + 5 i
 
 ## 3. Production 30-Workload Suite (`benchmarks/suite_30`, `n = 5` Median vs C MSVC)
 
-- **Axon v1.2.1 (`-O3`) vs C (`MSVC /O2 /arch:AVX2`)**: **30 / 30 wins** (`100%` sweep, min **`1.20x`** on `b11` HTML5 DOM+CSS+Flexbox `5.18 ms` vs C `6.20 ms`, max **`70.86x`** on `b25` A* `5.09 ms` vs `360.66 ms`), **`8.61x` GeoMean** speedup (up from `7.39x` in Wave 4), **`79.28 ms` total** vs **`1358.22 ms`** (**`17.13x`** aggregate speedup, down from `100.12 ms` in Wave 4), **30/30 bit-exact checksums**, and **`leaks: 0`**.
-- **Axon v1.2.1 (`-Os --strip`, `527 KB`)**: **`84.74 ms`** total (also wins 30/30 vs C MSVC with identical checksums and `leaks: 0`).
+- **Axon v1.2.2 (`-O3`) vs C (`MSVC /O2 /arch:AVX2`)**: **30 / 30 wins** (`100%` sweep, min **`1.20x`** on `b11` HTML5 DOM+CSS+Flexbox `5.18 ms` vs C `6.20 ms`, max **`70.86x`** on `b25` A* `5.09 ms` vs `360.66 ms`), **`8.61x` GeoMean** speedup (up from `7.39x` in Wave 4), **`79.28 ms` total** vs **`1358.22 ms`** (**`17.13x`** aggregate speedup, down from `100.12 ms` in Wave 4), **30/30 bit-exact checksums**, and **`leaks: 0`**.
+- **Axon v1.2.2 (`-Os --strip`, `527 KB`)**: **`84.74 ms`** total (also wins 30/30 vs C MSVC with identical checksums and `leaks: 0`).
 
 ---
 

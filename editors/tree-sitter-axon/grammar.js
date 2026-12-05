@@ -1,5 +1,5 @@
 /**
- * Official Tree-sitter Grammar for the Axon Programming Language (v1.2.1)
+ * Official Tree-sitter Grammar for the Axon Programming Language (v1.2.2)
  * Enables syntax highlighting on GitHub Linguist, Neovim, Zed, Helix, and Emacs.
  */
 module.exports = grammar({

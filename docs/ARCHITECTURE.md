@@ -1,12 +1,12 @@
-# Axon Repository & Compiler Architecture (`v1.2.1`)
+# Axon Repository & Compiler Architecture (`v1.2.2`)
 
 ## Top-Level Layout
 
 ```text
 .
-├── compiler/        # Self-hosted pure-Axon compiler (71 files, 111,445 LOC, 9 subsystems, max <= 4.3k LOC/file)
-├── std/             # Pure-Axon standard library (229 modules: 179 core + 50 std/py, 140,182 LOC)
-├── tests/           # Compiler & runtime verification (168 pass, 167 fail_compile, wasm, audit, fixtures)
+├── compiler/        # Self-hosted pure-Axon compiler (74 files, 117,596 LOC, 9 subsystems, max <= 4.3k LOC/file)
+├── std/             # Pure-Axon standard library (229 modules: 179 core + 50 std/py, 142,491 LOC)
+├── tests/           # Compiler & runtime verification (171 pass, 172 fail_compile, wasm, audit, fixtures)
 ├── benchmarks/      # Reproducible multi-language & ecosystem benchmark suites (7 suites)
 ├── examples/        # Runnable demos organized by domain (hello.ax, basics, ui, systems, integrations)
 ├── tools/           # Self-hosted verification gates (verify_gate, alive_check, check_repo_hygiene, packaging)
@@ -26,9 +26,9 @@ Source (.ax/.h)
   │
   ▼  1. compiler/frontend/     ast, diagnostics, lexer, parser_{expr,stmt}, parser, syntax_v2, polyglot_lower, c_import, comptime
   ▼  2. compiler/sema/         generics, effects, effect_lower, types, expr_check, perceus, smt, typestate, pass_registry
-  ▼  3. compiler/middle/       axir_opt, mir, mir_egraph, mir_regalloc, autodiff_{fwd,rev,gpu}, async_sm, multiversion, pgo_bolt
+  ▼  3. compiler/middle/       axir_opt, mir, mir_opt, mir_egraph, mir_regalloc, autodiff_{fwd,rev,gpu}, async_sm, multiversion, pgo_bolt
   ▼  4. compiler/codegen/      x86_asm, runtime_{core,ai_simd}, intrinsics_{domain,core}, calls,
-  │                            x86_64/{reg_scan,expr,stmt,loops_simd,loops_opt,driver}, arm64, arm64_peephole, rv64, mc_*
+  │                            x86_64/{reg_scan,expr,stmt,loops_simd,loops_opt,driver}, mir_x86_64, mir_arm64, arm64, arm64_peephole, rv64, mc_*
   │     compiler/backend/      gpu_abi_gate, gpu_tile, gpu_metal_wgsl, gpu_spirv, gpu_spirv_simd, gpu_ptx, wasm_runtime, wasm, wasm_selfhost
   ▼  5. compiler/linker/       pe (Win64 PE32+/COFF), unix_bare (ELF64 Static-PIE/Mach-O/Multiboot2), debug_info (DWARF5/PDB)
   │

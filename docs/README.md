@@ -1,4 +1,4 @@
-# Axon Documentation Index (`v1.2.1`)
+# Axon Documentation Index (`v1.2.2`)
 
 Canonical engineering documentation for the Axon programming language (`.ax`), self-hosted 9-subsystem compiler ([`compiler/`](../compiler/README.md)), and pure-Axon standard library ([`std/`](../std/README.md)).
 

@@ -1,4 +1,4 @@
-# Axon v1.2.1 — WebAssembly 2.0 Studio Demo
+# Axon v1.2.2 — WebAssembly 2.0 Studio Demo
 
 Zero-LLVM, zero-Emscripten, zero-Binaryen interactive showcase compiled 100% directly from pure Axon (`.ax`) to W3C WebAssembly 2.0.
 

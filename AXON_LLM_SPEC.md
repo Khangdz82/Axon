@@ -1,4 +1,4 @@
-# Axon v1.2.1 Compact Language Specification (`AXON_LLM_SPEC.md`)
+# Axon v1.2.2 Compact Language Specification (`AXON_LLM_SPEC.md`)
 
 Axon (`.ax`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native systems & data-science language featuring **Axon Flow Syntax** (cleaner and easier to learn than Python, yet uniquely Axon), sub-millisecond static verification (`axc check --json <file.ax>`), a **143-module (`3,208`-API) pure-Axon standard library**, and an embedded JSON-RPC 2.0 MCP server (`axc mcp`).
 

@@ -1,4 +1,4 @@
-// Auto-generated TypeScript declarations by Axon v1.2.1 (`--emit-js`)
+// Auto-generated TypeScript declarations by Axon v1.2.2 (`--emit-js`)
 
 export interface AxonWasmOptions {
   memory?: WebAssembly.Memory;

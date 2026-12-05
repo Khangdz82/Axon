@@ -1,4 +1,4 @@
-# Axon `v1.2.1` 143-Module Ecosystem Mapping (`references/stdlib_map_143.md`)
+# Axon `v1.2.2` 143-Module Ecosystem Mapping (`references/stdlib_map_143.md`)
 
 Complete 1-to-1 lookup from **Python, Rust, C/C++, Go, Java, TypeScript/Node.js, and systems libraries** to Axon's **143 native `std/*.ax` modules** (`0` external C/Python fallbacks allowed).
 
