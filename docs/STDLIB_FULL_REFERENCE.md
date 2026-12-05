@@ -337,7 +337,7 @@ show `CRDT GCounter merged = {gcounter_value(merged)}`  // max(5,3) + max(0,9) =
 use std.{ui, gui}
 
 // Build a < 12 MB native Direct2D HTML5 + Tailwind + JS desktop window (zero Electron!)
-// See full interactive dashboard in `examples/antigravity_ui.ax` and `examples/responsive_dashboard.ax`.
+// See full interactive dashboard in `examples/ui/antigravity_ui.ax` and `examples/ui/responsive_dashboard.ax`.
 ```
 
 ---

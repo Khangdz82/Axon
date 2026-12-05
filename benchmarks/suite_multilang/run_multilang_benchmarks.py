@@ -47,65 +47,65 @@ def main():
     msvc_env = capture_vcvars_env(vcvars)
     out_c = None
     if msvc_env:
-        if run_command(["cl", "/O2", "/arch:AVX2", "/nologo", "examples\\bench_multilang\\c_bench.c", "/Fe:examples\\bench_multilang\\c_bench.exe"], env=msvc_env) is not None:
-            out_c = run_command(["examples\\bench_multilang\\c_bench.exe"])
+        if run_command(["cl", "/O2", "/arch:AVX2", "/nologo", "benchmarks\\suite_multilang\\c_bench.c", "/Fe:benchmarks\\suite_multilang\\c_bench.exe"], env=msvc_env) is not None:
+            out_c = run_command(["benchmarks\\suite_multilang\\c_bench.exe"])
     data_c = extract_json(out_c) if out_c else None
     if data_c: results.append(data_c)
 
     # 2. Rust
     print("[2/9] Compiling and running Rust (rustc -C opt-level=3)...")
-    cmd_rust_compile = ["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "examples/bench_multilang/rust_bench.rs", "-o", "examples/bench_multilang/rust_bench.exe"]
+    cmd_rust_compile = ["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "benchmarks/suite_multilang/rust_bench.rs", "-o", "benchmarks/suite_multilang/rust_bench.exe"]
     run_command(cmd_rust_compile)
-    out_rust = run_command(["examples/bench_multilang/rust_bench.exe"])
+    out_rust = run_command(["benchmarks/suite_multilang/rust_bench.exe"])
     data_rust = extract_json(out_rust) if out_rust else None
     if data_rust: results.append(data_rust)
 
     # 3. Go
     print("[3/9] Running Go (go 1.26)...")
-    out_go = run_command(["go", "run", "examples/bench_multilang/go_bench.go"])
+    out_go = run_command(["go", "run", "benchmarks/suite_multilang/go_bench.go"])
     data_go = extract_json(out_go) if out_go else None
     if data_go: results.append(data_go)
 
     # 4. Java
     print("[4/9] Compiling and running Java (JDK 21 LTS)...")
     import shutil
-    javac = r"G:\RE\tools\jdk-21.0.13+9\bin\javac.EXE"
-    java = r"G:\RE\tools\jdk-21.0.13+9\bin\java.EXE"
+    javac = shutil.which("javac") or "javac"
+    java = shutil.which("java") or "java"
     if not os.path.exists(javac):
         javac = shutil.which("javac") or javac
         java = shutil.which("java") or java
-    run_command([javac, "-d", "examples/bench_multilang", "examples/bench_multilang/java_bench/Main.java"])
-    out_java = run_command([java, "-cp", "examples/bench_multilang", "java_bench.Main"])
+    run_command([javac, "-d", "benchmarks/suite_multilang", "benchmarks/suite_multilang/java_bench/Main.java"])
+    out_java = run_command([java, "-cp", "benchmarks/suite_multilang", "java_bench.Main"])
     data_java = extract_json(out_java) if out_java else None
     if data_java: results.append(data_java)
 
     # 5. C# (.NET 10)
     print("[5/9] Compiling and running C# (.NET 10 Release)...")
-    out_cs = run_command(["dotnet", "run", "--project", "examples/bench_multilang/cs_bench", "-c", "Release"])
+    out_cs = run_command(["dotnet", "run", "--project", "benchmarks/suite_multilang/cs_bench", "-c", "Release"])
     data_cs = extract_json(out_cs) if out_cs else None
     if data_cs: results.append(data_cs)
 
     # 6. Node.js
     print("[6/9] Running JavaScript on Node.js (v24 V8)...")
-    out_node = run_command(["node", "examples/bench_multilang/js_bench.js"])
+    out_node = run_command(["node", "benchmarks/suite_multilang/js_bench.js"])
     data_node = extract_json(out_node) if out_node else None
     if data_node: results.append(data_node)
 
     # 7. Bun
     print("[7/9] Running JavaScript on Bun (1.4 JSC)...")
-    out_bun = run_command(["bun", "examples/bench_multilang/js_bench.js"])
+    out_bun = run_command(["bun", "benchmarks/suite_multilang/js_bench.js"])
     data_bun = extract_json(out_bun) if out_bun else None
     if data_bun: results.append(data_bun)
 
     # 8. Python
     print("[8/9] Running Python (CPython 3.11)...")
-    out_py = run_command(["python", "examples/bench_multilang/python_bench.py"])
+    out_py = run_command(["python", "benchmarks/suite_multilang/python_bench.py"])
     data_py = extract_json(out_py) if out_py else None
     if data_py: results.append(data_py)
 
     # 9. Axon
     print("[9/9] Running Axon (v8.0 Native Zero-GC)...")
-    out_axon = run_command([".\\bin\\axc.exe", "run", "examples/bench_multilang/axon_bench.ax"])
+    out_axon = run_command([".\\bin\\axc.exe", "run", "benchmarks/suite_multilang/axon_bench.ax"])
     data_axon = extract_json(out_axon) if out_axon else None
     if data_axon: results.append(data_axon)
 
@@ -155,7 +155,7 @@ def main():
             print(row)
 
     # Write summary JSON for reporting
-    with open("examples/bench_multilang/results.json", "w") as fp:
+    with open("benchmarks/suite_multilang/results.json", "w") as fp:
         json.dump(results, fp, indent=2)
 
 if __name__ == "__main__":

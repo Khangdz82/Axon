@@ -15,7 +15,7 @@ Strict, reproducible cross-language benchmark comparing **Axon v1.2.1 (Wave 5)**
      - **Pure-Axon Stdlib Fastpaths**: Zero-`inf`-init / power-of-2 / unrolled-4-dir A* (`b25`: `6.85 -> 5.09 ms`), single-pass `v2_rot` & direct Horner `g2_cos` (`b10`: `4.77 -> 3.14 ms`), zero-spill DDA fastpath (`b26`), hoisted `u32` bitmap text rasterizer (`b07`: `2.91 -> 1.62 ms`), compact `ui_spring_step` (`b14`: `3.03 -> 2.80 ms`), and contiguous 16-qword `html_alloc_node` (`b11`: `5.39 -> 5.18 ms`).
    - **Wave 4**: Polyhedral L1D `24 KB` cache-strip loop tiling (`sieve2m`), Newton's 3rd Law symmetric pairwise N-Body with 12-pair exact unsigned aliasing proof (`nbody` `1.87 ms`), `mc_peephole` SIB/heap-store cache preservation, nested-loop 64-bit constant hoisting (`hashmap`), 10-class zero-atomic O(1) slab freelist up to 64 KB, and 0-alloc HTML5/CSS3 matching.
    - **Safety Invariants Preserved**: Full `--shield`, Perceus 0-GC (`leaks = 0`), `--strict-seh` (`0` under-described S1 prologues across 7/7 binaries), `Alive2-lite` (`7/7` modes), `AxSmith` (`50/50 × 6 = 300/300` differential programs), 3-stage bit-exact self-bootstrap (`0` MIR errors across 2,404 fns / 509,389 SSA insts), and exact OOB/NULL traps (`exit 101`).
-4. **Statistical Rigor**: `1` warmup discard + `n = 7` independent OS process invocations per target (`fair_suite`, recording median/min/p95/stdev in [`results_fair.json`](fair_suite/results_fair.json)) and `1` warmup + `n = 5` median (`bench_hard`, [`results_hard.json`](../examples/bench_hard/results_hard.json), and `bench_30`); cold build latency = median of `3` clean builds.
+4. **Statistical Rigor**: `1` warmup discard + `n = 7` independent OS process invocations per target (`fair_suite`, recording median/min/p95/stdev in [`results_fair.json`](fair_suite/results_fair.json)) and `1` warmup + `n = 5` median (`bench_hard`, [`results_hard.json`](../benchmarks/suite_hard/results_hard.json), and `bench_30`); cold build latency = median of `3` clean builds.
 5. **Transparent Aggregation**: Reports Geometric Mean speedup against both **C/C++20** and **Rust (`-O3 native`)** across **all 6 workloads** AND across the **5 non-recursive workloads** (`excluding fib35`).
 
 ### Environment & Toolchains
@@ -63,9 +63,9 @@ Reproduce: `python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --inc
 
 ---
 
-## 2. Algorithmic Stress Suite (`examples/bench_hard`, 7 Languages, `n = 5` Median)
+## 2. Algorithmic Stress Suite (`benchmarks/suite_hard`, 7 Languages, `n = 5` Median)
 
-Reproduce: `python examples/bench_hard/run_hard_benchmarks.py` (1 warmup + 5 independent trials median; C built with `MSVC /O2 /arch:AVX2`, Rust built with `-C opt-level=3 -C target-cpu=native`; all 6 checksums verified bit-identical across all 7 languages: `[9920, 2273, 1344114536, 1000006105906, 39726, 60001700000]`).
+Reproduce: `python benchmarks/suite_hard/run_hard_benchmarks.py` (1 warmup + 5 independent trials median; C built with `MSVC /O2 /arch:AVX2`, Rust built with `-C opt-level=3 -C target-cpu=native`; all 6 checksums verified bit-identical across all 7 languages: `[9920, 2273, 1344114536, 1000006105906, 39726, 60001700000]`).
 
 | Language / Runtime | `nbody` | `matmul64` | `arx` | `dijkstra` | `knapsack` | `hashmap` | GeoMean vs Rust | GeoMean vs C |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -81,7 +81,7 @@ Reproduce: `python examples/bench_hard/run_hard_benchmarks.py` (1 warmup + 5 ind
 
 ---
 
-## 3. Production 30-Workload Suite (`examples/bench_30_suite`, `n = 5` Median vs C MSVC)
+## 3. Production 30-Workload Suite (`benchmarks/suite_30`, `n = 5` Median vs C MSVC)
 
 - **Axon v1.2.1 (`-O3`) vs C (`MSVC /O2 /arch:AVX2`)**: **30 / 30 wins** (`100%` sweep, min **`1.20x`** on `b11` HTML5 DOM+CSS+Flexbox `5.18 ms` vs C `6.20 ms`, max **`70.86x`** on `b25` A* `5.09 ms` vs `360.66 ms`), **`8.61x` GeoMean** speedup (up from `7.39x` in Wave 4), **`79.28 ms` total** vs **`1358.22 ms`** (**`17.13x`** aggregate speedup, down from `100.12 ms` in Wave 4), **30/30 bit-exact checksums**, and **`leaks: 0`**.
 - **Axon v1.2.1 (`-Os --strip`, `527 KB`)**: **`84.74 ms`** total (also wins 30/30 vs C MSVC with identical checksums and `leaks: 0`).

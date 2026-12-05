@@ -467,7 +467,7 @@ show to_json(Event(FACT6, "ready"))   // Zero-reflection compile-time JSON!
 
 ## Chapter 21: Native Desktop GUI (Photon-D2D & WebView), 2D/3D Games & Hardware (23 Modules)
 `use std.{photon, ui, gui, html, css, ui_tailwind, ui_layout, ui_render, ui_js, ui_signal, webview, game, game2d, game3d, game_ecs, game_physics, game_render, math3d, audio, kernel, ring_bridge, iot, semiconductor}`
-- Build `< 12 MB` RAM HiDPI Direct2D desktop apps in pure HTML5 + CSS3 + Tailwind + JS (`photon`, `ui`, `gui`, `examples/antigravity_ui.ax`) or launch ultra-lean Chromium WebView (`webview`).
+- Build `< 12 MB` RAM HiDPI Direct2D desktop apps in pure HTML5 + CSS3 + Tailwind + JS (`photon`, `ui`, `gui`, `examples/ui/antigravity_ui.ax`) or launch ultra-lean Chromium WebView (`webview`).
 - Build SoA SIMD 2D/3D games with ECS, rigid-body physics, `vec3`/`vec4`/`quat`/`mat4`, and WASAPI audio (`game*`, `math3d`, `audio`), or program Ring-0/MMIO/IoT/semiconductor hardware (`kernel`, `ring_bridge`, `iot`, `semiconductor`).
 
 ## Chapter 22: AI, LLM Inference, CUDA GPU, Quantization & Agent Harness (25 Modules)
@@ -498,9 +498,9 @@ show to_json(Event(FACT6, "ready"))   // Zero-reflection compile-time JSON!
 
 ## Appendix C: 4-Week Mastery Roadmap & Full 143-Module Reference Link
 
-1. **Week 1 (Core Flow Syntax):** Run `examples/flow_syntax_showcase.ax`; master `:=`/`var`, `data`, `enum`, `fn =>`, `when`, `guard`, `1..=n`, `step`/`down`, `repeat`, `[...]`, `|>`, `T ! E`, and build a CLI tool using `std.{fs, cli, str, fmt}`.
+1. **Week 1 (Core Flow Syntax):** Run `examples/basics/flow_syntax_showcase.ax`; master `:=`/`var`, `data`, `enum`, `fn =>`, `when`, `guard`, `1..=n`, `step`/`down`, `repeat`, `[...]`, `|>`, `T ! E`, and build a CLI tool using `std.{fs, cli, str, fmt}`.
 2. **Week 2 (Perceus 0-GC, Containers & Algorithms):** Master `move`, `std.ds`, `std.algo`, `std.graph`, Generics (`std.vec`), and `Table[T]` SIMD loops.
-3. **Week 3 (Web, Databases, Security & Native GUI):** Build an HTTP + SQLite/Postgres + JWT service (`std.{net, web, sqlite, postgres, jwt, url}`), run `std.sec_test`, and build a `< 12 MB` Photon-D2D desktop app (`examples/antigravity_ui.ax`).
+3. **Week 3 (Web, Databases, Security & Native GUI):** Build an HTTP + SQLite/Postgres + JWT service (`std.{net, web, sqlite, postgres, jwt, url}`), run `std.sec_test`, and build a `< 12 MB` Photon-D2D desktop app (`examples/ui/antigravity_ui.ax`).
 4. **Week 4 (Data Science, AI/LLM, GPU & Hardened Shipping):** Analyze data with `std.{dataframe, stats, linalg, ml}`, explore `std.{ai_gguf, cuda, ai_harness, mcp}`, benchmark with `std.bench`, and ship `-O3 --shield --emit-map` binaries across 11 targets.
 
 > **Full 143-Module / 3,208-API Alphabetical & Domain Reference:** [**`docs/STDLIB_FULL_REFERENCE.md`**](../STDLIB_FULL_REFERENCE.md).

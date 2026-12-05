@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Axon v1.0.0 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
-(`examples/bench_30_suite/run_30_benchmarks.py`)
+(`benchmarks/suite_30/run_30_benchmarks.py`)
 
 Compiles `axon_bench_30.ax` and `bench_30_c.c` to native standalone executables,
 verifies deterministic checksums and 0 memory leaks across all 30 scenarios

@@ -798,7 +798,7 @@ sqlite_close(db)
 ## Bài 21: Nhóm Desktop GUI Native (Photon-D2D & WebView) & Game 2D/3D + Phần Cứng
 **23 modules:**
 - **Desktop GUI (11 modules):** `std.{photon, ui, gui, html, css, ui_tailwind, ui_layout, ui_render, ui_js, ui_signal, webview}`
-  - **Photon-D2D (`std.ui` + `std.gui` + `std.photon`):** Ứng dụng desktop thuần HTML5 + CSS3 + Tailwind + JS với tăng tốc phần cứng Direct2D HiDPI, tốn **< 12 MB RAM**, **0 Electron / 0 WebView**! Xem mẫu hoàn chỉnh tại [`examples/antigravity_ui.ax`](../../examples/antigravity_ui.ax) và [`examples/responsive_dashboard.ax`](../../examples/responsive_dashboard.ax).
+  - **Photon-D2D (`std.ui` + `std.gui` + `std.photon`):** Ứng dụng desktop thuần HTML5 + CSS3 + Tailwind + JS với tăng tốc phần cứng Direct2D HiDPI, tốn **< 12 MB RAM**, **0 Electron / 0 WebView**! Xem mẫu hoàn chỉnh tại [`examples/ui/antigravity_ui.ax`](../../examples/ui/antigravity_ui.ax) và [`examples/ui/responsive_dashboard.ax`](../../examples/ui/responsive_dashboard.ax).
   - **WebView (`std.webview`):** Host Chromium/Edge nhẹ gọn khi cần đầy đủ chuẩn trình duyệt.
 - **Game Engine & Audio (8 modules):** `std.{game, game2d, game3d, game_ecs, game_physics, game_render, math3d, audio}` — ECS hướng dữ liệu, vật lý vật rắn, toán học 3D SIMD (`vec3`, `vec4`, `quat`, `mat4`), âm thanh WASAPI.
 - **Hệ điều hành, IoT & Bán dẫn (4 modules):** `std.{kernel, ring_bridge, iot, semiconductor}` — thanh ghi Ring-0/MMIO, cầu nối giao tiếp, mô phỏng mạch/IoT.
@@ -849,11 +849,11 @@ sqlite_close(db)
 ## Phụ Lục C: Lộ Trình Tự Học Chuẩn 4 Tuần & Bảng Liên Kết Đủ 143 Module
 
 - **Tuần 1 — Thành thạo Cú Pháp Thuần Axon Flow (Bài 1–8):**
-  Chạy `examples/flow_syntax_showcase.ax`, luyện `:=`/`var`, `data`, `enum`, `fn =>`, `when`, `guard`, `1..=n`, `step`/`down`, `repeat`, `[...]`, `|>`, `T ! E`. Làm bài tập CLI bằng `std.{fs, cli, str, fmt}`.
+  Chạy `examples/basics/flow_syntax_showcase.ax`, luyện `:=`/`var`, `data`, `enum`, `fn =>`, `when`, `guard`, `1..=n`, `step`/`down`, `repeat`, `[...]`, `|>`, `T ! E`. Làm bài tập CLI bằng `std.{fs, cli, str, fmt}`.
 - **Tuần 2 — Perceus 0-GC, Containers & Thuật Toán (Bài 9–11, 15–17):**
   Làm chủ `move`, `ByteBuf`/`IntBuf`, `std.ds` (`DynIntVec`, `StrMap`), `std.algo` (`sort_i64`, `heap`, `dsu`), `std.graph` (`graph_dijkstra`), Generics `std.vec`, và `Table[T]` SIMD.
 - **Tuần 3 — Full-Stack Web, Database, Security & Desktop GUI (Bài 12–13, 19–21):**
-  Dựng REST API + SQLite/PostgreSQL + JWT + SSRF guard (`std.{net, web, sqlite, postgres, jwt, url}`), kiểm thử bảo mật bằng `std.sec_test`, và dựng app Desktop `< 12 MB` bằng Photon-D2D (`examples/antigravity_ui.ax`).
+  Dựng REST API + SQLite/PostgreSQL + JWT + SSRF guard (`std.{net, web, sqlite, postgres, jwt, url}`), kiểm thử bảo mật bằng `std.sec_test`, và dựng app Desktop `< 12 MB` bằng Photon-D2D (`examples/ui/antigravity_ui.ax`).
 - **Tuần 4 — Data Science, AI/LLM, GPU & Production Ship (Bài 14, 18, 22):**
   Xử lý bảng dữ liệu với `std.{dataframe, stats, linalg, ml}`, chạy AI/CUDA/Agent (`std.{ai_gguf, cuda, ai_harness, mcp}`), đo hiệu năng bằng `std.bench`, và phát hành binary cứng hóa bằng `axc build -O3 --shield --emit-map`.
 

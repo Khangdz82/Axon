@@ -273,7 +273,7 @@ fn main() -> i32 {
 
 Build crisp `< 12 MB` RAM native desktop apps using Direct2D Hardware Acceleration (`Photon-D2D v2`) with **zero Electron/WebView bloat**:
 - Supports Flexbox, Grid, `border-radius`, `linear-gradient(...)`, multi-layer `box-shadow`, `:hover`, `:focus`, `:active`, smooth 60 FPS mouse-wheel inertia, live `<input>` editing, and embedded `<script>` JS (`let`/`const`, `if`/`else`, `while`, `setText`, `getValue`, `addClass`, `removeClass`, `toggleClass`).
-- Run [`examples/antigravity_ui.ax`](../examples/antigravity_ui.ax) (`.\bin\axc.exe run examples/antigravity_ui.ax`) for a complete showcase dashboard!
+- Run [`examples/ui/antigravity_ui.ax`](../examples/ui/antigravity_ui.ax) (`.\bin\axc.exe run examples/ui/antigravity_ui.ax`) for a complete showcase dashboard!
 
 ---
 
@@ -299,5 +299,5 @@ Axon's `x86-64` backend automatically vectorizes pure `for i in 0..n` reductions
 3. **Day 3:** Sort, search, and traverse graphs with `std::algo` (`sort_i64`, `heap_kv_new`, `dsu_new`) and `std::graph` (`graph_dijkstra`, `graph_toposort`).
 4. **Day 4:** Build a CLI tool with `std::cli`, `std::fs` (`fs_atomic_write`, `fs_list_dir`), `std::json`, and `std::fmt`.
 5. **Day 5:** Build a REST + WebSocket microservice with `std::net`, `std::web`, `std::jwt`, `std::ws`, and `std::sqlite`.
-6. **Day 6:** Build a native dark-mode desktop app in HTML/Tailwind/JS with `std::ui` & `std::gui` (study `examples/antigravity_ui.ax`).
+6. **Day 6:** Build a native dark-mode desktop app in HTML/Tailwind/JS with `std::ui` & `std::gui` (study `examples/ui/antigravity_ui.ax`).
 7. **Day 7:** Profile a compute/AI kernel with `std::bench`, `Table[T]`, and `std::ai_math`, then ship a hardened `--shield` binary!

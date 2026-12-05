@@ -8,7 +8,7 @@ All published performance numbers in this repository are generated from reproduc
 | :--- | :--- | :--- | :--- |
 | **Fair Suite (9 Languages)** | [`fair_suite/`](fair_suite/) | [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) · [`fair_suite/results_fair.json`](fair_suite/results_fair.json) | Safe-vs-safe idiomatic comparison across Axon, C++20, Rust, Go, C#, Java, Node.js, Bun, and Python |
 | **PY50 Ecosystem Parity** | [`py50_bench/`](py50_bench/) | [`docs/PY50_BENCHMARK_REPORT.md`](../docs/PY50_BENCHMARK_REPORT.md) | 16 pure-Axon `std/py/*` workloads vs Python 3.11 + C/C++/Cython/oneDNN extensions |
-| **Algorithmic Stress (`bench_hard`)** | [`examples/bench_hard/`](../examples/bench_hard/) | [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) · [`examples/bench_hard/results_hard.json`](../examples/bench_hard/results_hard.json) | Low-level systems stress suite (see transparency disclosure below) |
+| **Algorithmic Stress (`bench_hard`)** | [`benchmarks/suite_hard/`](../benchmarks/suite_hard/) | [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md) · [`benchmarks/suite_hard/results_hard.json`](../benchmarks/suite_hard/results_hard.json) | Low-level systems stress suite (see transparency disclosure below) |
 
 ## Statistical & Correctness Protocol
 
@@ -42,8 +42,8 @@ Benchmark consumers (especially compiler and systems engineers) should note the 
    - Accordingly, **`GeoMean (5 non-fib)`** (`sieve2m`, `splitmix20m`, `bytesum64m`, `sort200k`, `matmul192`) is always reported alongside all-6 workloads and should be treated as the primary non-recursive comparison.
 4. **`sieve2m` & `matmul192` — General Loop-Level Transformations:**
    - At `-O3`, `axc` applies polyhedral L1D `24 KB` cache-strip tiling to monotonic constant byte-marking loops (`sieve2m`) and `4×8` register-tiled AVX2 GEMM synthesis to triple-nested matrix-multiply loops (`matmul192`). Baseline Rust/MSVC builds do not auto-tile these loops without manual blocking or BLAS libraries.
-5. **`examples/bench_hard/` — `unsafe` vs Safe Containers:**
-   - Unlike `fair_suite`, `examples/bench_hard/axon_hard.ax` allocates raw aligned buffers inside `unsafe { ... }` blocks (`ptr_read_f64`/`ptr_write_f64`), whereas `examples/bench_hard/rust_hard.rs` uses safe bounds-checked `Vec<f64>`/`Vec<i64>`. `bench_hard` results are therefore kept separate from `fair_suite`'s safe-vs-safe claims.
+5. **`benchmarks/suite_hard/` — `unsafe` vs Safe Containers:**
+   - Unlike `fair_suite`, `benchmarks/suite_hard/axon_hard.ax` allocates raw aligned buffers inside `unsafe { ... }` blocks (`ptr_read_f64`/`ptr_write_f64`), whereas `benchmarks/suite_hard/rust_hard.rs` uses safe bounds-checked `Vec<f64>`/`Vec<i64>`. `bench_hard` results are therefore kept separate from `fair_suite`'s safe-vs-safe claims.
 6. **`py50_bench` — Mixed C/C++ Extension vs Pure-Python Baselines:**
    - Workloads `#1–#4` and `#6–#11` benchmark pure Axon against compiled native C/C++/Cython/oneDNN extensions (`collections`, `itertools`, `math.fsum`, `msgpack`, `scipy.*`, `scikit-learn` GBDT, `torch` oneDNN). Workloads `#5` and `#12–#16` benchmark pure Axon against pure-Python/mixed-Python libraries (`Jinja2`, `HNSW` Python reference, `Levenshtein` DP, `NLTK`, `NetworkX`, `Gymnasium`).
    - On multi-threaded Intel oneDNN Conv2D (`torch.nn.functional.conv2d`), PyTorch currently remains faster than Axon (`2.49 ms` vs `4.02 ms`, `0.6x`), reported openly with `EXACT` numerical parity.

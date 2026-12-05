@@ -129,7 +129,7 @@ pure_math  = { path = "packages/pure_math",  caps = [] }      # Pure computation
 trusted_io = { path = "packages/trusted_io", caps = ["fs"] }  # Explicitly granted filesystem access
 ```
 
-Verbatim compiler output from `./bin/axc.exe check examples/capability_sandbox_demo/blocked_supply_chain.ax`:
+Verbatim compiler output from `./bin/axc.exe check examples/systems/capability_sandbox_demo/blocked_supply_chain.ax`:
 
 ```text
 [SAFETY ERROR E0504] error[E0504]: Security/purity violation: ungranted package capability (`axon.toml`) or non-deterministic I/O inside `@frame_pure`
@@ -139,7 +139,7 @@ Verbatim compiler output from `./bin/axc.exe check examples/capability_sandbox_d
    |          ^~~~~~~~~~~~
    |
    = help: Grant explicit capability in `axon.toml` (e.g. `caps = ["fs"]`), or remove wall-clock/RNG/net/unsafe/external-FS calls from `@frame_pure`.
-Compilation aborted for `examples/capability_sandbox_demo/blocked_supply_chain.ax`
+Compilation aborted for `examples/systems/capability_sandbox_demo/blocked_supply_chain.ax`
 ```
 
 ---
@@ -149,19 +149,19 @@ Compilation aborted for `examples/capability_sandbox_demo/blocked_supply_chain.a
 ```powershell
 # Run examples directly in memory (zero temporary build files left behind)
 .\bin\axc.exe run examples/hello.ax
-.\bin\axc.exe run examples/flow_syntax_showcase.ax
+.\bin\axc.exe run examples/basics/flow_syntax_showcase.ax
 
 # Sub-millisecond static verification (types, Perceus 0-GC, taint, unsafe, capabilities)
-.\bin\axc.exe check --json examples/flow_syntax_showcase.ax
+.\bin\axc.exe check --json examples/basics/flow_syntax_showcase.ax
 
 # Built-in @test runner
 .\bin\axc.exe test tests/pass/75_axon_flow_easy_syntax.ax
 
 # Hardened production build (-O3, overflow/integrity --shield, debug info, symbol map)
-.\bin\axc.exe build examples/flow_syntax_showcase.ax -O3 --shield -g --emit-map -o app.exe
+.\bin\axc.exe build examples/basics/flow_syntax_showcase.ax -O3 --shield -g --emit-map -o app.exe
 
 # Native Python C-extension (.pyd / .so)
-.\bin\axc.exe build examples/python_bridge/fast_kernel.ax --py-ext -O3
+.\bin\axc.exe build examples/integrations/python_bridge/fast_kernel.ax --py-ext -O3
 ```
 
 | Command | Description |
