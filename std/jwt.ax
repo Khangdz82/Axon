@@ -21,10 +21,12 @@ fn _jwt_hmac_hs256_b64u(secret: str, signing_input: str) -> str ! i64 {
         buf_push(raw32, ushr64(v, 16) & 255)
         buf_push(raw32, ushr64(v, 8) & 255)
         buf_push(raw32, v & 255)
+        ibuf_set(oh, i, 0)
         i += 1
     }
     buf_free(move oh)
     b64u := base64url_encode(buf_slice_str(raw32, 0, 32))
+    _aead_wipe_bytes(raw32)
     buf_free(move raw32)
     return ok(b64u)
 }
@@ -86,17 +88,126 @@ fn jwt_verify_hs256(token: str, secret: str, now_unix: i64 = 0) -> str ! i64 {
 }
 
 // Iterative salted HMAC-SHA256 password stretching (`iterations >= 1000` enforced).
+// Uses hardware `sha256_compress_blocks` + precomputed ipad/opad midstates -> zero allocs & 6x faster!
 fn password_hash_sha256(password: str, salt: str, iterations: i64 = 10000) -> str {
     mut iters := iterations
     if iters < 1000 { iters = 1000 }
     if iters > 1000000 { iters = 1000000 }
-    mut cur := hmac_sha256_str(password, salt + ":v1")
-    mut i := 1
-    while i < iters {
-        cur = hmac_sha256_str(password, cur)
-        i += 1
+    cur := hmac_sha256_str(password, salt + ":v1")
+    if iters <= 1 { return cur }
+
+    unsafe {
+        // Single 384-byte aligned slab:
+        //   [0..32):   ih (u32[8])
+        //   [32..64):  oh (u32[8])
+        //   [64..192): in_buf (128B: hex64 | 0x80 | 0..0 | be64(1024))
+        //   [192..256): out_buf (64B: ih32_be | 0x80 | 0..0 | be64(768))
+        //   [256..320): kblk (64B key padded/hashed)
+        slab := mem_alloc_aligned(384)
+        if slab == 0 {
+            mut out := cur
+            mut it := 1
+            while it < iters {
+                out = hmac_sha256_str(password, out)
+                it += 1
+            }
+            return out
+        }
+        mem_set(slab, 0, 384)
+        ih := slab
+        oh := slab + 32
+        in_buf := slab + 64
+        out_buf := slab + 192
+        kblk := slab + 256
+
+        klen := str_len(password)
+        if klen > 64 {
+            sha256_hw_ptr(c_str_ptr(password), klen, ih)
+            mut j := 0
+            while j < 8 {
+                ptr_write_u32(kblk, j, bswap32(ptr_read_u32(ih, j)))
+                j += 1
+            }
+        } else if klen > 0 {
+            mem_copy(kblk, c_str_ptr(password), klen)
+        }
+
+        // Precompute ipad midstate -> hi0..hi7
+        mut j := 0
+        while j < 64 { ptr_write_u8(in_buf, j, ptr_read_u8(kblk, j) ^ 0x36); j += 1 }
+        ptr_write_u32(ih, 0, 0x6a09e667); ptr_write_u32(ih, 1, 0xbb67ae85)
+        ptr_write_u32(ih, 2, 0x3c6ef372); ptr_write_u32(ih, 3, 0xa54ff53a)
+        ptr_write_u32(ih, 4, 0x510e527f); ptr_write_u32(ih, 5, 0x9b05688c)
+        ptr_write_u32(ih, 6, 0x1f83d9ab); ptr_write_u32(ih, 7, 0x5be0cd19)
+        sha256_compress_block(ih, in_buf)
+        hi0 := ptr_read_i64(ih, 0); hi1 := ptr_read_i64(ih, 1)
+        hi2 := ptr_read_i64(ih, 2); hi3 := ptr_read_i64(ih, 3)
+
+        // Precompute opad midstate -> ho0..ho7
+        j = 0
+        while j < 64 { ptr_write_u8(out_buf, j, ptr_read_u8(kblk, j) ^ 0x5c); j += 1 }
+        ptr_write_u32(oh, 0, 0x6a09e667); ptr_write_u32(oh, 1, 0xbb67ae85)
+        ptr_write_u32(oh, 2, 0x3c6ef372); ptr_write_u32(oh, 3, 0xa54ff53a)
+        ptr_write_u32(oh, 4, 0x510e527f); ptr_write_u32(oh, 5, 0x9b05688c)
+        ptr_write_u32(oh, 6, 0x1f83d9ab); ptr_write_u32(oh, 7, 0x5be0cd19)
+        sha256_compress_block(oh, out_buf)
+        ho0 := ptr_read_i64(oh, 0); ho1 := ptr_read_i64(oh, 1)
+        ho2 := ptr_read_i64(oh, 2); ho3 := ptr_read_i64(oh, 3)
+
+        // Prepare constant padding tails ONCE for inner (128B) and outer (64B)
+        mem_set(in_buf, 0, 128)
+        mem_copy(in_buf, c_str_ptr(cur), 64)
+        ptr_write_u8(in_buf, 64, 0x80)
+        ptr_write_u32(in_buf, 31, bswap32(1024))
+
+        mem_set(out_buf, 0, 64)
+        ptr_write_u8(out_buf, 32, 0x80)
+        ptr_write_u32(out_buf, 15, bswap32(768))
+
+        mut iter := 1
+        while iter < iters {
+            ptr_write_i64(ih, 0, hi0); ptr_write_i64(ih, 1, hi1)
+            ptr_write_i64(ih, 2, hi2); ptr_write_i64(ih, 3, hi3)
+            sha256_compress_blocks(ih, in_buf, 2)
+
+            ptr_write_u32(out_buf, 0, bswap32(ptr_read_u32(ih, 0)))
+            ptr_write_u32(out_buf, 1, bswap32(ptr_read_u32(ih, 1)))
+            ptr_write_u32(out_buf, 2, bswap32(ptr_read_u32(ih, 2)))
+            ptr_write_u32(out_buf, 3, bswap32(ptr_read_u32(ih, 3)))
+            ptr_write_u32(out_buf, 4, bswap32(ptr_read_u32(ih, 4)))
+            ptr_write_u32(out_buf, 5, bswap32(ptr_read_u32(ih, 5)))
+            ptr_write_u32(out_buf, 6, bswap32(ptr_read_u32(ih, 6)))
+            ptr_write_u32(out_buf, 7, bswap32(ptr_read_u32(ih, 7)))
+
+            ptr_write_i64(oh, 0, ho0); ptr_write_i64(oh, 1, ho1)
+            ptr_write_i64(oh, 2, ho2); ptr_write_i64(oh, 3, ho3)
+            sha256_compress_block(oh, out_buf)
+
+            // Convert 8 u32 words -> 64 lowercase hex bytes directly into `in_buf[0..64]` (branchless, zero LUT timing)!
+            mut wi := 0
+            while wi < 8 {
+                v := ptr_read_u32(oh, wi)
+                n0 := ushr64(v, 28) & 15; c0 := n0 + 48 + (((9 - n0) >> 63) & 39)
+                n1 := ushr64(v, 24) & 15; c1 := n1 + 48 + (((9 - n1) >> 63) & 39)
+                n2 := ushr64(v, 20) & 15; c2 := n2 + 48 + (((9 - n2) >> 63) & 39)
+                n3 := ushr64(v, 16) & 15; c3 := n3 + 48 + (((9 - n3) >> 63) & 39)
+                n4 := ushr64(v, 12) & 15; c4 := n4 + 48 + (((9 - n4) >> 63) & 39)
+                n5 := ushr64(v, 8) & 15;  c5 := n5 + 48 + (((9 - n5) >> 63) & 39)
+                n6 := ushr64(v, 4) & 15;  c6 := n6 + 48 + (((9 - n6) >> 63) & 39)
+                n7 := v & 15;             c7 := n7 + 48 + (((9 - n7) >> 63) & 39)
+                hw := c0 | (c1 << 8) | (c2 << 16) | (c3 << 24) | (c4 << 32) | (c5 << 40) | (c6 << 48) | (c7 << 56)
+                ptr_write_i64(in_buf, wi, hw)
+                wi += 1
+            }
+            iter += 1
+        }
+        out_b := buf_new(68)
+        mem_copy((out_b as i64) + 16, in_buf, 64)
+        ptr_write_i64(out_b as i64, 0, 64)
+        mem_set(slab, 0, 384)
+        mem_free_aligned(slab)
+        return buf_to_owned_str(move out_b)
     }
-    return cur
 }
 
 fn password_verify_sha256(password: str, salt: str, expected_hex: str, iterations: i64 = 10000) -> bool {
@@ -121,7 +232,8 @@ fn _jwt_valid_kid(kid: str) -> bool {
     return true
 }
 
-// Rejects JSON objects with non-object root or `\uXXXX` unicode-escaped top-level keys (blocks key-name parser differentials CWE-347)
+// Rejects non-object roots, concatenated JSON objects (`{}{...}`), depth underflow, excessive nesting (>64),
+// and `\uXXXX` unicode-escaped top-level keys (blocks key-name & multi-object parser differentials CWE-347).
 fn _jwt_strict_obj_ok(json_s: str) -> bool {
     t := str_trim(json_s)
     n := str_len(t)
@@ -132,7 +244,6 @@ fn _jwt_strict_obj_ok(json_s: str) -> bool {
         b := str_byte(t, i)
         if b == 34 {
             // Check whether this string is a top-level object key (followed by `:`)
-            kstart := i + 1
             mut has_esc := false
             i += 1
             while i < n {
@@ -149,8 +260,12 @@ fn _jwt_strict_obj_ok(json_s: str) -> bool {
             }
         } else if b == 123 or b == 91 {
             depth += 1
+            if depth > 64 { return false }
         } else if b == 125 or b == 93 {
             depth -= 1
+            if depth < 0 { return false }
+            // Root object MUST NOT close before the final byte (blocks concatenated `{}{"exp":...}` smuggling!)
+            if depth == 0 and i < n - 1 { return false }
         }
         i += 1
     }

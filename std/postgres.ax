@@ -270,6 +270,7 @@ fn pg_scram_compute_final(password: str, client_nonce: str, client_first_bare: s
         buf_push(stored_key, (wv >> 8) & 255);  buf_push(stored_key, wv & 255)
         wi += 1
     }
+    unsafe { mem_set((sk_words as i64) + 16, 0, 64) }
     buf_free(move sk_words)
 
     cf_no_proof := "c=biws,r=" + r_full
@@ -310,7 +311,25 @@ fn pg_encode_extended_query(sql: str, param_buf: ByteBuf, param_offs: IntBuf, pa
     mut pcnt := ibuf_len(param_offs)
     if ibuf_len(param_lens) < pcnt { pcnt = ibuf_len(param_lens) }
     if pcnt > 65535 { pcnt = 65535 }
-    pkt := buf_new(str_len(sql) + buf_len(param_buf) + pcnt * 8 + 128)
+
+    // Compute exact Bind payload length before allocating pkt (blocks CWE-122 overflow on overlapping slices)
+    pbuf_len := buf_len(param_buf)
+    mut bind_len := 4 + 1 + 1 + 2 + 2 + 2
+    mut i := 0
+    while i < pcnt {
+        po := ibuf_get(param_offs, i)
+        pl := ibuf_get(param_lens, i)
+        if pl < 0 or po < 0 or po > pbuf_len or pl > pbuf_len - po {
+            if bind_len > 67108864 - 4 { return buf_new(0) }
+            bind_len += 4
+        } else {
+            if pl > 67108864 - bind_len - 4 { return buf_new(0) }
+            bind_len += 4 + pl
+        }
+        i += 1
+    }
+    if bind_len < 0 or bind_len > 67108864 { return buf_new(0) }
+    pkt := buf_new(str_len(sql) + bind_len + 128)
 
     // 1. Parse ('P'): stmt="", sql, 0 param oids (backpatch exact length after NUL-stripping)
     buf_push(pkt, 80) // 'P'
@@ -322,19 +341,6 @@ fn pg_encode_extended_query(sql: str, param_buf: ByteBuf, param_offs: IntBuf, pa
     _pg_patch_be32(pkt, parse_len_off, buf_len(pkt) - parse_len_off)
 
     // 2. Bind ('B'): portal="", stmt="", 0 param formats, pcnt params, 0 result formats
-    pbuf_len := buf_len(param_buf)
-    mut bind_len := 4 + 1 + 1 + 2 + 2 + 2
-    mut i := 0
-    while i < pcnt {
-        po := ibuf_get(param_offs, i)
-        pl := ibuf_get(param_lens, i)
-        if pl < 0 or po < 0 or po > pbuf_len or pl > pbuf_len - po {
-            bind_len += 4
-        } else {
-            bind_len += 4 + pl
-        }
-        i += 1
-    }
     buf_push(pkt, 66) // 'B'
     _pg_push_be32(pkt, bind_len)
     buf_push(pkt, 0); buf_push(pkt, 0)
@@ -371,14 +377,19 @@ fn pg_encode_extended_query(sql: str, param_buf: ByteBuf, param_offs: IntBuf, pa
 
 // Read one PostgreSQL backend message (`[type:1][len:4][payload:len-4]`)
 fn _pg_read_msg(sock: TcpStream, out_type: IntBuf) -> ByteBuf ! i64 {
+    if ibuf_len(out_type) == 0 { ibuf_push(out_type, 0) } else { ibuf_set(out_type, 0, 0) }
     hdr := tcp_recv_exact(sock, 5) or return
     mtype := buf_get(hdr, 0)
     mlen := _pg_read_be32(hdr, 1)
     buf_free(move hdr)
-    if ibuf_len(out_type) == 0 { ibuf_push(out_type, mtype) } else { ibuf_set(out_type, 0, mtype) }
     if mlen < 4 or mlen > 67108864 { return err(-300) }
-    if mlen == 4 { return ok(buf_new(0)) }
-    return tcp_recv_exact(sock, mlen - 4)
+    if mlen == 4 {
+        ibuf_set(out_type, 0, mtype)
+        return ok(buf_new(0))
+    }
+    body := tcp_recv_exact(sock, mlen - 4) or return
+    ibuf_set(out_type, 0, mtype)
+    return ok(body)
 }
 
 fn pg_connect(host: str, port: i64, user: str, password: str, database: str) -> PgConn ! i64 {
@@ -391,6 +402,7 @@ fn pg_connect(host: str, port: i64, user: str, password: str, database: str) -> 
     if sr < 0 { tcp_close(sock); return err(-301) }
 
     mtype_box := ibuf_new(4)
+    ibuf_push(mtype_box, 0)
     scram_exp_sig := buf_new(128)
     mut scram_nonce := ""
     mut scram_cfb := ""
@@ -402,8 +414,9 @@ fn pg_connect(host: str, port: i64, user: str, password: str, database: str) -> 
     mut guard := 0
     while guard < 128 {
         guard += 1
+        ibuf_set(mtype_box, 0, 0)
         payload := _pg_read_msg(sock, mtype_box) or buf_new(0)
-        if ibuf_len(mtype_box) == 0 or (buf_len(payload) == 0 and ibuf_get(mtype_box, 0) == 0) {
+        if ibuf_len(mtype_box) == 0 or ibuf_get(mtype_box, 0) == 0 {
             buf_free(move payload); buf_free(move mtype_box); buf_free(move scram_exp_sig); tcp_close(sock)
             return err(-302)
         }

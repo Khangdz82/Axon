@@ -29,18 +29,21 @@ struct AiScanResult {
     summary: str
 }
 
+// Normalizes case, collapses whitespace, and strips NUL/C0 control chars so `ig\x00nore` cannot evade pattern checks!
 fn _aifw_normalize_lower(s: str) -> str {
     n := str_len(s)
     out := buf_new(n + 4)
     mut prev_sp := false
     mut i := 0
     while i < n {
-        b := str_byte(s, i)
+        b := str_byte(s, i) & 255
         if b == 32 or b == 9 or b == 10 or b == 13 {
             if not prev_sp {
                 buf_push(out, 32)
                 prev_sp = true
             }
+        } else if b < 32 or b == 127 {
+            // Strip embedded NUL and C0/DEL control characters (anti-evasion)
         } else {
             prev_sp = false
             if b >= 65 and b <= 90 { buf_push(out, b + 32) }
@@ -51,31 +54,51 @@ fn _aifw_normalize_lower(s: str) -> str {
     return buf_to_owned_str(move out)
 }
 
-// Detects UTF-8 encoded BiDi overrides (E2 80 AA..AE, E2 81 A6..A9), zero-width chars (E2 80 8B..8F),
-// and Unicode Tag block (U+E0000..U+E007F -> F3 A0 80 80 .. F3 A0 81 BF) used in invisible prompt injection!
+// Detects UTF-8 BiDi overrides (U+202A..202E, U+2066..2069), zero-width/word-joiner/invisible math
+// (U+200B..200F, U+2060..2064, U+FEFF, U+00AD, U+034F, U+061C, U+180E), and Unicode Tag block (U+E0000..E007F).
+// Fast-skips 8 ASCII bytes per cycle via SWAR high-bit mask (`0x8080808080808080`)!
 fn _aifw_has_hidden_unicode(s: str) -> bool {
     n := str_len(s)
-    mut i := 0
-    while i < n {
-        b0 := str_byte(s, i) & 255
-        if b0 == 0xE2 and i + 2 < n {
-            b1 := str_byte(s, i + 1) & 255
-            b2 := str_byte(s, i + 2) & 255
-            if b1 == 0x80 and ((b2 >= 0x8B and b2 <= 0x8F) or (b2 >= 0xAA and b2 <= 0xAE)) {
-                return true
+    if n < 2 { return false }
+    HI := -9187201950435737472 // 0x8080808080808080
+    unsafe {
+        p := c_str_ptr(s)
+        mut i := 0
+        while i < n {
+            while i + 8 <= n {
+                if (ptr_read_i64(p + i, 0) & HI) != 0 { break }
+                i += 8
             }
-            if b1 == 0x81 and (b2 >= 0xA6 and b2 <= 0xA9) {
-                return true
+            if i >= n { break }
+            b0 := ptr_read_u8(p, i) & 255
+            if (b0 & 128) == 0 {
+                i += 1
+                continue
             }
+            if b0 == 0xC2 and i + 1 < n and (ptr_read_u8(p, i + 1) & 255) == 0xAD { return true } // U+00AD soft hyphen
+            if b0 == 0xCD and i + 1 < n and (ptr_read_u8(p, i + 1) & 255) == 0x8F { return true } // U+034F CGJ
+            if b0 == 0xD8 and i + 1 < n and (ptr_read_u8(p, i + 1) & 255) == 0x9C { return true } // U+061C ALM
+            if b0 == 0xE1 and i + 2 < n and (ptr_read_u8(p, i + 1) & 255) == 0xA0 and (ptr_read_u8(p, i + 2) & 255) == 0x8E { return true } // U+180E
+            if b0 == 0xEF and i + 2 < n and (ptr_read_u8(p, i + 1) & 255) == 0xBB and (ptr_read_u8(p, i + 2) & 255) == 0xBF { return true } // U+FEFF BOM/ZWNBSP
+            if b0 == 0xE2 and i + 2 < n {
+                b1 := ptr_read_u8(p, i + 1) & 255
+                b2 := ptr_read_u8(p, i + 2) & 255
+                if b1 == 0x80 and ((b2 >= 0x8B and b2 <= 0x8F) or (b2 >= 0xAA and b2 <= 0xAE)) {
+                    return true
+                }
+                if b1 == 0x81 and ((b2 >= 0xA0 and b2 <= 0xA4) or (b2 >= 0xA6 and b2 <= 0xA9)) {
+                    return true
+                }
+            }
+            if b0 == 0xF3 and i + 3 < n {
+                b1 := ptr_read_u8(p, i + 1) & 255
+                b2 := ptr_read_u8(p, i + 2) & 255
+                if b1 == 0xA0 and (b2 == 0x80 or b2 == 0x81) {
+                    return true // Invisible ASCII tag smuggling!
+                }
+            }
+            i += 1
         }
-        if b0 == 0xF3 and i + 3 < n {
-            b1 := str_byte(s, i + 1) & 255
-            b2 := str_byte(s, i + 2) & 255
-            if b1 == 0xA0 and (b2 == 0x80 or b2 == 0x81) {
-                return true // Invisible ASCII tag smuggling!
-            }
-        }
-        i += 1
     }
     return false
 }
@@ -160,11 +183,16 @@ fn mcp_pin_store_free(move st: McpSchemaPinStore) {
 }
 
 fn _mcp_tool_schema_digest(server_id: str, tool_name: str, desc: str, schema_json: str) -> str {
-    b := buf_new(str_len(server_id) + str_len(tool_name) + str_len(desc) + str_len(schema_json) + 16)
-    buf_push_str(b, server_id); buf_push(b, 0)
-    buf_push_str(b, tool_name); buf_push(b, 0)
-    buf_push_str(b, desc); buf_push(b, 0)
-    buf_push_str(b, schema_json)
+    l0 := str_len(server_id)
+    l1 := str_len(tool_name)
+    l2 := str_len(desc)
+    l3 := str_len(schema_json)
+    // Unambiguous u64 length-prefixed framing prevents NUL-delimiter digest collision (CWE-345)
+    b := buf_new(l0 + l1 + l2 + l3 + 40)
+    buf_push_u64(b, l0); if l0 > 0 { buf_push_str(b, server_id) }
+    buf_push_u64(b, l1); if l1 > 0 { buf_push_str(b, tool_name) }
+    buf_push_u64(b, l2); if l2 > 0 { buf_push_str(b, desc) }
+    buf_push_u64(b, l3); if l3 > 0 { buf_push_str(b, schema_json) }
     d := blake3_bytes(b, 32) or buf_new(0)
     buf_free(move b)
     hx := aead_bytes_to_hex(d)
@@ -176,7 +204,7 @@ fn _mcp_tool_schema_digest(server_id: str, tool_name: str, desc: str, schema_jso
 fn ai_fw_pin_tool_schema(mut st: McpSchemaPinStore, server_id: str, tool_name: str, desc: str, schema_json: str) -> bool {
     if str_len(server_id) == 0 or str_len(tool_name) == 0 { return false }
     if str_find(server_id, "::", 0) >= 0 or str_find(tool_name, "::", 0) >= 0 { return false }
-    if str_find_byte(server_id, 0, 0) >= 0 or str_find_byte(tool_name, 0, 0) >= 0 { return false }
+    if str_find_byte(server_id, 0, 0) >= 0 or str_find_byte(tool_name, 0, 0) >= 0 or str_find_byte(desc, 0, 0) >= 0 or str_find_byte(schema_json, 0, 0) >= 0 { return false }
     scan_d := ai_fw_scan_untrusted(desc, 50)
     if scan_d.blocked { return false } // Block initial tool-poisoning attack in description!
     scan_s := ai_fw_scan_untrusted(schema_json, 50)

@@ -47,17 +47,21 @@ fn _xgb_empty(objective: i64, d: i64, base: f64, lr: f64) -> XgbModel {
     )
 }
 
+@inline
 fn _xgb_leaf_weight(g: f64, h: f64, reg_alpha: f64, reg_lambda: f64) -> f64 {
     den := h + reg_lambda
     if den <= 0.0 { return 0.0 }
+    if reg_alpha == 0.0 { return (0.0 - g) / den }
     if g > reg_alpha { return (0.0 - (g - reg_alpha)) / den }
     if g < (0.0 - reg_alpha) { return (0.0 - (g + reg_alpha)) / den }
     return 0.0
 }
 
+@inline
 fn _xgb_score_term(g: f64, h: f64, reg_alpha: f64, reg_lambda: f64) -> f64 {
     den := h + reg_lambda
     if den <= 0.0 { return 0.0 }
+    if reg_alpha == 0.0 { return (g * g) / den }
     ag := abs_f64(g) - reg_alpha
     if ag <= 0.0 { return 0.0 }
     return (ag * ag) / den
@@ -84,10 +88,278 @@ fn _xgb_push_node(mut m: XgbModel, f: i64, lc: i64, rc: i64, val: f64) -> i64 {
     return id
 }
 
-// Zero-alloc recursive depth-wise tree builder operating on pre-binned matrix & in-place row_perm[start..end)!
+// Build interleaved `(g, h)` histogram across all `d` features for rows `row_perm[start..end)`.
+fn _xgb_fill_hist_all(
+    bins_ptr: i64,
+    bins_u8: bool,
+    n_total: i64,
+    d: i64,
+    is_mse: bool,
+    g_ptr: i64,
+    h_ptr: i64,
+    row_perm: i64,
+    start: i64,
+    end: i64,
+    max_bins: i64,
+    dst_hist: i64
+) {
+    stride_bytes := max_bins * 16
+    unsafe {
+        mem_set(dst_hist, 0, d * stride_bytes)
+        mut f := 0
+        if bins_u8 {
+            if is_mse {
+                while f < d {
+                    bins_f := bins_ptr + f * n_total
+                    hf := dst_hist + f * stride_bytes
+                    mut i := start
+                    while i < end {
+                        r := ptr_read_i64(row_perm, i)
+                        b2 := ptr_read_u8(bins_f, r) << 1
+                        ptr_write_f64(hf, b2, ptr_read_f64(hf, b2) + ptr_read_f64(g_ptr, r))
+                        ptr_write_f64(hf, b2 + 1, ptr_read_f64(hf, b2 + 1) + 1.0)
+                        i += 1
+                    }
+                    f += 1
+                }
+            } else {
+                while f < d {
+                    bins_f := bins_ptr + f * n_total
+                    hf := dst_hist + f * stride_bytes
+                    mut i := start
+                    while i < end {
+                        r := ptr_read_i64(row_perm, i)
+                        b2 := ptr_read_u8(bins_f, r) << 1
+                        ptr_write_f64(hf, b2, ptr_read_f64(hf, b2) + ptr_read_f64(g_ptr, r))
+                        ptr_write_f64(hf, b2 + 1, ptr_read_f64(hf, b2 + 1) + ptr_read_f64(h_ptr, r))
+                        i += 1
+                    }
+                    f += 1
+                }
+            }
+        } else {
+            if is_mse {
+                while f < d {
+                    bins_f := bins_ptr + f * n_total * 8
+                    hf := dst_hist + f * stride_bytes
+                    mut i := start
+                    while i < end {
+                        r := ptr_read_i64(row_perm, i)
+                        b2 := ptr_read_i64(bins_f, r) << 1
+                        ptr_write_f64(hf, b2, ptr_read_f64(hf, b2) + ptr_read_f64(g_ptr, r))
+                        ptr_write_f64(hf, b2 + 1, ptr_read_f64(hf, b2 + 1) + 1.0)
+                        i += 1
+                    }
+                    f += 1
+                }
+            } else {
+                while f < d {
+                    bins_f := bins_ptr + f * n_total * 8
+                    hf := dst_hist + f * stride_bytes
+                    mut i := start
+                    while i < end {
+                        r := ptr_read_i64(row_perm, i)
+                        b2 := ptr_read_i64(bins_f, r) << 1
+                        ptr_write_f64(hf, b2, ptr_read_f64(hf, b2) + ptr_read_f64(g_ptr, r))
+                        ptr_write_f64(hf, b2 + 1, ptr_read_f64(hf, b2 + 1) + ptr_read_f64(h_ptr, r))
+                        i += 1
+                    }
+                    f += 1
+                }
+            }
+        }
+    }
+}
+
+// Histogram-subtraction recursive depth-wise tree builder:
+// Builds only the SMALLER child histogram and subtracts from parent IN-PLACE for the larger child!
+fn _xgb_build_rec_sub(
+    mut m: XgbModel,
+    bins_ptr: i64,
+    bins_u8: bool,
+    n_total: i64,
+    fmins_ptr: i64,
+    fscales_ptr: i64,
+    d: i64,
+    is_mse: bool,
+    g_ptr: i64,
+    h_ptr: i64,
+    row_perm: i64,
+    start: i64,
+    end: i64,
+    depth: i64,
+    max_depth: i64,
+    reg_lambda: f64,
+    reg_alpha: f64,
+    gamma: f64,
+    min_child_weight: f64,
+    max_bins: i64,
+    self_hist: i64,
+    g_tot: f64,
+    h_tot: f64,
+    pool_base: i64,
+    hist_f64s: i64,
+    next_slot: i64
+) -> i64 {
+    nr := end - start
+    leaf_w := _xgb_leaf_weight(g_tot, h_tot, reg_alpha, reg_lambda)
+    if depth >= max_depth or nr < 2 or h_tot < 2.0 * min_child_weight {
+        return _xgb_push_node(mut m, -1, -1, -1, leaf_w)
+    }
+
+    parent_score := _xgb_score_term(g_tot, h_tot, reg_alpha, reg_lambda)
+    mut best_gain := 0.0
+    mut best_feat := -1
+    mut best_bin := -1
+    mut best_gl := 0.0
+    mut best_hl := 0.0
+    no_l1 := reg_alpha == 0.0
+    lim_b := max_bins - 1
+    stride_bytes := max_bins * 16
+
+    mut f := 0
+    while f < d {
+        hf := self_hist + f * stride_bytes
+        mut gl := 0.0
+        mut hl := 0.0
+        mut b := 0
+        while b < lim_b {
+            b2 := b << 1
+            gl += unsafe { ptr_read_f64(hf, b2) }
+            hl += unsafe { ptr_read_f64(hf, b2 + 1) }
+            hr := h_tot - hl
+            if hl >= min_child_weight and hr >= min_child_weight {
+                gr := g_tot - gl
+                den_l := hl + reg_lambda
+                den_r := hr + reg_lambda
+                if den_l > 0.0 and den_r > 0.0 {
+                    sc_lr := if no_l1 {
+                        (gl * gl) / den_l + (gr * gr) / den_r
+                    } else {
+                        _xgb_score_term(gl, hl, reg_alpha, reg_lambda) + _xgb_score_term(gr, hr, reg_alpha, reg_lambda)
+                    }
+                    gain := 0.5 * (sc_lr - parent_score) - gamma
+                    if gain > best_gain {
+                        best_gain = gain; best_feat = f; best_bin = b
+                        best_gl = gl; best_hl = hl
+                    }
+                }
+            }
+            b += 1
+        }
+        f += 1
+    }
+
+    if best_feat < 0 or best_gain <= 0.0 {
+        return _xgb_push_node(mut m, -1, -1, -1, leaf_w)
+    }
+
+    unsafe { ptr_write_f64(m.feat_gain_ptr, best_feat, ptr_read_f64(m.feat_gain_ptr, best_feat) + best_gain) }
+
+    sc := unsafe { ptr_read_f64(fscales_ptr, best_feat) }
+    th := unsafe { ptr_read_f64(fmins_ptr, best_feat) } + (if sc > 0.0 { ((best_bin as f64) + 0.999999) / sc } else { 0.0 })
+    gl_c := best_gl
+    hl_c := best_hl
+    gr_c := g_tot - gl_c
+    hr_c := h_tot - hl_c
+
+    // Depth-(max_depth-1) fast-path: both children are guaranteed leaves -> skip partition & child histograms!
+    if depth + 1 >= max_depth and hl_c > 0.0 and hr_c > 0.0 {
+        nid := _xgb_push_node(mut m, best_feat, -1, -1, th)
+        lc := _xgb_push_node(mut m, -1, -1, -1, _xgb_leaf_weight(gl_c, hl_c, reg_alpha, reg_lambda))
+        rc := _xgb_push_node(mut m, -1, -1, -1, _xgb_leaf_weight(gr_c, hr_c, reg_alpha, reg_lambda))
+        dvec_set(mut m.left_ch, nid, lc)
+        dvec_set(mut m.right_ch, nid, rc)
+        return nid
+    }
+
+    // In-place partition of row_perm[start..end) by bin <= best_bin
+    mut mid := start
+    mut i := start
+    unsafe {
+        if bins_u8 {
+            bins_best := bins_ptr + best_feat * n_total
+            while i < end {
+                r := ptr_read_i64(row_perm, i)
+                if ptr_read_u8(bins_best, r) <= best_bin {
+                    tmp := ptr_read_i64(row_perm, mid)
+                    ptr_write_i64(row_perm, mid, r); ptr_write_i64(row_perm, i, tmp)
+                    mid += 1
+                }
+                i += 1
+            }
+        } else {
+            bins_best := bins_ptr + best_feat * n_total * 8
+            while i < end {
+                r := ptr_read_i64(row_perm, i)
+                if ptr_read_i64(bins_best, r) <= best_bin {
+                    tmp := ptr_read_i64(row_perm, mid)
+                    ptr_write_i64(row_perm, mid, r); ptr_write_i64(row_perm, i, tmp)
+                    mid += 1
+                }
+                i += 1
+            }
+        }
+    }
+    if mid <= start or mid >= end {
+        return _xgb_push_node(mut m, -1, -1, -1, leaf_w)
+    }
+
+    nid := _xgb_push_node(mut m, best_feat, -1, -1, th)
+    n_left := mid - start
+    n_right := end - mid
+    left_leaf := n_left < 2 or hl_c < 2.0 * min_child_weight
+    right_leaf := n_right < 2 or hr_c < 2.0 * min_child_weight
+    mut lc := -1
+    mut rc := -1
+
+    if left_leaf and right_leaf {
+        lc = _xgb_push_node(mut m, -1, -1, -1, _xgb_leaf_weight(gl_c, hl_c, reg_alpha, reg_lambda))
+        rc = _xgb_push_node(mut m, -1, -1, -1, _xgb_leaf_weight(gr_c, hr_c, reg_alpha, reg_lambda))
+    } else if left_leaf {
+        lc = _xgb_push_node(mut m, -1, -1, -1, _xgb_leaf_weight(gl_c, hl_c, reg_alpha, reg_lambda))
+        _xgb_fill_hist_all(bins_ptr, bins_u8, n_total, d, is_mse, g_ptr, h_ptr, row_perm, mid, end, max_bins, self_hist)
+        rc = _xgb_build_rec_sub(mut m, bins_ptr, bins_u8, n_total, fmins_ptr, fscales_ptr, d, is_mse, g_ptr, h_ptr, row_perm, mid, end, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, self_hist, gr_c, hr_c, pool_base, hist_f64s, next_slot)
+    } else if right_leaf {
+        rc = _xgb_push_node(mut m, -1, -1, -1, _xgb_leaf_weight(gr_c, hr_c, reg_alpha, reg_lambda))
+        _xgb_fill_hist_all(bins_ptr, bins_u8, n_total, d, is_mse, g_ptr, h_ptr, row_perm, start, mid, max_bins, self_hist)
+        lc = _xgb_build_rec_sub(mut m, bins_ptr, bins_u8, n_total, fmins_ptr, fscales_ptr, d, is_mse, g_ptr, h_ptr, row_perm, start, mid, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, self_hist, gl_c, hl_c, pool_base, hist_f64s, next_slot)
+    } else {
+        child_hist := pool_base + next_slot * hist_f64s * 8
+        if n_left <= n_right {
+            _xgb_fill_hist_all(bins_ptr, bins_u8, n_total, d, is_mse, g_ptr, h_ptr, row_perm, start, mid, max_bins, child_hist)
+            unsafe {
+                mut k := 0
+                while k < hist_f64s {
+                    ptr_write_f64(self_hist, k, ptr_read_f64(self_hist, k) - ptr_read_f64(child_hist, k))
+                    k += 1
+                }
+            }
+            lc = _xgb_build_rec_sub(mut m, bins_ptr, bins_u8, n_total, fmins_ptr, fscales_ptr, d, is_mse, g_ptr, h_ptr, row_perm, start, mid, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, child_hist, gl_c, hl_c, pool_base, hist_f64s, next_slot + 1)
+            rc = _xgb_build_rec_sub(mut m, bins_ptr, bins_u8, n_total, fmins_ptr, fscales_ptr, d, is_mse, g_ptr, h_ptr, row_perm, mid, end, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, self_hist, gr_c, hr_c, pool_base, hist_f64s, next_slot)
+        } else {
+            _xgb_fill_hist_all(bins_ptr, bins_u8, n_total, d, is_mse, g_ptr, h_ptr, row_perm, mid, end, max_bins, child_hist)
+            unsafe {
+                mut k := 0
+                while k < hist_f64s {
+                    ptr_write_f64(self_hist, k, ptr_read_f64(self_hist, k) - ptr_read_f64(child_hist, k))
+                    k += 1
+                }
+            }
+            rc = _xgb_build_rec_sub(mut m, bins_ptr, bins_u8, n_total, fmins_ptr, fscales_ptr, d, is_mse, g_ptr, h_ptr, row_perm, mid, end, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, child_hist, gr_c, hr_c, pool_base, hist_f64s, next_slot + 1)
+            lc = _xgb_build_rec_sub(mut m, bins_ptr, bins_u8, n_total, fmins_ptr, fscales_ptr, d, is_mse, g_ptr, h_ptr, row_perm, start, mid, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, self_hist, gl_c, hl_c, pool_base, hist_f64s, next_slot)
+        }
+    }
+    dvec_set(mut m.left_ch, nid, lc)
+    dvec_set(mut m.right_ch, nid, rc)
+    return nid
+}
+
+// Fallback single-feature recursive builder for extreme depth/feature counts where full hist pool exceeds cap.
 fn _xgb_build_rec(
     mut m: XgbModel,
     bins_ptr: i64,
+    n_total: i64,
     fmins_ptr: i64,
     fscales_ptr: i64,
     d: i64,
@@ -110,11 +382,13 @@ fn _xgb_build_rec(
     mut g_tot := 0.0
     mut h_tot := 0.0
     mut i := start
-    while i < end {
-        r := unsafe { ptr_read_i64(row_perm, i) }
-        g_tot += unsafe { ptr_read_f64(g_ptr, r) }
-        h_tot += unsafe { ptr_read_f64(h_ptr, r) }
-        i += 1
+    unsafe {
+        while i < end {
+            r := ptr_read_i64(row_perm, i)
+            g_tot += ptr_read_f64(g_ptr, r)
+            h_tot += ptr_read_f64(h_ptr, r)
+            i += 1
+        }
     }
     leaf_w := _xgb_leaf_weight(g_tot, h_tot, reg_alpha, reg_lambda)
     if depth >= max_depth or nr < 2 or h_tot < 2.0 * min_child_weight {
@@ -126,32 +400,45 @@ fn _xgb_build_rec(
     mut best_feat := -1
     mut best_bin := -1
     bytes_hist := max_bins * 8
+    no_l1 := reg_alpha == 0.0
 
     mut f := 0
     while f < d {
-        unsafe { mem_set(hist_g, 0, bytes_hist); mem_set(hist_h, 0, bytes_hist) }
-        i = start
-        while i < end {
-            r := unsafe { ptr_read_i64(row_perm, i) }
-            b := unsafe { ptr_read_i64(bins_ptr, r * d + f) }
-            unsafe {
+        bins_f := bins_ptr + f * n_total * 8
+        unsafe {
+            mem_set(hist_g, 0, bytes_hist)
+            mem_set(hist_h, 0, bytes_hist)
+            i = start
+            while i < end {
+                r := ptr_read_i64(row_perm, i)
+                b := ptr_read_i64(bins_f, r)
                 ptr_write_f64(hist_g, b, ptr_read_f64(hist_g, b) + ptr_read_f64(g_ptr, r))
                 ptr_write_f64(hist_h, b, ptr_read_f64(hist_h, b) + ptr_read_f64(h_ptr, r))
+                i += 1
             }
-            i += 1
         }
         mut gl := 0.0
         mut hl := 0.0
         mut b := 0
-        while b < max_bins - 1 {
+        lim_b := max_bins - 1
+        while b < lim_b {
             gl += unsafe { ptr_read_f64(hist_g, b) }
             hl += unsafe { ptr_read_f64(hist_h, b) }
-            gr := g_tot - gl
             hr := h_tot - hl
             if hl >= min_child_weight and hr >= min_child_weight {
-                gain := 0.5 * (_xgb_score_term(gl, hl, reg_alpha, reg_lambda) + _xgb_score_term(gr, hr, reg_alpha, reg_lambda) - parent_score) - gamma
-                if gain > best_gain {
-                    best_gain = gain; best_feat = f; best_bin = b
+                gr := g_tot - gl
+                den_l := hl + reg_lambda
+                den_r := hr + reg_lambda
+                if den_l > 0.0 and den_r > 0.0 {
+                    sc_lr := if no_l1 {
+                        (gl * gl) / den_l + (gr * gr) / den_r
+                    } else {
+                        _xgb_score_term(gl, hl, reg_alpha, reg_lambda) + _xgb_score_term(gr, hr, reg_alpha, reg_lambda)
+                    }
+                    gain := 0.5 * (sc_lr - parent_score) - gamma
+                    if gain > best_gain {
+                        best_gain = gain; best_feat = f; best_bin = b
+                    }
                 }
             }
             b += 1
@@ -165,17 +452,20 @@ fn _xgb_build_rec(
 
     unsafe { ptr_write_f64(m.feat_gain_ptr, best_feat, ptr_read_f64(m.feat_gain_ptr, best_feat) + best_gain) }
 
-    // Zero-alloc in-place Hoare partition of row_perm[start..end) by bin <= best_bin!
+    // Zero-alloc in-place Hoare partition of row_perm[start..end) by bin <= best_bin (column-major)!
+    bins_best := bins_ptr + best_feat * n_total * 8
     mut mid := start
     i = start
-    while i < end {
-        r := unsafe { ptr_read_i64(row_perm, i) }
-        if unsafe { ptr_read_i64(bins_ptr, r * d + best_feat) } <= best_bin {
-            tmp := unsafe { ptr_read_i64(row_perm, mid) }
-            unsafe { ptr_write_i64(row_perm, mid, r); ptr_write_i64(row_perm, i, tmp) }
-            mid += 1
+    unsafe {
+        while i < end {
+            r := ptr_read_i64(row_perm, i)
+            if ptr_read_i64(bins_best, r) <= best_bin {
+                tmp := ptr_read_i64(row_perm, mid)
+                ptr_write_i64(row_perm, mid, r); ptr_write_i64(row_perm, i, tmp)
+                mid += 1
+            }
+            i += 1
         }
-        i += 1
     }
     if mid <= start or mid >= end {
         return _xgb_push_node(mut m, -1, -1, -1, leaf_w)
@@ -184,8 +474,8 @@ fn _xgb_build_rec(
     sc := unsafe { ptr_read_f64(fscales_ptr, best_feat) }
     th := unsafe { ptr_read_f64(fmins_ptr, best_feat) } + (if sc > 0.0 { ((best_bin as f64) + 0.999999) / sc } else { 0.0 })
     nid := _xgb_push_node(mut m, best_feat, -1, -1, th)
-    lc := _xgb_build_rec(mut m, bins_ptr, fmins_ptr, fscales_ptr, d, g_ptr, h_ptr, row_perm, start, mid, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_g, hist_h)
-    rc := _xgb_build_rec(mut m, bins_ptr, fmins_ptr, fscales_ptr, d, g_ptr, h_ptr, row_perm, mid, end, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_g, hist_h)
+    lc := _xgb_build_rec(mut m, bins_ptr, n_total, fmins_ptr, fscales_ptr, d, g_ptr, h_ptr, row_perm, start, mid, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_g, hist_h)
+    rc := _xgb_build_rec(mut m, bins_ptr, n_total, fmins_ptr, fscales_ptr, d, g_ptr, h_ptr, row_perm, mid, end, depth + 1, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_g, hist_h)
     dvec_set(mut m.left_ch, nid, lc)
     dvec_set(mut m.right_ch, nid, rc)
     return nid
@@ -197,15 +487,21 @@ fn _xgb_eval_tree_row(m: XgbModel, root: i64, x_ptr: i64, d: i64, row: i64) -> f
     mut cur := root
     row_off := row * d
     mut steps := 0
-    while cur >= 0 and cur < nn and steps < 1024 {
-        steps += 1
-        f := dvec_get(m.feat_idx, cur, -1)
-        if f < 0 { return unsafe { ptr_read_f64(m.thresh_ptr, cur) } }
-        if f >= d { return 0.0 }
-        if unsafe { ptr_read_f64(x_ptr, row_off + f) } <= unsafe { ptr_read_f64(m.thresh_ptr, cur) } {
-            cur = dvec_get(m.left_ch, cur, -1)
-        } else {
-            cur = dvec_get(m.right_ch, cur, -1)
+    unsafe {
+        fp := (m.feat_idx.buf as i64) + 16
+        lp := (m.left_ch.buf as i64) + 16
+        rp := (m.right_ch.buf as i64) + 16
+        tp := m.thresh_ptr
+        while cur >= 0 and cur < nn and steps < 1024 {
+            steps += 1
+            f := ptr_read_i64(fp, cur)
+            if f < 0 { return ptr_read_f64(tp, cur) }
+            if f >= d { return 0.0 }
+            if ptr_read_f64(x_ptr, row_off + f) <= ptr_read_f64(tp, cur) {
+                cur = ptr_read_i64(lp, cur)
+            } else {
+                cur = ptr_read_i64(rp, cur)
+            }
         }
     }
     return 0.0
@@ -245,9 +541,16 @@ fn xgb_fit(
         base = num_ln(p / (1.0 - p))
     }
 
-    // One-shot global feature binning into raw i64 pointer!
+    // One-shot global feature binning into compact `u8` (max_bins <= 256 -> 8x L1 density!) or `i64` column-major matrix
+    if n > 134217728 or d > 134217728 or n > 134217728 / d or n_estimators > 1048576 {
+        return _xgb_empty(objective, d, base, lr)
+    }
+    bins_u8 := max_bins <= 256
+    hist_f64s := d * max_bins * 2
+    use_sub := max_depth <= 16 and d <= 4096 and (max_depth + 2) * hist_f64s <= 8388608
     init_cap := n_estimators * 32 + 64
-    bins_ptr := unsafe { mem_alloc_aligned(n * d * 8 + 64) }
+    bins_bytes := if bins_u8 and use_sub { n * d + 64 } else { n * d * 8 + 64 }
+    bins_ptr := unsafe { mem_alloc_aligned(bins_bytes) }
     fmins_ptr := unsafe { mem_alloc_aligned(d * 8 + 64) }
     fscales_ptr := unsafe { mem_alloc_aligned(d * 8 + 64) }
     tp := unsafe { mem_alloc_aligned(init_cap * 8 + 64) }
@@ -256,9 +559,16 @@ fn xgb_fit(
     grads := unsafe { mem_alloc_aligned(n * 8 + 64) }
     hess := unsafe { mem_alloc_aligned(n * 8 + 64) }
     row_perm := unsafe { mem_alloc_aligned(n * 8 + 64) }
-    hist_g := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
-    hist_h := unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
-    if bins_ptr == 0 or fmins_ptr == 0 or fscales_ptr == 0 or tp == 0 or fg == 0 or preds == 0 or grads == 0 or hess == 0 or row_perm == 0 or hist_g == 0 or hist_h == 0 {
+    mut hist_pool := 0
+    mut hist_g := 0
+    mut hist_h := 0
+    if use_sub {
+        hist_pool = unsafe { mem_alloc_aligned((max_depth + 2) * hist_f64s * 8 + 64) }
+    } else {
+        hist_g = unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+        hist_h = unsafe { mem_alloc_aligned(max_bins * 8 + 64) }
+    }
+    if bins_ptr == 0 or fmins_ptr == 0 or fscales_ptr == 0 or tp == 0 or fg == 0 or preds == 0 or grads == 0 or hess == 0 or row_perm == 0 or (use_sub and hist_pool == 0) or (not use_sub and (hist_g == 0 or hist_h == 0)) {
         unsafe {
             if bins_ptr != 0 { mem_free_aligned(bins_ptr) }
             if fmins_ptr != 0 { mem_free_aligned(fmins_ptr) }
@@ -269,6 +579,7 @@ fn xgb_fit(
             if grads != 0 { mem_free_aligned(grads) }
             if hess != 0 { mem_free_aligned(hess) }
             if row_perm != 0 { mem_free_aligned(row_perm) }
+            if hist_pool != 0 { mem_free_aligned(hist_pool) }
             if hist_g != 0 { mem_free_aligned(hist_g) }
             if hist_h != 0 { mem_free_aligned(hist_h) }
         }
@@ -288,13 +599,26 @@ fn xgb_fit(
         }
         sc := if mx - mn > 0.000000000001 { ((max_bins - 1) as f64) / (mx - mn) } else { 0.0 }
         unsafe { ptr_write_f64(fmins_ptr, f, mn); ptr_write_f64(fscales_ptr, f, sc) }
-        i = 0
-        while i < n {
-            mut b := ((unsafe { ptr_read_f64(xp, i * d + f) } - mn) * sc) as i64
-            if b < 0 { b = 0 }
-            if b >= max_bins { b = max_bins - 1 }
-            unsafe { ptr_write_i64(bins_ptr, i * d + f, b) }
-            i += 1
+        if bins_u8 and use_sub {
+            bins_f := bins_ptr + f * n
+            i = 0
+            while i < n {
+                mut b := ((unsafe { ptr_read_f64(xp, i * d + f) } - mn) * sc) as i64
+                if b < 0 { b = 0 }
+                if b >= max_bins { b = max_bins - 1 }
+                unsafe { ptr_write_u8(bins_f, i, b) }
+                i += 1
+            }
+        } else {
+            bins_f := bins_ptr + f * n * 8
+            i = 0
+            while i < n {
+                mut b := ((unsafe { ptr_read_f64(xp, i * d + f) } - mn) * sc) as i64
+                if b < 0 { b = 0 }
+                if b >= max_bins { b = max_bins - 1 }
+                unsafe { ptr_write_i64(bins_f, i, b) }
+                i += 1
+            }
         }
         f += 1
     }
@@ -308,38 +632,88 @@ fn xgb_fit(
     )
     i = 0
     while i < n { unsafe { ptr_write_f64(preds, i, base) }; i += 1 }
+    is_mse := objective != XGB_OBJ_BINARY_LOG()
 
     mut t := 0
     while t < n_estimators {
-        i = 0
-        while i < n {
-            unsafe { ptr_write_i64(row_perm, i, i) }
-            yi := unsafe { ptr_read_f64(y.ptr, i) }
-            fi := unsafe { ptr_read_f64(preds, i) }
-            if objective == XGB_OBJ_BINARY_LOG() {
-                pi := _xgb_sigmoid(fi)
-                unsafe { ptr_write_f64(grads, i, pi - yi); ptr_write_f64(hess, i, pi * (1.0 - pi) + 0.000000000001) }
-            } else {
-                unsafe { ptr_write_f64(grads, i, fi - yi); ptr_write_f64(hess, i, 1.0) }
+        mut g_tot := 0.0
+        mut h_tot := 0.0
+        if is_mse {
+            h_tot = n as f64
+            unsafe {
+                i = 0
+                while i < n {
+                    ptr_write_i64(row_perm, i, i)
+                    gv := ptr_read_f64(preds, i) - ptr_read_f64(y.ptr, i)
+                    ptr_write_f64(grads, i, gv)
+                    if not use_sub { ptr_write_f64(hess, i, 1.0) }
+                    g_tot += gv
+                    i += 1
+                }
             }
-            i += 1
+        } else {
+            i = 0
+            while i < n {
+                unsafe { ptr_write_i64(row_perm, i, i) }
+                yi := unsafe { ptr_read_f64(y.ptr, i) }
+                fi := unsafe { ptr_read_f64(preds, i) }
+                pi := _xgb_sigmoid(fi)
+                gv := pi - yi
+                hv := pi * (1.0 - pi) + 0.000000000001
+                unsafe { ptr_write_f64(grads, i, gv); ptr_write_f64(hess, i, hv) }
+                g_tot += gv
+                h_tot += hv
+                i += 1
+            }
         }
-        root := _xgb_build_rec(mut m, bins_ptr, fmins_ptr, fscales_ptr, d, grads, hess, row_perm, 0, n, 0, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_g, hist_h)
+        mut root := -1
+        if use_sub {
+            _xgb_fill_hist_all(bins_ptr, bins_u8, n, d, is_mse, grads, hess, row_perm, 0, n, max_bins, hist_pool)
+            root = _xgb_build_rec_sub(mut m, bins_ptr, bins_u8, n, fmins_ptr, fscales_ptr, d, is_mse, grads, hess, row_perm, 0, n, 0, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_pool, g_tot, h_tot, hist_pool, hist_f64s, 1)
+        } else {
+            root = _xgb_build_rec(mut m, bins_ptr, n, fmins_ptr, fscales_ptr, d, grads, hess, row_perm, 0, n, 0, max_depth, reg_lambda, reg_alpha, gamma, min_child_weight, max_bins, hist_g, hist_h)
+        }
         if root < 0 { break }
         dvec_push(mut m.tree_roots, root)
         m.n_trees += 1
-        i = 0
-        while i < n {
-            delta := lr * _xgb_eval_tree_row(m, root, xp, d, i)
-            unsafe { ptr_write_f64(preds, i, ptr_read_f64(preds, i) + delta) }
-            i += 1
+        // Hoisted zero-overhead tree evaluation into `preds`
+        nn := dvec_len(m.feat_idx)
+        unsafe {
+            fp := (m.feat_idx.buf as i64) + 16
+            lp := (m.left_ch.buf as i64) + 16
+            rp := (m.right_ch.buf as i64) + 16
+            mtp := m.thresh_ptr
+            i = 0
+            while i < n {
+                row_off := i * d
+                mut cur := root
+                mut steps := 0
+                while cur >= 0 and cur < nn and steps < 1024 {
+                    steps += 1
+                    cf := ptr_read_i64(fp, cur)
+                    if cf < 0 {
+                        ptr_write_f64(preds, i, ptr_read_f64(preds, i) + lr * ptr_read_f64(mtp, cur))
+                        break
+                    }
+                    if cf >= d { break }
+                    if ptr_read_f64(xp, row_off + cf) <= ptr_read_f64(mtp, cur) {
+                        cur = ptr_read_i64(lp, cur)
+                    } else {
+                        cur = ptr_read_i64(rp, cur)
+                    }
+                }
+                i += 1
+            }
         }
         t += 1
     }
     unsafe {
         mem_free_aligned(bins_ptr); mem_free_aligned(fmins_ptr); mem_free_aligned(fscales_ptr)
         mem_free_aligned(preds); mem_free_aligned(grads); mem_free_aligned(hess)
-        mem_free_aligned(row_perm); mem_free_aligned(hist_g); mem_free_aligned(hist_h)
+        mem_free_aligned(row_perm)
+        if hist_pool != 0 { mem_free_aligned(hist_pool) }
+        if hist_g != 0 { mem_free_aligned(hist_g) }
+        if hist_h != 0 { mem_free_aligned(hist_h) }
     }
     return m
 }
@@ -350,17 +724,43 @@ fn xgb_predict(m: XgbModel, x: MatF64) -> MatF64 {
         return mat_zeros(if n > 0 { n } else { 1 }, 1)
     }
     out := mat_zeros(n, 1)
-    mut i := 0
-    while i < n {
-        mut s := m.base_score
-        mut t := 0
-        while t < m.n_trees {
-            s += m.lr * _xgb_eval_tree_row(m, dvec_get(m.tree_roots, t, -1), xp, d, i)
-            t += 1
+    nn := dvec_len(m.feat_idx)
+    nt := m.n_trees
+    is_bin := m.objective == XGB_OBJ_BINARY_LOG()
+    unsafe {
+        fp := (m.feat_idx.buf as i64) + 16
+        lp := (m.left_ch.buf as i64) + 16
+        rp := (m.right_ch.buf as i64) + 16
+        trp := (m.tree_roots.buf as i64) + 16
+        mtp := m.thresh_ptr
+        mut i := 0
+        while i < n {
+            row_off := i * d
+            mut s := m.base_score
+            mut t := 0
+            while t < nt {
+                mut cur := ptr_read_i64(trp, t)
+                mut steps := 0
+                while cur >= 0 and cur < nn and steps < 1024 {
+                    steps += 1
+                    cf := ptr_read_i64(fp, cur)
+                    if cf < 0 {
+                        s += m.lr * ptr_read_f64(mtp, cur)
+                        break
+                    }
+                    if cf >= d { break }
+                    if ptr_read_f64(xp, row_off + cf) <= ptr_read_f64(mtp, cur) {
+                        cur = ptr_read_i64(lp, cur)
+                    } else {
+                        cur = ptr_read_i64(rp, cur)
+                    }
+                }
+                t += 1
+            }
+            if is_bin { s = _xgb_sigmoid(s) }
+            ptr_write_f64(out.ptr, i, s)
+            i += 1
         }
-        if m.objective == XGB_OBJ_BINARY_LOG() { s = _xgb_sigmoid(s) }
-        unsafe { ptr_write_f64(out.ptr, i, s) }
-        i += 1
     }
     return out
 }
