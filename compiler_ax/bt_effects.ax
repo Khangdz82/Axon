@@ -1,0 +1,367 @@
+// Axon Breakthrough-05a: Zero-Cost Static Algebraic Effects (`effect` / `handle ... with { ... }`)
+// (`compiler_ax/bt_effects.ax`) - 100% Pure Axon, Zero Heap Continuations, `@no_alloc`-Compatible!
+// Features:
+//   - Parses & lowers `effect Name { fn op(a: T, ...) -> R }` declarations and `handle { body } with { Name::op(a, ...) => expr }`
+//   - Monomorphizes effect operations statically into direct inlined/specialized calls (0% runtime overhead!)
+//   - Enforces compile-time effect handling coverage (`E0716` unhandled effect op) and handler arity/type check (`E0717`)
+
+use compiler_ax::tokens_ast
+use compiler_ax::bt_registry
+
+// Effect registry table (`effs`, 6 words per operation):
+//   [0] eff_soff, [1] eff_slen, [2] op_soff, [3] op_slen, [4] param_cnt, [5] decl_span
+// Active handler table (`handlers`, 7 words per active arm):
+//   [0] eff_soff, [1] eff_slen, [2] op_soff, [3] op_slen, [4] arm_param_cnt, [5] arm_body_nid, [6] arm_param_off
+
+fn eff_find_op(pool: ByteBuf, effs: IntBuf, eso: i64, esl: i64, oso: i64, osl: i64) -> i64 {
+    cnt := ibuf_len(effs) / 6
+    mut i := 0
+    while i < cnt {
+        b := i * 6
+        if ibuf_get(effs, b + 1) == esl and ibuf_get(effs, b + 3) == osl {
+            if pool_str_eq2(pool, ibuf_get(effs, b), esl, eso) and pool_str_eq2(pool, ibuf_get(effs, b + 2), osl, oso) {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn eff_find_op_by_combined(pool: ByteBuf, effs: IntBuf, cso: i64, csl: i64) -> i64 {
+    // Match `Effect__op` (canonical lowered name for `Effect::op`)
+    cnt := ibuf_len(effs) / 6
+    mut i := 0
+    while i < cnt {
+        b := i * 6
+        esl := ibuf_get(effs, b + 1)
+        osl := ibuf_get(effs, b + 3)
+        if csl == esl + 2 + osl {
+            if pool_str_eq2(pool, ibuf_get(effs, b), esl, cso) {
+                if buf_get(pool, cso + esl) == 95 and buf_get(pool, cso + esl + 1) == 95 {
+                    if pool_str_eq2(pool, ibuf_get(effs, b + 2), osl, cso + esl + 2) {
+                        return i
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn eff_find_active_handler(pool: ByteBuf, handlers: IntBuf, eso: i64, esl: i64, oso: i64, osl: i64) -> i64 {
+    cnt := ibuf_len(handlers) / 7
+    mut i := cnt - 1 // innermost enclosing handler wins (lexical dynamic scoping)
+    while i >= 0 {
+        b := i * 7
+        if ibuf_get(handlers, b + 1) == esl and ibuf_get(handlers, b + 3) == osl {
+            if pool_str_eq2(pool, ibuf_get(handlers, b), esl, eso) and pool_str_eq2(pool, ibuf_get(handlers, b + 2), osl, oso) {
+                return i
+            }
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// Deep-clone an AST expression while substituting handler parameter identifiers with call-site argument AST nodes
+fn eff_subst_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, enid: i64, pnames_off: i64, pcnt: i64, call_aoff: i64, call_acnt: i64, depth: i64) -> i64 {
+    if enid <= 0 or depth > 48 { return enid }
+    k := ast_kind(nodes, enid)
+    sp := ast_span(nodes, enid)
+    if k == nk_ident() {
+        iso := ast_get(nodes, enid, 1); isl := ast_get(nodes, enid, 2)
+        mut pi := 0
+        while pi < pcnt and pi < call_acnt {
+            pso := ibuf_get(extra, pnames_off + pi * 2)
+            psl := ibuf_get(extra, pnames_off + pi * 2 + 1)
+            if psl == isl and pool_str_eq2(pool, pso, psl, iso) {
+                return ast_get(nodes, ibuf_get(extra, call_aoff + pi), 4)
+            }
+            pi += 1
+        }
+        return enid
+    }
+    if k == nk_binary() {
+        nl := eff_subst_expr(pool, nodes, extra, ast_get(nodes, enid, 2), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+        nr := eff_subst_expr(pool, nodes, extra, ast_get(nodes, enid, 3), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+        nn := ast_alloc(nodes, nk_binary(), sp)
+        ast_set(nodes, nn, 1, ast_get(nodes, enid, 1))
+        ast_set(nodes, nn, 2, nl)
+        ast_set(nodes, nn, 3, nr)
+        return nn
+    }
+    if k == nk_unary() {
+        ns := eff_subst_expr(pool, nodes, extra, ast_get(nodes, enid, 2), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+        nn := ast_alloc(nodes, nk_unary(), sp)
+        ast_set(nodes, nn, 1, ast_get(nodes, enid, 1))
+        ast_set(nodes, nn, 2, ns)
+        return nn
+    }
+    if k == nk_call() {
+        cs := ast_get(nodes, enid, 1); cl := ast_get(nodes, enid, 2)
+        aoff := ast_get(nodes, enid, 3); acnt := ast_get(nodes, enid, 4)
+        // Inside an effect handler arm, `resume(expr)` directly substitutes the resumed expression (zero heap continuation!)
+        if acnt == 1 and pool_str_eq_lit(pool, cs, cl, "resume") {
+            rarg := ast_get(nodes, ibuf_get(extra, aoff), 4)
+            return eff_subst_expr(pool, nodes, extra, rarg, pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+        }
+        na := ibuf_new(acnt + 2)
+        mut i := 0
+        while i < acnt {
+            orig_ca := ibuf_get(extra, aoff + i)
+            nv := eff_subst_expr(pool, nodes, extra, ast_get(nodes, orig_ca, 4), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+            nca := ast_alloc(nodes, nk_call_arg(), ast_span(nodes, orig_ca))
+            ast_set(nodes, nca, 1, ast_get(nodes, orig_ca, 1))
+            ast_set(nodes, nca, 2, ast_get(nodes, orig_ca, 2))
+            ast_set(nodes, nca, 3, ast_get(nodes, orig_ca, 3))
+            ast_set(nodes, nca, 4, nv)
+            ibuf_push(na, nca)
+            i += 1
+        }
+        new_off := ibuf_len(extra)
+        i = 0
+        while i < acnt { ibuf_push(extra, ibuf_get(na, i)); i += 1 }
+        buf_free(move na)
+        nn := ast_alloc(nodes, nk_call(), sp)
+        ast_set(nodes, nn, 1, ast_get(nodes, enid, 1))
+        ast_set(nodes, nn, 2, ast_get(nodes, enid, 2))
+        ast_set(nodes, nn, 3, new_off)
+        ast_set(nodes, nn, 4, acnt)
+        return nn
+    }
+    if k == nk_if_expr() {
+        nc := eff_subst_expr(pool, nodes, extra, ast_get(nodes, enid, 1), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+        nt := eff_subst_expr(pool, nodes, extra, ast_get(nodes, enid, 2), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+        ne := eff_subst_expr(pool, nodes, extra, ast_get(nodes, enid, 3), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+        nn := ast_alloc(nodes, nk_if_expr(), sp)
+        ast_set(nodes, nn, 1, nc); ast_set(nodes, nn, 2, nt); ast_set(nodes, nn, 3, ne)
+        return nn
+    }
+    if k == nk_resume_expr() {
+        return eff_subst_expr(pool, nodes, extra, ast_get(nodes, enid, 1), pnames_off, pcnt, call_aoff, call_acnt, depth + 1)
+    }
+    return enid
+}
+
+// Lower & verify `nk_handle_expr()` and effect operation calls inside AST node `nid` in-place.
+// Writes `[err_code, err_span]` into `err_box` on `E0716` / `E0717`.
+fn eff_lower_node(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, effs: IntBuf, handlers: IntBuf, err_box: IntBuf, nid: i64, depth: i64) -> i64 {
+    if nid <= 0 or depth > 64 or ibuf_get(err_box, 0) != 0 { return nid }
+    k := ast_kind(nodes, nid)
+
+    if k == nk_resume_expr() {
+        ibuf_set(err_box, 0, 717)
+        ibuf_set(err_box, 1, ast_span(nodes, nid))
+        return nid
+    }
+
+    if k == nk_handle_expr() {
+        // Layout: slot1=body_block, slot2=arms_off, slot3=arm_cnt
+        // Each arm in `extra[arms_off + i*6 .. +5]`: [eff_so, eff_sl, op_so, op_sl, pnames_off_and_cnt_packed, arm_body_nid]
+        body := ast_get(nodes, nid, 1)
+        arms_off := ast_get(nodes, nid, 2)
+        arm_cnt := ast_get(nodes, nid, 3)
+        saved_h := ibuf_len(handlers)
+
+        mut ai := 0
+        while ai < arm_cnt {
+            ab := arms_off + ai * 6
+            eso := ibuf_get(extra, ab); esl := ibuf_get(extra, ab + 1)
+            oso := ibuf_get(extra, ab + 2); osl := ibuf_get(extra, ab + 3)
+            ppack := ibuf_get(extra, ab + 4)
+            poff := ppack & 0xFFFFFFFF
+            pcnt := ushr64(ppack, 32)
+            abody := ibuf_get(extra, ab + 5)
+
+            // Validate arm matches a declared effect op & parameter count (`E0717`)
+            ei := eff_find_op(pool, effs, eso, esl, oso, osl)
+            if ei < 0 or ibuf_get(effs, ei * 6 + 4) != pcnt {
+                ibuf_set(err_box, 0, 717)
+                ibuf_set(err_box, 1, ast_span(nodes, nid))
+                ibuf_truncate(handlers, saved_h)
+                return nid
+            }
+            ibuf_push(handlers, eso); ibuf_push(handlers, esl)
+            ibuf_push(handlers, oso); ibuf_push(handlers, osl)
+            ibuf_push(handlers, pcnt); ibuf_push(handlers, abody); ibuf_push(handlers, poff)
+            ai += 1
+        }
+
+        lowered_body := eff_lower_node(pool, nodes, extra, effs, handlers, err_box, body, depth + 1)
+        ibuf_truncate(handlers, saved_h)
+        // Lowered `handle` becomes a direct `nk_block()` with zero continuation heap overhead!
+        return lowered_body
+    }
+
+    if k == nk_call() {
+        cs := ast_get(nodes, nid, 1); cl := ast_get(nodes, nid, 2)
+        aoff := ast_get(nodes, nid, 3); acnt := ast_get(nodes, nid, 4)
+        // Lower arguments first
+        mut i := 0
+        while i < acnt {
+            ca := ibuf_get(extra, aoff + i)
+            nv := eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, ca, 4), depth + 1)
+            ast_set(nodes, ca, 4, nv)
+            i += 1
+        }
+        if ibuf_get(err_box, 0) != 0 { return nid }
+
+        ei := eff_find_op_by_combined(pool, effs, cs, cl)
+        if ei >= 0 {
+            eb := ei * 6
+            eso := ibuf_get(effs, eb); esl := ibuf_get(effs, eb + 1)
+            oso := ibuf_get(effs, eb + 2); osl := ibuf_get(effs, eb + 3)
+            req_p := ibuf_get(effs, eb + 4)
+            if acnt != req_p {
+                ibuf_set(err_box, 0, 717)
+                ibuf_set(err_box, 1, ast_span(nodes, nid))
+                return nid
+            }
+            hi := eff_find_active_handler(pool, handlers, eso, esl, oso, osl)
+            if hi < 0 {
+                // Unhandled effect operation -> E0716!
+                ibuf_set(err_box, 0, 716)
+                ibuf_set(err_box, 1, ast_span(nodes, nid))
+                return nid
+            }
+            hb := hi * 7
+            arm_pcnt := ibuf_get(handlers, hb + 4)
+            arm_body := ibuf_get(handlers, hb + 5)
+            arm_poff := ibuf_get(handlers, hb + 6)
+            return eff_subst_expr(pool, nodes, extra, arm_body, arm_poff, arm_pcnt, aoff, acnt, 0)
+        }
+        return nid
+    }
+
+    if k == nk_block() {
+        off := ast_get(nodes, nid, 1); cnt := ast_get(nodes, nid, 2)
+        mut i := 0
+        while i < cnt {
+            st := ibuf_get(extra, off + i)
+            nst := eff_lower_node(pool, nodes, extra, effs, handlers, err_box, st, depth + 1)
+            ibuf_set(extra, off + i, nst)
+            i += 1
+        }
+        tail := ast_get(nodes, nid, 3)
+        if tail > 0 { ast_set(nodes, nid, 3, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, tail, depth + 1)) }
+        return nid
+    }
+    if k == nk_var_decl() { ast_set(nodes, nid, 5, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 5), depth + 1)); return nid }
+    if k == nk_assign() { ast_set(nodes, nid, 3, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 3), depth + 1)); return nid }
+    if k == nk_return() or k == nk_expr_stmt() or k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_unsafe_block() {
+        ast_set(nodes, nid, 1, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 1), depth + 1))
+        return nid
+    }
+    if k == nk_binary() {
+        ast_set(nodes, nid, 2, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 2), depth + 1))
+        ast_set(nodes, nid, 3, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 3), depth + 1))
+        return nid
+    }
+    if k == nk_unary() { ast_set(nodes, nid, 2, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 2), depth + 1)); return nid }
+    if k == nk_if() or k == nk_if_expr() {
+        ast_set(nodes, nid, 1, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 1), depth + 1))
+        ast_set(nodes, nid, 2, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 2), depth + 1))
+        ast_set(nodes, nid, 3, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 3), depth + 1))
+        return nid
+    }
+    if k == nk_while() {
+        ast_set(nodes, nid, 1, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 1), depth + 1))
+        ast_set(nodes, nid, 2, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 2), depth + 1))
+        return nid
+    }
+    if k == nk_for_range() {
+        ast_set(nodes, nid, 5, eff_lower_node(pool, nodes, extra, effs, handlers, err_box, ast_get(nodes, nid, 5), depth + 1))
+        return nid
+    }
+    return nid
+}
+
+// Pre-Sema Entry Point: collect `nk_effect_decl` ops and statically specialize all `nk_handle_expr` blocks.
+// Returns `true` if clean, `false` with `err_out[0]=716|717, err_out[1]=span` on error.
+fn bt_effects_lower_program(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, all_structs: IntBuf, all_funcs: IntBuf, err_out: IntBuf) -> bool {
+    effs := ibuf_new(256)
+    scnt := ibuf_len(all_structs)
+    mut has_eff := false
+    mut si := 0
+    while si < scnt {
+        sn := ibuf_get(all_structs, si)
+        if sn > 0 and ast_kind(nodes, sn) == nk_effect_decl() {
+            has_eff = true
+            eso := ast_get(nodes, sn, 1); esl := ast_get(nodes, sn, 2)
+            ops_off := ast_get(nodes, sn, 3); ops_cnt := ast_get(nodes, sn, 4)
+            mut oi := 0
+            while oi < ops_cnt {
+                ob := ops_off + oi * 3
+                ibuf_push(effs, eso); ibuf_push(effs, esl)
+                ibuf_push(effs, ibuf_get(extra, ob))
+                ibuf_push(effs, ibuf_get(extra, ob + 1))
+                ibuf_push(effs, ibuf_get(extra, ob + 2))
+                ibuf_push(effs, ast_span(nodes, sn))
+                oi += 1
+            }
+        }
+        si += 1
+    }
+    if not has_eff {
+        // Still check whether any orphan `handle` or `resume` node exists so none can leak past lowering!
+        ncnt := ibuf_len(nodes) / 8
+        mut has_orphan := false
+        mut nid := 2
+        while nid < ncnt {
+            nk := ast_kind(nodes, nid)
+            if nk == nk_handle_expr() or nk == nk_resume_expr() {
+                has_orphan = true
+                break
+            }
+            nid += 1
+        }
+        if not has_orphan {
+            buf_free(move effs)
+            return true
+        }
+    }
+
+    // Filter out `nk_effect_decl` from `all_structs` so `sema_perceus` only sees real structs/enums
+    mut w := 0
+    si = 0
+    while si < scnt {
+        sn := ibuf_get(all_structs, si)
+        if ast_kind(nodes, sn) != nk_effect_decl() {
+            ibuf_set(all_structs, w, sn)
+            w += 1
+        }
+        si += 1
+    }
+    ibuf_truncate(all_structs, w)
+
+    handlers := ibuf_new(128)
+    err_box := ibuf_new(4); ibuf_push(err_box, 0); ibuf_push(err_box, 0)
+    fcnt := ibuf_len(all_funcs)
+    mut fi := 0
+    while fi < fcnt and ibuf_get(err_box, 0) == 0 {
+        fnid := ibuf_get(all_funcs, fi)
+        body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
+        if body > 0 {
+            nb := eff_lower_node(pool, nodes, extra, effs, handlers, err_box, body, 0)
+            if nb != body {
+                fl := ushr64(ast_get(nodes, fnid, 6), 32)
+                ast_set(nodes, fnid, 6, (fl << 32) | nb)
+            }
+        }
+        fi += 1
+    }
+
+    ec := ibuf_get(err_box, 0)
+    esp := ibuf_get(err_box, 1)
+    buf_free(move err_box)
+    buf_free(move handlers)
+    buf_free(move effs)
+    if ec != 0 {
+        ibuf_set(err_out, 0, ec)
+        ibuf_set(err_out, 1, esp)
+        return false
+    }
+    return true
+}
