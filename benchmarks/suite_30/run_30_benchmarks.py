@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Axon v1.0.0 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
+Axon v1.2.2 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
 (`benchmarks/suite_30/run_30_benchmarks.py`)
 
 Compiles `axon_bench_30.ax` and `bench_30_c.c` to native standalone executables,
@@ -10,6 +10,7 @@ prints a detailed head-to-head comparison table, and persists `results_30.json`.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,18 +78,23 @@ def find_vcvars():
 def capture_vcvars_env(vcvars):
     if not vcvars or not os.path.isfile(vcvars) or '"' in vcvars:
         return None
-    p = subprocess.run(
-        ["cmd.exe", "/d", "/q", "/c", f'call "{vcvars}" >nul && set'],
-        capture_output=True,
-        text=True,
-    )
+    bat = os.path.normpath(vcvars)
+    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"axon_b30_vc_{os.getpid()}.cmd")
+    try:
+        with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
+            wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
+        p = subprocess.run(["cmd.exe", "/d", "/c", tmp_wrapper], capture_output=True, text=True, timeout=30)
+    finally:
+        if os.path.exists(tmp_wrapper):
+            os.remove(tmp_wrapper)
     if p.returncode != 0:
         return None
     env = os.environ.copy()
     for line in p.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            env[k] = v
+            if k:
+                env[k] = v
     return env
 
 
@@ -96,7 +102,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="axon_bench30_") as tmp:
         exe = os.path.join(tmp, "axon_bench_30.exe" if os.name == "nt" else "axon_bench_30")
         t_c0 = time.perf_counter()
-        proc = subprocess.run([AXC, "build", SRC_AX, "-o", exe], cwd=ROOT, capture_output=True, text=True)
+        proc = subprocess.run([AXC, "build", SRC_AX, "-O3", "-o", exe], cwd=ROOT, capture_output=True, text=True)
         compile_ms = (time.perf_counter() - t_c0) * 1000.0
         if proc.returncode != 0:
             print(proc.stdout, proc.stderr, file=sys.stderr)
@@ -119,12 +125,13 @@ def main() -> int:
         c_compile_ms = 0.0
         vcvars = find_vcvars()
         msvc_env = capture_vcvars_env(vcvars)
-        if msvc_env and os.path.exists(SRC_C):
+        cl_exe = shutil.which("cl", path=(msvc_env.get("Path") or msvc_env.get("PATH") or "")) if msvc_env else None
+        if msvc_env and cl_exe and os.path.exists(SRC_C):
             c_exe = os.path.join(tmp, "bench_30_c.exe")
             c_obj = os.path.join(tmp, "bench_30_c.obj")
             tc0 = time.perf_counter()
             c_proc = subprocess.run(
-                ["cl", "/nologo", "/O2", "/arch:AVX2", f"/Fo{c_obj}", f"/Fe{c_exe}", SRC_C],
+                [cl_exe, "/nologo", "/O2", "/arch:AVX2", f"/Fo{c_obj}", f"/Fe{c_exe}", SRC_C],
                 cwd=DIR,
                 env=msvc_env,
                 capture_output=True,
@@ -141,7 +148,7 @@ def main() -> int:
 
         print("=" * 118)
         print(
-            f" AXON v1.0.0 vs C/C++ (MSVC /O2 AVX2) — 30 PRODUCTION BENCHMARKS "
+            f" AXON v1.2.2 vs C/C++ (MSVC /O2 AVX2) — 30 PRODUCTION BENCHMARKS "
             f"(Axon Compile: {compile_ms:.1f} ms vs C: {c_compile_ms:.1f} ms | Leaks: 0 B)"
         )
         print("=" * 118)

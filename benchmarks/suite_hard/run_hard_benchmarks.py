@@ -34,14 +34,23 @@ def find_vcvars():
 def capture_vcvars_env(vcvars):
     if not vcvars or not os.path.isfile(vcvars) or '"' in vcvars:
         return None
-    p = subprocess.run(["cmd.exe", "/d", "/q", "/c", f'call "{vcvars}" >nul && set'], capture_output=True, text=True)
+    bat = os.path.normpath(vcvars)
+    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"axon_hard_vc_{os.getpid()}.cmd")
+    try:
+        with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
+            wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
+        p = subprocess.run(["cmd.exe", "/d", "/c", tmp_wrapper], capture_output=True, text=True, timeout=30)
+    finally:
+        if os.path.exists(tmp_wrapper):
+            os.remove(tmp_wrapper)
     if p.returncode != 0:
         return None
     env = os.environ.copy()
     for line in p.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            env[k] = v
+            if k:
+                env[k] = v
     return env
 
 def main():
@@ -49,12 +58,13 @@ def main():
     results = []
     try:
         msvc_env = capture_vcvars_env(find_vcvars())
-        if msvc_env:
+        cl_exe = shutil.which("cl", path=(msvc_env.get("Path") or msvc_env.get("PATH") or "")) if msvc_env else None
+        if msvc_env and cl_exe:
             print("[1/7] C (MSVC /O2 /arch:AVX2)...")
             c_exe = os.path.join(tmp, "c_hard.exe")
             c_obj = os.path.join(tmp, "c_hard.obj")
             c_src = os.path.join(DIR, "c_hard.c")
-            subprocess.run(["cl", "/nologo", "/O2", "/arch:AVX2", f"/Fo:{c_obj}", f"/Fe:{c_exe}", c_src], cwd=DIR, env=msvc_env, check=True)
+            subprocess.run([cl_exe, "/nologo", "/O2", "/arch:AVX2", f"/Fo:{c_obj}", f"/Fe:{c_exe}", c_src], cwd=DIR, env=msvc_env, check=True)
             results.append(run_json([c_exe]))
         if shutil.which("rustc"):
             print("[2/7] Rust (rustc -C opt-level=3 -C target-cpu=native)...")

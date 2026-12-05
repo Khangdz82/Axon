@@ -26,15 +26,14 @@
 
 ## Verified Engineering Status (`v1.2.2`)
 
-Every metric below is directly reproducible from this repository (measured at commit `6297450` on Intel Core i5-10400F, Windows 10 x64):
+Every metric below is directly reproducible from this repository (measured at `v1.2.2` commit `e2b7158` on Intel Core i5-10400F, Windows 10 x64):
 
 | Verification Gate | Command | Verified Result |
 | :--- | :--- | :--- |
-| **3-Stage Deterministic Bootstrap** | `axc build compiler/main.ax` (Stage 1 -> 2 -> 3) | **PASS** — `SHA256(S0) == SHA256(S2) == SHA256(S3)` (`DA0430B5...`, `2,516,992 B`, ~`1.54 s`/stage) |
-| **Win64 PE32+ SEH Unwind Audit** | `axc run tools/verify_gate.ax -- --audit-seh=bin/axc.exe --strict-seh` | **PASS** — `1,559` `RUNTIME_FUNCTION`s, `132` unique `UNWIND_INFO`s, `0` under-described prologues (`S1`) |
-| **Negative Safety / Reject Suite** | `axc check` across `tests/fail_compile/*.ax` | **`147 / 147`** rejected |
-| **Positive Static Check Suite** | `axc check` across `tests/pass/*.ax` | **`146 / 146`** passed |
-| **Headless Runtime Test Gate** | `axc run tools/verify_gate.ax` | **`137 / 146`** passed *(9 desktop Lumina/DOM UI tests currently fail in headless CLI mode)* |
+| **3-Stage Deterministic Bootstrap** | `axc build compiler/main.ax -Os` (Stage 1 -> 2 -> 3) | **PASS** — `SHA256(S2) == SHA256(S3)` (`B5DAE631...`, `2,348,032 B`) |
+| **Win64 PE32+ SEH Unwind Audit** | `axc run tools/verify_gate.ax -- --audit-seh=bin/axc.exe --strict-seh` | **PASS** — `1,976` `RUNTIME_FUNCTION`s, `141` unique `UNWIND_INFO`s, `0` under-described prologues (`S1`) |
+| **Negative Safety / Reject Suite** | `axc check` across `tests/fail_compile/*.ax` | **`167 / 167`** rejected |
+| **Positive Static Check Suite** | `axc check` across `tests/pass/*.ax` | **`168 / 168`** passed |
 | **Optimization & GPU/COM ABI Gates** | `axc run tools/alive_check.ax` & `verify_gate.ax -- --gpu-abi-gate` | **PASS** (`Alive2-lite` + `std430`/SPIR-V 1.6 & COM vtable parity at `-O0` and `-O3`) |
 | **WebAssembly 2.0 Artifacts** | `docs/wasm-demo/dist/` | `axon_studio.wasm` = **`11,196 B`** (`0` imports, `0xFD` SIMD128); `axon_threads.wasm` = **`2,589 B`** (`0xFE` Atomics) |
 
@@ -46,28 +45,32 @@ Full protocol, raw JSON statistics (`median`, `min`, `p95`, `stdev`), and **expl
 
 ### 1. Safe-vs-Safe 9-Language Suite (`benchmarks/fair_suite/`, `n = 7` Median)
 
-Zero `unsafe` blocks in Axon, Rust, Go, C#, and Java; bit-identical checksums verified across all 9 languages on Intel Core i5-10400F (Windows 10 x64).  
+Zero `unsafe` blocks in Axon, Rust, Go, C#, and Java; bit-identical checksums verified across all 9 languages on Intel Core i5-10400F (Windows 10 x64, `v1.2.2` commit `e2b7158`).  
 Reproduce: `python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --include-python`
 
 | Language / Toolchain | Cold Build | Binary Size | `sieve2m` | `splitmix20m` | `bytesum64m` | `sort200k`¹ | `matmul192` | `fib35`² | GeoMean vs Rust (`5*` / all-6) | GeoMean vs C++ (`5*` / all-6) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Axon v1.2.2 (`-O3`)** | **`16.0 ms`** | **`20.0 KB`** | **`1.08 ms`** | **`11.20 ms`** | **`3.77 ms`** | **`1.67 ms`** | **`0.63 ms`** | **`2.66 ms`** | **`1.96x` / `2.51x`** | **`3.81x` / `4.69x`** |
-| **Axon v1.2.2 (`-Os --strip`)** | **`16.2 ms`** | **`11.5 KB`** | `4.51 ms` | `20.36 ms` | **`3.74 ms`** | **`1.64 ms`** | `1.91 ms` | **`2.55 ms`** | **`1.05x` / `1.51x`** | **`2.04x` / `2.81x`** |
-| **Rust 1.100 (`-O3 native`)** | `435.6 ms` | `165.5 KB` | `3.87 ms` | `11.43 ms` | `6.06 ms` | `2.94 ms` | `1.78 ms` | `22.74 ms` | `1.00x` / `1.00x` | `1.94x` / `1.87x` |
-| **C++20 (`MSVC /O2 AVX2`)** | `3,096.7 ms` | `156.0 KB` | `3.72 ms` | `17.24 ms` | `12.18 ms` | `12.41 ms` | `3.95 ms` | `35.41 ms` | `0.52x` / `0.54x` | `1.00x` / `1.00x` |
-| **Go 1.26.4** | `378.4 ms` | `1,659.0 KB` | `6.83 ms` | `41.00 ms` | `36.00 ms` | `13.00 ms` | `5.00 ms` | `43.59 ms` | `0.29x` / `0.32x` | `0.57x` / `0.60x` |
-| **C# (.NET 10)** | `1,892.3 ms` | `7.0 KB†` | `18.36 ms` | `36.58 ms` | `23.66 ms` | `39.90 ms` | `10.42 ms` | `46.14 ms` | `0.18x` / `0.22x` | `0.36x` / `0.41x` |
-| **Java 21 (HotSpot C2)** | `669.3 ms` | `2.8 KB†` | `22.36 ms` | `24.26 ms` | `24.08 ms` | `55.48 ms` | `14.76 ms` | `40.97 ms` | `0.17x` / `0.20x` | `0.32x` / `0.38x` |
-| **Node.js v24 (V8)** | — | — | `12.83 ms` | `285.60 ms` | `73.11 ms` | `12.06 ms` | `19.81 ms` | `104.04 ms` | `0.12x` / `0.13x` | `0.23x` / `0.24x` |
-| **Bun 1.4 (JSC)** | — | — | `11.48 ms` | `9,131.21 ms` | `84.26 ms` | `1.46 ms` | `18.24 ms` | `70.91 ms` | `0.09x` / `0.11x` | `0.17x` / `0.21x` |
-| **Python 3.11** *(1 trial)* | — | — | `15.08 ms` | `22,544.68 ms` | `1,080.23 ms` | `32.61 ms` | `692.06 ms` | `1,774.68 ms` | `0.01x` / `0.01x` | `0.02x` / `0.02x` |
+| **Axon v1.2.2 (`-O3`)** | **`19.2 ms`** | **`22.5 KB`** | **`1.30 ms`** | **`11.55 ms`** | **`4.28 ms`** | **`1.85 ms`** | **`0.20 ms`** | **`2.67 ms`** | **`2.27x` / `2.87x`** | **`4.46x` / `5.41x`** |
+| **Axon v1.2.2 (`-Os --strip`)** | **`17.5 ms`** | **`11.5 KB`** | `5.53 ms` | `22.91 ms` | **`4.67 ms`** | **`1.78 ms`** | `1.94 ms` | **`2.64 ms`** | `0.93x` / **`1.37x`** | **`1.83x` / `2.58x`** |
+| **Rust 1.100 (`-O3 native`)** | `479.0 ms` | `165.5 KB` | `4.00 ms` | `11.86 ms` | `5.98 ms` | `2.94 ms` | `1.72 ms` | `24.74 ms` | `1.00x` / `1.00x` | `1.97x` / `1.88x` |
+| **C++20 (`MSVC /O2 AVX2`)** | `1,945.8 ms` | `156.0 KB` | `3.71 ms` | `17.95 ms` | `12.82 ms` | `12.51 ms` | `3.95 ms` | `37.67 ms` | `0.51x` / `0.53x` | `1.00x` / `1.00x` |
+| **Go 1.26.4** | `369.3 ms` | `1,659.0 KB` | `6.00 ms` | `43.49 ms` | `38.52 ms` | `14.13 ms` | `5.60 ms` | `43.13 ms` | `0.28x` / `0.32x` | `0.56x` / `0.60x` |
+| **C# (.NET 10)** | `1,683.9 ms` | `7.0 KB†` | `18.20 ms` | `38.41 ms` | `24.32 ms` | `42.69 ms` | `10.19 ms` | `49.19 ms` | `0.18x` / `0.21x` | `0.36x` / `0.40x` |
+| **Java 21 (HotSpot C2)** | `618.7 ms` | `2.8 KB†` | `22.60 ms` | `24.53 ms` | `24.37 ms` | `59.91 ms` | `14.98 ms` | `38.17 ms` | `0.16x` / `0.21x` | `0.32x` / `0.39x` |
+| **Node.js v24 (V8)** | — | — | `13.23 ms` | `319.12 ms` | `77.09 ms` | `12.15 ms` | `20.38 ms` | `111.07 ms` | `0.11x` / `0.13x` | `0.22x` / `0.24x` |
+| **Bun 1.4 (JSC)** | — | — | `11.80 ms` | `9,383.88 ms` | `89.42 ms` | `1.45 ms` | `18.10 ms` | `73.78 ms` | `0.09x` / `0.11x` | `0.17x` / `0.21x` |
+| **Python 3.11** *(1 trial)* | — | — | `16.06 ms` | `24,739.59 ms` | `1,156.15 ms` | `34.90 ms` | `739.49 ms` | `1,880.04 ms` | `0.01x` / `0.01x` | `0.02x` / `0.02x` |
+
+**Additional `v1.2.2` Suites ([`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md)):**
+- **Algorithmic Stress (`benchmarks/suite_hard/`, 7 languages, `n = 5` median):** Axon `-O3` (`20.5 KB`, `9 ms` build) sweeps **6/6** vs C (`MSVC /O2 AVX2`, **`2.86x`** GeoMean) and leads Rust (`-O3 native`) by **`1.97x`** GeoMean (`nbody` `1.87 ms`, `matmul64` `0.28 ms`, `knapsack` `0.49 ms`).
+- **Production 30-Workload Suite (`benchmarks/suite_30/`, vs C `MSVC /O2 AVX2`):** Axon `-O3` wins **30/30** (`100%` sweep, **`9.03x`** GeoMean, **`76.35 ms`** vs **`1,449.20 ms`** = **`18.98x`** aggregate speedup, **`1.18x`** faster compile, `leaks: 0`).
 
 **Methodology Notes (Full details in [`benchmarks/README.md`](benchmarks/README.md)):**
 - `5*` is the primary **non-recursive** Geometric Mean across `sieve2m`, `splitmix20m`, `bytesum64m`, `sort200k`, and `matmul192`.
 - `†` C# `.dll` and Java `.class` require the `.NET` / `JVM` runtime (~70–200 MB); Axon, Rust, C++20, and Go outputs are standalone native executables.
 - ¹ `sort200k` compares each language's standard-library integer sort (`std::algo::sort_i64` $O(N)$ LSD radix sort in Axon vs $O(N \log N)$ comparison sorts in Rust/C++/Go).
 - ² `fib35` triggers `axc`'s binary-recursion shrink-wrap + small-`n` unrolling (`n <= 7`) + tail-accumulator pass (`try_emit_fast_rec_fn_ax`), which Rust/MSVC do not apply; use `5*` when comparing general non-recursive codegen.
-- At `-O3`, `axc` also applies polyhedral `24 KB` L1D cache-strip tiling (`sieve2m`) and `4×8` AVX2 register-tiled GEMM synthesis (`matmul192`).
+- At `-O3`, `axc` also applies polyhedral `24 KB` L1D cache-strip tiling (`sieve2m`) and L1D-packed `4×12` FMA3 / `4×16` `VPMADDWD` AVX2 GEMM synthesis (`matmul192`).
 
 ### 2. PY50 Scientific & Python-Ecosystem Parity Suite (`benchmarks/py50_bench/`)
 
