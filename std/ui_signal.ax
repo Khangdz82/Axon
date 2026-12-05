@@ -52,8 +52,89 @@ struct SignalGraph {
     bind_cap: i64
     templates_buf: ByteBuf
     tmpl_cap: i64
+    name_map: IntBuf      // O(1) open-addressed FNV-1a hash map: pairs [hash, sig_idx]
+    name_map_mask: i64
+    batch_depth: i64      // > 0 while inside signal_batch_begin/end
+    batch_dirty: IntBuf   // queued unique signal indices during batch
+    style_dirty_count: i64
     signal_count: i64
     binding_count: i64
+}
+
+@inline
+fn _sig_hash_str(s: str) -> i64 {
+    n := str_len(s)
+    mut h := 1469598103934665603
+    mut i := 0
+    while i < n {
+        h = (h ^ str_byte(s, i)) *% 1099511628211
+        i += 1
+    }
+    h = h & 0x7FFFFFFFFFFFFFFF
+    return if h == 0 { 1 } else { h }
+}
+
+@inline
+fn _sig_hash_buf(b: ByteBuf, off: i64, ln: i64) -> i64 {
+    mut h := 1469598103934665603
+    unsafe {
+        p := (b as i64) + 16 + off
+        mut i := 0
+        while i < ln {
+            h = (h ^ ptr_read_u8(p, i)) *% 1099511628211
+            i += 1
+        }
+    }
+    h = h & 0x7FFFFFFFFFFFFFFF
+    return if h == 0 { 1 } else { h }
+}
+
+fn _sig_map_put(mut g: SignalGraph, h: i64, sig_idx: i64) {
+    buckets := g.name_map_mask + 1
+    if g.signal_count * 10 >= buckets * 6 and buckets < 65536 {
+        new_b := buckets * 2
+        new_mask := new_b - 1
+        mut nm := ibuf_new(new_b * 2)
+        unsafe {
+            np := nm as i64
+            mem_set(np + 16, 0, new_b * 16)
+            ptr_write_i64(np, 0, new_b * 2)
+        }
+        mut i := 0
+        while i < g.signal_count {
+            base := i * 8
+            eh := _sig_hash_buf(g.names_buf, ibuf_get(g.signals, base), ibuf_get(g.signals, base + 1))
+            mut sl := eh & new_mask
+            mut st := 0
+            while st < new_b {
+                if ibuf_get(nm, sl * 2) == 0 {
+                    ibuf_set(nm, sl * 2, eh)
+                    ibuf_set(nm, sl * 2 + 1, i)
+                    break
+                }
+                sl = (sl + 1) & new_mask
+                st += 1
+            }
+            i += 1
+        }
+        buf_free(move g.name_map)
+        g.name_map = nm
+        g.name_map_mask = new_mask
+    }
+    mask := g.name_map_mask
+    cap_b := mask + 1
+    mut sl := h & mask
+    mut st := 0
+    while st < cap_b {
+        sh := ibuf_get(g.name_map, sl * 2)
+        if sh == 0 or ibuf_get(g.name_map, sl * 2 + 1) == sig_idx {
+            ibuf_set(g.name_map, sl * 2, h)
+            ibuf_set(g.name_map, sl * 2 + 1, sig_idx)
+            return
+        }
+        sl = (sl + 1) & mask
+        st += 1
+    }
 }
 
 fn signal_graph_new() -> SignalGraph {
@@ -62,6 +143,12 @@ fn signal_graph_new() -> SignalGraph {
     vb := buf_new(65536)
     bb := ibuf_new(2400)
     tb := buf_new(65536)
+    nm := ibuf_new(512) // 256 buckets * 2 = 4 KB initial O(1) signal hash index
+    unsafe {
+        np := nm as i64
+        mem_set(np + 16, 0, 512 * 8)
+        ptr_write_i64(np, 0, 512)
+    }
     return SignalGraph(
         signals = sb,
         sig_cap = 1024,
@@ -73,6 +160,11 @@ fn signal_graph_new() -> SignalGraph {
         bind_cap = 2400,
         templates_buf = tb,
         tmpl_cap = 65536,
+        name_map = nm,
+        name_map_mask = 255,
+        batch_depth = 0,
+        batch_dirty = ibuf_new(64),
+        style_dirty_count = 0,
         signal_count = 0,
         binding_count = 0
     )
@@ -84,6 +176,8 @@ fn signal_graph_free(move g: SignalGraph) {
     buf_free(move g.values_buf)
     buf_free(move g.bindings)
     buf_free(move g.templates_buf)
+    buf_free(move g.name_map)
+    buf_free(move g.batch_dirty)
 }
 
 fn signal_clear_bindings(mut g: SignalGraph) {
@@ -271,9 +365,94 @@ fn signal_get_name(g: SignalGraph, sig_idx: i64) -> str {
     return buf_slice_str(g.names_buf, off, off + len)
 }
 
+fn signal_consume_style_dirty(mut g: SignalGraph) -> i64 {
+    c := g.style_dirty_count
+    g.style_dirty_count = 0
+    return c
+}
+
+fn signal_batch_begin(mut g: SignalGraph) {
+    g.batch_depth += 1
+}
+
+fn signal_batch_end(mut g: SignalGraph, mut tree: DomTree) -> i64 {
+    if g.batch_depth <= 0 { return 0 }
+    g.batch_depth -= 1
+    if g.batch_depth > 0 { return 0 }
+    qn := ibuf_len(g.batch_dirty)
+    if qn == 0 { return 0 }
+    mut flushed := 0
+    mut i := 0
+    while i < qn {
+        sig_idx := ibuf_get(g.batch_dirty, i)
+        if sig_idx >= 0 and sig_idx < g.signal_count {
+            base := sig_idx * 8
+            off := ibuf_get(g.signals, base + 4)
+            ln := ibuf_get(g.signals, base + 5)
+            val_s := if ln > 0 { buf_slice_str(g.values_buf, off, off + ln) } else { "" }
+            signal_dispatch_bindings(mut g, mut tree, base, val_s)
+            flushed += 1
+        }
+        i += 1
+    }
+    buf_truncate(g.batch_dirty, 0)
+    return flushed
+}
+
+fn _sig_queue_or_dispatch(mut g: SignalGraph, mut tree: DomTree, sig_idx: i64, base: i64, val_str: str) {
+    if g.batch_depth > 0 {
+        qn := ibuf_len(g.batch_dirty)
+        mut i := 0
+        while i < qn {
+            if ibuf_get(g.batch_dirty, i) == sig_idx { return }
+            i += 1
+        }
+        if qn < 64 { ibuf_push(g.batch_dirty, sig_idx) }
+        else { signal_dispatch_bindings(mut g, mut tree, base, val_str) }
+        return
+    }
+    signal_dispatch_bindings(mut g, mut tree, base, val_str)
+}
+
 fn signal_find(g: SignalGraph, name: str) -> i64 {
     n := str_len(name)
     if n == 0 or g.signal_count <= 0 { return -1 }
+    mask := g.name_map_mask
+    if mask > 0 and ibuf_len(g.name_map) >= (mask + 1) * 2 {
+        h := _sig_hash_str(name)
+        cap_b := mask + 1
+        unsafe {
+            mp := (g.name_map as i64) + 16
+            sig_p := (g.signals as i64) + 16
+            nb_p := (g.names_buf as i64) + 16
+            np := name as i64
+            mut sl := h & mask
+            mut st := 0
+            while st < cap_b {
+                sh := ptr_read_i64(mp, sl * 2)
+                if sh == 0 { return -1 }
+                if sh == h {
+                    idx := ptr_read_i64(mp, sl * 2 + 1)
+                    if idx >= 0 and idx < g.signal_count {
+                        base := idx * 8
+                        if ptr_read_i64(sig_p, base + 1) == n {
+                            off := ptr_read_i64(sig_p, base)
+                            mut k := 0
+                            mut eq := true
+                            while k < n {
+                                if ptr_read_u8(nb_p + off, k) != ptr_read_u8(np, k) { eq = false; break }
+                                k += 1
+                            }
+                            if eq { return idx }
+                        }
+                    }
+                }
+                sl = (sl + 1) & mask
+                st += 1
+            }
+        }
+        return -1
+    }
     unsafe {
         sig_p := (g.signals as i64) + 16
         nb_p := (g.names_buf as i64) + 16
@@ -332,6 +511,7 @@ fn signal_register(mut g: SignalGraph, name: str, val_int: i64, val_str: str, va
     ibuf_push(g.signals, 0)  // version = 0
     ibuf_push(g.signals, -1) // binding_head = -1
     g.signal_count = sig_idx + 1
+    _sig_map_put(mut g, _sig_hash_str(name), sig_idx)
 
     sig_store_value_str(mut g, sig_idx, val_str)
     return sig_idx
@@ -698,8 +878,10 @@ fn signal_dispatch_bindings(mut g: SignalGraph, mut tree: DomTree, base: i64, va
                 dom_set_text(mut tree, node_idx, formatted)
             } else if target_type == signal_target_class() {
                 dom_set_class(mut tree, node_idx, formatted)
+                g.style_dirty_count += 1
             } else if target_type == signal_target_style() {
                 dom_set_style(mut tree, node_idx, formatted)
+                g.style_dirty_count += 1
             }
 
             ibuf_set(g.bindings, b_base + 9, 1) // mark dirty
@@ -727,7 +909,7 @@ fn signal_set_int(mut g: SignalGraph, mut tree: DomTree, name: str, val: i64) ->
     sig_store_value_str(mut g, sig_idx, val_str)
     ibuf_set(g.signals, base + 6, ibuf_get(g.signals, base + 6) + 1)
 
-    signal_dispatch_bindings(mut g, mut tree, base, val_str)
+    _sig_queue_or_dispatch(mut g, mut tree, sig_idx, base, val_str)
     return true
 }
 
@@ -762,7 +944,49 @@ fn signal_set_str(mut g: SignalGraph, mut tree: DomTree, name: str, val: str) ->
     new_off := ibuf_get(g.signals, base + 4)
     new_len := ibuf_get(g.signals, base + 5)
     safe_val := if new_len > 0 { buf_slice_str(g.values_buf, new_off, new_off + new_len) } else { "" }
-    signal_dispatch_bindings(mut g, mut tree, base, safe_val)
+    _sig_queue_or_dispatch(mut g, mut tree, sig_idx, base, safe_val)
+    return true
+}
+
+// Fast bounded streaming string append directly on a signal (UTF-8 safe rolling cap, avoids extra signal_find!)
+fn signal_append_str(mut g: SignalGraph, mut tree: DomTree, name: str, chunk: str, max_bytes: i64 = 262144) -> bool {
+    clen := str_len(chunk)
+    if clen <= 0 { return false }
+    sig_idx := signal_find(g, name)
+    if sig_idx < 0 { return false }
+    base := sig_idx * 8
+    cur_off := ibuf_get(g.signals, base + 4)
+    cur_len := ibuf_get(g.signals, base + 5)
+    total := cur_len + clen
+    mut keep_old := cur_len
+    mut start_old := 0
+    if max_bytes > 0 and total > max_bytes {
+        if clen >= max_bytes {
+            mut cut := clen - max_bytes
+            while cut < clen and (str_byte(chunk, cut) & 0xC0) == 0x80 { cut += 1 }
+            return signal_set_str(mut g, mut tree, name, str_slice(chunk, cut, clen))
+        }
+        keep_old = max_bytes - clen
+        start_old = cur_len - keep_old
+        while start_old < cur_len and (buf_get(g.values_buf, cur_off + start_old) & 0xC0) == 0x80 {
+            start_old += 1
+            keep_old -= 1
+        }
+    }
+    mut merged := buf_new(keep_old + clen + 8)
+    if keep_old > 0 {
+        unsafe {
+            mp := merged as i64
+            mem_copy(mp + 16, (g.values_buf as i64) + 16 + cur_off + start_old, keep_old)
+            ptr_write_i64(mp, 0, keep_old)
+        }
+    }
+    buf_push_str(merged, chunk)
+    next_s := buf_to_owned_str(move merged)
+    ibuf_set(g.signals, base + 2, signal_val_str())
+    sig_store_value_str(mut g, sig_idx, next_s)
+    ibuf_set(g.signals, base + 6, ibuf_get(g.signals, base + 6) + 1)
+    _sig_queue_or_dispatch(mut g, mut tree, sig_idx, base, next_s)
     return true
 }
 
@@ -783,7 +1007,7 @@ fn signal_set_bool(mut g: SignalGraph, mut tree: DomTree, name: str, val: bool) 
     sig_store_value_str(mut g, sig_idx, b_str)
     ibuf_set(g.signals, base + 6, ibuf_get(g.signals, base + 6) + 1)
 
-    signal_dispatch_bindings(mut g, mut tree, base, b_str)
+    _sig_queue_or_dispatch(mut g, mut tree, sig_idx, base, b_str)
     return true
 }
 
