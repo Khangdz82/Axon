@@ -50,6 +50,229 @@ struct UiApp {
     redo_next: str
     has_redo: bool
     select_all_active: bool
+    caret_pos: i64       // Byte offset of text caret inside focused <input>/<textarea> (always UTF-8 grapheme boundary)
+    sel_anchor: i64      // Selection anchor byte offset (-1 = no selection)
+    input_scroll_x: i64  // Horizontal text scroll offset (px) inside focused <input>
+    high_surrogate: i64  // Pending UTF-16 high surrogate (0xD800..0xDBFF) for WM_CHAR surrogate pairs
+    escape_consumed: bool // True when Escape blurred a focused control (prevents unwanted app exit)
+}
+
+// ==============================================================================
+// UTF-8 GRAPHEME, WORD BOUNDARY & FULL VIETNAMESE UNICODE CASE FOLDING HELPERS
+// ==============================================================================
+
+fn ui_utf8_push_cp(out: ByteBuf, cp: i64) {
+    if cp <= 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) { return }
+    if cp < 0x80 {
+        buf_push(out, cp)
+    } else if cp < 0x800 {
+        buf_push(out, 0xC0 | (cp >> 6))
+        buf_push(out, 0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+        buf_push(out, 0xE0 | (cp >> 12))
+        buf_push(out, 0x80 | ((cp >> 6) & 0x3F))
+        buf_push(out, 0x80 | (cp & 0x3F))
+    } else {
+        buf_push(out, 0xF0 | (cp >> 18))
+        buf_push(out, 0x80 | ((cp >> 12) & 0x3F))
+        buf_push(out, 0x80 | ((cp >> 6) & 0x3F))
+        buf_push(out, 0x80 | (cp & 0x3F))
+    }
+}
+
+fn ui_utf8_snap_boundary(s: str, pos_in: i64) -> i64 {
+    n := str_len(s)
+    if pos_in <= 0 { return 0 }
+    if pos_in >= n { return n }
+    mut p := pos_in
+    while p > 0 and (str_byte(s, p) & 0xC0) == 0x80 { p -= 1 }
+    return p
+}
+
+// Steps backward by 1 full Unicode grapheme cluster (strips Vietnamese NFD combining marks + base codepoint)
+fn ui_utf8_prev_grapheme(s: str, pos_in: i64) -> i64 {
+    n := str_len(s)
+    mut p := ui_utf8_snap_boundary(s, pos_in)
+    if p <= 0 { return 0 }
+    mut guard := 0
+    while p > 0 and guard < 16 {
+        mut prev := p - 1
+        while prev > 0 and (str_byte(s, prev) & 0xC0) == 0x80 { prev -= 1 }
+        (cp, _) := layout_utf8_decode_at(s, prev, n)
+        p = prev
+        guard += 1
+        if not layout_is_combining_mark(cp) { break }
+    }
+    return p
+}
+
+// Steps forward by 1 full Unicode grapheme cluster (base codepoint + all attached combining marks)
+fn ui_utf8_next_grapheme(s: str, pos_in: i64) -> i64 {
+    n := str_len(s)
+    mut p := ui_utf8_snap_boundary(s, pos_in)
+    if p >= n { return n }
+    (_, clen) := layout_utf8_decode_at(s, p, n)
+    p += if clen > 0 { clen } else { 1 }
+    mut guard := 0
+    while p < n and guard < 16 {
+        (cp, mlen) := layout_utf8_decode_at(s, p, n)
+        if not layout_is_combining_mark(cp) { break }
+        p += if mlen > 0 { mlen } else { 1 }
+        guard += 1
+    }
+    return p
+}
+
+@inline
+fn _ui_is_word_sep_cp(cp: i64) -> bool {
+    if cp <= 32 { return true }
+    if cp < 128 {
+        is_alnum := (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
+        return not is_alnum
+    }
+    return false
+}
+
+fn ui_utf8_prev_word(s: str, pos_in: i64) -> i64 {
+    n := str_len(s)
+    mut p := ui_utf8_snap_boundary(s, pos_in)
+    if p <= 0 { return 0 }
+    // Skip trailing separators first
+    while p > 0 {
+        prev := ui_utf8_prev_grapheme(s, p)
+        (cp, _) := layout_utf8_decode_at(s, prev, n)
+        if not _ui_is_word_sep_cp(cp) { break }
+        p = prev
+    }
+    // Then skip word characters
+    while p > 0 {
+        prev := ui_utf8_prev_grapheme(s, p)
+        (cp, _) := layout_utf8_decode_at(s, prev, n)
+        if _ui_is_word_sep_cp(cp) { break }
+        p = prev
+    }
+    return p
+}
+
+fn ui_utf8_next_word(s: str, pos_in: i64) -> i64 {
+    n := str_len(s)
+    mut p := ui_utf8_snap_boundary(s, pos_in)
+    if p >= n { return n }
+    // Skip leading separators first
+    while p < n {
+        (cp, _) := layout_utf8_decode_at(s, p, n)
+        if not _ui_is_word_sep_cp(cp) { break }
+        p = ui_utf8_next_grapheme(s, p)
+    }
+    // Then skip word characters
+    while p < n {
+        (cp, _) := layout_utf8_decode_at(s, p, n)
+        if _ui_is_word_sep_cp(cp) { break }
+        p = ui_utf8_next_grapheme(s, p)
+    }
+    return p
+}
+
+// Complete Vietnamese + Latin-1 Unicode uppercase codepoint mapper (covers all 134 Vietnamese accented letters!)
+@no_alloc
+fn _ui_vn_cp_upper(cp: i64) -> i64 {
+    if cp >= 97 and cp <= 122 { return cp - 32 }
+    if (cp >= 0x00E0 and cp <= 0x00F6) or (cp >= 0x00F8 and cp <= 0x00FE) { return cp - 32 }
+    if cp == 0x0103 { return 0x0102 } // ă -> Ă
+    if cp == 0x0111 { return 0x0110 } // đ -> Đ
+    if cp == 0x0129 { return 0x0128 } // ĩ -> Ĩ
+    if cp == 0x0169 { return 0x0168 } // ũ -> Ũ
+    if cp == 0x01A1 { return 0x01A0 } // ơ -> Ơ
+    if cp == 0x01B0 { return 0x01AF } // ư -> Ư
+    if cp >= 0x1EA1 and cp <= 0x1EF9 and (cp & 1) == 1 { return cp - 1 } // ạ..ỹ -> Ạ..Ỹ
+    return cp
+}
+
+// Complete Vietnamese + Latin-1 Unicode lowercase codepoint mapper
+@no_alloc
+fn _ui_vn_cp_lower(cp: i64) -> i64 {
+    if cp >= 65 and cp <= 90 { return cp + 32 }
+    if (cp >= 0x00C0 and cp <= 0x00D6) or (cp >= 0x00D8 and cp <= 0x00DE) { return cp + 32 }
+    if cp == 0x0102 { return 0x0103 } // Ă -> ă
+    if cp == 0x0110 { return 0x0111 } // Đ -> đ
+    if cp == 0x0128 { return 0x0129 } // Ĩ -> ĩ
+    if cp == 0x0168 { return 0x0169 } // Ũ -> ũ
+    if cp == 0x01A0 { return 0x01A1 } // Ơ -> ơ
+    if cp == 0x01AF { return 0x01B0 } // Ư -> ư
+    if cp >= 0x1EA0 and cp <= 0x1EF8 and (cp & 1) == 0 { return cp + 1 } // Ạ..Ỹ -> ạ..ỹ
+    return cp
+}
+
+fn ui_vn_to_upper(s: str) -> str {
+    n := str_len(s)
+    if n == 0 { return s }
+    out := buf_new(n + 16)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b < 0x80 {
+            buf_push(out, if b >= 97 and b <= 122 { b - 32 } else { b })
+            i += 1
+        } else {
+            (cp, clen) := layout_utf8_decode_at(s, i, n)
+            ui_utf8_push_cp(out, _ui_vn_cp_upper(cp))
+            i += if clen > 0 { clen } else { 1 }
+        }
+    }
+    return buf_to_owned_str(move out)
+}
+
+fn ui_vn_to_lower(s: str) -> str {
+    n := str_len(s)
+    if n == 0 { return s }
+    out := buf_new(n + 16)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b < 0x80 {
+            buf_push(out, if b >= 65 and b <= 90 { b + 32 } else { b })
+            i += 1
+        } else {
+            (cp, clen) := layout_utf8_decode_at(s, i, n)
+            ui_utf8_push_cp(out, _ui_vn_cp_lower(cp))
+            i += if clen > 0 { clen } else { 1 }
+        }
+    }
+    return buf_to_owned_str(move out)
+}
+
+fn ui_vn_capitalize(s: str) -> str {
+    n := str_len(s)
+    if n == 0 { return s }
+    out := buf_new(n + 16)
+    mut cap_next := true
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b < 0x80 {
+            if b == 32 or b == 9 or b == 10 or b == 45 or b == 47 {
+                cap_next = true
+                buf_push(out, b)
+            } else if cap_next and b >= 97 and b <= 122 {
+                buf_push(out, b - 32)
+                cap_next = false
+            } else {
+                buf_push(out, b)
+                cap_next = false
+            }
+            i += 1
+        } else {
+            (cp, clen) := layout_utf8_decode_at(s, i, n)
+            if cap_next and not layout_is_combining_mark(cp) {
+                ui_utf8_push_cp(out, _ui_vn_cp_upper(cp))
+                cap_next = false
+            } else {
+                ui_utf8_push_cp(out, cp)
+            }
+            i += if clen > 0 { clen } else { 1 }
+        }
+    }
+    return buf_to_owned_str(move out)
 }
 
 fn _ui_compute_doc_height(app: UiApp) -> i64 {
@@ -212,7 +435,12 @@ fn ui_app_new(title: str, w: i64, h: i64) -> UiApp {
         undo_prev = "",
         redo_next = "",
         has_redo = false,
-        select_all_active = false
+        select_all_active = false,
+        caret_pos = 0,
+        sel_anchor = -1,
+        input_scroll_x = 0,
+        high_surrogate = 0,
+        escape_consumed = false
     )
 }
 
@@ -503,6 +731,19 @@ fn ui_app_from_file(title: str, w: i64, h: i64, html_path: str) -> UiApp ! i64 {
     return ok(app)
 }
 
+fn ui_set_viewport(mut app: UiApp, w_in: i64, h_in: i64) {
+    mut w := w_in
+    mut h := h_in
+    if w < 64 { w = 64 } else if w > 16384 { w = 16384 }
+    if h < 64 { h = 64 } else if h > 16384 { h = 16384 }
+    app.width = w
+    app.height = h
+    app.sheet.viewport_w = w
+    if app.is_ready {
+        _ui_relayout(mut app)
+    }
+}
+
 // Resolves opaque root/body background color from StyleCache (prevents black flash on light themes!)
 fn ui_root_bg_color(app: UiApp, fallback_argb: i64 = 0xFF09090B) -> i64 {
     if not app.styles.valid or app.tree.count <= 0 { return fallback_argb }
@@ -573,19 +814,28 @@ fn ui_node_scroll_x(app: UiApp, node_idx: i64) -> i64 {
 }
 
 fn ui_node_content_width(app: UiApp, node_idx: i64) -> i64 {
+    if node_idx < 0 or node_idx >= app.tree.count { return 0 }
     base_x := layout_get_x(app.layout, node_idx)
     mut max_r := base_x
     mut c := dom_first_child(app.tree, node_idx)
     while c >= 0 {
-        cr := layout_get_x(app.layout, c) + layout_get_w(app.layout, c)
-        if cr > max_r { max_r = cr }
+        cw := layout_get_w(app.layout, c)
+        if cw > 0 {
+            mut mr := 0
+            if app.styles.valid { mr = style_mar_right(style_cache_read(app.styles, c)) }
+            cr := layout_get_x(app.layout, c) + cw + mr
+            if cr > max_r { max_r = cr }
+        }
         c = dom_next_sibling(app.tree, c)
     }
-    return max_r - base_x + 12
+    mut pr := 0
+    if app.styles.valid { pr = style_pad_right(style_cache_read(app.styles, node_idx)) }
+    return max_r - base_x + pr
 }
 
-// Scrolls the innermost `overflow-x: auto/scroll` container under `(px, py)` horizontally
+// Scrolls the innermost `overflow-x: auto/scroll` container under `(px, py)` horizontally with CSS scroll chaining
 fn ui_scroll_x_at(mut app: UiApp, px: i64, py: i64, delta_x: i64) -> bool {
+    if not app.is_ready or delta_x == 0 { return false }
     mut cur := ui_hit_test(app, px, py)
     mut depth := 0
     while cur >= 0 and depth < 64 {
@@ -603,7 +853,7 @@ fn ui_scroll_x_at(mut app: UiApp, px: i64, py: i64, delta_x: i64) -> bool {
                 _ := map_put(app.node_scrolls_x, cur + 1, new_sx)
                 return true
             }
-            return false
+            // Boundary reached -> chain to enclosing horizontal scroll container!
         }
         cur = dom_parent(app.tree, cur)
         depth += 1
@@ -624,11 +874,18 @@ fn ui_node_content_height(app: UiApp, node_idx: i64) -> i64 {
     mut max_bot := top_y
     mut ch := dom_first_child(app.tree, node_idx)
     while ch >= 0 {
-        bot := layout_get_y(app.layout, ch) + layout_get_h(app.layout, ch)
-        if bot > max_bot { max_bot = bot }
+        ch_h := layout_get_h(app.layout, ch)
+        if ch_h > 0 {
+            mut mb := 0
+            if app.styles.valid { mb = style_mar_bottom(style_cache_read(app.styles, ch)) }
+            bot := layout_get_y(app.layout, ch) + ch_h + mb
+            if bot > max_bot { max_bot = bot }
+        }
         ch = dom_next_sibling(app.tree, ch)
     }
-    return max_bot - top_y
+    mut pb := 0
+    if app.styles.valid { pb = style_pad_bottom(style_cache_read(app.styles, node_idx)) }
+    return (max_bot - top_y) + pb
 }
 
 // Direct-pointer zero-allocation O(1)-per-node hit-test using precomputed StyleCache & LayoutTree!
@@ -780,6 +1037,152 @@ fn _ui_is_focusable(app: UiApp, idx: i64, include_buttons: bool = false) -> bool
     return false
 }
 
+fn _ui_focus_init(mut app: UiApp, idx: i64) {
+    app.focused_idx = idx
+    app.select_all_active = false
+    app.sel_anchor = -1
+    app.input_scroll_x = 0
+    app.high_surrogate = 0
+    if idx >= 0 and idx < app.tree.count {
+        app.caret_pos = str_len(dom_get_text(app.tree, idx))
+    } else {
+        app.caret_pos = 0
+    }
+}
+
+fn ui_input_sel_range(app: UiApp) -> (i64, i64) {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return (0, 0) }
+    cur := dom_get_text(app.tree, app.focused_idx)
+    n := str_len(cur)
+    if app.select_all_active {
+        return (0, n)
+    }
+    if app.sel_anchor < 0 {
+        c := ui_utf8_snap_boundary(cur, app.caret_pos)
+        return (c, c)
+    }
+    a := ui_utf8_snap_boundary(cur, app.sel_anchor)
+    c := ui_utf8_snap_boundary(cur, app.caret_pos)
+    return if a <= c { (a, c) } else { (c, a) }
+}
+
+fn ui_input_has_selection(app: UiApp) -> bool {
+    (lo, hi) := ui_input_sel_range(app)
+    return hi > lo
+}
+
+fn ui_input_selected_text(app: UiApp) -> str {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return "" }
+    cur := dom_get_text(app.tree, app.focused_idx)
+    (lo, hi) := ui_input_sel_range(app)
+    if hi > lo { return str_slice(cur, lo, hi) }
+    return ""
+}
+
+fn ui_input_set_caret(mut app: UiApp, pos_in: i64, extend_sel: bool = false) {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return }
+    cur := dom_get_text(app.tree, app.focused_idx)
+    n := str_len(cur)
+    p := ui_utf8_snap_boundary(cur, pos_in)
+    if extend_sel {
+        if app.sel_anchor < 0 {
+            app.sel_anchor = ui_utf8_snap_boundary(cur, app.caret_pos)
+        }
+    } else {
+        app.sel_anchor = -1
+    }
+    app.caret_pos = p
+    app.select_all_active = app.sel_anchor >= 0 and ((app.sel_anchor == 0 and app.caret_pos == n) or (app.caret_pos == 0 and app.sel_anchor == n)) and n > 0
+}
+
+fn ui_input_select_all(mut app: UiApp) {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return }
+    n := str_len(dom_get_text(app.tree, app.focused_idx))
+    app.sel_anchor = 0
+    app.caret_pos = n
+    app.select_all_active = n > 0
+}
+
+fn ui_input_select_word_at(mut app: UiApp, pos_in: i64) {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return }
+    cur := dom_get_text(app.tree, app.focused_idx)
+    n := str_len(cur)
+    if n == 0 { return }
+    mut p := ui_utf8_snap_boundary(cur, pos_in)
+    if p >= n { p = ui_utf8_prev_grapheme(cur, n) }
+    (cp0, _) := layout_utf8_decode_at(cur, p, n)
+    is_sep := _ui_is_word_sep_cp(cp0)
+    mut lo := p
+    while lo > 0 {
+        prev := ui_utf8_prev_grapheme(cur, lo)
+        (cp, _) := layout_utf8_decode_at(cur, prev, n)
+        if _ui_is_word_sep_cp(cp) != is_sep { break }
+        lo = prev
+    }
+    mut hi := ui_utf8_next_grapheme(cur, p)
+    while hi < n {
+        (cp, _) := layout_utf8_decode_at(cur, hi, n)
+        if _ui_is_word_sep_cp(cp) != is_sep { break }
+        hi = ui_utf8_next_grapheme(cur, hi)
+    }
+    app.sel_anchor = lo
+    app.caret_pos = hi
+    app.select_all_active = lo == 0 and hi == n
+}
+
+fn _ui_commit_input_edit(mut app: UiApp, new_text: str, new_caret: i64, ev_key: str) {
+    idx := app.focused_idx
+    if idx < 0 or idx >= app.tree.count { return }
+    dom_set_text(mut app.tree, idx, new_text)
+    dom_set_attr(mut app.tree, idx, "value", new_text)
+    app.caret_pos = ui_utf8_snap_boundary(new_text, new_caret)
+    app.sel_anchor = -1
+    app.select_all_active = false
+    mut rel := false
+    fid_s := dom_get_id(app.tree, idx)
+    if app.vm.ev_count > 0 {
+        if js_vm_dispatch_event_node(mut app.vm, mut app.tree, idx, fid_s, "input", new_text, ev_key) {
+            rel = true
+        }
+    }
+    on_inp := dom_get_attr(app.tree, idx, "oninput")
+    if str_len(on_inp) > 0 {
+        if js_vm_exec_inline_handler(mut app.vm, mut app.tree, idx, "input", on_inp) {
+            rel = true
+        }
+    }
+    _ui_drain_vm_invokes(mut app)
+    if rel {
+        _ui_sync_vm_canvas(mut app)
+        _ui_relayout(mut app)
+    }
+}
+
+fn ui_handle_copy(app: UiApp) -> str {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return "" }
+    sel := ui_input_selected_text(app)
+    if str_len(sel) > 0 { return sel }
+    return dom_get_text(app.tree, app.focused_idx)
+}
+
+fn ui_handle_cut(mut app: UiApp) -> str {
+    if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return "" }
+    cur := dom_get_text(app.tree, app.focused_idx)
+    n := str_len(cur)
+    if n == 0 { return "" }
+    (lo_raw, hi_raw) := ui_input_sel_range(app)
+    lo := if hi_raw > lo_raw { lo_raw } else { 0 }
+    hi := if hi_raw > lo_raw { hi_raw } else { n }
+    cut_s := str_slice(cur, lo, hi)
+    app.undo_node = app.focused_idx
+    app.undo_prev = cur
+    app.redo_next = ""
+    app.has_redo = false
+    new_s := str_slice(cur, 0, lo) + str_slice(cur, hi, n)
+    _ui_commit_input_edit(mut app, new_s, lo, "Cut")
+    return cut_s
+}
+
 // Cycles keyboard focus to next visible focusable control (Tab navigation for desktop UX)
 fn ui_focus_next(mut app: UiApp) -> bool {
     n := app.tree.count
@@ -789,8 +1192,7 @@ fn ui_focus_next(mut app: UiApp) -> bool {
     while step < n {
         idx := (start + step) % n
         if _ui_is_focusable(app, idx, false) {
-            app.focused_idx = idx
-            app.select_all_active = false
+            _ui_focus_init(mut app, idx)
             return true
         }
         step += 1
@@ -800,8 +1202,7 @@ fn ui_focus_next(mut app: UiApp) -> bool {
     while step < n {
         idx := (start + step) % n
         if _ui_is_focusable(app, idx, true) {
-            app.focused_idx = idx
-            app.select_all_active = false
+            _ui_focus_init(mut app, idx)
             return true
         }
         step += 1
@@ -818,8 +1219,7 @@ fn ui_focus_prev(mut app: UiApp) -> bool {
     while step < n {
         idx := (start - step + n) % n
         if _ui_is_focusable(app, idx, false) {
-            app.focused_idx = idx
-            app.select_all_active = false
+            _ui_focus_init(mut app, idx)
             return true
         }
         step += 1
@@ -828,8 +1228,7 @@ fn ui_focus_prev(mut app: UiApp) -> bool {
     while step < n {
         idx := (start - step + n) % n
         if _ui_is_focusable(app, idx, true) {
-            app.focused_idx = idx
-            app.select_all_active = false
+            _ui_focus_init(mut app, idx)
             return true
         }
         step += 1
@@ -843,39 +1242,43 @@ fn ui_activate_focused(mut app: UiApp) -> str {
     return ui_dispatch_click_node(mut app, app.focused_idx)
 }
 
-// Unified Desktop Keyboard Handler (Shift+Tab, Ctrl+A/Z/Y, Delete, Arrow/PageUp/PageDown/Home/End scrolling, Enter/Space activate)
+// Unified Desktop Keyboard Handler (Shift+Tab, Ctrl+A/Z/Y, Left/Right/Home/End + Shift/Ctrl selection, Delete/Ctrl+Backspace/Ctrl+Delete, PageUp/Down)
 fn ui_handle_key(mut app: UiApp, vk: i64, mod_flags: i64 = 0) -> bool {
+    app.escape_consumed = false
     if vk <= 0 { return false }
     is_shift := (mod_flags & 1) != 0
     is_ctrl := (mod_flags & 2) != 0
     if vk == 0x09 { // VK_TAB
         return if is_shift { ui_focus_prev(mut app) } else { ui_focus_next(mut app) }
     }
-    if vk == 0x1B { // VK_ESCAPE -> blur active input cleanly
+    if vk == 0x1B { // VK_ESCAPE -> blur active input cleanly without exiting app
         if app.focused_idx >= 0 {
-            app.focused_idx = -1
-            app.select_all_active = false
+            _ui_focus_init(mut app, -1)
+            app.escape_consumed = true
             return true
         }
         return false
     }
-    // Text-input editing shortcuts when an <input> or <textarea> is focused
+    // Text-input editing shortcuts & cursor navigation when an <input> or <textarea> is focused
     if app.focused_idx >= 0 and app.focused_idx < app.tree.count {
         ftag := dom_get_tag(app.tree, app.focused_idx)
-        is_text_inp := str_eq_ignore_case(ftag, "textarea") or (str_eq_ignore_case(ftag, "input") and not str_eq(dom_get_placeholder(app.tree, app.focused_idx), "__type:checkbox") and not str_eq(dom_get_placeholder(app.tree, app.focused_idx), "__type:radio"))
+        is_text_inp := str_eq_ignore_case(ftag, "textarea") or (str_eq_ignore_case(ftag, "input") and not str_eq(dom_get_placeholder(app.tree, app.focused_idx), "__type:checkbox") and not str_eq(dom_get_placeholder(app.tree, app.focused_idx), "__type:radio") and not str_eq(dom_get_placeholder(app.tree, app.focused_idx), "__type:range"))
         if is_text_inp {
+            cur := dom_get_text(app.tree, app.focused_idx)
+            n := str_len(cur)
+            if app.caret_pos > n { app.caret_pos = n }
+            if app.caret_pos < 0 { app.caret_pos = 0 }
             if is_ctrl and vk == 0x41 { // Ctrl+A (Select All)
-                app.select_all_active = true
+                ui_input_select_all(mut app)
                 return true
             }
             if is_ctrl and vk == 0x5A { // Ctrl+Z (Undo)
                 if app.undo_node == app.focused_idx {
-                    cur := dom_get_text(app.tree, app.focused_idx)
                     if not str_eq(cur, app.undo_prev) {
                         app.redo_next = cur
                         app.has_redo = true
-                        dom_set_text(mut app.tree, app.focused_idx, app.undo_prev)
-                        app.select_all_active = false
+                        prev_s := app.undo_prev
+                        _ui_commit_input_edit(mut app, prev_s, str_len(prev_s), "Undo")
                         app.layout_dirty = true
                         return true
                     }
@@ -884,27 +1287,95 @@ fn ui_handle_key(mut app: UiApp, vk: i64, mod_flags: i64 = 0) -> bool {
             }
             if is_ctrl and vk == 0x59 { // Ctrl+Y (Redo)
                 if app.undo_node == app.focused_idx and app.has_redo {
-                    cur := dom_get_text(app.tree, app.focused_idx)
                     if not str_eq(cur, app.redo_next) {
                         app.undo_prev = cur
                         app.has_redo = false
-                        dom_set_text(mut app.tree, app.focused_idx, app.redo_next)
-                        app.select_all_active = false
+                        next_s := app.redo_next
+                        _ui_commit_input_edit(mut app, next_s, str_len(next_s), "Redo")
                         app.layout_dirty = true
                         return true
                     }
                 }
                 return false
             }
-            if vk == 0x2E { // VK_DELETE (clears selected text or whole field when Select-All active)
-                cur := dom_get_text(app.tree, app.focused_idx)
-                if str_len(cur) > 0 {
+            if vk == 0x25 { // VK_LEFT
+                (lo, hi) := ui_input_sel_range(app)
+                if hi > lo and not is_shift {
+                    ui_input_set_caret(mut app, lo, false)
+                    return true
+                }
+                next_p := if is_ctrl { ui_utf8_prev_word(cur, app.caret_pos) } else { ui_utf8_prev_grapheme(cur, app.caret_pos) }
+                ui_input_set_caret(mut app, next_p, is_shift)
+                return true
+            }
+            if vk == 0x27 { // VK_RIGHT
+                (lo, hi) := ui_input_sel_range(app)
+                if hi > lo and not is_shift {
+                    ui_input_set_caret(mut app, hi, false)
+                    return true
+                }
+                next_p := if is_ctrl { ui_utf8_next_word(cur, app.caret_pos) } else { ui_utf8_next_grapheme(cur, app.caret_pos) }
+                ui_input_set_caret(mut app, next_p, is_shift)
+                return true
+            }
+            if vk == 0x24 { // VK_HOME
+                mut target_p := 0
+                if not is_ctrl and str_eq_ignore_case(ftag, "textarea") {
+                    mut p := app.caret_pos
+                    while p > 0 and str_byte(cur, p - 1) != 10 { p -= 1 }
+                    target_p = p
+                }
+                ui_input_set_caret(mut app, target_p, is_shift)
+                return true
+            }
+            if vk == 0x23 { // VK_END
+                mut target_p := n
+                if not is_ctrl and str_eq_ignore_case(ftag, "textarea") {
+                    mut p := app.caret_pos
+                    while p < n and str_byte(cur, p) != 10 { p += 1 }
+                    target_p = p
+                }
+                ui_input_set_caret(mut app, target_p, is_shift)
+                return true
+            }
+            if vk == 0x08 and is_ctrl { // Ctrl+Backspace (delete previous word or active selection)
+                if n == 0 { return false }
+                (lo, hi) := ui_input_sel_range(app)
+                app.undo_node = app.focused_idx
+                app.undo_prev = cur
+                app.redo_next = ""
+                app.has_redo = false
+                if hi > lo {
+                    _ui_commit_input_edit(mut app, str_slice(cur, 0, lo) + str_slice(cur, hi, n), lo, "Backspace")
+                    return true
+                }
+                wp := ui_utf8_prev_word(cur, app.caret_pos)
+                if wp < app.caret_pos {
+                    _ui_commit_input_edit(mut app, str_slice(cur, 0, wp) + str_slice(cur, app.caret_pos, n), wp, "Backspace")
+                    return true
+                }
+                return false
+            }
+            if vk == 0x2E { // VK_DELETE (deletes selection, or next word with Ctrl, or 1 grapheme forward!)
+                if n == 0 { return false }
+                (lo, hi) := ui_input_sel_range(app)
+                if hi > lo {
                     app.undo_node = app.focused_idx
                     app.undo_prev = cur
                     app.redo_next = ""
                     app.has_redo = false
-                    dom_set_text(mut app.tree, app.focused_idx, "")
-                    app.select_all_active = false
+                    _ui_commit_input_edit(mut app, str_slice(cur, 0, lo) + str_slice(cur, hi, n), lo, "Delete")
+                    app.layout_dirty = true
+                    return true
+                }
+                if app.caret_pos >= n { return false }
+                del_end := if is_ctrl { ui_utf8_next_word(cur, app.caret_pos) } else { ui_utf8_next_grapheme(cur, app.caret_pos) }
+                if del_end > app.caret_pos {
+                    app.undo_node = app.focused_idx
+                    app.undo_prev = cur
+                    app.redo_next = ""
+                    app.has_redo = false
+                    _ui_commit_input_edit(mut app, str_slice(cur, 0, app.caret_pos) + str_slice(cur, del_end, n), app.caret_pos, "Delete")
                     app.layout_dirty = true
                     return true
                 }
@@ -1041,9 +1512,14 @@ fn ui_dispatch_click_node(mut app: UiApp, node_idx: i64) -> str {
         }
         app.focused_idx = -1
     } else if is_inp or str_eq_ignore_case(tag, "textarea") {
-        app.focused_idx = node_idx
+        if app.focused_idx != node_idx {
+            _ui_focus_init(mut app, node_idx)
+        } else {
+            app.sel_anchor = -1
+            app.select_all_active = false
+        }
     } else {
-        app.focused_idx = -1
+        _ui_focus_init(mut app, -1)
     }
     mut id := dom_get_id(app.tree, node_idx)
 
@@ -1123,6 +1599,12 @@ fn ui_dispatch_click(mut app: UiApp, px: i64, py: i64) -> str {
     return ui_dispatch_click_node(mut app, node_idx)
 }
 
+// Returns total scrollable document height (O(1) cached `doc_height`)
+fn ui_content_height(app: UiApp) -> i64 {
+    if not app.is_ready { return app.height }
+    return if app.doc_height > app.height { app.doc_height } else { _ui_compute_doc_height(app) }
+}
+
 // Scroll document viewport vertically (`delta_y > 0` scrolls down), O(1) via cached doc_height
 fn ui_scroll(mut app: UiApp, delta_y: i64) -> bool {
     if not app.is_ready or delta_y == 0 { return false }
@@ -1136,7 +1618,54 @@ fn ui_scroll(mut app: UiApp, delta_y: i64) -> bool {
     return true
 }
 
-// Scroll innermost scrollable container under (px, py), or fall back to viewport scroll
+// Finds the first scrollable container under (px, py) that can still scroll in `delta_y` direction (-1=root viewport, -2=none)
+fn ui_find_scroll_target(app: UiApp, px: i64, py: i64, delta_y: i64) -> i64 {
+    if not app.is_ready or delta_y == 0 { return -2 }
+    mut cur := ui_hit_test(app, px, py)
+    mut depth := 0
+    while cur >= 0 and depth < 64 {
+        is_scr := if app.styles.valid { style_cache_overflow_scroll(app.styles, cur) } else { css_compute_node_style(app.tree, cur, app.sheet).overflow_scroll }
+        if is_scr {
+            bh := layout_get_h(app.layout, cur)
+            ch := ui_node_content_height(app, cur)
+            if ch > bh and bh > 0 {
+                max_s := ch - bh
+                cur_s := ui_node_scroll_y(app, cur)
+                if (delta_y > 0 and cur_s < max_s) or (delta_y < 0 and cur_s > 0) {
+                    return cur
+                }
+            }
+        }
+        cur = dom_parent(app.tree, cur)
+        depth += 1
+    }
+    max_bot := if app.doc_height > app.height { app.doc_height } else { _ui_compute_doc_height(app) }
+    max_root := if max_bot > app.height { max_bot - app.height } else { 0 }
+    if (delta_y > 0 and app.scroll_y < max_root) or (delta_y < 0 and app.scroll_y > 0) {
+        return -1
+    }
+    return -2
+}
+
+// Scrolls a specific container (`target_idx >= 0`) or root document (`target_idx == -1`) by `delta_y`
+fn ui_scroll_node_by(mut app: UiApp, target_idx: i64, delta_y: i64) -> bool {
+    if not app.is_ready or delta_y == 0 { return false }
+    if target_idx == -1 { return ui_scroll(mut app, delta_y) }
+    if target_idx < 0 or target_idx >= app.tree.count { return false }
+    bh := layout_get_h(app.layout, target_idx)
+    ch := ui_node_content_height(app, target_idx)
+    if ch <= bh or bh <= 0 { return false }
+    max_s := ch - bh
+    cur_s := ui_node_scroll_y(app, target_idx)
+    mut next_s := cur_s + delta_y
+    if next_s < 0 { next_s = 0 }
+    if next_s > max_s { next_s = max_s }
+    if next_s == cur_s { return false }
+    map_put(app.node_scrolls, target_idx + 1, next_s)
+    return true
+}
+
+// Scroll innermost scrollable container under (px, py) with true CSS scroll chaining to parent & root viewport!
 fn ui_scroll_at(mut app: UiApp, px: i64, py: i64, delta_y: i64) -> bool {
     if not app.is_ready or delta_y == 0 { return false }
     mut cur := ui_hit_test(app, px, py)
@@ -1156,7 +1685,7 @@ fn ui_scroll_at(mut app: UiApp, px: i64, py: i64, delta_y: i64) -> bool {
                     map_put(app.node_scrolls, cur + 1, next_s)
                     return true
                 }
-                return false
+                // Container reached top/bottom edge -> chain seamlessly to parent/viewport!
             }
         }
         cur = dom_parent(app.tree, cur)
@@ -1165,52 +1694,86 @@ fn ui_scroll_at(mut app: UiApp, px: i64, py: i64, delta_y: i64) -> bool {
     return ui_scroll(mut app, delta_y)
 }
 
-// Handles live Unicode keyboard input (including Vietnamese UTF-8, Backspace & Enter in <textarea>)
-fn ui_handle_char(mut app: UiApp, cp: i64) -> bool {
-    if cp == 9 { return ui_focus_next(mut app) }
+// Handles live Unicode keyboard input (Vietnamese UTF-8 NFC/NFD, surrogate pairs, caret insertion, selection replace, Ctrl+BS word delete)
+fn ui_handle_char(mut app: UiApp, cp_in: i64) -> bool {
+    if cp_in == 9 { return ui_focus_next(mut app) }
     if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return false }
-    cur_raw := dom_get_text(app.tree, app.focused_idx)
-    mut cur := cur_raw
-    if app.select_all_active and (cp == 8 or cp >= 32) {
-        app.undo_node = app.focused_idx
-        app.undo_prev = cur_raw
-        app.redo_next = ""
-        app.has_redo = false
-        cur = ""
-        app.select_all_active = false
-    } else if cp == 8 or (cp >= 32 and cp != 127) {
-        app.undo_node = app.focused_idx
-        app.undo_prev = cur_raw
-        app.redo_next = ""
-        app.has_redo = false
+
+    // Pair UTF-16 surrogates from Win32 WM_CHAR (0xD800..0xDBFF + 0xDC00..0xDFFF)
+    mut cp := cp_in
+    if cp >= 0xD800 and cp <= 0xDBFF {
+        app.high_surrogate = cp
+        return false
     }
+    if cp >= 0xDC00 and cp <= 0xDFFF {
+        if app.high_surrogate >= 0xD800 and app.high_surrogate <= 0xDBFF {
+            cp = 0x10000 + ((app.high_surrogate - 0xD800) << 10) + (cp - 0xDC00)
+            app.high_surrogate = 0
+        } else {
+            return false
+        }
+    } else {
+        app.high_surrogate = 0
+    }
+
+    cur_raw := dom_get_text(app.tree, app.focused_idx)
+    n_raw := str_len(cur_raw)
+    if app.caret_pos > n_raw { app.caret_pos = n_raw }
+    if app.caret_pos < 0 { app.caret_pos = 0 }
+    (sel_lo, sel_hi) := ui_input_sel_range(app)
+    has_sel := sel_hi > sel_lo
     tag := dom_get_tag(app.tree, app.focused_idx)
-    n := str_len(cur)
-    if cp == 8 { // Backspace (UTF-8 aware: strip trailing continuation bytes 0x80..0xBF + lead byte)
-        if str_len(cur_raw) == 0 { return false }
-        if n == 0 {
-            dom_set_text(mut app.tree, app.focused_idx, "")
+
+    // Ctrl+Backspace on Windows sends WM_CHAR 0x7F (127) -> delete selection or previous word!
+    if cp == 127 {
+        if n_raw == 0 { return false }
+        app.undo_node = app.focused_idx
+        app.undo_prev = cur_raw
+        app.redo_next = ""
+        app.has_redo = false
+        if has_sel {
+            _ui_commit_input_edit(mut app, str_slice(cur_raw, 0, sel_lo) + str_slice(cur_raw, sel_hi, n_raw), sel_lo, "Backspace")
             return true
         }
-        mut cut := n - 1
-        while cut > 0 and (str_byte(cur, cut) & 0xC0) == 0x80 {
-            cut -= 1
+        wp := ui_utf8_prev_word(cur_raw, app.caret_pos)
+        if wp < app.caret_pos {
+            _ui_commit_input_edit(mut app, str_slice(cur_raw, 0, wp) + str_slice(cur_raw, app.caret_pos, n_raw), wp, "Backspace")
+            return true
         }
-        dom_set_text(mut app.tree, app.focused_idx, str_slice(cur, 0, cut))
-        if app.vm.ev_count > 0 {
-            fid_s := dom_get_id(app.tree, app.focused_idx)
-            if js_vm_dispatch_event_node(mut app.vm, mut app.tree, app.focused_idx, fid_s, "input", dom_get_text(app.tree, app.focused_idx), "Backspace") {
-                _ui_sync_vm_canvas(mut app); _ui_relayout(mut app)
-            }
+        return false
+    }
+
+    if cp == 8 { // Backspace (grapheme-cluster aware: handles Vietnamese NFC & NFD combining marks + mid-string caret!)
+        if n_raw == 0 { return false }
+        app.undo_node = app.focused_idx
+        app.undo_prev = cur_raw
+        app.redo_next = ""
+        app.has_redo = false
+        if has_sel {
+            _ui_commit_input_edit(mut app, str_slice(cur_raw, 0, sel_lo) + str_slice(cur_raw, sel_hi, n_raw), sel_lo, "Backspace")
+            return true
         }
+        cpos := ui_utf8_snap_boundary(cur_raw, app.caret_pos)
+        if cpos <= 0 { return false }
+        cut := ui_utf8_prev_grapheme(cur_raw, cpos)
+        new_s := str_slice(cur_raw, 0, cut) + str_slice(cur_raw, cpos, n_raw)
+        _ui_commit_input_edit(mut app, new_s, cut, "Backspace")
         return true
     }
+
     if cp == 13 or cp == 10 {
-        if str_eq_ignore_case(tag, "textarea") and n < 4095 {
-            out := buf_new(n + 4)
-            buf_push_str(out, cur)
+        if str_eq_ignore_case(tag, "textarea") and n_raw < 4095 {
+            app.undo_node = app.focused_idx
+            app.undo_prev = cur_raw
+            app.redo_next = ""
+            app.has_redo = false
+            ins_lo := if has_sel { sel_lo } else { ui_utf8_snap_boundary(cur_raw, app.caret_pos) }
+            ins_hi := if has_sel { sel_hi } else { ins_lo }
+            out := buf_new(n_raw + 4)
+            if ins_lo > 0 { buf_push_str(out, str_slice(cur_raw, 0, ins_lo)) }
             buf_push(out, 10)
-            dom_set_text(mut app.tree, app.focused_idx, buf_to_owned_str(move out))
+            if ins_hi < n_raw { buf_push_str(out, str_slice(cur_raw, ins_hi, n_raw)) }
+            _ui_commit_input_edit(mut app, buf_to_owned_str(move out), ins_lo + 1, "Enter")
             _ui_relayout(mut app)
             return true
         }
@@ -1225,45 +1788,39 @@ fn ui_handle_char(mut app: UiApp, cp: i64) -> bool {
         }
         return false
     }
-    if cp < 32 or cp == 127 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) or n >= 4096 { return false }
-    out := buf_new(n + 8)
-    buf_push_str(out, cur)
-    if cp < 0x80 {
-        buf_push(out, cp)
-    } else if cp < 0x800 {
-        buf_push(out, 0xC0 | (cp >> 6))
-        buf_push(out, 0x80 | (cp & 0x3F))
-    } else if cp < 0x10000 {
-        buf_push(out, 0xE0 | (cp >> 12))
-        buf_push(out, 0x80 | ((cp >> 6) & 0x3F))
-        buf_push(out, 0x80 | (cp & 0x3F))
-    } else {
-        buf_push(out, 0xF0 | (cp >> 18))
-        buf_push(out, 0x80 | ((cp >> 12) & 0x3F))
-        buf_push(out, 0x80 | ((cp >> 6) & 0x3F))
-        buf_push(out, 0x80 | (cp & 0x3F))
-    }
-    dom_set_text(mut app.tree, app.focused_idx, buf_to_owned_str(move out))
-    if app.vm.ev_count > 0 {
-        fid_s := dom_get_id(app.tree, app.focused_idx)
-        if js_vm_dispatch_event_node(mut app.vm, mut app.tree, app.focused_idx, fid_s, "input", dom_get_text(app.tree, app.focused_idx), "") {
-            _ui_sync_vm_canvas(mut app); _ui_relayout(mut app)
-        }
-        _ui_drain_vm_invokes(mut app)
-    }
+
+    if cp < 32 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) { return false }
+    ins_lo := if has_sel { sel_lo } else { ui_utf8_snap_boundary(cur_raw, app.caret_pos) }
+    ins_hi := if has_sel { sel_hi } else { ins_lo }
+    if n_raw - (ins_hi - ins_lo) >= 4096 { return false }
+    app.undo_node = app.focused_idx
+    app.undo_prev = cur_raw
+    app.redo_next = ""
+    app.has_redo = false
+    out := buf_new(n_raw + 12)
+    if ins_lo > 0 { buf_push_str(out, str_slice(cur_raw, 0, ins_lo)) }
+    ui_utf8_push_cp(out, cp)
+    new_caret := buf_len(out)
+    if ins_hi < n_raw { buf_push_str(out, str_slice(cur_raw, ins_hi, n_raw)) }
+    _ui_commit_input_edit(mut app, buf_to_owned_str(move out), new_caret, "")
     return true
 }
 
-// Appends sanitized UTF-8 clipboard text into the currently focused <input>/<textarea>
+// Inserts sanitized UTF-8 clipboard text at caret (replacing active selection) inside focused <input>/<textarea>
 fn ui_handle_paste(mut app: UiApp, clip_text: str) -> bool {
     if app.focused_idx < 0 or app.focused_idx >= app.tree.count { return false }
     cn := str_len(clip_text)
     if cn == 0 { return false }
     cur := dom_get_text(app.tree, app.focused_idx)
+    n := str_len(cur)
     tag := dom_get_tag(app.tree, app.focused_idx)
     allow_nl := str_eq_ignore_case(tag, "textarea")
-    n := str_len(cur)
-    mut room := 4096 - n
+    (sel_lo, sel_hi) := ui_input_sel_range(app)
+    has_sel := sel_hi > sel_lo
+    ins_lo := if has_sel { sel_lo } else { ui_utf8_snap_boundary(cur, app.caret_pos) }
+    ins_hi := if has_sel { sel_hi } else { ins_lo }
+    rem_existing := n - (ins_hi - ins_lo)
+    mut room := 4096 - rem_existing
     if room <= 0 { return false }
     if cn < room {
         room = cn
@@ -1273,8 +1830,12 @@ fn ui_handle_paste(mut app: UiApp, clip_text: str) -> bool {
             room -= 1
         }
     }
-    out := buf_new(n + room + 8)
-    buf_push_str(out, cur)
+    app.undo_node = app.focused_idx
+    app.undo_prev = cur
+    app.redo_next = ""
+    app.has_redo = false
+    out := buf_new(rem_existing + room + 16)
+    if ins_lo > 0 { buf_push_str(out, str_slice(cur, 0, ins_lo)) }
     mut i := 0
     while i < room {
         b := str_byte(clip_text, i)
@@ -1286,7 +1847,9 @@ fn ui_handle_paste(mut app: UiApp, clip_text: str) -> bool {
         }
         i += 1
     }
-    dom_set_text(mut app.tree, app.focused_idx, buf_to_owned_str(move out))
+    new_caret := buf_len(out)
+    if ins_hi < n { buf_push_str(out, str_slice(cur, ins_hi, n)) }
+    _ui_commit_input_edit(mut app, buf_to_owned_str(move out), new_caret, "Paste")
     if allow_nl {
         _ui_relayout(mut app)
     }
