@@ -27,6 +27,7 @@ export async function instantiate(source = new URL("./axon_studio.wasm", import.
     bytes = await fs.readFile(source);
   } else {
     const res = await fetch(source);
+    if (!res.ok) throw new Error("HTTP " + res.status);
     if (typeof WebAssembly.compileStreaming === "function") {
       try { mod = await WebAssembly.compileStreaming(res.clone()); } catch { bytes = new Uint8Array(await res.arrayBuffer()); }
     } else { bytes = new Uint8Array(await res.arrayBuffer()); }
@@ -35,19 +36,21 @@ export async function instantiate(source = new URL("./axon_studio.wasm", import.
   let logBuf = "";
   const onLog = opts.onLog || ((s) => { logBuf += s; if (s.includes("\n")) { const parts = logBuf.split("\n"); logBuf = parts.pop(); for (const p of parts) console.log(p); } });
   const env = {
-    axon_log: (ptr, len) => { if (mem) onLog(_td.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice())); },
+    axon_log: (ptr, len) => { if (!mem) return; const p = ptr >>> 0, l = len >>> 0; if (p + l <= mem.buffer.byteLength) onLog(_td.decode(new Uint8Array(mem.buffer, p, l).slice())); },
     axon_clock_ns: () => BigInt(Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) * 1e6)),
-    axon_random_get: (ptr, len) => { if (!mem) return 1; const dst = new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0); const tmp = new Uint8Array(len >>> 0); globalThis.crypto.getRandomValues(tmp); dst.set(tmp); return 0; },
+    axon_random_get: (ptr, len) => { if (!mem) return 1; const p = ptr >>> 0, l = len >>> 0; if (p + l > mem.buffer.byteLength) return 21; const dst = new Uint8Array(mem.buffer, p, l); for (let off = 0; off < l; off += 65536) { const chunk = new Uint8Array(Math.min(65536, l - off)); globalThis.crypto.getRandomValues(chunk); dst.set(chunk, off); } return 0; },
     ...(opts.env || {}),
   };
   const wasiStub = {
     fd_write: (fd, iovs, cnt, nwritten) => {
+      if (!mem) return 1; const blen = mem.buffer.byteLength, ip = iovs >>> 0, n = cnt >>> 0, nw = nwritten >>> 0;
+      if (ip + n * 8 > blen || nw + 4 > blen) return 21;
       const dv = new DataView(mem.buffer); let total = 0;
-      for (let i = 0; i < cnt; i++) { const p = dv.getUint32(iovs + i * 8, true), l = dv.getUint32(iovs + i * 8 + 4, true); onLog(_td.decode(new Uint8Array(mem.buffer, p, l).slice())); total += l; }
-      dv.setUint32(nwritten, total, true); return 0;
+      for (let i = 0; i < n; i++) { const p = dv.getUint32(ip + i * 8, true), l = dv.getUint32(ip + i * 8 + 4, true); if (p + l > blen) return 21; onLog(_td.decode(new Uint8Array(mem.buffer, p, l).slice())); total += l; }
+      dv.setUint32(nw, total >>> 0, true); return 0;
     },
     proc_exit: (code) => { if (code !== 0) throw new Error(`Axon WASM exit(${code})`); },
-    clock_time_get: (_id, _prec, out) => { new DataView(mem.buffer).setBigUint64(out, env.axon_clock_ns(), true); return 0; },
+    clock_time_get: (_id, _prec, out) => { if (!mem) return 1; const o = out >>> 0; if (o + 8 > mem.buffer.byteLength) return 21; new DataView(mem.buffer).setBigUint64(o, env.axon_clock_ns(), true); return 0; },
     random_get: (ptr, len) => env.axon_random_get(ptr, len),
   };
   const imports = { env, wasi_snapshot_preview1: opts.wasi || wasiStub, ...(opts.imports || {}) };

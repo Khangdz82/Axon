@@ -57,4 +57,4 @@ export interface AxonWasmModule {
   bench_tco_mutual(depth: bigint | number): bigint;
 }
 
-export function instantiate(source?: string | URL | Uint8Array | ArrayBuffer, opts?: AxonWasmOptions): Promise<AxonWasmModule>;
+export function instantiate(source?: string | URL | Uint8Array | ArrayBuffer | WebAssembly.Module, opts?: AxonWasmOptions): Promise<AxonWasmModule>;

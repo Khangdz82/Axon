@@ -48,7 +48,8 @@ const SIMD_OP_NAMES = {
   44: "i8x16.ge_u",
   78: "v128.and",
   80: "v128.or",
-  82: "v128.any_true",
+  82: "v128.bitselect",
+  83: "v128.any_true",
   99: "i8x16.all_true",
   100: "i8x16.bitmask",
   124: "i16x8.extadd_pairwise_i8x16_s",
@@ -88,72 +89,136 @@ const ATOMIC_OP_NAMES = {
   73: "i64.atomic.rmw.cmpxchg",
 };
 
-function readUleb(bytes, pos) {
+function readUleb(bytes, pos, end = bytes.length) {
+  const limit = Math.min(end, bytes.length);
   let val = 0;
   let shift = 0;
-  while (pos < bytes.length) {
+  let count = 0;
+  while (pos < limit && count < 5) {
     const b = bytes[pos++];
     val |= (b & 0x7f) << shift;
+    count++;
     if ((b & 0x80) === 0) break;
     shift += 7;
   }
   return [val >>> 0, pos];
 }
 
-function skipSleb(bytes, pos) {
-  while (pos < bytes.length) {
+function skipSleb(bytes, pos, end = bytes.length, maxBytes = 10) {
+  const limit = Math.min(end, bytes.length);
+  let count = 0;
+  while (pos < limit && count < maxBytes) {
     const b = bytes[pos++];
+    count++;
     if ((b & 0x80) === 0) break;
   }
   return pos;
 }
 
+function skipValType(bytes, pos, end) {
+  const limit = Math.min(end, bytes.length);
+  if (pos >= limit) return limit;
+  const b = bytes[pos++];
+  if (b === 0x63 || b === 0x64) {
+    return skipSleb(bytes, pos, limit, 5);
+  }
+  return pos;
+}
+
+function skipBlockType(bytes, pos, end) {
+  const limit = Math.min(end, bytes.length);
+  if (pos >= limit) return limit;
+  const b = bytes[pos];
+  if (b === 0x63 || b === 0x64) {
+    return skipSleb(bytes, pos + 1, limit, 5);
+  }
+  return skipSleb(bytes, pos, limit, 5);
+}
+
+function skipMemArg(bytes, pos, end) {
+  const limit = Math.min(end, bytes.length);
+  let align;
+  [align, pos] = readUleb(bytes, pos, limit);
+  if ((align & 0x40) !== 0) {
+    [, pos] = readUleb(bytes, pos, limit); // multi-memory memidx
+  }
+  [, pos] = readUleb(bytes, pos, limit); // offset
+  return pos;
+}
+
 function scanCodeBody(bytes, start, end, simdCounts, atomicCounts, w3Stats) {
+  const limit = Math.min(end, bytes.length);
   // Skip local decls first
-  let [locDecls, p] = readUleb(bytes, start);
-  for (let i = 0; i < locDecls && p < end; i++) {
-    [, p] = readUleb(bytes, p);
-    p += 1; // valtype
+  let [locDecls, p] = readUleb(bytes, start, limit);
+  for (let i = 0; i < locDecls && p < limit; i++) {
+    [, p] = readUleb(bytes, p, limit);
+    p = skipValType(bytes, p, limit);
   }
   let insnCount = 0;
-  while (p < end) {
+  while (p < limit) {
     const op = bytes[p++];
     insnCount++;
     if (op === 0x02 || op === 0x03 || op === 0x04) {
-      p += 1; // blocktype (single byte in Axon)
-    } else if (op === 0x0C || op === 0x0D || op === 0x10 || op === 0x12 || (op >= 0x20 && op <= 0x24)) {
+      p = skipBlockType(bytes, p, limit);
+    } else if (
+      op === 0x0C ||
+      op === 0x0D ||
+      op === 0x10 ||
+      op === 0x12 ||
+      op === 0x14 ||
+      op === 0x15 ||
+      (op >= 0x20 && op <= 0x26) ||
+      op === 0xD2
+    ) {
       if (op === 0x12) {
         w3Stats.tailCalls++;
         w3Stats.tailCounts["return_call"] = (w3Stats.tailCounts["return_call"] || 0) + 1;
+      } else if (op === 0x15) {
+        w3Stats.tailCalls++;
+        w3Stats.tailCounts["return_call_ref"] = (w3Stats.tailCounts["return_call_ref"] || 0) + 1;
       }
-      [, p] = readUleb(bytes, p);
+      [, p] = readUleb(bytes, p, limit);
     } else if (op === 0x0E) {
       let n;
-      [n, p] = readUleb(bytes, p);
-      for (let i = 0; i <= n && p < end; i++) [, p] = readUleb(bytes, p);
-    } else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3E)) {
+      [n, p] = readUleb(bytes, p, limit);
+      for (let i = 0; i <= n && p < limit; i++) [, p] = readUleb(bytes, p, limit);
+    } else if (op === 0x11 || op === 0x13) {
       if (op === 0x13) {
         w3Stats.tailCalls++;
         w3Stats.tailCounts["return_call_indirect"] = (w3Stats.tailCounts["return_call_indirect"] || 0) + 1;
       }
-      [, p] = readUleb(bytes, p);
-      [, p] = readUleb(bytes, p);
+      [, p] = readUleb(bytes, p, limit);
+      [, p] = readUleb(bytes, p, limit);
+    } else if (op === 0x1C) {
+      let n;
+      [n, p] = readUleb(bytes, p, limit);
+      for (let i = 0; i < n && p < limit; i++) p = skipValType(bytes, p, limit);
+    } else if (op >= 0x28 && op <= 0x3E) {
+      p = skipMemArg(bytes, p, limit);
     } else if (op === 0x3F || op === 0x40) {
-      p += 1;
-    } else if (op === 0x41 || op === 0x42) {
-      p = skipSleb(bytes, p);
+      [, p] = readUleb(bytes, p, limit);
+    } else if (op === 0x41) {
+      p = skipSleb(bytes, p, limit, 5);
+    } else if (op === 0x42) {
+      p = skipSleb(bytes, p, limit, 10);
     } else if (op === 0x43) {
-      p += 4;
+      p = Math.min(p + 4, limit);
     } else if (op === 0x44) {
-      p += 8;
+      p = Math.min(p + 8, limit);
+    } else if (op === 0xD0) {
+      p = skipSleb(bytes, p, limit, 5);
     } else if (op === 0xFC) {
       let sub;
-      [sub, p] = readUleb(bytes, p);
-      if (sub === 10) p += 2;
-      else if (sub === 11) p += 1;
+      [sub, p] = readUleb(bytes, p, limit);
+      if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
+        [, p] = readUleb(bytes, p, limit);
+        [, p] = readUleb(bytes, p, limit);
+      } else if (sub === 9 || sub === 11 || sub === 13 || (sub >= 15 && sub <= 17)) {
+        [, p] = readUleb(bytes, p, limit);
+      }
     } else if (op === 0xFD) {
       let sub;
-      [sub, p] = readUleb(bytes, p);
+      [sub, p] = readUleb(bytes, p, limit);
       const name = SIMD_OP_NAMES[sub] || `simd.0x${sub.toString(16)}`;
       simdCounts[name] = (simdCounts[name] || 0) + 1;
       if (sub >= 256) {
@@ -161,27 +226,24 @@ function scanCodeBody(bytes, start, end, simdCounts, atomicCounts, w3Stats) {
         w3Stats.relaxedCounts[name] = (w3Stats.relaxedCounts[name] || 0) + 1;
       }
       if (sub <= 11 || sub === 92 || sub === 93) {
-        [, p] = readUleb(bytes, p);
-        [, p] = readUleb(bytes, p);
+        p = skipMemArg(bytes, p, limit);
       } else if (sub >= 84 && sub <= 91) {
-        [, p] = readUleb(bytes, p);
-        [, p] = readUleb(bytes, p);
-        p += 1;
+        p = skipMemArg(bytes, p, limit);
+        p = Math.min(p + 1, limit);
       } else if (sub === 12 || sub === 13) {
-        p += 16;
+        p = Math.min(p + 16, limit);
       } else if (sub >= 21 && sub <= 34) {
-        p += 1;
+        p = Math.min(p + 1, limit);
       }
     } else if (op === 0xFE) {
       let sub;
-      [sub, p] = readUleb(bytes, p);
+      [sub, p] = readUleb(bytes, p, limit);
       const name = ATOMIC_OP_NAMES[sub] || `atomic.0x${sub.toString(16)}`;
       atomicCounts[name] = (atomicCounts[name] || 0) + 1;
       if (sub === 3) {
-        p += 1; // fence reserved byte
+        p = Math.min(p + 1, limit); // fence reserved byte
       } else {
-        [, p] = readUleb(bytes, p);
-        [, p] = readUleb(bytes, p);
+        p = skipMemArg(bytes, p, limit);
       }
     }
   }
@@ -189,7 +251,15 @@ function scanCodeBody(bytes, start, end, simdCounts, atomicCounts, w3Stats) {
 }
 
 export function inspectWasmBinary(bytes, wasmModule) {
-  const valid = WebAssembly.validate(bytes);
+  const isU8 = bytes instanceof Uint8Array;
+  const hasHeader =
+    isU8 &&
+    bytes.length >= 8 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x61 &&
+    bytes[2] === 0x73 &&
+    bytes[3] === 0x6d;
+  const valid = isU8 ? WebAssembly.validate(bytes) : false;
   const sections = [];
   const simdCounts = {};
   const atomicCounts = {};
@@ -197,43 +267,46 @@ export function inspectWasmBinary(bytes, wasmModule) {
   let funcCount = 0;
   let totalInsns = 0;
 
-  let pos = 8;
-  while (pos < bytes.length) {
-    const secStart = pos;
-    const id = bytes[pos++];
-    let size;
-    [size, pos] = readUleb(bytes, pos);
-    const bodyStart = pos;
-    const bodyEnd = pos + size;
-    sections.push({
-      id,
-      name: SECTION_NAMES[id] || `Section ${id}`,
-      color: SECTION_COLORS[id] || "#64748B",
-      offset: secStart,
-      size: bodyEnd - secStart,
-      payloadSize: size,
-    });
-    if (id === 10 && bodyEnd <= bytes.length) {
-      let p = bodyStart;
-      [funcCount, p] = readUleb(bytes, p);
-      for (let i = 0; i < funcCount && p < bodyEnd; i++) {
-        let fsz;
-        [fsz, p] = readUleb(bytes, p);
-        totalInsns += scanCodeBody(bytes, p, Math.min(p + fsz, bodyEnd), simdCounts, atomicCounts, w3Stats);
-        p += fsz;
+  if (hasHeader) {
+    let pos = 8;
+    while (pos < bytes.length) {
+      const secStart = pos;
+      const id = bytes[pos++];
+      let size;
+      [size, pos] = readUleb(bytes, pos, bytes.length);
+      const bodyStart = pos;
+      const bodyEnd = Math.min(pos + size, bytes.length);
+      sections.push({
+        id,
+        name: SECTION_NAMES[id] || `Section ${id}`,
+        color: SECTION_COLORS[id] || "#64748B",
+        offset: secStart,
+        size: bodyEnd - secStart,
+        payloadSize: bodyEnd - bodyStart,
+      });
+      if (id === 10 && bodyEnd <= bytes.length) {
+        let p = bodyStart;
+        [funcCount, p] = readUleb(bytes, p, bodyEnd);
+        for (let i = 0; i < funcCount && p < bodyEnd; i++) {
+          let fsz;
+          [fsz, p] = readUleb(bytes, p, bodyEnd);
+          const fnEnd = Math.min(p + fsz, bodyEnd);
+          totalInsns += scanCodeBody(bytes, p, fnEnd, simdCounts, atomicCounts, w3Stats);
+          p = fnEnd;
+        }
       }
+      pos = bodyEnd;
     }
-    pos = bodyEnd;
   }
 
-  const imports = WebAssembly.Module.imports(wasmModule);
-  const exports = WebAssembly.Module.exports(wasmModule);
+  const imports = wasmModule ? WebAssembly.Module.imports(wasmModule) : [];
+  const exports = wasmModule ? WebAssembly.Module.exports(wasmModule) : [];
   const simdTotal = Object.values(simdCounts).reduce((a, b) => a + b, 0);
   const atomicTotal = Object.values(atomicCounts).reduce((a, b) => a + b, 0);
 
   return {
     valid,
-    totalBytes: bytes.length,
+    totalBytes: isU8 ? bytes.length : 0,
     sections,
     funcCount,
     totalInsns,

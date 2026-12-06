@@ -7,39 +7,64 @@ const MAX_SRC_BYTES = 65536;
 const MAX_STDOUT_BYTES = 262144;
 const MAX_RANDOM_BYTES = 65536;
 const MAX_IOV_CNT = 1024;
+const WASM_MAGIC_HEX = "0061736d";
+const HEX_RE = /^[0-9a-fA-F]+$/;
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
-let compiler = null;
-let initPromise = null;
+let modulePromise = null;
 
 function hexToBytes(hex) {
-  if (typeof hex !== "string" || (hex.length & 1) !== 0) {
+  if (
+    typeof hex !== "string" ||
+    hex.length < 16 ||
+    (hex.length & 1) !== 0 ||
+    !HEX_RE.test(hex)
+  ) {
     throw new Error("Invalid hex payload from axc.wasm");
+  }
+  if (!hex.toLowerCase().startsWith(WASM_MAGIC_HEX)) {
+    throw new Error("Invalid WASM magic header in compiler output");
   }
   const out = new Uint8Array(hex.length >>> 1);
   for (let i = 0; i < out.length; i++) {
-    const byteVal = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-    if (Number.isNaN(byteVal)) {
-      throw new Error("Corrupted hex byte in WASM output");
-    }
-    out[i] = byteVal;
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  if (out[0] !== 0x00 || out[1] !== 0x61 || out[2] !== 0x73 || out[3] !== 0x6d) {
+    throw new Error("Corrupted WASM magic header");
   }
   return out;
 }
 
-async function ensureCompiler() {
-  if (compiler) return compiler;
-  if (!initPromise) {
-    initPromise = instantiate(new URL("./axc.wasm", import.meta.url));
+async function ensureModule() {
+  if (!modulePromise) {
+    modulePromise = (async () => {
+      const resp = await fetch(new URL("./axc.wasm", import.meta.url));
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch axc.wasm: HTTP ${resp.status} ${resp.statusText}`);
+      }
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      return WebAssembly.compile(buf);
+    })().catch((err) => {
+      modulePromise = null;
+      throw err;
+    });
   }
-  compiler = await initPromise;
-  return compiler;
+  return modulePromise;
+}
+
+async function createCompilerInstance() {
+  const mod = await ensureModule();
+  try {
+    return await instantiate(mod);
+  } catch (err) {
+    modulePromise = null;
+    throw err;
+  }
 }
 
 function resetCompiler() {
-  compiler = null;
-  initPromise = null;
+  modulePromise = null;
 }
 
 async function runCompiledWasm(wasmBytes) {
@@ -131,7 +156,7 @@ self.addEventListener("message", async (ev) => {
   const src = typeof req.src === "string" ? req.src : "";
 
   try {
-    const axc = await ensureCompiler();
+    const axc = await createCompilerInstance();
     if (action === "init") {
       const ver = Number(axc.axc_wasm_version());
       self.postMessage({ id, ok: true, action, version: ver });
@@ -166,6 +191,10 @@ self.addEventListener("message", async (ev) => {
       return;
     }
     if (action === "wit") {
+      if (typeof axc.axc_wasm_emit_wit !== "function") {
+        self.postMessage({ id, ok: false, action, ms: "0.00", text: "axc_wasm_emit_wit is not exported by this axc.wasm build." });
+        return;
+      }
       const wit = axc.axc_wasm_emit_wit(src);
       const ms = (performance.now() - t0).toFixed(2);
       const ok = wit.includes("package axon:");
@@ -195,8 +224,12 @@ self.addEventListener("message", async (ev) => {
     }
     self.postMessage({ id, ok: false, action, text: `Unknown action: ${action}` });
   } catch (err) {
-    // Discard cached WASM linear memory after any trap to avoid permanent memory leaks
-    if (err instanceof WebAssembly.RuntimeError) {
+    // Discard cached WASM module/init promise after runtime, link, or compile failures
+    if (
+      err instanceof WebAssembly.RuntimeError ||
+      err instanceof WebAssembly.CompileError ||
+      err instanceof WebAssembly.LinkError
+    ) {
       resetCompiler();
     }
     self.postMessage({ id, ok: false, action, text: String(err && err.message ? err.message : err) });

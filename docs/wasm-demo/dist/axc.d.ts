@@ -50,4 +50,4 @@ export interface AxonWasmModule {
   axc_wasm_emit_wit(src: string): string;
 }
 
-export function instantiate(source?: string | URL | Uint8Array | ArrayBuffer, opts?: AxonWasmOptions): Promise<AxonWasmModule>;
+export function instantiate(source?: string | URL | Uint8Array | ArrayBuffer | WebAssembly.Module, opts?: AxonWasmOptions): Promise<AxonWasmModule>;

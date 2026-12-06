@@ -87,12 +87,12 @@ fn deep_tco(depth: i64) -> i64 {
 fn main() -> i32 {
     res := deep_tco(1000000)
     println(f"Wasm 3.0 Mutual Tail Recursion (depth=1,000,000) = {res}")
-    println("Check 'Compiled X-Ray' tab -> 0x12 return_call opcodes emitted natively!")
+    println("Check 'Bytecode X-Ray' tab -> 0x12 return_call opcodes emitted natively!")
     return 0
 }
 `,
   relaxed: `// WebAssembly 3.0 Relaxed SIMD INT8 Neural Quantized Dot (0xFD 0x113)!
-// Toggle Wasm 3.0 (-O3) vs Wasm 2.0 (-O2) above and open 'Compiled X-Ray' to see 0xFD 0x113 live!
+// Toggle Wasm 3.0 (-O3) vs Wasm 2.0 (-O2) above and open 'Bytecode X-Ray' to see 0xFD 0x113 live!
 @export
 fn quantized_dot_demo(n: i64) -> i64 {
     unsafe {
@@ -114,7 +114,7 @@ fn quantized_dot_demo(n: i64) -> i64 {
 fn main() -> i32 {
     d := quantized_dot_demo(4096)
     println(f"INT8 Quantized Neural Dot (4096 dims) = {d}")
-    println("Open 'Compiled X-Ray' -> i32x4.relaxed_dot_i8x16_i7x16_add_s!")
+    println("Open 'Bytecode X-Ray' -> i32x4.relaxed_dot_i8x16_i7x16_add_s!")
     return 0
 }
 `,
@@ -135,15 +135,26 @@ fn saxpy_kernel(a: f64, x: f64, y: f64) -> f64 {
 @export
 fn main() -> i32 {
     println(f"SMT @verified proof PASSED: safe_ratio(84, 2) = {safe_ratio(84, 2)}, safe_ratio(84, 0) = {safe_ratio(84, 0)}")
-    println("Open 'WebGPU .wgsl' and '.wit Contract' tabs to inspect live compiler outputs!")
+    println("Open '.wgsl' and '.wit' tabs to inspect live compiler outputs!")
     return 0
 }
 `,
 };
 
+const RM_MAX_W = 480;
+const RM_MAX_H = 270;
+const RM_MAX_FB_BYTES = RM_MAX_W * RM_MAX_H * 4;
+const MAX_STDOUT_BYTES = 131072;
+const RANDOM_CHUNK_BYTES = 65536;
+const MAX_IOV_CNT = 1024;
+const IDE_RUN_TIMEOUT_MS = 5000;
+
 const state = {
   activeTab: "raymarch",
   visible: new Set(["raymarch"]),
+  uiInited: false,
+  activeBinKey: "studio",
+  activeSrcKey: "studio",
   studioApi: null,
   scalarApi: null,
   bins: {},
@@ -153,7 +164,7 @@ const state = {
   rm: {
     w: 360, h: 202, fb: 0, preset: 3,
     yaw: 0.35, pitch: 0.24, autoOrbit: true, pulse: 0,
-    dragging: false, lx: 0, ly: 0,
+    dragging: false, lx: 0, ly: 0, lastNow: 0,
     t0: performance.now(), frames: 0, fpsTimer: performance.now(), smoothMs: 18,
     hist: new Array(24).fill(14),
   },
@@ -173,11 +184,14 @@ const state = {
   },
   // Tab 3: Wasm 3.0 Arena
   simdDone: false,
+  simdRunning: false,
   // Tab 4: Live In-Browser Compiler (`axc.wasm`)
   ide: {
     worker: null,
+    runWorker: null,
     ready: false,
     compiling: false,
+    pendingRecompile: false,
     reqId: 0,
     pending: new Map(),
     target: "wasm3",
@@ -203,7 +217,7 @@ const state = {
     showWorkers: true,
     cx: -0.5, cy: 0.0, scale: 2.55, maxIter: 180,
     sharedMem: null, fb: 0, qptr: 0, sptr: 0, cptr: 0,
-    wasmModule: null, mainApi: null,
+    wasmModule: null, mainApi: null, initPromise: null,
     singleMs: 0,
     busy: false,
     outBuf: null,
@@ -215,6 +229,65 @@ const $ = (id) => document.getElementById(id);
 
 function fmtBytes(b) {
   return b >= 1024 ? `${(b / 1024).toFixed(2)} KB` : `${b} B`;
+}
+
+async function fetchBytes(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${url}`);
+  return new Uint8Array(await r.arrayBuffer());
+}
+
+async function fetchText(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${url}`);
+  return r.text();
+}
+
+async function compileOptional(bytes) {
+  try {
+    return await WebAssembly.compile(bytes);
+  } catch (err) {
+    console.warn("WASM module unsupported on this engine, falling back:", err);
+    return null;
+  }
+}
+
+function inBounds(mem, ptr, len) {
+  if (!mem || !mem.buffer) return false;
+  const p = ptr >>> 0;
+  const l = len >>> 0;
+  return p + l <= mem.buffer.byteLength;
+}
+
+function fillRandomChunked(mem, ptr, len) {
+  const p = ptr >>> 0;
+  const l = len >>> 0;
+  if (!inBounds(mem, p, l)) return 28;
+  let off = 0;
+  while (off < l) {
+    const step = Math.min(RANDOM_CHUNK_BYTES, l - off);
+    const tmp = new Uint8Array(step);
+    crypto.getRandomValues(tmp);
+    new Uint8Array(mem.buffer, p + off, step).set(tmp);
+    off += step;
+  }
+  return 0;
+}
+
+function safeStorageSet(storage, key, val) {
+  try {
+    storage.setItem(key, val);
+  } catch (err) {
+    console.warn("Storage write unavailable:", err);
+  }
+}
+
+function safeStorageRemove(storage, key) {
+  try {
+    storage.removeItem(key);
+  } catch (err) {
+    console.warn("Storage remove unavailable:", err);
+  }
 }
 
 function drawSparkline(canvasId, hist, targetMs = 16.6) {
@@ -238,17 +311,20 @@ function drawSparkline(canvasId, hist, targetMs = 16.6) {
 
 // --- Bootstrapping: Load 4 tiny studio .wasm artifacts in parallel (axc.wasm lazy-loaded on demand!) ---
 async function boot() {
+  const caps = detectWasmFeatures();
   const [bStudio, bScalar, bOs, bThreads] = await Promise.all([
-    fetch("./dist/axon_studio.wasm").then((r) => r.arrayBuffer()).then((a) => new Uint8Array(a)),
-    fetch("./dist/axon_studio_scalar.wasm").then((r) => r.arrayBuffer()).then((a) => new Uint8Array(a)),
-    fetch("./dist/axon_studio_os.wasm").then((r) => r.arrayBuffer()).then((a) => new Uint8Array(a)),
-    fetch("./dist/axon_threads.wasm").then((r) => r.arrayBuffer()).then((a) => new Uint8Array(a)),
+    fetchBytes("./dist/axon_studio.wasm"),
+    fetchBytes("./dist/axon_studio_scalar.wasm"),
+    fetchBytes("./dist/axon_studio_os.wasm"),
+    fetchBytes("./dist/axon_threads.wasm"),
   ]);
 
-  const modStudio = new WebAssembly.Module(bStudio);
-  const modScalar = new WebAssembly.Module(bScalar);
-  const modOs = new WebAssembly.Module(bOs);
-  const modThreads = new WebAssembly.Module(bThreads);
+  const [modStudio, modScalar, modOs, modThreads] = await Promise.all([
+    caps.relaxedSimd ? compileOptional(bStudio) : Promise.resolve(null),
+    WebAssembly.compile(bScalar),
+    compileOptional(bOs),
+    compileOptional(bThreads),
+  ]);
 
   state.bins = {
     studio: { bytes: bStudio, mod: modStudio, wasmUrl: "./dist/axon_studio.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts", witUrl: "./dist/axon_studio.wit" },
@@ -271,7 +347,8 @@ async function boot() {
   $("hdr-tail").textContent = String(xs.tailCallTotal);
   $("hdr-atomics").textContent = String(xt.atomicTotal);
 
-  state.studioApi = await initStudio(modStudio);
+  const activeStudioMod = modStudio || modOs || modScalar;
+  state.studioApi = await initStudio(activeStudioMod);
   state.scalarApi = await initStudio(modScalar);
   state.mt.wasmModule = modThreads;
 
@@ -289,10 +366,14 @@ async function boot() {
 // --- Engine 1: Relativistic Black Hole & 3D SDF Raymarcher ---
 function allocRaymarchFb(w, h) {
   const api = state.studioApi;
-  if (state.rm.fb) api.free(state.rm.fb);
+  if (w * h * 4 > RM_MAX_FB_BYTES) {
+    throw new RangeError(`Raymarch resolution ${w}x${h} exceeds max framebuffer (${RM_MAX_W}x${RM_MAX_H})`);
+  }
+  if (!state.rm.fb) {
+    state.rm.fb = api.alloc(RM_MAX_FB_BYTES);
+  }
   state.rm.w = w;
   state.rm.h = h;
-  state.rm.fb = api.alloc(w * h * 4);
   const cvs = $("canvas-raymarch");
   cvs.width = w;
   cvs.height = h;
@@ -302,9 +383,12 @@ function allocRaymarchFb(w, h) {
 function tickRaymarch(now) {
   const rm = state.rm;
   const api = state.studioApi;
+  if (!api || !rm.fb) return;
+  const dtFrame = rm.lastNow > 0 ? Math.min(Math.max((now - rm.lastNow) * 0.001, 0), 0.1) : 1 / 60;
+  rm.lastNow = now;
   const tSec = (now - rm.t0) * 0.001;
-  if (rm.autoOrbit && !rm.dragging) rm.yaw += (rm.preset === 3 ? 0.0085 : 0.011);
-  if (rm.pulse > 0.002) rm.pulse *= 0.92;
+  if (rm.autoOrbit && !rm.dragging) rm.yaw += (rm.preset === 3 ? 0.51 : 0.66) * dtFrame;
+  if (rm.pulse > 0.002) rm.pulse *= Math.pow(0.92, dtFrame * 60);
   else rm.pulse = 0;
 
   const t0 = performance.now();
@@ -454,13 +538,21 @@ function tickParticles(now) {
 function tickIdeShader(now) {
   const ide = state.ide;
   if (!ide.shaderInst || !ide.shaderInst.exports.render_shader || !ide.shaderFb) return;
+  const mem = ide.shaderInst.exports.memory;
+  const fbBytes = ide.shaderW * ide.shaderH * 4;
+  if (!mem || !inBounds(mem, ide.shaderFb, fbBytes)) {
+    throw new RangeError(`Shader framebuffer out of bounds (ptr=${ide.shaderFb}, bytes=${fbBytes})`);
+  }
   const tSec = (now - ide.shaderT0) * 0.001;
   const t0 = performance.now();
   ide.shaderInst.exports.render_shader(BigInt(ide.shaderFb), BigInt(ide.shaderW), BigInt(ide.shaderH), tSec);
   const dt = performance.now() - t0;
 
+  if (!inBounds(mem, ide.shaderFb, fbBytes)) {
+    throw new RangeError(`Shader framebuffer out of bounds after render (ptr=${ide.shaderFb}, bytes=${fbBytes})`);
+  }
   const cvs = $("ide-shader-canvas");
-  const view = new Uint8ClampedArray(ide.shaderInst.exports.memory.buffer, ide.shaderFb, ide.shaderW * ide.shaderH * 4);
+  const view = new Uint8ClampedArray(mem.buffer, ide.shaderFb >>> 0, fbBytes);
   cvs.getContext("2d").putImageData(new ImageData(view, ide.shaderW, ide.shaderH), 0, 0);
 
   ide.shaderSmoothMs = ide.shaderSmoothMs * 0.85 + dt * 0.15;
@@ -475,13 +567,28 @@ function tickIdeShader(now) {
 }
 
 function mainLoop(now) {
-  if (state.visible.has("raymarch")) tickRaymarch(now);
-  if (state.visible.has("particles")) {
-    if (state.physMode === "fluid") tickFluid(now);
-    else tickParticles(now);
+  try {
+    if (state.visible.has("raymarch")) tickRaymarch(now);
+    if (state.visible.has("particles")) {
+      if (state.physMode === "fluid") tickFluid(now);
+      else tickParticles(now);
+    }
+    if (state.visible.has("compiler")) {
+      try {
+        tickIdeShader(now);
+      } catch (err) {
+        state.ide.shaderInst = null;
+        state.ide.shaderFb = 0;
+        const con = $("ide-console");
+        if (con) {
+          con.classList.add("err");
+          con.textContent = `Shader runtime trap: ${String(err?.message || err)}`;
+        }
+      }
+    }
+  } finally {
+    requestAnimationFrame(mainLoop);
   }
-  if (state.visible.has("compiler")) tickIdeShader(now);
-  requestAnimationFrame(mainLoop);
 }
 
 // --- Engine 3: WebAssembly 3.0 Hardware Features + Tail-Call Proof + Tufte Benchmark Table ---
@@ -505,405 +612,586 @@ function renderWasm3Capabilities() {
 }
 
 async function runSimdArena() {
+  if (state.simdRunning) return;
+  state.simdRunning = true;
   const btn = $("simd-run-btn");
   btn.disabled = true;
   btn.textContent = "Racing WebAssembly 3.0 on your CPU...";
-  await new Promise((r) => setTimeout(r, 30));
+  try {
+    await new Promise((r) => setTimeout(r, 30));
 
-  const simd = state.studioApi;
-  const scal = state.scalarApi;
-  const results = [];
+    const simd = state.studioApi;
+    const scal = state.scalarApi;
+    if (!simd || !scal) return;
+    const results = [];
 
-  // 0. Live Tail-Call Showdown: Axon Wasm 3.0 (0x12 return_call) vs Browser JS Stack Overflow!
-  {
-    const DEPTH = 1000000;
-    const t0 = performance.now();
-    const wRes = simd.bench_tco_mutual(BigInt(DEPTH));
-    const wMs = performance.now() - t0;
+    // 0. Live Tail-Call Showdown: Axon Wasm 3.0 (0x12 return_call) vs Browser JS Stack Overflow!
+    {
+      const DEPTH = 1000000;
+      let wRes = null;
+      let wMs = 0;
+      let wErr = "";
+      try {
+        const t0 = performance.now();
+        wRes = simd.bench_tco_mutual(BigInt(DEPTH));
+        wMs = performance.now() - t0;
+      } catch (tcoErr) {
+        wErr = String(tcoErr?.message || tcoErr);
+      }
 
-    let jsDepth = 0;
-    let jsErr = "";
-    function jsEven(n, acc) {
-      jsDepth++;
-      if (n <= 0) return acc;
-      return jsOdd(n - 1, acc + 1);
+      let jsDepth = 0;
+      let jsErr = "";
+      function jsEven(n, acc) {
+        jsDepth++;
+        if (n <= 0) return acc;
+        return jsOdd(n - 1, acc + 1);
+      }
+      function jsOdd(n, acc) {
+        jsDepth++;
+        if (n <= 0) return acc;
+        return jsEven(n - 1, acc + 2);
+      }
+      try {
+        jsEven(DEPTH, 0);
+        jsErr = "Completed without overflow (engine supports PTC)";
+      } catch (e) {
+        jsErr = `${e.name}: ${e.message}`;
+      }
+
+      $("tco-showdown").style.display = "grid";
+      if (wErr) {
+        $("tco-wasm-res").textContent = "Tail-call fallback active";
+        $("tco-wasm-res").style.color = "var(--ochre)";
+        $("tco-wasm-detail").textContent = wErr;
+      } else {
+        $("tco-wasm-res").textContent = `PASS \u00b7 depth ${DEPTH.toLocaleString()} \u2192 ${Number(wRes).toLocaleString()} (${wMs.toFixed(2)} ms)`;
+        $("tco-wasm-res").style.color = "var(--forest)";
+        $("tco-wasm-detail").textContent = `Exact O(1) stack via 0x12 return_call (decoded live in axon_studio.wasm)`;
+      }
+      $("tco-js-res").textContent = jsErr.startsWith("Completed") ? jsErr : `Stack overflow at depth ${jsDepth.toLocaleString()}`;
+      $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--forest)" : "var(--vermilion)";
+      $("tco-js-detail").textContent = jsErr;
     }
-    function jsOdd(n, acc) {
-      jsDepth++;
-      if (n <= 0) return acc;
-      return jsEven(n - 1, acc + 2);
+
+    function allocF32(api, arr) {
+      const p = api.alloc(arr.length * 4);
+      new Float32Array(api.memory.buffer, p, arr.length).set(arr);
+      return p;
     }
-    try {
-      jsEven(DEPTH, 0);
-      jsErr = "Completed without overflow (engine supports PTC)";
-    } catch (e) {
-      jsErr = `${e.name}: ${e.message}`;
+    function allocF64(api, arr) {
+      const p = api.alloc(arr.length * 8);
+      new Float64Array(api.memory.buffer, p, arr.length).set(arr);
+      return p;
+    }
+    function allocU8(api, arr) {
+      const p = api.alloc(arr.length);
+      new Uint8Array(api.memory.buffer, p, arr.length).set(arr);
+      return p;
+    }
+    function allocI8(api, arr) {
+      const p = api.alloc(arr.length);
+      new Int8Array(api.memory.buffer, p, arr.length).set(arr);
+      return p;
     }
 
-    $("tco-showdown").style.display = "grid";
-    $("tco-wasm-res").textContent = `PASS \u00b7 depth ${DEPTH.toLocaleString()} \u2192 ${Number(wRes).toLocaleString()} (${wMs.toFixed(2)} ms)`;
-    $("tco-wasm-res").style.color = "var(--forest)";
-    $("tco-wasm-detail").textContent = `Exact O(1) stack via 0x12 return_call (decoded live in axon_studio.wasm)`;
-    $("tco-js-res").textContent = jsErr.startsWith("Completed") ? jsErr : `Stack overflow at depth ${jsDepth.toLocaleString()}`;
-    $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--forest)" : "var(--vermilion)";
-    $("tco-js-detail").textContent = jsErr;
-  }
+    // 1. HERO: WebAssembly 3.0 Relaxed SIMD INT8 Quantized Neural Dot (`0xFD 0x113`)
+    {
+      const N = 4096, REPS = 2500;
+      const A = new Int8Array(N), B = new Int8Array(N);
+      for (let i = 0; i < N; i++) { A[i] = ((i * 7) % 11) - 5; B[i] = (i * 5) % 9; }
+      const sa = allocI8(simd, A), sb = allocI8(simd, B);
+      const ca = allocI8(scal, A), cb = allocI8(scal, B);
 
-  function allocF32(api, arr) {
-    const p = api.alloc(arr.length * 4);
-    new Float32Array(api.memory.buffer, p, arr.length).set(arr);
-    return p;
-  }
-  function allocF64(api, arr) {
-    const p = api.alloc(arr.length * 8);
-    new Float64Array(api.memory.buffer, p, arr.length).set(arr);
-    return p;
-  }
-  function allocU8(api, arr) {
-    const p = api.alloc(arr.length);
-    new Uint8Array(api.memory.buffer, p, arr.length).set(arr);
-    return p;
-  }
-  function allocI8(api, arr) {
-    const p = api.alloc(arr.length);
-    new Int8Array(api.memory.buffer, p, arr.length).set(arr);
-    return p;
-  }
+      simd.bench_dot_i8_relaxed(BigInt(sa), BigInt(sb), BigInt(N), 40n);
+      const t0 = performance.now();
+      const rSimd = simd.bench_dot_i8_relaxed(BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
+      const msSimd = performance.now() - t0;
 
-  // 1. HERO: WebAssembly 3.0 Relaxed SIMD INT8 Quantized Neural Dot (`0xFD 0x113`)
-  {
-    const N = 4096, REPS = 2500;
-    const A = new Int8Array(N), B = new Int8Array(N);
-    for (let i = 0; i < N; i++) { A[i] = ((i * 7) % 11) - 5; B[i] = (i * 5) % 9; }
-    const sa = allocI8(simd, A), sb = allocI8(simd, B);
-    const ca = allocI8(scal, A), cb = allocI8(scal, B);
+      scal.bench_dot_i8_relaxed(BigInt(ca), BigInt(cb), BigInt(N), 40n);
+      const t1 = performance.now();
+      const rScal = scal.bench_dot_i8_relaxed(BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
+      const msScal = performance.now() - t1;
 
-    simd.bench_dot_i8_relaxed(BigInt(sa), BigInt(sb), BigInt(N), 40n);
-    const t0 = performance.now();
-    const rSimd = simd.bench_dot_i8_relaxed(BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
-    const msSimd = performance.now() - t0;
-
-    scal.bench_dot_i8_relaxed(BigInt(ca), BigInt(cb), BigInt(N), 40n);
-    const t1 = performance.now();
-    const rScal = scal.bench_dot_i8_relaxed(BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
-    const msScal = performance.now() - t1;
-
-    const t2 = performance.now();
-    let jsTot = 0;
-    for (let r = 0; r < REPS; r++) {
-      let s = 0;
-      for (let i = 0; i < N; i++) s += A[i] * B[i];
-      jsTot += s;
+      const t2 = performance.now();
+      let jsTot = 0;
+      for (let r = 0; r < REPS; r++) {
+        let s = 0;
+        for (let i = 0; i < N; i++) s += A[i] * B[i];
+        jsTot += s;
+      }
+      const msJs = performance.now() - t2;
+      const gops = (2 * N * REPS) / (Math.max(msSimd, 0.01) * 1e6);
+      simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
+      results.push({
+        hero: true,
+        lead: true,
+        barType: "relaxed",
+        name: "Wasm 3.0 INT8 LLM Dot (0xFD 0x113)",
+        desc: `i32x4.relaxed_dot_i8x16_i7x16_add_s \u00b7 ${gops.toFixed(1)} GIOP/s`,
+        msSimd, msScal, msJs,
+        ok: rSimd === rScal && Number(rSimd) === jsTot,
+      });
     }
-    const msJs = performance.now() - t2;
-    const gops = (2 * N * REPS) / (msSimd * 1e6);
-    simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
-    results.push({
-      hero: true,
-      lead: true,
-      barType: "relaxed",
-      name: "Wasm 3.0 INT8 LLM Dot (0xFD 0x113)",
-      desc: `i32x4.relaxed_dot_i8x16_i7x16_add_s \u00b7 ${gops.toFixed(1)} GIOP/s`,
-      msSimd, msScal, msJs,
-      ok: rSimd === rScal && Number(rSimd) === jsTot,
-    });
-  }
 
-  // 2. HERO: WebAssembly 3.0 Double-Precision GEMM f64 (`0xFD 0x107 f64x2.relaxed_madd`)
-  {
-    const M = 48, K = 48, N = 48, REPS = 45;
-    const A = new Float64Array(M * K), B = new Float64Array(K * N), C = new Float64Array(M * N);
-    for (let i = 0; i < A.length; i++) A[i] = ((i * 5) % 13 - 6) * 0.125;
-    for (let i = 0; i < B.length; i++) B[i] = ((i * 7) % 11 - 5) * 0.125;
-    const sa = allocF64(simd, A), sb = allocF64(simd, B), sc = simd.alloc(M * N * 8);
-    const ca = allocF64(scal, A), cb = allocF64(scal, B), cc = scal.alloc(M * N * 8);
+    // 2. HERO: WebAssembly 3.0 Double-Precision GEMM f64 (`0xFD 0x107 f64x2.relaxed_madd`)
+    {
+      const M = 48, K = 48, N = 48, REPS = 45;
+      const A = new Float64Array(M * K), B = new Float64Array(K * N), C = new Float64Array(M * N);
+      for (let i = 0; i < A.length; i++) A[i] = ((i * 5) % 13 - 6) * 0.125;
+      for (let i = 0; i < B.length; i++) B[i] = ((i * 7) % 11 - 5) * 0.125;
+      const sa = allocF64(simd, A), sb = allocF64(simd, B), sc = simd.alloc(M * N * 8);
+      const ca = allocF64(scal, A), cb = allocF64(scal, B), cc = scal.alloc(M * N * 8);
 
-    simd.bench_gemm_f64(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), 4n);
-    const t0 = performance.now();
-    const rSimd = simd.bench_gemm_f64(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
-    const msSimd = performance.now() - t0;
+      simd.bench_gemm_f64(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), 4n);
+      const t0 = performance.now();
+      const rSimd = simd.bench_gemm_f64(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
+      const msSimd = performance.now() - t0;
 
-    scal.bench_gemm_f64(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), 4n);
-    const t1 = performance.now();
-    const rScal = scal.bench_gemm_f64(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
-    const msScal = performance.now() - t1;
+      scal.bench_gemm_f64(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), 4n);
+      const t1 = performance.now();
+      const rScal = scal.bench_gemm_f64(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
+      const msScal = performance.now() - t1;
 
-    const t2 = performance.now();
-    for (let rep = 0; rep < REPS; rep++) {
-      C.fill(0);
-      for (let i = 0; i < M; i++) {
-        const io = i * K, co = i * N;
-        for (let k = 0; k < K; k++) {
-          const aik = A[io + k], bo = k * N;
-          for (let j = 0; j < N; j++) C[co + j] += aik * B[bo + j];
+      const t2 = performance.now();
+      for (let rep = 0; rep < REPS; rep++) {
+        C.fill(0);
+        for (let i = 0; i < M; i++) {
+          const io = i * K, co = i * N;
+          for (let k = 0; k < K; k++) {
+            const aik = A[io + k], bo = k * N;
+            for (let j = 0; j < N; j++) C[co + j] += aik * B[bo + j];
+          }
         }
       }
+      const msJs = performance.now() - t2;
+      const gflops = (2 * M * K * N * REPS) / (Math.max(msSimd, 0.01) * 1e6);
+      simd.free(sa); simd.free(sb); simd.free(sc);
+      scal.free(ca); scal.free(cb); scal.free(cc);
+      results.push({
+        hero: true,
+        barType: "relaxed",
+        name: "Wasm 3.0 GEMM f64 FMA (0xFD 0x107)",
+        desc: `f64x2.relaxed_madd 48x48x48 x ${REPS} \u00b7 ${gflops.toFixed(2)} GFLOP/s`,
+        msSimd, msScal, msJs,
+        ok: Math.abs(rSimd - rScal) < 1e-6 && Math.abs(rSimd - C[0]) < 1e-6,
+      });
     }
-    const msJs = performance.now() - t2;
-    const gflops = (2 * M * K * N * REPS) / (msSimd * 1e6);
-    simd.free(sa); simd.free(sb); simd.free(sc);
-    scal.free(ca); scal.free(cb); scal.free(cc);
-    results.push({
-      hero: true,
-      barType: "relaxed",
-      name: "Wasm 3.0 GEMM f64 FMA (0xFD 0x107)",
-      desc: `f64x2.relaxed_madd 48x48x48 x ${REPS} \u00b7 ${gflops.toFixed(2)} GFLOP/s`,
-      msSimd, msScal, msJs,
-      ok: Math.abs(rSimd - rScal) < 1e-6 && Math.abs(rSimd - C[0]) < 1e-6,
-    });
-  }
 
-  // 3. GEMM f32 64x64x64 (`f32x4.relaxed_madd`)
-  {
-    const M = 64, K = 64, N = 64, REPS = 60;
-    const A = new Float32Array(M * K), B = new Float32Array(K * N), C = new Float32Array(M * N);
-    for (let i = 0; i < A.length; i++) A[i] = ((i * 7) % 19 - 9) * 0.1;
-    for (let i = 0; i < B.length; i++) B[i] = ((i * 11) % 17 - 8) * 0.1;
-    const sa = allocF32(simd, A), sb = allocF32(simd, B), sc = simd.alloc(M * N * 4);
-    const ca = allocF32(scal, A), cb = allocF32(scal, B), cc = scal.alloc(M * N * 4);
+    // 3. GEMM f32 64x64x64 (`f32x4.relaxed_madd`)
+    {
+      const M = 64, K = 64, N = 64, REPS = 60;
+      const A = new Float32Array(M * K), B = new Float32Array(K * N), C = new Float32Array(M * N);
+      for (let i = 0; i < A.length; i++) A[i] = ((i * 7) % 19 - 9) * 0.1;
+      for (let i = 0; i < B.length; i++) B[i] = ((i * 11) % 17 - 8) * 0.1;
+      const sa = allocF32(simd, A), sb = allocF32(simd, B), sc = simd.alloc(M * N * 4);
+      const ca = allocF32(scal, A), cb = allocF32(scal, B), cc = scal.alloc(M * N * 4);
 
-    simd.bench_gemm_f32(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), 4n);
-    const t0 = performance.now();
-    const rSimd = simd.bench_gemm_f32(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
-    const msSimd = performance.now() - t0;
+      simd.bench_gemm_f32(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), 4n);
+      const t0 = performance.now();
+      const rSimd = simd.bench_gemm_f32(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
+      const msSimd = performance.now() - t0;
 
-    scal.bench_gemm_f32(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), 4n);
-    const t1 = performance.now();
-    const rScal = scal.bench_gemm_f32(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
-    const msScal = performance.now() - t1;
+      scal.bench_gemm_f32(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), 4n);
+      const t1 = performance.now();
+      const rScal = scal.bench_gemm_f32(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
+      const msScal = performance.now() - t1;
 
-    const t2 = performance.now();
-    for (let rep = 0; rep < REPS; rep++) {
-      C.fill(0);
-      for (let i = 0; i < M; i++) {
-        const io = i * K, co = i * N;
-        for (let k = 0; k < K; k++) {
-          const aik = A[io + k], bo = k * N;
-          for (let j = 0; j < N; j++) C[co + j] = Math.fround(C[co + j] + Math.fround(aik * B[bo + j]));
+      const t2 = performance.now();
+      for (let rep = 0; rep < REPS; rep++) {
+        C.fill(0);
+        for (let i = 0; i < M; i++) {
+          const io = i * K, co = i * N;
+          for (let k = 0; k < K; k++) {
+            const aik = A[io + k], bo = k * N;
+            for (let j = 0; j < N; j++) C[co + j] = Math.fround(C[co + j] + Math.fround(aik * B[bo + j]));
+          }
         }
       }
+      const msJs = performance.now() - t2;
+      const gflops = (2 * M * K * N * REPS) / (Math.max(msSimd, 0.01) * 1e6);
+      simd.free(sa); simd.free(sb); simd.free(sc);
+      scal.free(ca); scal.free(cb); scal.free(cc);
+      results.push({
+        barType: "simd",
+        name: "GEMM f32 FMA (64x64x64)",
+        desc: `2x8 f32x4.relaxed_madd x ${REPS} \u00b7 ${gflops.toFixed(2)} GFLOP/s`,
+        msSimd, msScal, msJs,
+        ok: Math.abs(rSimd - rScal) < 1e-3 && Math.abs(rSimd - C[0]) < 1e-2,
+      });
     }
-    const msJs = performance.now() - t2;
-    const gflops = (2 * M * K * N * REPS) / (msSimd * 1e6);
-    simd.free(sa); simd.free(sb); simd.free(sc);
-    scal.free(ca); scal.free(cb); scal.free(cc);
-    results.push({
-      barType: "simd",
-      name: "GEMM f32 FMA (64x64x64)",
-      desc: `2x8 f32x4.relaxed_madd x ${REPS} \u00b7 ${gflops.toFixed(2)} GFLOP/s`,
-      msSimd, msScal, msJs,
-      ok: Math.abs(rSimd - rScal) < 1e-3 && Math.abs(rSimd - C[0]) < 1e-2,
-    });
-  }
 
-  // 4. LLM Embedding Dot Product f32 (4096-dim x 6000)
-  {
-    const N = 4096, REPS = 6000;
-    const A = new Float32Array(N), B = new Float32Array(N);
-    for (let i = 0; i < N; i++) { A[i] = ((i % 23) - 11) * 0.05; B[i] = ((i % 19) - 9) * 0.05; }
-    const sa = allocF32(simd, A), sb = allocF32(simd, B);
-    const ca = allocF32(scal, A), cb = allocF32(scal, B);
+    // 4. LLM Embedding Dot Product f32 (4096-dim x 6000)
+    {
+      const N = 4096, REPS = 6000;
+      const A = new Float32Array(N), B = new Float32Array(N);
+      for (let i = 0; i < N; i++) { A[i] = ((i % 23) - 11) * 0.05; B[i] = ((i % 19) - 9) * 0.05; }
+      const sa = allocF32(simd, A), sb = allocF32(simd, B);
+      const ca = allocF32(scal, A), cb = allocF32(scal, B);
 
-    simd.bench_dot_f32(BigInt(sa), BigInt(sb), BigInt(N), 50n);
-    const t0 = performance.now();
-    const rSimd = simd.bench_dot_f32(BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
-    const msSimd = performance.now() - t0;
+      simd.bench_dot_f32(BigInt(sa), BigInt(sb), BigInt(N), 50n);
+      const t0 = performance.now();
+      const rSimd = simd.bench_dot_f32(BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
+      const msSimd = performance.now() - t0;
 
-    scal.bench_dot_f32(BigInt(ca), BigInt(cb), BigInt(N), 50n);
-    const t1 = performance.now();
-    const rScal = scal.bench_dot_f32(BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
-    const msScal = performance.now() - t1;
+      scal.bench_dot_f32(BigInt(ca), BigInt(cb), BigInt(N), 50n);
+      const t1 = performance.now();
+      const rScal = scal.bench_dot_f32(BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
+      const msScal = performance.now() - t1;
 
-    const t2 = performance.now();
-    let jsAcc = 0;
-    for (let r = 0; r < REPS; r++) {
-      let s = 0;
-      for (let i = 0; i < N; i++) s += A[i] * B[i];
-      jsAcc += s;
-    }
-    const msJs = performance.now() - t2;
-    const gbs = (N * 8 * REPS) / (msSimd * 1e6);
-    simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
-    results.push({
-      barType: "simd",
-      name: "LLM Embedding Dot (f32x4 FMA)",
-      desc: `4096-dim x ${REPS} \u00b7 ${gbs.toFixed(1)} GB/s bandwidth`,
-      msSimd, msScal, msJs,
-      ok: Math.abs(rSimd - rScal) < 1.0 && Math.abs(rSimd - jsAcc) < 2.0,
-    });
-  }
-
-  // 5. 32B/iter Unrolled Byte Reduction
-  {
-    const N = 65536, REPS = 1000;
-    const U = new Uint8Array(N);
-    for (let i = 0; i < N; i++) U[i] = (i * 13 + 7) & 255;
-    const sp = allocU8(simd, U), cp = allocU8(scal, U);
-
-    simd.bench_u8_sum(BigInt(sp), BigInt(N), 20n);
-    const t0 = performance.now();
-    const rSimd = simd.bench_u8_sum(BigInt(sp), BigInt(N), BigInt(REPS));
-    const msSimd = performance.now() - t0;
-
-    scal.bench_u8_sum(BigInt(cp), BigInt(N), 20n);
-    const t1 = performance.now();
-    const rScal = scal.bench_u8_sum(BigInt(cp), BigInt(N), BigInt(REPS));
-    const msScal = performance.now() - t1;
-
-    const t2 = performance.now();
-    let jsTot = 0;
-    for (let r = 0; r < REPS; r++) {
-      let s = 0;
-      for (let i = 0; i < N; i++) s += U[i];
-      jsTot += s;
-    }
-    const msJs = performance.now() - t2;
-    const gbs = (N * REPS) / (msSimd * 1e6);
-    simd.free(sp); scal.free(cp);
-    results.push({
-      barType: "simd",
-      name: "Byte Reduction (32B/iter SIMD)",
-      desc: `64 KB x ${REPS} \u00b7 ${gbs.toFixed(1)} GB/s scan`,
-      msSimd, msScal, msJs,
-      ok: rSimd === rScal && Number(rSimd) === jsTot,
-    });
-  }
-
-  // 6. Auto-Vectorized Elementwise f32 Mul
-  {
-    const N = 4096, REPS = 4000;
-    const A = new Float32Array(N), B = new Float32Array(N), D = new Float32Array(N);
-    for (let i = 0; i < N; i++) { A[i] = (i % 17) * 0.25; B[i] = ((i * 3) % 13) * 0.5; }
-    const sd = simd.alloc(N * 4), sa = allocF32(simd, A), sb = allocF32(simd, B);
-    const cd = scal.alloc(N * 4), ca = allocF32(scal, A), cb = allocF32(scal, B);
-
-    simd.bench_f32_elem_mul(BigInt(sd), BigInt(sa), BigInt(sb), BigInt(N), 40n);
-    const t0 = performance.now();
-    const rSimd = simd.bench_f32_elem_mul(BigInt(sd), BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
-    const msSimd = performance.now() - t0;
-
-    scal.bench_f32_elem_mul(BigInt(cd), BigInt(ca), BigInt(cb), BigInt(N), 40n);
-    const t1 = performance.now();
-    const rScal = scal.bench_f32_elem_mul(BigInt(cd), BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
-    const msScal = performance.now() - t1;
-
-    const t2 = performance.now();
-    for (let r = 0; r < REPS; r++) for (let i = 0; i < N; i++) D[i] = A[i] * B[i];
-    const msJs = performance.now() - t2;
-    simd.free(sd); simd.free(sa); simd.free(sb);
-    scal.free(cd); scal.free(ca); scal.free(cb);
-    results.push({
-      barType: "simd",
-      name: "Auto-Vectorized f32 Mul (8-wide)",
-      desc: `4096 floats x ${REPS} \u00b7 Pattern A vectorizer`,
-      msSimd, msScal, msJs,
-      ok: Math.abs(rSimd - rScal) < 1e-4 && Math.abs(rSimd - D[0]) < 1e-4,
-    });
-  }
-
-  // 7. Auto-Vectorized Double-Precision Dot (`f64x2.relaxed_madd`)
-  {
-    const N = 4096, REPS = 2500;
-    const A = new Float64Array(N), B = new Float64Array(N);
-    for (let i = 0; i < N; i++) { A[i] = ((i % 29) - 14) * 0.125; B[i] = ((i % 31) - 15) * 0.125; }
-    const sa = allocF64(simd, A), sb = allocF64(simd, B);
-    const ca = allocF64(scal, A), cb = allocF64(scal, B);
-
-    simd.bench_f64_dot(BigInt(sa), BigInt(sb), BigInt(N), 30n);
-    const t0 = performance.now();
-    const rSimd = simd.bench_f64_dot(BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
-    const msSimd = performance.now() - t0;
-
-    scal.bench_f64_dot(BigInt(ca), BigInt(cb), BigInt(N), 30n);
-    const t1 = performance.now();
-    const rScal = scal.bench_f64_dot(BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
-    const msScal = performance.now() - t1;
-
-    const t2 = performance.now();
-    let jsAcc = 0;
-    for (let r = 0; r < REPS; r++) {
-      let s = 0;
-      for (let i = 0; i < N; i++) s += A[i] * B[i];
-      jsAcc += s;
-    }
-    const msJs = performance.now() - t2;
-    simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
-    results.push({
-      barType: "simd",
-      name: "Auto-Vectorized f64 Dot (FMA)",
-      desc: `4096 f64 x ${REPS} \u00b7 Pattern B f64x2.relaxed_madd`,
-      msSimd, msScal, msJs,
-      ok: Math.abs(rSimd - rScal) < 1e-2 && Math.abs(rSimd - jsAcc) < 1e-2,
-    });
-  }
-
-  // Render Booktabs / Tufte Benchmark Rows
-  const grid = $("simd-grid");
-  grid.replaceChildren();
-  let geoProd = 1;
-  for (const r of results) {
-    const spVsScal = r.msScal / Math.max(r.msSimd, 0.01);
-    const spVsJs = r.msJs / Math.max(r.msSimd, 0.01);
-    geoProd *= spVsScal;
-    const maxMs = Math.max(r.msSimd, r.msScal, r.msJs, 0.1);
-    const rowEl = makeEl("div", `bench-row${r.lead ? " lead-row" : ""}`);
-
-    const infoBox = makeEl("div");
-    infoBox.appendChild(makeEl("div", "bench-name", r.name));
-    const desc = makeEl("div", "bench-desc", `${r.desc} \u00b7 `);
-    const statusSpan = makeEl("span", "", r.ok ? "verified" : "mismatch");
-    statusSpan.style.color = r.ok ? "var(--forest)" : "var(--vermilion)";
-    desc.appendChild(statusSpan);
-    infoBox.appendChild(desc);
-
-    const barsCol = makeEl("div", "bar-stack");
-    const addBar = (labelText, barClass, valText, emphasize) => {
-      const brow = makeEl("div", "bar-row");
-      const lbl = makeEl("span", "bar-label", labelText);
-      if (emphasize) lbl.style.color = r.lead ? "var(--vermilion)" : "var(--ink)";
-      const track = makeEl("div", "bar-track");
-      const fill = makeEl("div", `bar-fill ${barClass}`);
-      const pct = barClass === "scalar" ? (r.msScal / maxMs) * 100 : (barClass === "js" ? (r.msJs / maxMs) * 100 : (r.msSimd / maxMs) * 100);
-      fill.style.width = `${Math.max(2.5, pct)}%`;
-      track.appendChild(fill);
-      const val = makeEl("span", "bar-val", valText);
-      if (emphasize) {
-        val.style.color = r.lead ? "var(--vermilion)" : "var(--ink)";
-        val.style.fontWeight = "600";
+      const t2 = performance.now();
+      let jsAcc = 0;
+      for (let r = 0; r < REPS; r++) {
+        let s = 0;
+        for (let i = 0; i < N; i++) s += A[i] * B[i];
+        jsAcc += s;
       }
-      brow.append(lbl, track, val);
-      barsCol.appendChild(brow);
-    };
-    addBar(r.hero ? "Axon Wasm 3.0" : "Axon SIMD128", r.barType, `${r.msSimd.toFixed(2)} ms`, true);
-    addBar("Axon Scalar", "scalar", `${r.msScal.toFixed(2)} ms`, false);
-    addBar("JS Engine JIT", "js", `${r.msJs.toFixed(2)} ms`, false);
+      const msJs = performance.now() - t2;
+      const gbs = (N * 8 * REPS) / (Math.max(msSimd, 0.01) * 1e6);
+      simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
+      results.push({
+        barType: "simd",
+        name: "LLM Embedding Dot (f32x4 FMA)",
+        desc: `4096-dim x ${REPS} \u00b7 ${gbs.toFixed(1)} GB/s bandwidth`,
+        msSimd, msScal, msJs,
+        ok: Math.abs(rSimd - rScal) < 1.0 && Math.abs(rSimd - jsAcc) < 2.0,
+      });
+    }
 
-    const spCol = makeEl("div", "speedup-col");
-    spCol.appendChild(makeEl("div", "speedup-num", `${spVsJs.toFixed(1)}\u00d7`));
-    spCol.appendChild(makeEl("div", "speedup-sub", `vs JS (${spVsScal.toFixed(2)}\u00d7 scal)`));
+    // 5. 32B/iter Unrolled Byte Reduction
+    {
+      const N = 65536, REPS = 1000;
+      const U = new Uint8Array(N);
+      for (let i = 0; i < N; i++) U[i] = (i * 13 + 7) & 255;
+      const sp = allocU8(simd, U), cp = allocU8(scal, U);
 
-    rowEl.append(infoBox, barsCol, spCol);
-    grid.appendChild(rowEl);
+      simd.bench_u8_sum(BigInt(sp), BigInt(N), 20n);
+      const t0 = performance.now();
+      const rSimd = simd.bench_u8_sum(BigInt(sp), BigInt(N), BigInt(REPS));
+      const msSimd = performance.now() - t0;
+
+      scal.bench_u8_sum(BigInt(cp), BigInt(N), 20n);
+      const t1 = performance.now();
+      const rScal = scal.bench_u8_sum(BigInt(cp), BigInt(N), BigInt(REPS));
+      const msScal = performance.now() - t1;
+
+      const t2 = performance.now();
+      let jsTot = 0;
+      for (let r = 0; r < REPS; r++) {
+        let s = 0;
+        for (let i = 0; i < N; i++) s += U[i];
+        jsTot += s;
+      }
+      const msJs = performance.now() - t2;
+      const gbs = (N * REPS) / (Math.max(msSimd, 0.01) * 1e6);
+      simd.free(sp); scal.free(cp);
+      results.push({
+        barType: "simd",
+        name: "Byte Reduction (32B/iter SIMD)",
+        desc: `64 KB x ${REPS} \u00b7 ${gbs.toFixed(1)} GB/s scan`,
+        msSimd, msScal, msJs,
+        ok: rSimd === rScal && Number(rSimd) === jsTot,
+      });
+    }
+
+    // 6. Auto-Vectorized Elementwise f32 Mul
+    {
+      const N = 4096, REPS = 4000;
+      const A = new Float32Array(N), B = new Float32Array(N), D = new Float32Array(N);
+      for (let i = 0; i < N; i++) { A[i] = ((i + 1) % 17) * 0.25; B[i] = (((i + 1) * 3) % 13) * 0.5; }
+      const sd = simd.alloc(N * 4), sa = allocF32(simd, A), sb = allocF32(simd, B);
+      const cd = scal.alloc(N * 4), ca = allocF32(scal, A), cb = allocF32(scal, B);
+
+      simd.bench_f32_elem_mul(BigInt(sd), BigInt(sa), BigInt(sb), BigInt(N), 40n);
+      const t0 = performance.now();
+      const rSimd = simd.bench_f32_elem_mul(BigInt(sd), BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
+      const msSimd = performance.now() - t0;
+
+      scal.bench_f32_elem_mul(BigInt(cd), BigInt(ca), BigInt(cb), BigInt(N), 40n);
+      const t1 = performance.now();
+      const rScal = scal.bench_f32_elem_mul(BigInt(cd), BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
+      const msScal = performance.now() - t1;
+
+      const t2 = performance.now();
+      for (let r = 0; r < REPS; r++) for (let i = 0; i < N; i++) D[i] = A[i] * B[i];
+      const msJs = performance.now() - t2;
+      simd.free(sd); simd.free(sa); simd.free(sb);
+      scal.free(cd); scal.free(ca); scal.free(cb);
+      results.push({
+        barType: "simd",
+        name: "Auto-Vectorized f32 Mul (8-wide)",
+        desc: `4096 floats x ${REPS} \u00b7 Pattern A vectorizer`,
+        msSimd, msScal, msJs,
+        ok: Math.abs(rSimd - rScal) < 1e-4 && Math.abs(rSimd - D[0]) < 1e-4,
+      });
+    }
+
+    // 7. Auto-Vectorized Double-Precision Dot (`f64x2.relaxed_madd`)
+    {
+      const N = 4096, REPS = 2500;
+      const A = new Float64Array(N), B = new Float64Array(N);
+      for (let i = 0; i < N; i++) { A[i] = ((i % 29) - 14) * 0.125; B[i] = ((i % 31) - 15) * 0.125; }
+      const sa = allocF64(simd, A), sb = allocF64(simd, B);
+      const ca = allocF64(scal, A), cb = allocF64(scal, B);
+
+      simd.bench_f64_dot(BigInt(sa), BigInt(sb), BigInt(N), 30n);
+      const t0 = performance.now();
+      const rSimd = simd.bench_f64_dot(BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
+      const msSimd = performance.now() - t0;
+
+      scal.bench_f64_dot(BigInt(ca), BigInt(cb), BigInt(N), 30n);
+      const t1 = performance.now();
+      const rScal = scal.bench_f64_dot(BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
+      const msScal = performance.now() - t1;
+
+      const t2 = performance.now();
+      let jsAcc = 0;
+      for (let r = 0; r < REPS; r++) {
+        let s = 0;
+        for (let i = 0; i < N; i++) s += A[i] * B[i];
+        jsAcc += s;
+      }
+      const msJs = performance.now() - t2;
+      simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
+      results.push({
+        barType: "simd",
+        name: "Auto-Vectorized f64 Dot (FMA)",
+        desc: `4096 f64 x ${REPS} \u00b7 Pattern B f64x2.relaxed_madd`,
+        msSimd, msScal, msJs,
+        ok: Math.abs(rSimd - rScal) < 1e-2 && Math.abs(rSimd - jsAcc) < 1e-2,
+      });
+    }
+
+    // Render Booktabs / Tufte Benchmark Rows
+    const grid = $("simd-grid");
+    grid.replaceChildren();
+    let geoProd = 1;
+    for (const r of results) {
+      const spVsScal = r.msScal / Math.max(r.msSimd, 0.01);
+      const spVsJs = r.msJs / Math.max(r.msSimd, 0.01);
+      geoProd *= spVsScal;
+      const maxMs = Math.max(r.msSimd, r.msScal, r.msJs, 0.1);
+      const rowEl = makeEl("div", `bench-row${r.lead ? " lead-row" : ""}`);
+
+      const infoBox = makeEl("div");
+      infoBox.appendChild(makeEl("div", "bench-name", r.name));
+      const desc = makeEl("div", "bench-desc", `${r.desc} \u00b7 `);
+      const statusSpan = makeEl("span", "", r.ok ? "verified" : "mismatch");
+      statusSpan.style.color = r.ok ? "var(--forest)" : "var(--vermilion)";
+      desc.appendChild(statusSpan);
+      infoBox.appendChild(desc);
+
+      const barsCol = makeEl("div", "bar-stack");
+      const addBar = (labelText, barClass, valText, emphasize) => {
+        const brow = makeEl("div", "bar-row");
+        const lbl = makeEl("span", "bar-label", labelText);
+        if (emphasize) lbl.style.color = r.lead ? "var(--vermilion)" : "var(--ink)";
+        const track = makeEl("div", "bar-track");
+        const fill = makeEl("div", `bar-fill ${barClass}`);
+        const pct = barClass === "scalar" ? (r.msScal / maxMs) * 100 : (barClass === "js" ? (r.msJs / maxMs) * 100 : (r.msSimd / maxMs) * 100);
+        fill.style.width = `${Math.max(2.5, pct)}%`;
+        track.appendChild(fill);
+        const val = makeEl("span", "bar-val", valText);
+        if (emphasize) {
+          val.style.color = r.lead ? "var(--vermilion)" : "var(--ink)";
+          val.style.fontWeight = "600";
+        }
+        brow.append(lbl, track, val);
+        barsCol.appendChild(brow);
+      };
+      addBar(r.hero ? "Axon Wasm 3.0" : "Axon SIMD128", r.barType, `${r.msSimd.toFixed(2)} ms`, true);
+      addBar("Axon Scalar", "scalar", `${r.msScal.toFixed(2)} ms`, false);
+      addBar("JS Engine JIT", "js", `${r.msJs.toFixed(2)} ms`, false);
+
+      const spCol = makeEl("div", "speedup-col");
+      spCol.appendChild(makeEl("div", "speedup-num", `${spVsJs.toFixed(1)}\u00d7`));
+      spCol.appendChild(makeEl("div", "speedup-sub", `vs JS (${spVsScal.toFixed(2)}\u00d7 scal)`));
+
+      rowEl.append(infoBox, barsCol, spCol);
+      grid.appendChild(rowEl);
+    }
+
+    const passed = results.filter((r) => r.ok).length;
+    const geoMean = Math.pow(geoProd, 1 / results.length);
+    const sum = $("simd-summary");
+    sum.style.display = "flex";
+    const sLeft = makeEl("span");
+    const summaryLabel = passed === results.length
+      ? `Table 1. All ${passed}/${results.length} numerical checksums verified.`
+      : `Table 1. ${passed}/${results.length} numerical checksums verified (${results.length - passed} mismatch).`;
+    sLeft.appendChild(makeEl("strong", "", summaryLabel));
+    sLeft.appendChild(document.createTextNode(" Geometric mean speedup: "));
+    sLeft.appendChild(makeEl("strong", "", `${geoMean.toFixed(2)}\u00d7 vs Scalar WASM`));
+    sLeft.appendChild(document.createTextNode(" on this CPU."));
+    const sRight = makeEl("span", "", `SIMD tier ${simd.get_simd_tier()} vs Scalar tier ${scal.get_simd_tier()}`);
+    sRight.style.fontFamily = "var(--mono)";
+    sum.replaceChildren(sLeft, sRight);
+
+    state.simdDone = true;
+  } catch (err) {
+    console.error("SIMD Arena benchmark failed:", err);
+    const sum = $("simd-summary");
+    sum.style.display = "flex";
+    sum.replaceChildren(makeEl("strong", "", `Benchmark error: ${String(err?.message || err)}`));
+  } finally {
+    state.simdRunning = false;
+    btn.disabled = false;
+    btn.textContent = state.simdDone ? "Re-Run Benchmarks" : "Run on This CPU";
   }
-
-  const geoMean = Math.pow(geoProd, 1 / results.length);
-  const sum = $("simd-summary");
-  sum.style.display = "flex";
-  const sLeft = makeEl("span");
-  sLeft.appendChild(makeEl("strong", "", `Table 1. All ${results.length}/${results.length} numerical checksums verified.`));
-  sLeft.appendChild(document.createTextNode(" Geometric mean speedup: "));
-  sLeft.appendChild(makeEl("strong", "", `${geoMean.toFixed(2)}\u00d7 vs Scalar WASM`));
-  sLeft.appendChild(document.createTextNode(" on this CPU."));
-  const sRight = makeEl("span", "", `SIMD tier ${simd.get_simd_tier()} vs Scalar tier ${scal.get_simd_tier()}`);
-  sRight.style.fontFamily = "var(--mono)";
-  sum.replaceChildren(sLeft, sRight);
-
-  state.simdDone = true;
-  btn.disabled = false;
-  btn.textContent = "Re-Run Benchmarks";
 }
 
 // --- Engine 4: Self-Hosted In-Browser Compiler (`axc.wasm` v1.2.3) ---
+const IDE_SANDBOX_WORKER_SRC = `
+const MAX_STDOUT_BYTES = ${MAX_STDOUT_BYTES};
+const RANDOM_CHUNK_BYTES = ${RANDOM_CHUNK_BYTES};
+const MAX_IOV_CNT = ${MAX_IOV_CNT};
+const td = new TextDecoder();
+
+function inBounds(mem, ptr, len) {
+  if (!mem || !mem.buffer) return false;
+  const p = ptr >>> 0;
+  const l = len >>> 0;
+  return p + l <= mem.buffer.byteLength;
+}
+
+function fillRandomChunked(mem, ptr, len) {
+  const p = ptr >>> 0;
+  const l = len >>> 0;
+  if (!inBounds(mem, p, l)) return 28;
+  let off = 0;
+  while (off < l) {
+    const step = Math.min(RANDOM_CHUNK_BYTES, l - off);
+    const tmp = new Uint8Array(step);
+    crypto.getRandomValues(tmp);
+    new Uint8Array(mem.buffer, p + off, step).set(tmp);
+    off += step;
+  }
+  return 0;
+}
+
+self.onmessage = async (ev) => {
+  try {
+    const wasmBytes = ev.data && ev.data.wasmBytes;
+    const logs = [];
+    let stdoutBytes = 0;
+    let stdoutTruncated = false;
+    let mem = null;
+
+    const appendLog = (chunk) => {
+      if (stdoutBytes >= MAX_STDOUT_BYTES) {
+        stdoutTruncated = true;
+        return;
+      }
+      const rem = MAX_STDOUT_BYTES - stdoutBytes;
+      if (chunk.length > rem) {
+        logs.push(chunk.slice(0, rem));
+        stdoutBytes = MAX_STDOUT_BYTES;
+        stdoutTruncated = true;
+      } else {
+        logs.push(chunk);
+        stdoutBytes += chunk.length;
+      }
+    };
+
+    const imports = {
+      env: {
+        axon_log: (ptr, len) => {
+          if (!inBounds(mem, ptr, len)) return;
+          appendLog(td.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice()));
+        },
+        axon_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
+        axon_random_get: (ptr, len) => fillRandomChunked(mem, ptr, len),
+      },
+      wasi_snapshot_preview1: {
+        fd_write: (_fd, iovs, cnt, nwritten) => {
+          const c = cnt >>> 0;
+          if (!mem || c > MAX_IOV_CNT || !inBounds(mem, iovs, c * 8) || !inBounds(mem, nwritten, 4)) return 8;
+          const dv = new DataView(mem.buffer);
+          let total = 0;
+          for (let i = 0; i < c; i++) {
+            const p = dv.getUint32((iovs >>> 0) + i * 8, true);
+            const l = dv.getUint32((iovs >>> 0) + i * 8 + 4, true);
+            if (!inBounds(mem, p, l)) return 21;
+            appendLog(td.decode(new Uint8Array(mem.buffer, p, l).slice()));
+            total += l;
+          }
+          dv.setUint32(nwritten >>> 0, total, true);
+          return 0;
+        },
+        proc_exit: (code) => {
+          if ((code | 0) !== 0) throw new Error("Exit status " + (code | 0));
+        },
+        clock_time_get: (_id, _p, out) => {
+          if (!inBounds(mem, out, 8)) return 21;
+          new DataView(mem.buffer).setBigUint64(out >>> 0, BigInt(Math.round(performance.now() * 1e6)), true);
+          return 0;
+        },
+        random_get: (ptr, len) => fillRandomChunked(mem, ptr, len),
+      },
+    };
+
+    const mod = await WebAssembly.compile(wasmBytes);
+    const inst = await WebAssembly.instantiate(mod, imports);
+    mem = inst.exports.memory || null;
+    const rt0 = performance.now();
+    let rc = 0;
+    if (typeof inst.exports.main === "function") {
+      rc = Number(inst.exports.main()) | 0;
+    } else if (typeof inst.exports._start === "function") {
+      inst.exports._start();
+    }
+    const runMs = performance.now() - rt0;
+    let outText = logs.join("");
+    if (stdoutTruncated) outText += "\\n[stdout truncated at 128 KB]";
+    self.postMessage({ ok: true, rc, runMs, outText });
+  } catch (err) {
+    self.postMessage({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+};
+`;
+
+function runIdeModuleInWorker(wasmBytes) {
+  const ide = state.ide;
+  if (ide.runWorker) {
+    ide.runWorker.terminate();
+    ide.runWorker = null;
+  }
+  const blob = new Blob([IDE_SANDBOX_WORKER_SRC], { type: "application/javascript" });
+  const url = URL.createObjectURL(blob);
+  const worker = new Worker(url);
+  ide.runWorker = worker;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.terminate();
+      if (ide.runWorker === worker) ide.runWorker = null;
+      URL.revokeObjectURL(url);
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      finish(reject, new Error(`Execution timed out after ${IDE_RUN_TIMEOUT_MS} ms (sandbox worker terminated).`));
+    }, IDE_RUN_TIMEOUT_MS);
+
+    worker.addEventListener("message", (ev) => {
+      const msg = ev.data || {};
+      if (msg.ok) finish(resolve, msg);
+      else finish(reject, new Error(msg.error || "Sandboxed execution failed"));
+    });
+    worker.addEventListener("error", (err) => {
+      finish(reject, new Error(err?.message || "Sandboxed worker crashed"));
+    });
+    worker.addEventListener("messageerror", () => {
+      finish(reject, new Error("Sandboxed worker message error"));
+    });
+
+    const copy = wasmBytes.slice();
+    worker.postMessage({ wasmBytes: copy }, [copy.buffer]);
+  });
+}
+
 function sendIdeWorker(payload) {
   const ide = state.ide;
   if (!ide.worker) {
@@ -917,7 +1205,12 @@ function sendIdeWorker(payload) {
       }
     };
     ide.worker.onerror = (err) => {
-      for (const [, p] of ide.pending) p.reject(err);
+      const failed = ide.worker;
+      ide.worker = null;
+      ide.ready = false;
+      if (failed) failed.terminate();
+      const error = err instanceof Error ? err : new Error(err?.message || "Compiler worker crashed");
+      for (const [, p] of ide.pending) p.reject(error);
       ide.pending.clear();
     };
   }
@@ -931,16 +1224,32 @@ function sendIdeWorker(payload) {
 async function ensureIdeCompiler() {
   const ide = state.ide;
   if (ide.ready) return;
-  $("ide-compiler-status").textContent = "Loading axc.wasm (773 KB)...";
+  $("ide-compiler-status").textContent = "Loading axc.wasm (755 KB)...";
+  $("ide-compiler-status").style.color = "";
   const res = await sendIdeWorker({ action: "init" });
   if (res.ok) {
     ide.ready = true;
     $("ide-compiler-status").textContent = `axc.wasm 1.2.3 ready (${fmtBytes(res.compilerBytes)}, ${res.loadMs.toFixed(0)} ms)`;
     $("ide-compiler-status").style.color = "var(--forest)";
-  } else {
-    $("ide-compiler-status").textContent = "axc.wasm init error";
-    $("ide-compiler-status").style.color = "var(--vermilion)";
+    return;
   }
+  ide.ready = false;
+  $("ide-compiler-status").textContent = "axc.wasm init error";
+  $("ide-compiler-status").style.color = "var(--vermilion)";
+  throw new Error(res.diagnostics || "axc.wasm failed to initialize");
+}
+
+function clearIdeArtifacts(msg) {
+  state.ide.lastBytes = null;
+  state.ide.lastWit = "";
+  state.ide.lastWgsl = "";
+  $("ide-dl-wasm").disabled = true;
+  $("ide-dl-wit").disabled = true;
+  $("ide-xray-strip").replaceChildren();
+  $("ide-xray-summary").textContent = msg;
+  $("ide-xray-ops").replaceChildren();
+  $("ide-wit-code").textContent = msg;
+  $("ide-wgsl-code").textContent = msg;
 }
 
 function renderOpcodeTags(container, info) {
@@ -953,7 +1262,7 @@ function renderOpcodeTags(container, info) {
     .sort((a, b) => b[1] - a[1]);
 
   if (!relEntries.length && !tailEntries.length && !atomEntries.length && !simdEntries.length) {
-    const note = makeEl("span", "tech-note", "Pure scalar WebAssembly bytecode (0 SIMD128, 0 Relaxed SIMD, 0 Tail Calls, 0 Atomics).");
+    const note = makeEl("span", "margin-note", "Pure scalar WebAssembly bytecode (0 SIMD128, 0 Relaxed SIMD, 0 Tail Calls, 0 Atomics).");
     container.appendChild(note);
     return;
   }
@@ -993,15 +1302,23 @@ function renderSectionStrip(stripEl, info) {
 
 async function runIdeCompile() {
   const ide = state.ide;
-  if (ide.compiling) return;
+  if (ide.compiling) {
+    ide.pendingRecompile = true;
+    return;
+  }
   ide.compiling = true;
   const runBtn = $("ide-run-btn");
   runBtn.disabled = true;
   runBtn.textContent = "Compiling in browser...";
 
-  // Stop previous shader loop before recompiling
+  // Stop previous shader loop and any in-flight sandbox run before recompiling
   ide.shaderInst = null;
   ide.shaderFb = 0;
+  if (ide.runWorker) {
+    ide.runWorker.terminate();
+    ide.runWorker = null;
+  }
+  ide.lastBytes = null;
 
   try {
     await ensureIdeCompiler();
@@ -1016,18 +1333,21 @@ async function runIdeCompile() {
       $("ide-m-bytes").textContent = "ERROR";
       $("ide-m-rel").textContent = "0";
       $("ide-m-tco").textContent = "0";
-      $("ide-dl-wasm").disabled = true;
-      $("ide-dl-wit").disabled = true;
+      clearIdeArtifacts("Compilation failed — fix errors above to inspect bytecode, WIT, and WGSL.");
       con.classList.add("err");
       let formatted = res.diagnostics || "Compilation failed";
-      try {
-        const j = JSON.parse(formatted);
-        if (j.diagnostics && j.diagnostics.length) {
-          formatted = j.diagnostics.map((d) =>
-            `[${d.code}] ${d.severity.toUpperCase()} at line ${d.line}:${d.column}\n  ${d.message}\n  ${d.source_line || ""}\n  help: ${d.help || ""}`
-          ).join("\n\n");
+      if (typeof formatted === "string" && formatted.trimStart().startsWith("{")) {
+        try {
+          const j = JSON.parse(formatted);
+          if (j.diagnostics && j.diagnostics.length) {
+            formatted = j.diagnostics.map((d) =>
+              `[${d.code}] ${d.severity.toUpperCase()} at line ${d.line}:${d.column}\n  ${d.message}\n  ${d.source_line || ""}\n  help: ${d.help || ""}`
+            ).join("\n\n");
+          }
+        } catch (parseErr) {
+          console.warn("Compiler diagnostic was not valid JSON:", parseErr);
         }
-      } catch {}
+      }
       con.textContent = formatted;
       return;
     }
@@ -1039,7 +1359,7 @@ async function runIdeCompile() {
     $("ide-dl-wasm").disabled = false;
     $("ide-dl-wit").disabled = !ide.lastWit;
 
-    const mod = new WebAssembly.Module(bytes);
+    const mod = await WebAssembly.compile(bytes);
     const info = inspectWasmBinary(bytes, mod);
 
     // Update live metrics strip
@@ -1058,42 +1378,73 @@ async function runIdeCompile() {
     appendHighlightedAxon($("ide-wit-code"), ide.lastWit || "// No @export functions found.");
     appendHighlightedAxon($("ide-wgsl-code"), ide.lastWgsl || "// Add an @gpu kernel function (see 'SMT @verified + WGSL' preset) to emit WebGPU WGSL.");
 
-    // Instantiate & Execute the freshly compiled module LIVE in browser!
-    const logs = [];
-    const td = new TextDecoder();
-    let instRef = null;
-    const imports = {
-      env: {
-        axon_log: (ptr, len) => {
-          if (!instRef) return;
-          logs.push(td.decode(new Uint8Array(instRef.exports.memory.buffer, ptr >>> 0, len >>> 0).slice()));
-        },
-        axon_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
-        axon_random_get: (ptr, len) => {
-          if (!instRef) return 1;
-          const dst = new Uint8Array(instRef.exports.memory.buffer, ptr >>> 0, len >>> 0);
-          crypto.getRandomValues(dst);
-          return 0;
-        },
-      },
-      wasi_snapshot_preview1: {
-        fd_write: () => 0,
-        proc_exit: () => {},
-        clock_time_get: (_id, _p, out) => {
-          if (instRef) new DataView(instRef.exports.memory.buffer).setBigUint64(out, BigInt(Math.round(performance.now() * 1e6)), true);
-          return 0;
-        },
-        random_get: () => 0,
-      },
-    };
-    instRef = await WebAssembly.instantiate(mod, imports);
-    const ex = instRef.exports;
+    const hasShader =
+      info.exports.some((e) => e.kind === "function" && e.name === "render_shader") &&
+      info.exports.some((e) => e.kind === "function" && e.name === "axon_alloc");
 
-    if (typeof ex.render_shader === "function" && typeof ex.axon_alloc === "function") {
-      // Live 60 FPS Shader Mode!
+    if (hasShader) {
+      // Live 60 FPS Shader Mode on main thread with bounded imports & framebuffer checks
+      const logs = [];
+      let stdoutBytes = 0;
+      const td = new TextDecoder();
+      let instRef = null;
+      const getMem = () => (instRef && instRef.exports ? instRef.exports.memory : null);
+      const appendLog = (chunk) => {
+        if (stdoutBytes >= MAX_STDOUT_BYTES) return;
+        const rem = MAX_STDOUT_BYTES - stdoutBytes;
+        const slice = chunk.length > rem ? chunk.slice(0, rem) : chunk;
+        logs.push(slice);
+        stdoutBytes += slice.length;
+      };
+      const imports = {
+        env: {
+          axon_log: (ptr, len) => {
+            const mem = getMem();
+            if (!inBounds(mem, ptr, len)) return;
+            appendLog(td.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice()));
+          },
+          axon_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
+          axon_random_get: (ptr, len) => fillRandomChunked(getMem(), ptr, len),
+        },
+        wasi_snapshot_preview1: {
+          fd_write: (_fd, iovs, cnt, nwritten) => {
+            const mem = getMem();
+            const c = cnt >>> 0;
+            if (!mem || c > MAX_IOV_CNT || !inBounds(mem, iovs, c * 8) || !inBounds(mem, nwritten, 4)) return 8;
+            const dv = new DataView(mem.buffer);
+            let total = 0;
+            for (let i = 0; i < c; i++) {
+              const p = dv.getUint32((iovs >>> 0) + i * 8, true);
+              const l = dv.getUint32((iovs >>> 0) + i * 8 + 4, true);
+              if (!inBounds(mem, p, l)) return 21;
+              appendLog(td.decode(new Uint8Array(mem.buffer, p, l).slice()));
+              total += l;
+            }
+            dv.setUint32(nwritten >>> 0, total, true);
+            return 0;
+          },
+          proc_exit: (code) => {
+            if ((code | 0) !== 0) throw new Error(`Exit status ${code | 0}`);
+          },
+          clock_time_get: (_id, _p, out) => {
+            const mem = getMem();
+            if (!inBounds(mem, out, 8)) return 21;
+            new DataView(mem.buffer).setBigUint64(out >>> 0, BigInt(Math.round(performance.now() * 1e6)), true);
+            return 0;
+          },
+          random_get: (ptr, len) => fillRandomChunked(getMem(), ptr, len),
+        },
+      };
+      instRef = await WebAssembly.instantiate(mod, imports);
+      const ex = instRef.exports;
+      const fbBytes = ide.shaderW * ide.shaderH * 4;
+      const fbPtr = Number(ex.axon_alloc(fbBytes)) >>> 0;
+      if (!fbPtr || !ex.memory || !inBounds(ex.memory, fbPtr, fbBytes)) {
+        throw new RangeError(`Shader framebuffer allocation failed or out of bounds (ptr=${fbPtr})`);
+      }
       $("ide-canvas-wrap").style.display = "block";
       ide.shaderInst = instRef;
-      ide.shaderFb = ex.axon_alloc(ide.shaderW * ide.shaderH * 4);
+      ide.shaderFb = fbPtr;
       ide.shaderT0 = performance.now();
       ide.shaderFrames = 0;
       ide.shaderFpsTimer = performance.now();
@@ -1103,17 +1454,18 @@ async function runIdeCompile() {
         `[LIVE SHADER] Streaming @export fn render_shader(${ide.shaderW}x${ide.shaderH}) directly from fresh WASM linear memory (0 WebGL, ${info.imports.length} host imports)!`;
     } else {
       $("ide-canvas-wrap").style.display = "none";
-      const rt0 = performance.now();
-      let rc = null;
-      if (typeof ex.main === "function") rc = ex.main();
-      const runMs = performance.now() - rt0;
-      const outText = logs.join("");
+      const exec = await runIdeModuleInWorker(bytes);
       con.textContent =
-        `[axc.wasm v1.2.3] Compiled ${bytes.length.toLocaleString()} B (${res.target === "wasm3" ? "WebAssembly 3.0 -O3" : "WebAssembly 2.0 -O2"}) in ${res.compileMs.toFixed(1)} ms | Executed in ${runMs.toFixed(2)} ms (exit=${rc ?? 0})\n` +
+        `[axc.wasm v1.2.3] Compiled ${bytes.length.toLocaleString()} B (${res.target === "wasm3" ? "WebAssembly 3.0 -O3" : "WebAssembly 2.0 -O2"}) in ${res.compileMs.toFixed(1)} ms | Executed in ${exec.runMs.toFixed(2)} ms (exit=${exec.rc ?? 0})\n` +
         `----------------------------------------------------------------\n` +
-        (outText || "(no stdout output)");
+        (exec.outText || "(no stdout output)");
     }
   } catch (err) {
+    ide.shaderInst = null;
+    ide.shaderFb = 0;
+    if (!ide.lastBytes) {
+      clearIdeArtifacts("Compiler unavailable — resolve error and retry.");
+    }
     const con = $("ide-console");
     con.classList.add("err");
     con.textContent = `Runtime error: ${String(err?.message || err)}`;
@@ -1121,6 +1473,10 @@ async function runIdeCompile() {
     ide.compiling = false;
     runBtn.disabled = false;
     runBtn.textContent = "Compile & Run";
+    if (ide.pendingRecompile) {
+      ide.pendingRecompile = false;
+      queueMicrotask(() => { runIdeCompile(); });
+    }
   }
 }
 
@@ -1168,7 +1524,7 @@ function initThreadsBanner() {
     msg.appendChild(document.createTextNode("."));
     const btn = makeEl("button", "ctrl-btn", "Retry COOP");
     btn.addEventListener("click", () => {
-      sessionStorage.removeItem("axon_coi_reloaded");
+      safeStorageRemove(sessionStorage, "axon_coi_reloaded");
       location.reload();
     });
     banner.replaceChildren(msg, btn);
@@ -1178,18 +1534,32 @@ function initThreadsBanner() {
 async function ensureThreadsRuntime() {
   const mt = state.mt;
   if (mt.mainApi) return true;
-  if (!window.crossOriginIsolated || typeof SharedArrayBuffer === "undefined") return false;
-
-  const { instantiate } = await import("./dist/axon_threads.mjs");
-  mt.sharedMem = new WebAssembly.Memory({ initial: 64, maximum: 4096, shared: true });
-  mt.mainApi = await instantiate(mt.wasmModule, { memory: mt.sharedMem });
-  mt.fb = mt.mainApi.alloc(mt.w * mt.h * 4);
-  mt.qptr = mt.mainApi.alloc(64);
-  mt.sptr = mt.mainApi.alloc(128);
-  mt.cptr = mt.mainApi.alloc(64);
-  mt.outBuf = new Uint8ClampedArray(mt.w * mt.h * 4);
-  mt.imgData = new ImageData(mt.outBuf, mt.w, mt.h);
-  return true;
+  if (!window.crossOriginIsolated || typeof SharedArrayBuffer === "undefined" || !mt.wasmModule) return false;
+  if (!mt.initPromise) {
+    mt.initPromise = (async () => {
+      const { instantiate } = await import("./dist/axon_threads.mjs");
+      const sharedMem = new WebAssembly.Memory({ initial: 64, maximum: 4096, shared: true });
+      const mainApi = await instantiate(mt.wasmModule, { memory: sharedMem });
+      const fb = mainApi.alloc(mt.w * mt.h * 4);
+      const qptr = mainApi.alloc(64);
+      const sptr = mainApi.alloc(128);
+      const cptr = mainApi.alloc(64);
+      mt.sharedMem = sharedMem;
+      mt.mainApi = mainApi;
+      mt.fb = fb;
+      mt.qptr = qptr;
+      mt.sptr = sptr;
+      mt.cptr = cptr;
+      mt.outBuf = new Uint8ClampedArray(mt.w * mt.h * 4);
+      mt.imgData = new ImageData(mt.outBuf, mt.w, mt.h);
+      return true;
+    })().catch((err) => {
+      mt.initPromise = null;
+      mt.mainApi = null;
+      throw err;
+    });
+  }
+  return mt.initPromise;
 }
 
 function ensureWorkerPool(n) {
@@ -1200,154 +1570,211 @@ function ensureWorkerPool(n) {
   return mt.workers.slice(0, n);
 }
 
+function runThreadWorkerTask(w, payload) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      w.removeEventListener("message", onMessage);
+      w.removeEventListener("error", onError);
+      w.removeEventListener("messageerror", onMessageError);
+    };
+    const onMessage = (ev) => {
+      cleanup();
+      const data = ev.data || {};
+      if (data.ok) resolve(data);
+      else reject(new Error(data.error || "Worker task failed"));
+    };
+    const onError = (err) => {
+      cleanup();
+      reject(err instanceof Error ? err : new Error(err?.message || "Worker error"));
+    };
+    const onMessageError = () => {
+      cleanup();
+      reject(new Error("Worker message deserialization error"));
+    };
+    w.addEventListener("message", onMessage);
+    w.addEventListener("error", onError);
+    w.addEventListener("messageerror", onMessageError);
+    w.postMessage(payload);
+  });
+}
+
 async function renderMandelbrotThreads() {
   const mt = state.mt;
   if (mt.busy) return;
-  const ready = await ensureThreadsRuntime();
-  if (!ready) return;
   mt.busy = true;
-  $("mt-render-btn").disabled = true;
+  const renderBtn = $("mt-render-btn");
+  const stressBtn = $("mt-stress-btn");
+  renderBtn.disabled = true;
+  stressBtn.disabled = true;
 
-  const nWorkers = mt.workerCount;
-  const mjsUrl = new URL("./dist/axon_threads.mjs", import.meta.url).href;
-  const pool = ensureWorkerPool(nWorkers);
+  try {
+    const ready = await ensureThreadsRuntime();
+    if (!ready) return;
 
-  mt.mainApi.mt_atomic_store_at(BigInt(mt.qptr), 0n, 0n);
-  for (let i = 0; i < 8; i++) mt.mainApi.mt_atomic_store_at(BigInt(mt.sptr), BigInt(i), 0n);
+    const nWorkers = mt.workerCount;
+    const mjsUrl = new URL("./dist/axon_threads.mjs", import.meta.url).href;
+    const pool = ensureWorkerPool(nWorkers);
 
-  const t0 = performance.now();
-  const workerRes = await Promise.all(
-    pool.map(
-      (w, wid) =>
-        new Promise((resolve, reject) => {
-          w.onmessage = (ev) => (ev.data.ok ? resolve(ev.data) : reject(new Error(ev.data.error)));
-          w.onerror = reject;
-          w.postMessage({
-            task: "mandelbrot",
-            mjsUrl,
-            wasmModule: mt.wasmModule,
-            memory: mt.sharedMem,
-            fb: mt.fb,
-            width: mt.w,
-            height: mt.h,
-            queuePtr: mt.qptr,
-            statsPtr: mt.sptr,
-            tileH: 4,
-            cx: mt.cx,
-            cy: mt.cy,
-            scale: mt.scale,
-            maxIter: mt.maxIter,
-            workerId: wid,
-            showWorkers: mt.showWorkers,
-          });
+    mt.mainApi.mt_atomic_store_at(BigInt(mt.qptr), 0n, 0n);
+    for (let i = 0; i < 8; i++) mt.mainApi.mt_atomic_store_at(BigInt(mt.sptr), BigInt(i), 0n);
+
+    const t0 = performance.now();
+    const workerRes = await Promise.all(
+      pool.map((w, wid) =>
+        runThreadWorkerTask(w, {
+          task: "mandelbrot",
+          mjsUrl,
+          wasmModule: mt.wasmModule,
+          memory: mt.sharedMem,
+          fb: mt.fb,
+          width: mt.w,
+          height: mt.h,
+          queuePtr: mt.qptr,
+          statsPtr: mt.sptr,
+          tileH: 4,
+          cx: mt.cx,
+          cy: mt.cy,
+          scale: mt.scale,
+          maxIter: mt.maxIter,
+          workerId: wid,
+          showWorkers: mt.showWorkers,
         })
-    )
-  );
-  const dt = performance.now() - t0;
+      )
+    );
+    const dt = performance.now() - t0;
 
-  mt.outBuf.set(new Uint8ClampedArray(mt.sharedMem.buffer, mt.fb, mt.w * mt.h * 4));
-  $("canvas-threads").getContext("2d").putImageData(mt.imgData, 0, 0);
+    mt.outBuf.set(new Uint8ClampedArray(mt.sharedMem.buffer, mt.fb, mt.w * mt.h * 4));
+    $("canvas-threads").getContext("2d").putImageData(mt.imgData, 0, 0);
 
-  if (nWorkers === 1) mt.singleMs = dt;
-  const speedupStr = mt.singleMs > 0 && nWorkers > 1 ? `${(mt.singleMs / Math.max(dt, 0.1)).toFixed(2)}x vs 1W` : `${nWorkers}W active`;
-  $("mt-time").textContent = dt.toFixed(1);
-  $("mt-speedup").textContent = speedupStr;
-  $("mt-workers-hud").textContent = String(nWorkers);
-  $("mt-coords").textContent = `cx=${mt.cx.toFixed(5)} cy=${mt.cy.toFixed(5)} scale=${mt.scale.toExponential(2)}`;
+    if (nWorkers === 1) mt.singleMs = dt;
+    const speedupStr = mt.singleMs > 0 && nWorkers > 1 ? `${(mt.singleMs / Math.max(dt, 0.1)).toFixed(2)}x vs 1W` : `${nWorkers}W active`;
+    $("mt-time").textContent = dt.toFixed(1);
+    $("mt-speedup").textContent = speedupStr;
+    $("mt-workers-hud").textContent = String(nWorkers);
+    $("mt-coords").textContent = `cx=${mt.cx.toFixed(5)} cy=${mt.cy.toFixed(5)} scale=${mt.scale.toExponential(2)}`;
 
-  const bars = $("mt-worker-bars");
-  bars.replaceChildren();
-  for (let i = 0; i < nWorkers; i++) {
-    const rows = Number(mt.mainApi.mt_atomic_load_at(BigInt(mt.sptr), BigInt(i)));
-    const pct = (rows / mt.h) * 100;
-    const wMs = workerRes[i] ? workerRes[i].ms.toFixed(1) : "--";
-    const row = makeEl("div", "wbar-row");
-    const cLbl = makeEl("span", "", `Core #${i}`);
-    cLbl.style.color = WORKER_COLORS[i & 7];
-    const track = makeEl("div", "bar-track");
-    const fill = makeEl("div", "bar-fill");
-    fill.style.width = `${pct.toFixed(1)}%`;
-    fill.style.background = WORKER_COLORS[i & 7];
-    track.appendChild(fill);
-    row.append(cLbl, track, makeEl("span", "", `${rows}r (${wMs}ms)`));
-    bars.appendChild(row);
+    const bars = $("mt-worker-bars");
+    bars.replaceChildren();
+    for (let i = 0; i < nWorkers; i++) {
+      const rows = Number(mt.mainApi.mt_atomic_load_at(BigInt(mt.sptr), BigInt(i)));
+      const pct = (rows / mt.h) * 100;
+      const wMs = workerRes[i] ? workerRes[i].ms.toFixed(1) : "--";
+      const row = makeEl("div", "wbar-row");
+      const cLbl = makeEl("span", "", `Core #${i}`);
+      cLbl.style.color = WORKER_COLORS[i & 7];
+      const track = makeEl("div", "bar-track");
+      const fill = makeEl("div", "bar-fill");
+      fill.style.width = `${pct.toFixed(1)}%`;
+      fill.style.background = WORKER_COLORS[i & 7];
+      track.appendChild(fill);
+      row.append(cLbl, track, makeEl("span", "", `${rows}r (${wMs}ms)`));
+      bars.appendChild(row);
+    }
+  } catch (err) {
+    console.error("Mandelbrot worker render failed:", err);
+    $("mt-time").textContent = "ERR";
+  } finally {
+    mt.busy = false;
+    renderBtn.disabled = false;
+    stressBtn.disabled = false;
   }
-
-  mt.busy = false;
-  $("mt-render-btn").disabled = false;
 }
 
 async function runAtomicStress() {
-  const ready = await ensureThreadsRuntime();
-  if (!ready) {
-    $("mt-stress-out").textContent = "Requires Cross-Origin Isolation (SharedArrayBuffer). Serve via node docs/wasm-demo/serve.mjs or HTTPS.";
-    return;
-  }
   const mt = state.mt;
-  const nWorkers = mt.workerCount;
-  const ITERS = 50000;
-  const ALLOCS = 400;
-  const mjsUrl = new URL("./dist/axon_threads.mjs", import.meta.url).href;
-  const pool = ensureWorkerPool(nWorkers);
+  if (mt.busy) return;
+  mt.busy = true;
+  const renderBtn = $("mt-render-btn");
+  const stressBtn = $("mt-stress-btn");
+  renderBtn.disabled = true;
+  stressBtn.disabled = true;
 
-  $("mt-stress-btn").disabled = true;
-  mt.mainApi.mt_atomic_store_at(BigInt(mt.cptr), 0n, 0n);
-  const t0 = performance.now();
-  await Promise.all(
-    pool.map(
-      (w, wid) =>
-        new Promise((resolve, reject) => {
-          w.onmessage = (ev) => (ev.data.ok ? resolve(ev.data) : reject(new Error(ev.data.error)));
-          w.onerror = reject;
-          w.postMessage({
-            task: "stress",
-            mjsUrl,
-            wasmModule: mt.wasmModule,
-            memory: mt.sharedMem,
-            counterPtr: mt.cptr,
-            iters: ITERS,
-            allocCycles: ALLOCS,
-            workerId: wid,
-          });
+  try {
+    const ready = await ensureThreadsRuntime();
+    if (!ready) {
+      $("mt-stress-out").textContent = "Requires Cross-Origin Isolation (SharedArrayBuffer). Serve via node docs/wasm-demo/serve.mjs or HTTPS.";
+      return;
+    }
+    const nWorkers = mt.workerCount;
+    const ITERS = 50000;
+    const ALLOCS = 400;
+    const mjsUrl = new URL("./dist/axon_threads.mjs", import.meta.url).href;
+    const pool = ensureWorkerPool(nWorkers);
+
+    mt.mainApi.mt_atomic_store_at(BigInt(mt.cptr), 0n, 0n);
+    const t0 = performance.now();
+    await Promise.all(
+      pool.map((w, wid) =>
+        runThreadWorkerTask(w, {
+          task: "stress",
+          mjsUrl,
+          wasmModule: mt.wasmModule,
+          memory: mt.sharedMem,
+          counterPtr: mt.cptr,
+          iters: ITERS,
+          allocCycles: ALLOCS,
+          workerId: wid,
         })
-    )
-  );
-  const dt = performance.now() - t0;
-  const got = mt.mainApi.mt_atomic_load_at(BigInt(mt.cptr), 0n);
-  const want = BigInt(nWorkers * ITERS);
-  const ok = got === want;
-  const outEl = $("mt-stress-out");
-  if (ok) {
-    const lead = makeEl("strong", "", `PASS (0 data races in ${dt.toFixed(1)} ms):`);
-    lead.style.color = "var(--forest)";
-    outEl.replaceChildren(
-      lead,
-      document.createTextNode(` ${nWorkers} workers \u00d7 ${ITERS.toLocaleString()} `),
-      makeEl("code", "", "i64.atomic.rmw.add"),
-      document.createTextNode(" = "),
-      makeEl("code", "", got.toLocaleString()),
-      document.createTextNode(` + ${(nWorkers * ALLOCS).toLocaleString()} concurrent spinlock slab alloc/free cycles.`)
+      )
     );
-  } else {
-    const lead = makeEl("strong", "", "MISMATCH:");
+    const dt = performance.now() - t0;
+    const got = mt.mainApi.mt_atomic_load_at(BigInt(mt.cptr), 0n);
+    const want = BigInt(nWorkers * ITERS);
+    const ok = got === want;
+    const outEl = $("mt-stress-out");
+    if (ok) {
+      const lead = makeEl("strong", "", `PASS (0 data races in ${dt.toFixed(1)} ms):`);
+      lead.style.color = "var(--forest)";
+      outEl.replaceChildren(
+        lead,
+        document.createTextNode(` ${nWorkers} workers \u00d7 ${ITERS.toLocaleString()} `),
+        makeEl("code", "", "i64.atomic.rmw.add"),
+        document.createTextNode(" = "),
+        makeEl("code", "", got.toLocaleString()),
+        document.createTextNode(` + ${(nWorkers * ALLOCS).toLocaleString()} concurrent spinlock slab alloc/free cycles.`)
+      );
+    } else {
+      const lead = makeEl("strong", "", "MISMATCH:");
+      lead.style.color = "var(--vermilion)";
+      outEl.replaceChildren(lead, document.createTextNode(` got ${got}, expected ${want}`));
+    }
+  } catch (err) {
+    console.error("Atomic stress test failed:", err);
+    const outEl = $("mt-stress-out");
+    const lead = makeEl("strong", "", "ERROR:");
     lead.style.color = "var(--vermilion)";
-    outEl.replaceChildren(lead, document.createTextNode(` got ${got}, expected ${want}`));
+    outEl.replaceChildren(lead, document.createTextNode(` ${String(err?.message || err)}`));
+  } finally {
+    mt.busy = false;
+    renderBtn.disabled = false;
+    stressBtn.disabled = false;
   }
-  $("mt-stress-btn").disabled = false;
 }
 
 // --- Engine 6: Live Binary X-Ray & Source / WIT Viewer ---
 async function renderXray(binKey) {
+  state.activeBinKey = binKey;
   if (binKey === "axc" && !state.bins.axc) {
-    $("xray-total-badge").textContent = "Loading axc.wasm (773 KB)...";
-    const bAxc = new Uint8Array(await fetch("./dist/axc.wasm").then((r) => r.arrayBuffer()));
-    const modAxc = new WebAssembly.Module(bAxc);
-    state.bins.axc = {
-      bytes: bAxc, mod: modAxc,
-      wasmUrl: "./dist/axc.wasm", mjsUrl: "./dist/axc.mjs", dtsUrl: "./dist/axc.d.ts", witUrl: "./dist/axc.wit",
-    };
-    state.xrayCache.axc = inspectWasmBinary(bAxc, modAxc);
+    $("xray-total-badge").textContent = "Loading axc.wasm (755 KB)...";
+    try {
+      const bAxc = await fetchBytes("./dist/axc.wasm");
+      const modAxc = await compileOptional(bAxc);
+      state.bins.axc = {
+        bytes: bAxc, mod: modAxc,
+        wasmUrl: "./dist/axc.wasm", mjsUrl: "./dist/axc.mjs", dtsUrl: "./dist/axc.d.ts", witUrl: "./dist/axc.wit",
+      };
+      state.xrayCache.axc = inspectWasmBinary(bAxc, modAxc);
+    } catch (err) {
+      if (state.activeBinKey !== binKey) return;
+      $("xray-total-badge").textContent = `Load error: ${String(err?.message || err)}`;
+      $("xray-insn-badge").textContent = "--";
+      $("xray-strip").replaceChildren();
+      $("xray-sections").replaceChildren();
+      $("xray-opcodes").replaceChildren();
+      return;
+    }
   }
+  if (state.activeBinKey !== binKey) return;
 
   const info = state.xrayCache[binKey];
   const meta = state.bins[binKey];
@@ -1424,11 +1851,20 @@ async function loadSourceTab(key) {
     dts: "./dist/axon_studio.d.ts",
     axc_wit: "./dist/axc.wit",
   };
-  if (!state.sources[key]) {
-    state.sources[key] = await fetch(map[key]).then((r) => r.text());
+  if (!map[key]) return;
+  state.activeSrcKey = key;
+  try {
+    if (!state.sources[key]) {
+      $("xray-source").textContent = `Loading ${map[key]}...`;
+      state.sources[key] = await fetchText(map[key]);
+    }
+    if (state.activeSrcKey !== key) return;
+    appendHighlightedAxon($("xray-source"), state.sources[key]);
+    $("xray-source").scrollTop = 0;
+  } catch (err) {
+    if (state.activeSrcKey !== key) return;
+    $("xray-source").textContent = `Failed to load ${map[key]}: ${String(err?.message || err)}`;
   }
-  appendHighlightedAxon($("xray-source"), state.sources[key]);
-  $("xray-source").scrollTop = 0;
 }
 
 // --- Scroll Visibility & Lazy Chapter Activation (Only visible plates animate!) ---
@@ -1450,7 +1886,7 @@ function activateChapter(secId) {
   if (secId === "compiler" && !state.ide.ready && !state.ide.compiling) runIdeCompile();
   if (secId === "threads" && !state.mt.mainApi && window.crossOriginIsolated) renderMandelbrotThreads();
   const now = performance.now();
-  if (secId === "raymarch") { state.rm.frames = 0; state.rm.fpsTimer = now; }
+  if (secId === "raymarch") { state.rm.frames = 0; state.rm.fpsTimer = now; state.rm.lastNow = 0; }
   if (secId === "particles") {
     state.fl.frames = 0; state.fl.fpsTimer = now;
     state.pt.frames = 0; state.pt.fpsTimer = now;
@@ -1486,6 +1922,9 @@ function initScrollObserver() {
 }
 
 function initUI() {
+  if (state.uiInited) return;
+  state.uiInited = true;
+
   // Paper (Light default) <-> Night (Warm Charcoal) Theme Toggle
   const themeBtn = $("theme-toggle");
   const syncThemeLabel = () => {
@@ -1498,10 +1937,10 @@ function initUI() {
       const isNight = document.documentElement.getAttribute("data-theme") === "night";
       if (isNight) {
         document.documentElement.removeAttribute("data-theme");
-        localStorage.setItem("axon_monograph_theme", "paper");
+        safeStorageSet(localStorage, "axon_monograph_theme", "paper");
       } else {
         document.documentElement.setAttribute("data-theme", "night");
-        localStorage.setItem("axon_monograph_theme", "night");
+        safeStorageSet(localStorage, "axon_monograph_theme", "night");
       }
       syncThemeLabel();
     });
@@ -1511,7 +1950,9 @@ function initUI() {
     a.addEventListener("click", () => activateChapter(a.dataset.chap));
   });
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tgt = e.target;
+    if (tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.tagName === "SELECT" || tgt.isContentEditable)) return;
     const ids = ["ch-raymarch", "ch-physics", "ch-benchmarks", "ch-compiler", "ch-threads", "ch-xray"];
     const idx = Number(e.key) - 1;
     if (idx >= 0 && idx < ids.length) {
@@ -1558,7 +1999,10 @@ function initUI() {
     state.rm.lx = e.clientX;
     state.rm.ly = e.clientY;
   });
-  rmCvs.addEventListener("pointerup", () => { state.rm.dragging = false; });
+  const stopRmDrag = () => { state.rm.dragging = false; };
+  rmCvs.addEventListener("pointerup", stopRmDrag);
+  rmCvs.addEventListener("pointercancel", stopRmDrag);
+  rmCvs.addEventListener("lostpointercapture", stopRmDrag);
 
   // Tab 2: Unified Physics Lab (Fluid + 65K Galaxy)
   $("phys-mode-fluid").addEventListener("click", () => setPhysicsMode("fluid"));
@@ -1575,16 +2019,25 @@ function initUI() {
   const ptCvs = $("canvas-particles");
   function updatePhysCursor(e) {
     const r = ptCvs.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
     const nx = (e.clientX - r.left) / r.width;
     const ny = (e.clientY - r.top) / r.height;
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
     state.pt.mx = nx * state.pt.w;
     state.pt.my = ny * state.pt.h;
     state.fl.mx = nx * state.fl.w;
     state.fl.my = ny * state.fl.h;
     state.fl.active = true;
   }
+  const releasePointerStates = () => {
+    state.rm.dragging = false;
+    state.pt.repel = false;
+    state.fl.down = false;
+    state.fl.active = false;
+  };
   ptCvs.addEventListener("pointermove", updatePhysCursor);
   ptCvs.addEventListener("pointerleave", () => { state.fl.active = false; });
+  ptCvs.addEventListener("pointercancel", releasePointerStates);
   ptCvs.addEventListener("pointerdown", (e) => {
     updatePhysCursor(e);
     state.pt.repel = true;
@@ -1594,6 +2047,8 @@ function initUI() {
     state.pt.repel = false;
     state.fl.down = false;
   });
+  window.addEventListener("pointercancel", releasePointerStates);
+  window.addEventListener("blur", releasePointerStates);
   $("pt-slider").addEventListener("input", (e) => {
     state.pt.n = Number(e.target.value);
     $("pt-slider-val").textContent = state.pt.n.toLocaleString();
@@ -1674,6 +2129,8 @@ function initUI() {
   });
   document.querySelectorAll("[data-mt-spot]").forEach((b) => {
     b.addEventListener("click", () => {
+      document.querySelectorAll("[data-mt-spot]").forEach((x) => x.classList.remove("selected"));
+      b.classList.add("selected");
       const sp = MANDEL_SPOTS[Number(b.dataset.mtSpot)];
       state.mt.cx = sp.cx; state.mt.cy = sp.cy; state.mt.scale = sp.scale; state.mt.maxIter = sp.iter;
       state.mt.singleMs = 0;
@@ -1682,6 +2139,8 @@ function initUI() {
   });
   $("canvas-threads").addEventListener("click", (e) => {
     const r = e.target.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    document.querySelectorAll("[data-mt-spot]").forEach((x) => x.classList.remove("selected"));
     const fx = ((e.clientX - r.left) / r.width) * state.mt.w;
     const fy = ((e.clientY - r.top) / r.height) * state.mt.h;
     const step = state.mt.scale / state.mt.h;
@@ -1712,5 +2171,6 @@ function initUI() {
 
 boot().catch((err) => {
   console.error("Axon Studio boot error:", err);
+  initUI();
   $("hdr-size").textContent = "BOOT ERR";
 });
