@@ -1,10 +1,10 @@
-# Axon Pure Standard Library (`std/`)
+# Vyn Pure Standard Library (`std/`)
 
-`229` pure-Axon modules (`142,491` LOC): `179` core modules at `std/*.ax` plus `50` Python-ecosystem modules under `std/py/*.ax`.
+`229` pure-Vyn modules (`142,491` LOC): `179` core modules at `std/*.vyn` plus `50` Python-ecosystem modules under `std/py/*.vyn`.
 
-Public import paths (`use std::<module>` and `use std::py::<module>`) stay flat and backward-compatible. Use `axc doc std` for live generated signatures, or see [`docs/STDLIB_ARCHITECTURE.md`](../docs/STDLIB_ARCHITECTURE.md) and [`docs/specs/PY50_CATALOG.md`](../docs/specs/PY50_CATALOG.md).
+Public import paths (`use std::<module>` and `use std::py::<module>`) stay flat and backward-compatible. Use `vync doc std` for live generated signatures, or see [`docs/STDLIB_ARCHITECTURE.md`](../docs/STDLIB_ARCHITECTURE.md) and [`docs/specs/PY50_CATALOG.md`](../docs/specs/PY50_CATALOG.md).
 
-## Domain Index (`std/*.ax`)
+## Domain Index (`std/*.vyn`)
 
 - **Core, Containers & Algorithms:** `prelude`, `core`, `vec`, `ds`, `collections`, `btree`, `swiss_map`, `ringbuf`, `algo`, `graph`, `itertools`, `linq`, `str`, `simd_str`, `fmt`, `binary`, `encoding`, `regex`, `difflib`, `uuid`, `crdt`
 - **Memory, Concurrency & Runtime:** `memory`, `mem_guard`, `frame_arena`, `frame_cache`, `sync`, `concurrent`, `threading`, `futures`, `async_io`, `goroutine`, `rayon`, `proactor`, `actor_mesh`, `stream`, `cache`, `hot_reload`, `time_travel`, `jit`

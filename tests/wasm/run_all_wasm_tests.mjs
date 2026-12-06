@@ -1,4 +1,4 @@
-// Axon v1.2.4 — Ultra-Fast Parallel WebAssembly Full Verification Runner
+// Vyn v1.2.4 — Ultra-Fast Parallel WebAssembly Full Verification Runner
 // Runs all dedicated `tests/wasm/*` suites (WASI, `@test`, Web `--emit-js`, SIMD128 benchmarks,
 // W3C Threads / SharedArrayBuffer 4-worker concurrency) + all 75 portable `tests/pass/*.vyn` in parallel!
 import { readdirSync, readFileSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";
@@ -7,7 +7,7 @@ import { resolve, basename } from "node:path";
 import { cpus } from "node:os";
 
 const root = process.cwd();
-const axc = (process.env.VYNC_BIN || process.env.AXC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.AXC_BIN)) : resolve(root, "bin/vync.exe");
+const vync = (process.env.VYNC_BIN || process.env.VYNC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.VYNC_BIN)) : resolve(root, "bin/vync.exe");
 const tmpDir = resolve(root, "tests/wasm/_tmp_runner");
 const maxWorkers = Math.max(4, Math.min(cpus().length, 12));
 
@@ -86,17 +86,17 @@ try {
   const webOsWasm = resolve(tmpDir, "web_os.wasm");
 
   const dedicatedTasks = [
-    { name: "01_wasm32_dynamic_growth (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/01_wasm32_dynamic_growth.vyn"], 30000) },
-    { name: "02_wasm32_v2_full_suite (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.vyn"], 30000) },
-    { name: "02_wasm32_v2_full_suite (axc test)", run: () => execAsync(axc, ["test", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.vyn"], 30000) },
+    { name: "01_wasm32_dynamic_growth (vync run)", run: () => execAsync(vync, ["run", "--target", "wasm32", "tests/wasm/01_wasm32_dynamic_growth.vyn"], 30000) },
+    { name: "02_wasm32_v2_full_suite (vync run)", run: () => execAsync(vync, ["run", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.vyn"], 30000) },
+    { name: "02_wasm32_v2_full_suite (vync test)", run: () => execAsync(vync, ["test", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.vyn"], 30000) },
     {
       name: "03_wasm32_web_lib + SIMD128 bench",
       run: async () => {
         const t0 = performance.now();
         const [b1, b2, b3] = await Promise.all([
-          execAsync(axc, ["build", "--target", "wasm32-web", "--emit-js", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webSimdWasm], 30000),
-          execAsync(axc, ["build", "--target", "wasm32-web", "--simd=scalar", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webScalarWasm], 30000),
-          execAsync(axc, ["build", "--target", "wasm32-web", "-Os", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webOsWasm], 30000),
+          execAsync(vync, ["build", "--target", "wasm32-web", "--emit-js", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webSimdWasm], 30000),
+          execAsync(vync, ["build", "--target", "wasm32-web", "--simd=scalar", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webScalarWasm], 30000),
+          execAsync(vync, ["build", "--target", "wasm32-web", "-Os", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webOsWasm], 30000),
         ]);
         if (b1.code !== 0 || b2.code !== 0 || b3.code !== 0) {
           return { code: 1, out: b1.out + b2.out + b3.out, err: b1.err + b2.err + b3.err, ms: performance.now() - t0 };
@@ -108,7 +108,7 @@ try {
       },
     },
     { name: "04_wasm32_threads + SharedArrayBuffer", run: () => execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_wasm_threads.mjs"], 45000) },
-    { name: "05_wasm30_supercharged (Wasm 3.0 + WIT + axc.wasm)", run: () => execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_wasm30_features.mjs"], 60000) },
+    { name: "05_wasm30_supercharged (Wasm 3.0 + WIT + vync.wasm)", run: () => execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_wasm30_features.mjs"], 60000) },
   ];
 
   // Phase 2: All portable tests/pass/*.vyn (build + WebAssembly.validate + WASI execute!)
@@ -124,7 +124,7 @@ try {
     runPool(passFiles, maxWorkers, async (fn) => {
       const src = resolve(root, "tests/pass", fn);
       const outWasm = resolve(tmpDir, `${fn}.wasm`);
-      const b = await execAsync(axc, ["build", "--target", "wasm32", src, "-o", outWasm], 30000);
+      const b = await execAsync(vync, ["build", "--target", "wasm32", src, "-o", outWasm], 30000);
       if (b.code !== 0) return { name: fn, ok: false, phase: "BUILD", ms: b.ms, size: 0, msg: b.out.slice(0, 140) };
       const bytes = readFileSync(outWasm);
       if (!WebAssembly.validate(bytes)) return { name: fn, ok: false, phase: "VALIDATE", ms: b.ms, size: bytes.length, msg: "WebAssembly.validate=false" };
@@ -170,6 +170,6 @@ try {
   if (failed > 0) process.exitCode = 1;
 } finally {
   if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
-  const wasmTmp = resolve(root, ".axon_wasm_tmp");
+  const wasmTmp = resolve(root, ".vyn_wasm_tmp");
   if (existsSync(wasmTmp)) rmSync(wasmTmp, { recursive: true, force: true });
 }

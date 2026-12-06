@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""100-Benchmark Strict Light-to-Impossible Suite: Axon (-O3) vs Rust (rustc -C opt-level=3 -C target-cpu=native).
+"""100-Benchmark Strict Light-to-Impossible Suite: Vyn (-O3) vs Rust (rustc -C opt-level=3 -C target-cpu=native).
 
 Strict verification gates:
   1. 100/100 checksum parity (0 mismatches; exact i64 match on integer/crypto/sort/graph/DP/parse/bit benchmarks).
-  2. 100/100 full win (Axon median ms <= Rust median ms on every single benchmark).
+  2. 100/100 full win (Vyn median ms <= Rust median ms on every single benchmark).
   3. Total wall time < 100.0 ms hard ceiling, < 50.0 ms strict target.
 """
 
@@ -18,8 +18,8 @@ import time
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(DIR, "..", ".."))
-AXC = os.path.join(ROOT, "bin", "vync.exe" if os.name == "nt" else "vync-linux-x64")
-SRC_AX = os.path.join(DIR, "axon_100_extreme.vyn")
+VYNC = os.path.join(ROOT, "bin", "vync.exe" if os.name == "nt" else "vync-linux-x64")
+SRC_AX = os.path.join(DIR, "vyn_100_extreme.vyn")
 SRC_RS = os.path.join(DIR, "rust_100_extreme.rs")
 OUT_JSON = os.path.join(DIR, "results_vs_rust_100.json")
 
@@ -159,15 +159,15 @@ def run_json_exe(exe_path: str, runs: int = 5):
 
 def main() -> int:
     runs = 5
-    with tempfile.TemporaryDirectory(prefix="axon_vs_rust_100_") as tmp:
-        ax_exe = os.path.join(tmp, "axon_100_extreme.exe")
+    with tempfile.TemporaryDirectory(prefix="vyn_vs_rust_100_") as tmp:
+        ax_exe = os.path.join(tmp, "vyn_100_extreme.exe")
         rs_exe = os.path.join(tmp, "rust_100_extreme.exe")
 
         t0 = time.perf_counter()
-        p_ax = subprocess.run([AXC, "build", SRC_AX, "-O3", "-o", ax_exe], cwd=ROOT, capture_output=True, text=True)
+        p_ax = subprocess.run([VYNC, "build", SRC_AX, "-O3", "-o", ax_exe], cwd=ROOT, capture_output=True, text=True)
         ax_compile_ms = (time.perf_counter() - t0) * 1000.0
         if p_ax.returncode != 0:
-            print("AXON BUILD FAILED:\n", p_ax.stdout, p_ax.stderr)
+            print("VYN BUILD FAILED:\n", p_ax.stdout, p_ax.stderr)
             return 1
 
         t0 = time.perf_counter()
@@ -182,7 +182,7 @@ def main() -> int:
 
         ax_size = os.path.getsize(ax_exe)
         rs_size = os.path.getsize(rs_exe)
-        print(f"Compiled Axon (-O3): {ax_compile_ms:.1f} ms ({ax_size:,} B) | Rust (-O3 -C target-cpu=native): {rs_compile_ms:.1f} ms ({rs_size:,} B)")
+        print(f"Compiled Vyn (-O3): {ax_compile_ms:.1f} ms ({ax_size:,} B) | Rust (-O3 -C target-cpu=native): {rs_compile_ms:.1f} ms ({rs_size:,} B)")
 
         ax_runs = run_json_exe(ax_exe, runs)
         rs_runs = run_json_exe(rs_exe, runs)
@@ -196,10 +196,10 @@ def main() -> int:
     domain_totals = {}
     ax_total_ms = 0.0
     rs_total_ms = 0.0
-    axon_wins = 0
+    vyn_wins = 0
 
     print("\n" + "=" * 116)
-    print(f"{'ID':<5} {'Domain':<11} {'Tier':<10} {'Benchmark':<24} {'Axon (ms)':>10} {'Rust (ms)':>10} {'Speedup':>9} {'Checksum':<14}")
+    print(f"{'ID':<5} {'Domain':<11} {'Tier':<10} {'Benchmark':<24} {'Vyn (ms)':>10} {'Rust (ms)':>10} {'Speedup':>9} {'Checksum':<14}")
     print("-" * 116)
 
     for idx, (bid, dom, tier, name, mode) in enumerate(BENCH_META):
@@ -213,7 +213,7 @@ def main() -> int:
         d_ax, d_rs, d_w, d_n = domain_totals.get(dom, (0.0, 0.0, 0, 0))
         won = ax_ms <= rs_ms
         if won:
-            axon_wins += 1
+            vyn_wins += 1
         else:
             losses.append((bid, name, ax_ms, rs_ms, ratio))
         domain_totals[dom] = (d_ax + ax_ms, d_rs + rs_ms, d_w + (1 if won else 0), d_n + 1)
@@ -232,14 +232,14 @@ def main() -> int:
         print(f"{bid:<5} {dom:<11} {tier:<10} {name:<24} {ax_ms:10.3f} {rs_ms:10.3f} {ratio:8.2f}x {status:<14}{mark}")
         rows.append({
             "id": bid, "domain": dom, "tier": tier, "name": name,
-            "axon_ms": round(ax_ms, 4), "rust_ms": round(rs_ms, 4),
-            "speedup": round(ratio, 3), "axon_chk": ac, "rust_chk": rc, "ok": ok, "win": won,
+            "vyn_ms": round(ax_ms, 4), "rust_ms": round(rs_ms, 4),
+            "speedup": round(ratio, 3), "vyn_chk": ac, "rust_chk": rc, "ok": ok, "win": won,
         })
 
     print("=" * 116)
     print("DOMAIN SUMMARY:")
     for dom, (d_ax, d_rs, d_w, d_n) in domain_totals.items():
-        print(f"  {dom:<11}: Axon = {d_ax:7.2f} ms | Rust = {d_rs:7.2f} ms | Speedup = {d_rs/max(d_ax,0.001):6.2f}x | Wins = {d_w}/{d_n}")
+        print(f"  {dom:<11}: Vyn = {d_ax:7.2f} ms | Rust = {d_rs:7.2f} ms | Speedup = {d_rs/max(d_ax,0.001):6.2f}x | Wins = {d_w}/{d_n}")
 
     geomean = math.exp(sum(math.log(max(x, 1e-6)) for x in ratios) / len(ratios))
     wall_speedup = rs_total_ms / max(ax_total_ms, 0.001)
@@ -247,10 +247,10 @@ def main() -> int:
     rs_run_totals = [sum(r["times_us"]) / 1000.0 for r in rs_runs]
 
     print("=" * 116)
-    print(f"TOTAL WALL TIME : Axon = {ax_total_ms:.2f} ms (runs: min={min(ax_run_totals):.2f}, med={statistics.median(ax_run_totals):.2f}, max={max(ax_run_totals):.2f}) | Rust = {rs_total_ms:.2f} ms | Wall Speedup = {wall_speedup:.2f}x")
-    print(f"GEOMEAN SPEEDUP : {geomean:.2f}x | AXON WINS: {axon_wins}/100 | COMPILE SPEEDUP: {rs_compile_ms/max(ax_compile_ms,0.1):.1f}x")
+    print(f"TOTAL WALL TIME : Vyn = {ax_total_ms:.2f} ms (runs: min={min(ax_run_totals):.2f}, med={statistics.median(ax_run_totals):.2f}, max={max(ax_run_totals):.2f}) | Rust = {rs_total_ms:.2f} ms | Wall Speedup = {wall_speedup:.2f}x")
+    print(f"GEOMEAN SPEEDUP : {geomean:.2f}x | VYN WINS: {vyn_wins}/100 | COMPILE SPEEDUP: {rs_compile_ms/max(ax_compile_ms,0.1):.1f}x")
     print(f"CHECKSUM PARITY : {100 - len(mismatches)}/100 verified")
-    print(f"STRICT GATES    : <100ms={'PASS' if ax_total_ms < 100.0 else 'FAIL'} | <50ms_TARGET={'PASS' if ax_total_ms < 50.0 else 'FAIL'} | 100/100_WIN={'PASS' if axon_wins == 100 else 'FAIL'} | PARITY={'PASS' if not mismatches else 'FAIL'}")
+    print(f"STRICT GATES    : <100ms={'PASS' if ax_total_ms < 100.0 else 'FAIL'} | <50ms_TARGET={'PASS' if ax_total_ms < 50.0 else 'FAIL'} | 100/100_WIN={'PASS' if vyn_wins == 100 else 'FAIL'} | PARITY={'PASS' if not mismatches else 'FAIL'}")
 
     if mismatches:
         print("MISMATCHES:")
@@ -259,30 +259,30 @@ def main() -> int:
     if losses:
         print("LOSSES:")
         for l in losses:
-            print(f"   {l[0]} {l[1]}: Axon={l[2]:.3f}ms vs Rust={l[3]:.3f}ms ({l[4]:.2f}x)")
+            print(f"   {l[0]} {l[1]}: Vyn={l[2]:.3f}ms vs Rust={l[3]:.3f}ms ({l[4]:.2f}x)")
 
     summary = {
         "runs": runs,
-        "axon_compile_ms": round(ax_compile_ms, 2),
+        "vyn_compile_ms": round(ax_compile_ms, 2),
         "rust_compile_ms": round(rs_compile_ms, 2),
-        "axon_bin_bytes": ax_size,
+        "vyn_bin_bytes": ax_size,
         "rust_bin_bytes": rs_size,
-        "axon_total_ms": round(ax_total_ms, 3),
+        "vyn_total_ms": round(ax_total_ms, 3),
         "rust_total_ms": round(rs_total_ms, 3),
-        "axon_run_totals_ms": [round(x, 3) for x in ax_run_totals],
+        "vyn_run_totals_ms": [round(x, 3) for x in ax_run_totals],
         "rust_run_totals_ms": [round(x, 3) for x in rs_run_totals],
         "wall_speedup": round(wall_speedup, 3),
         "geomean_speedup": round(geomean, 3),
-        "axon_wins": axon_wins,
+        "vyn_wins": vyn_wins,
         "checksum_mismatches": len(mismatches),
         "gate_under_100ms": ax_total_ms < 100.0,
         "gate_under_50ms": ax_total_ms < 50.0,
-        "gate_full_win": axon_wins == 100,
+        "gate_full_win": vyn_wins == 100,
         "benchmarks": rows,
     }
     with open(OUT_JSON, "w", encoding="utf-8", newline="\n") as f:
         json.dump(summary, f, indent=2)
-    return 0 if (not mismatches and axon_wins == 100 and ax_total_ms < 50.0) else 2
+    return 0 if (not mismatches and vyn_wins == 100 and ax_total_ms < 50.0) else 2
 
 
 if __name__ == "__main__":

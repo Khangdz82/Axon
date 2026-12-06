@@ -1,5 +1,5 @@
 // Rust 100-Benchmark Strict Light-to-Impossible Suite (`rustc -C opt-level=3 -C target-cpu=native`)
-// Exact algorithmic & checksum parity with `axon_100_extreme.ax`, with `std::hint::black_box` anti-DCE.
+// Exact algorithmic & checksum parity with `vyn_100_extreme.vyn`, with `std::hint::black_box` anti-DCE.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -265,7 +265,7 @@ fn b021_parse_i64(buf: &[u8], stride: usize, cnt: usize) -> i64 {
 }
 
 fn b022_mem_find(hay: &[u8]) -> i64 {
-    let needle = b"AXON_NEEDLE!";
+    let needle = b"VYN_NEEDLE!";
     let mut pos = 0usize;
     let mut acc: i64 = 0;
     let mut hits: i64 = 0;
@@ -1976,7 +1976,7 @@ fn b100_kmeans_lloyd(pts: &[f64], npts: usize, dim: usize, k: usize, iters: usiz
 // ==================== Main Harness (100 Benchmarks) ====================
 
 fn main() {
-    // Prepare deterministic shared inputs matching `axon_100_extreme.ax` bit-for-bit
+    // Prepare deterministic shared inputs matching `vyn_100_extreme.vyn` bit-for-bit
     let mat4_a: Vec<i64> = (0..32_000 * 16).map(|i| (((i * 7 + 3) & 31) as i64) - 15).collect();
     let mat4_b: Vec<i64> = (0..32_000 * 16).map(|i| (((i * 11 + 5) & 31) as i64) - 15).collect();
     let a_f64_1m: Vec<f64> = (0..1_000_000usize).map(|i| ((i % 97) as f64) * 0.01 - 0.5).collect();
@@ -1999,7 +1999,7 @@ fn main() {
     }
     let mut hay_2m = vec![b'a'; 2_000_000];
     for i in 0..2_000_000 { hay_2m[i] = b'a' + (i % 26) as u8; }
-    let ndl = b"AXON_NEEDLE!";
+    let ndl = b"VYN_NEEDLE!";
     let mut p = 1000usize;
     while p + 12 < 2_000_000 { hay_2m[p..p + 12].copy_from_slice(ndl); p += 4096; }
 

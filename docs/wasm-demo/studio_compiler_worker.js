@@ -1,6 +1,6 @@
-// Axon v1.2.4 Self-Hosted In-Browser Compiler Worker (`axc.wasm`)
-// Compiles pure Axon source directly to WebAssembly 3.0, WebAssembly 2.0, W3C WIT & WebGPU WGSL off the main thread.
-import { instantiate } from "./dist/axc.mjs";
+// Vyn v1.2.4 Self-Hosted In-Browser Compiler Worker (`vync.wasm`)
+// Compiles pure Vyn source directly to WebAssembly 3.0, WebAssembly 2.0, W3C WIT & WebGPU WGSL off the main thread.
+import { instantiate } from "./dist/vync.mjs";
 
 const WASM_MAGIC_HEX = "0061736d";
 const HEX_RE = /^[0-9a-fA-F]+$/;
@@ -33,9 +33,9 @@ async function ensureModule() {
   if (!modulePromise) {
     modulePromise = (async () => {
       const t0 = performance.now();
-      const resp = await fetch(new URL("./dist/axc.wasm", import.meta.url));
+      const resp = await fetch(new URL("./dist/vync.wasm", import.meta.url));
       if (!resp.ok) {
-        throw new Error(`Failed to fetch axc.wasm: HTTP ${resp.status} ${resp.statusText}`);
+        throw new Error(`Failed to fetch vync.wasm: HTTP ${resp.status} ${resp.statusText}`);
       }
       const buf = new Uint8Array(await resp.arrayBuffer());
       compilerBytes = buf.length;
@@ -67,7 +67,7 @@ self.onmessage = async (ev) => {
       self.postMessage({
         id,
         ok: true,
-        version: Number(api.axc_wasm_version()),
+        version: Number(api.vync_wasm_version()),
         loadMs,
         compilerBytes,
       });
@@ -83,8 +83,8 @@ self.onmessage = async (ev) => {
       let api = await freshInstance(mod);
       const useWasm3 = target !== "wasm2";
       const hexOrErr = useWasm3
-        ? api.axc_wasm_compile_wasm3_hex(src)
-        : api.axc_wasm_compile_wasm_hex(src);
+        ? api.vync_wasm_compile_wasm3_hex(src)
+        : api.vync_wasm_compile_wasm_hex(src);
       const compileMs = performance.now() - t0;
 
       const bytes = hexToBytes(hexOrErr);
@@ -104,14 +104,14 @@ self.onmessage = async (ev) => {
         api = await freshInstance(mod);
       }
 
-      const wit = typeof api.axc_wasm_emit_wit === "function" ? api.axc_wasm_emit_wit(src) : "";
+      const wit = typeof api.vync_wasm_emit_wit === "function" ? api.vync_wasm_emit_wit(src) : "";
       let wgsl = "";
-      if (src.includes("@gpu") && typeof api.axc_wasm_compile_wgsl === "function") {
+      if (src.includes("@gpu") && typeof api.vync_wasm_compile_wgsl === "function") {
         if (typeof api.memoryPages === "function" && api.memoryPages() > MAX_MEMORY_PAGES) {
           api = await freshInstance(mod);
         }
         try {
-          wgsl = api.axc_wasm_compile_wgsl(src);
+          wgsl = api.vync_wasm_compile_wgsl(src);
         } catch (wgslErr) {
           console.warn("WGSL emission failed:", wgslErr);
           wgsl = "";

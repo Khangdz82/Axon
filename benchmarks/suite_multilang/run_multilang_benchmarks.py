@@ -36,7 +36,7 @@ def extract_json(stdout):
 def main():
     print("=" * 80)
     print(" MULTI-LANGUAGE REAL-WORLD PRODUCTION BENCHMARK SUITE")
-    print(" Benchmarking: C, Rust, Go, Java, C# (.NET 10), Node.js, Bun, Python, Axon")
+    print(" Benchmarking: C, Rust, Go, Java, C# (.NET 10), Node.js, Bun, Python, Vyn")
     print("=" * 80)
 
     results = []
@@ -103,11 +103,11 @@ def main():
     data_py = extract_json(out_py) if out_py else None
     if data_py: results.append(data_py)
 
-    # 9. Axon
-    print("[9/9] Running Axon (v8.0 Native Zero-GC)...")
-    out_axon = run_command([".\\bin\\vync.exe", "run", "benchmarks/suite_multilang/axon_bench.vyn"])
-    data_axon = extract_json(out_axon) if out_axon else None
-    if data_axon: results.append(data_axon)
+    # 9. Vyn
+    print("[9/9] Running Vyn (v8.0 Native Zero-GC)...")
+    out_vyn = run_command([".\\bin\\vync.exe", "run", "benchmarks/suite_multilang/vyn_bench.vyn"])
+    data_vyn = extract_json(out_vyn) if out_vyn else None
+    if data_vyn: results.append(data_vyn)
 
     print("\n" + "=" * 80)
     print(" RAW EXECUTION TIMES (Milliseconds - Lower is Better)")

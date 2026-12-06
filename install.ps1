@@ -1,13 +1,13 @@
 ﻿# Vyn Self-Hosted Multi-OS Native Toolchain Installer (Windows x64)
 # Usage:
 #   Local checkout : .\install.ps1 -Local
-#   Release install: irm https://raw.githubusercontent.com/Khangdz82/Axon/master/install.ps1 | iex
+#   Release install: irm https://raw.githubusercontent.com/Khangdz82/Vyn/master/install.ps1 | iex
 #   Uninstall      : .\install.ps1 -Uninstall
 param(
     [switch]$Uninstall,
     [switch]$Local,
     [string]$Version = "1.2.4",
-    [string]$Repo = "Khangdz82/Axon"
+    [string]$Repo = "Khangdz82/Vyn"
 )
 $ErrorActionPreference = "Stop"
 

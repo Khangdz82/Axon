@@ -2,7 +2,7 @@ import json, os, shutil, statistics, subprocess, sys, tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DIR = os.path.dirname(os.path.abspath(__file__))
-AXC = os.path.join(ROOT, "bin", "vync.exe")
+VYNC = os.path.join(ROOT, "bin", "vync.exe")
 
 def run_json_once(cmd, cwd=DIR, env=None):
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
@@ -35,7 +35,7 @@ def capture_vcvars_env(vcvars):
     if not vcvars or not os.path.isfile(vcvars) or '"' in vcvars:
         return None
     bat = os.path.normpath(vcvars)
-    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"axon_hard_vc_{os.getpid()}.cmd")
+    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"vyn_hard_vc_{os.getpid()}.cmd")
     try:
         with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
             wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
@@ -54,7 +54,7 @@ def capture_vcvars_env(vcvars):
     return env
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="axon_hard_")
+    tmp = tempfile.mkdtemp(prefix="vyn_hard_")
     results = []
     try:
         msvc_env = capture_vcvars_env(find_vcvars())
@@ -86,11 +86,11 @@ def main():
             results.append(run_json(["bun", os.path.join(DIR, "js_hard.js")]))
         print("[6/7] Python 3.11...")
         results.append(run_json([sys.executable, os.path.join(DIR, "python_hard.py")], trials=1, warmup=0))
-        print("[7/7] Axon v1.2.4 (-O3 Native Zero-GC)...")
-        a_exe = os.path.join(tmp, "axon_hard.exe")
-        subprocess.run([AXC, "build", os.path.join(DIR, "axon_hard.vyn"), "-O3", "-o", a_exe], check=True)
+        print("[7/7] Vyn v1.2.4 (-O3 Native Zero-GC)...")
+        a_exe = os.path.join(tmp, "vyn_hard.exe")
+        subprocess.run([VYNC, "build", os.path.join(DIR, "vyn_hard.vyn"), "-O3", "-o", a_exe], check=True)
         a = run_json([a_exe])
-        a["lang"] = "Axon v1.2.4 (-O3 Zero-GC)"
+        a["lang"] = "Vyn v1.2.4 (-O3 Zero-GC)"
         results.append(a)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

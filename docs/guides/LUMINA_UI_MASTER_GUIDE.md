@@ -1,8 +1,8 @@
-# Axon Lumina v4 — Master Architecture, Design & Anti-Bug Guide (For Humans & AI Agents)
+# Vyn Lumina v4 — Master Architecture, Design & Anti-Bug Guide (For Humans & AI Agents)
 
-> **Audience:** Human application developers, UI engine contributors, and autonomous AI coding agents working in Axon (`.ax`).  
-> **Scope:** 100% Pure-Axon Desktop UI/UX Stack (`std::lumina`, `std::ui`, `std::ui_layout`, `std::ui_audit`, `std::html`, `std::css`, `std::ui_tailwind`, `std::ui_svg`, `std::gui`, `std::ui_js`, `std::ui_js_vm`, `std::ui_signal`, `std::ui_3d`, `std::ui_aot`).  
-> **Golden Rule:** Build **100% in pure Axon** using Lumina's Pit-of-Success Agent Kit (`lumina_workspace`, `"cmd:arg"` action shorthand, `lumina_switch_view`, `lumina_switch_theme`, `lumina_toast`, `lumina_modal_show`, `lumina_sync_slider`, `lumina_table`, `lumina_theme_id`) and **ALWAYS pass `lumina_verify(mut app, true)` (7 viewports `390..1920px` × 22 detectors incl. `E_DUPLICATE_ID` & `E_BAD_EVENT_HANDLER`)** before shipping any UI! See [`.agents/skills/lumina-ui/SKILL.md`](../../.agents/skills/lumina-ui/SKILL.md) for the 40-line zero-boilerplate template.
+> **Audience:** Human application developers, UI engine contributors, and autonomous AI coding agents working in Vyn (`.vyn`).  
+> **Scope:** 100% Pure-Vyn Desktop UI/UX Stack (`std::lumina`, `std::ui`, `std::ui_layout`, `std::ui_audit`, `std::html`, `std::css`, `std::ui_tailwind`, `std::ui_svg`, `std::gui`, `std::ui_js`, `std::ui_js_vm`, `std::ui_signal`, `std::ui_3d`, `std::ui_aot`).  
+> **Golden Rule:** Build **100% in pure Vyn** using Lumina's Pit-of-Success Agent Kit (`lumina_workspace`, `"cmd:arg"` action shorthand, `lumina_switch_view`, `lumina_switch_theme`, `lumina_toast`, `lumina_modal_show`, `lumina_sync_slider`, `lumina_table`, `lumina_theme_id`) and **ALWAYS pass `lumina_verify(mut app, true)` (7 viewports `390..1920px` × 22 detectors incl. `E_DUPLICATE_ID` & `E_BAD_EVENT_HANDLER`)** before shipping any UI! See [`.agents/skills/lumina-ui/SKILL.md`](../../.agents/skills/lumina-ui/SKILL.md) for the 40-line zero-boilerplate template.
 
 ---
 
@@ -25,9 +25,9 @@
 
 ## 1. Why Lumina & Core Performance Envelope
 
-Axon Lumina is a **zero-Chromium, zero-Electron, zero-WebView, zero-GC** native desktop UI engine written 100% in pure Axon (`.ax`). You author UI using familiar HTML5 + CSS3 + Tailwind utility classes + 40+ typed Axon widget builders, and Lumina compiles and renders directly through **Direct2D 1.1 + Direct3D 11 + DXGI 1.2 + DirectWrite ClearType** on Windows (with software Canvas + SDL2 fallback on Linux/macOS).
+Vyn Lumina is a **zero-Chromium, zero-Electron, zero-WebView, zero-GC** native desktop UI engine written 100% in pure Vyn (`.vyn`). You author UI using familiar HTML5 + CSS3 + Tailwind utility classes + 40+ typed Vyn widget builders, and Lumina compiles and renders directly through **Direct2D 1.1 + Direct3D 11 + DXGI 1.2 + DirectWrite ClearType** on Windows (with software Canvas + SDL2 fallback on Linux/macOS).
 
-| Metric | Electron / Chromium | Axon Lumina v4 (Measured) |
+| Metric | Electron / Chromium | Vyn Lumina v4 (Measured) |
 |---|---|---|
 | **Cold Startup (Parse + Style + Layout)** | 400–1,200 ms | **1.18 – 2.0 ms** |
 | **Idle RAM (Headless / Active GPU Window)** | 180–450 MB | **5.6 MB idle / 38–42 MB GPU** |
@@ -49,7 +49,7 @@ Every frame flows through a deterministic, zero-GC, flat-arena pipeline:
                        │
                        ▼
   ┌────────────────────────────────────────────────────────┐
-  │ 1. std/html.ax — Flat-Arena FCNS DomTree               │
+  │ 1. std/html.vyn — Flat-Arena FCNS DomTree               │
   │    • 16 ints/node (tag, id, class, style, text,        │
   │      parent, first_child, next_sibling, type, onclick) │
   │    • O(1) FNV-1a open-addressed ID hash map            │
@@ -59,7 +59,7 @@ Every frame flows through a deterministic, zero-GC, flat-arena pipeline:
   └──────────────────────────┬─────────────────────────────┘
                              ▼
   ┌────────────────────────────────────────────────────────┐
-  │ 2. std/css.ax + std/ui_tailwind.ax — Stylo StyleCache  │
+  │ 2. std/css.vyn + std/ui_tailwind.vyn — Stylo StyleCache  │
   │    • W3C CSS3 specificity, combinators, :hover/:focus/ │
   │      :active, ::before/::after, CSS vars (--lm-*),     │
   │      @media breakpoints, @keyframes, @font-face, calc()│
@@ -68,7 +68,7 @@ Every frame flows through a deterministic, zero-GC, flat-arena pipeline:
   └──────────────────────────┬─────────────────────────────┘
                              ▼
   ┌────────────────────────────────────────────────────────┐
-  │ 3. std/ui_layout.ax — Flexbox + CSS Grid Layout Engine │
+  │ 3. std/ui_layout.vyn — Flexbox + CSS Grid Layout Engine │
   │    • 4 ints/node LayoutTree (x, y, w, h) + content_wh  │
   │    • Block, Flex (row/col/wrap/reverse/order/grow/     │
   │      shrink/auto-margin), Inline-Flex, CSS Grid        │
@@ -78,7 +78,7 @@ Every frame flows through a deterministic, zero-GC, flat-arena pipeline:
   └──────────────────────────┬─────────────────────────────┘
                              ▼
   ┌────────────────────────────────────────────────────────┐
-  │ 4. std/ui.ax + std/ui_js.ax + std/ui_js_vm.ax          │
+  │ 4. std/ui.vyn + std/ui_js.vyn + std/ui_js_vm.vyn          │
   │    • Zero-alloc direct-pointer hit-testing (scroll +   │
   │      overflow clip + z-index stacking)                 │
   │    • W3C bubbling click dispatch, disabled ancestor    │
@@ -86,11 +86,11 @@ Every frame flows through a deterministic, zero-GC, flat-arena pipeline:
   │    • Native <input>/<textarea>/<select>/<checkbox>/    │
   │      <radio>/<range> + Vietnamese Telex/VNI IME caret  │
   │    • Embedded ES6+ JS VM + Canvas2D + timers +         │
-  │      zero-IPC `axon.invoke(cmd, arg)` event bridge     │
+  │      zero-IPC `vyn.invoke(cmd, arg)` event bridge     │
   └──────────────────────────┬─────────────────────────────┘
                              ▼
   ┌────────────────────────────────────────────────────────┐
-  │ 5. std/gui.ax + std/ui_svg.ax + std/ui_render.ax       │
+  │ 5. std/gui.vyn + std/ui_svg.vyn + std/ui_render.vyn       │
   │    • Direct2D 1.1 + D3D11 + DXGI 1.2 FLIP_DISCARD      │
   │    • DirectWrite ClearType + private @font-face loader │
   │    • Pooled ID2D1Layer rounded clips & backdrop blur   │
@@ -100,7 +100,7 @@ Every frame flows through a deterministic, zero-GC, flat-arena pipeline:
   └──────────────────────────┬─────────────────────────────┘
                              ▼
   ┌────────────────────────────────────────────────────────┐
-  │ 6. std/ui_audit.ax + std/lumina.ax — UI Kit & Doctor   │
+  │ 6. std/ui_audit.vyn + std/lumina.vyn — UI Kit & Doctor   │
   │    • 12 WCAG-AA themes, 66 Lucide icons, 40+ widgets   │
   │    • Lumina UI Doctor: 7 viewports (390..1920px) ×     │
   │      20 automated visual/layout/interactive detectors  │
@@ -111,21 +111,21 @@ Every frame flows through a deterministic, zero-GC, flat-arena pipeline:
 
 | File | Responsibility |
 |---|---|
-| `std/lumina.ax` | Unified public API: `LuminaApp`, event loop (`lumina_step`), 12 themes, 66 Lucide icons, 40+ widget builders, `lumina_set_html`/`lumina_set_text`/`lumina_stream_append`, `lumina_ui_doctor*` |
-| `std/html.ax` | HTML5 tokenizer, FCNS `DomTree`, O(1) `id_map`, dynamic fragment parser (`dom_parse_fragment_into`), SVG/URI/CSS sanitizers, arena recycling & compaction |
-| `std/css.ax` | CSS3 parser, `@media`, CSS custom properties (`var(--*)`), selector matching, `ComputedStyle`, 48-int packed `StyleCache` |
-| `std/ui_tailwind.ax` | Zero-alloc Tailwind utility resolver (`flex`, `grid-cols-*`, `w-full`=`-1100`, `w-fit`=`-3`, `sm:`/`md:`/`lg:` responsive prefixes, colors, spacing, shadows) |
-| `std/ui_layout.ax` | Flexbox, CSS Grid, inline-flex, out-of-flow `absolute`/`fixed`, `sticky`, intrinsic controls (`checkbox`, `radio`, `range`, `select`), UTF-8/Vietnamese text measurement |
-| `std/ui.ax` | `UiApp`, dirty tracking, `_ui_compute_doc_height`, direct-pointer `ui_hit_test`, `ui_dispatch_click_node` (`<label>` forwarding, disabled ancestor guard), keyboard/IME caret, deferred DOM mutators |
-| `std/ui_js.ax` | Legacy DSL actions, `axon.invoke` queue (`JsStateStore`), `document_set_inner_html` (untrusted) & `document_set_inner_html_trusted` (host) |
-| `std/ui_js_vm.ax` | Full ES6+ JavaScript VM (`let`/`const`, arrows, classes, template literals, `Array`/`String`/`JSON`/`Math`, W3C `Element`, `addEventListener`, `Canvas2D`, `setTimeout`/`rAF`) |
-| `std/ui_svg.ax` | Pure-Axon SVG path/shape parser (`M/L/H/V/C/S/Q/T/A/Z`, `<circle>`, `<rect>`, `<line>`, `<polyline>`, `<polygon>`, elliptical arcs) |
-| `std/gui.ax` | Native Win32 + SDL2 windowing, Direct2D 1.1 / 1.0 renderer, DirectWrite text, SVG `PathGeometry` cache, DWM titlebar & Mica/Acrylic backdrop, GPU tooltips, smooth transitions |
-| `std/ui_render.ax` | Pure-Axon software Canvas rasterizer (Linux/macOS/headless pixel proof) |
-| `std/ui_audit.ax` | 20-rule headless visual/layout/WCAG/hit-test/responsive audit engine (`ui_audit_viewport`, `ui_audit_responsive`, `ui_audit_doctor`, `ui_auto_responsive_repair`) |
-| `std/ui_signal.ax` | Fine-grained reactive signals (`SignalGraph`) with direct text/style patching |
-| `std/ui_3d.ax` | Pure-Axon 3D PBR software rasterizer + OrbitControls + picking (`scene3d_*`) |
-| `std/ui_aot.ax` | AOT binary web bundle compiler/verifier/unpacker (`.axwb` zero-parse hydration) |
+| `std/lumina.vyn` | Unified public API: `LuminaApp`, event loop (`lumina_step`), 12 themes, 66 Lucide icons, 40+ widget builders, `lumina_set_html`/`lumina_set_text`/`lumina_stream_append`, `lumina_ui_doctor*` |
+| `std/html.vyn` | HTML5 tokenizer, FCNS `DomTree`, O(1) `id_map`, dynamic fragment parser (`dom_parse_fragment_into`), SVG/URI/CSS sanitizers, arena recycling & compaction |
+| `std/css.vyn` | CSS3 parser, `@media`, CSS custom properties (`var(--*)`), selector matching, `ComputedStyle`, 48-int packed `StyleCache` |
+| `std/ui_tailwind.vyn` | Zero-alloc Tailwind utility resolver (`flex`, `grid-cols-*`, `w-full`=`-1100`, `w-fit`=`-3`, `sm:`/`md:`/`lg:` responsive prefixes, colors, spacing, shadows) |
+| `std/ui_layout.vyn` | Flexbox, CSS Grid, inline-flex, out-of-flow `absolute`/`fixed`, `sticky`, intrinsic controls (`checkbox`, `radio`, `range`, `select`), UTF-8/Vietnamese text measurement |
+| `std/ui.vyn` | `UiApp`, dirty tracking, `_ui_compute_doc_height`, direct-pointer `ui_hit_test`, `ui_dispatch_click_node` (`<label>` forwarding, disabled ancestor guard), keyboard/IME caret, deferred DOM mutators |
+| `std/ui_js.vyn` | Legacy DSL actions, `vyn.invoke` queue (`JsStateStore`), `document_set_inner_html` (untrusted) & `document_set_inner_html_trusted` (host) |
+| `std/ui_js_vm.vyn` | Full ES6+ JavaScript VM (`let`/`const`, arrows, classes, template literals, `Array`/`String`/`JSON`/`Math`, W3C `Element`, `addEventListener`, `Canvas2D`, `setTimeout`/`rAF`) |
+| `std/ui_svg.vyn` | Pure-Vyn SVG path/shape parser (`M/L/H/V/C/S/Q/T/A/Z`, `<circle>`, `<rect>`, `<line>`, `<polyline>`, `<polygon>`, elliptical arcs) |
+| `std/gui.vyn` | Native Win32 + SDL2 windowing, Direct2D 1.1 / 1.0 renderer, DirectWrite text, SVG `PathGeometry` cache, DWM titlebar & Mica/Acrylic backdrop, GPU tooltips, smooth transitions |
+| `std/ui_render.vyn` | Pure-Vyn software Canvas rasterizer (Linux/macOS/headless pixel proof) |
+| `std/ui_audit.vyn` | 20-rule headless visual/layout/WCAG/hit-test/responsive audit engine (`ui_audit_viewport`, `ui_audit_responsive`, `ui_audit_doctor`, `ui_auto_responsive_repair`) |
+| `std/ui_signal.vyn` | Fine-grained reactive signals (`SignalGraph`) with direct text/style patching |
+| `std/ui_3d.vyn` | Pure-Vyn 3D PBR software rasterizer + OrbitControls + picking (`scene3d_*`) |
+| `std/ui_aot.vyn` | AOT binary web bundle compiler/verifier/unpacker (`.axwb` zero-parse hydration) |
 
 ---
 
@@ -138,15 +138,15 @@ Every production multi-tab Lumina desktop app follows **5 golden patterns**:
 4. Use `lumina_set_theme(mut app, theme_id)` for instant live dark/light + Win11 DWM titlebar hot-swap.
 5. In tests/CI, assert `lumina_ui_doctor_assert(mut app)` across all 7 viewports (`390..1920px`)!
 
-```axon
+```vyn
 use std::os
 use std::str
 use std::lumina
 
 fn build_nav(tab: i64) -> str {
-    return lumina_nav_item("nav-home", "Overview", "home", tab == 0, "axon.invoke('tab','0')", "")
-        + lumina_nav_item("nav-stats", "Analytics", "chart", tab == 1, "axon.invoke('tab','1')", "Live")
-        + lumina_nav_item("nav-prefs", "Settings", "sliders", tab == 2, "axon.invoke('tab','2')", "")
+    return lumina_nav_item("nav-home", "Overview", "home", tab == 0, "vyn.invoke('tab','0')", "")
+        + lumina_nav_item("nav-stats", "Analytics", "chart", tab == 1, "vyn.invoke('tab','1')", "Live")
+        + lumina_nav_item("nav-prefs", "Settings", "sliders", tab == 2, "vyn.invoke('tab','2')", "")
 }
 
 fn build_view(tab: i64, theme_id: i64, gpu_on: bool) -> str {
@@ -166,8 +166,8 @@ fn build_view(tab: i64, theme_id: i64, gpu_on: bool) -> str {
         return lumina_col(14,
             lumina_card("Theme Palette", "<div id='theme-wrap'>" + lumina_theme_picker("tp", theme_id, "theme") + "</div>", "Live 12-theme hot-swap")
             + lumina_card("Controls", lumina_col(10,
-                lumina_switch("sw-gpu", "Hardware Direct2D 1.1", "GPU swap chain + pooled layers", gpu_on, "axon.invoke('toggle','gpu')")
-                + lumina_slider("sld-fps", "Target FPS Cap", 30, 240, 120, 10, "axon.invoke('slider','sld-fps')")
+                lumina_switch("sw-gpu", "Hardware Direct2D 1.1", "GPU swap chain + pooled layers", gpu_on, "vyn.invoke('toggle','gpu')")
+                + lumina_slider("sld-fps", "Target FPS Cap", 30, 240, 120, 10, "vyn.invoke('slider','sld-fps')")
             ), "Accessible native controls")
         )
     }
@@ -178,7 +178,7 @@ fn build_view(tab: i64, theme_id: i64, gpu_on: bool) -> str {
             + lumina_stat_card("Idle CPU", "0.00%", "Event-driven", true)
             + lumina_stat_card("UI Doctor", "100/100", "7 viewports", true)
         )
-        + lumina_card("Welcome", lumina_callout("Zero Chromium", "100% Pure Axon native desktop UI.", "info", "sparkles"), "")
+        + lumina_card("Welcome", lumina_callout("Zero Chromium", "100% Pure Vyn native desktop UI.", "info", "sparkles"), "")
     )
 }
 
@@ -198,14 +198,14 @@ fn main() -> i64 {
         "<div id='studio-nav' class='flex flex-col gap-1'>" + build_nav(tab) + "</div>",
         lumina_row(10,
             lumina_avatar("AX", 32, "online", "#5460CE")
-            + "<div class='flex flex-col flex-1 min-w-0'><span class='text-xs font-semibold truncate'>Axon Core</span><span class='lm-card-muted truncate'>120 FPS</span></div>"
+            + "<div class='flex flex-col flex-1 min-w-0'><span class='text-xs font-semibold truncate'>Vyn Core</span><span class='lm-card-muted truncate'>120 FPS</span></div>"
         )
     )
     tb := lumina_topbar(
-        tab_name(tab), "Pure Axon · Direct2D 1.1 GPU",
+        tab_name(tab), "Pure Vyn · Direct2D 1.1 GPU",
         lumina_search_input("top-q", "Search...")
-        + lumina_icon_button("btn-th", "palette", "Next Theme", "secondary", "axon.invoke('next_theme','1')")
-        + lumina_button("btn-go", "Deploy", "primary", "axon.invoke('toast','Deployed in 320 ms!')")
+        + lumina_icon_button("btn-th", "palette", "Next Theme", "secondary", "vyn.invoke('next_theme','1')")
+        + lumina_button("btn-go", "Deploy", "primary", "vyn.invoke('toast','Deployed in 320 ms!')")
     )
     body := lumina_shell(
         sb, tb,
@@ -237,7 +237,7 @@ fn main() -> i64 {
             } else if str_eq(ev.cmd, "slider") {
                 _ := lumina_set_text(mut app, ev.arg + "-val", lumina_get_text(app, ev.arg))
             } else if str_eq(ev.cmd, "toast") {
-                _ := lumina_set_html(mut app, "studio-toasts", lumina_toast_item("My App", ev.arg, "success", "axon.invoke('dismiss_toast','1')"))
+                _ := lumina_set_html(mut app, "studio-toasts", lumina_toast_item("My App", ev.arg, "success", "vyn.invoke('dismiss_toast','1')"))
             } else if str_eq(ev.cmd, "dismiss_toast") {
                 _ := lumina_set_html(mut app, "studio-toasts", "")
             }
@@ -385,7 +385,7 @@ Supported icon names include:
 
 ### Responsive Vector Charts (Zero Chart-Library Dependency!)
 - `lumina_area_chart_svg(values_csv, labels_pipe = "", stroke_hex = "#6366F1", fill_hex = "#6366F128", w = 360, h = 140)`  
-  Renders `<svg viewBox="0 0 300 110" class="w-full" style="width:100%;height:{h}px">` — **always spans 100% of card width** aligned 1:1 with X-axis labels at `390px..2560px`, while `std/ui_svg.ax` keeps data-point `<circle r="3.2">` markers **perfectly circular** even when stretched horizontally!
+  Renders `<svg viewBox="0 0 300 110" class="w-full" style="width:100%;height:{h}px">` — **always spans 100% of card width** aligned 1:1 with X-axis labels at `390px..2560px`, while `std/ui_svg.vyn` keeps data-point `<circle r="3.2">` markers **perfectly circular** even when stretched horizontally!
 - `lumina_bar_chart_svg(values_csv, accent_hex = "#6366F1", w = 320, h = 120)`  
   Full-width responsive rounded bar chart with subtle horizontal gridlines.
 - `lumina_donut_chart_svg(pct, label = "", accent_hex = "#38BDF8", size_px = 96)`  
@@ -406,7 +406,7 @@ Supported icon names include:
 | **Read input/slider/select value** | `lumina_get_text(app, "input-id")` | Returns current UTF-8 text or numeric string value |
 | **Hot-swap theme** | `lumina_set_theme(mut app, theme_id)` | Updates `--lm-*` tokens, `dark_mode`, DWM titlebar, and clears transition buffer so every element updates uniformly on Frame 1 |
 | **Win11 Backdrop** | `lumina_set_backdrop(mut app, mode)` | `0`=None, `1`=Mica, `2`=Acrylic, `3`=Tabbed |
-| **Poll `axon.invoke` events** | `ev := lumina_poll_event(mut app)` | Zero-IPC in-process queue (`ev.has_event`, `ev.cmd`, `ev.arg`) |
+| **Poll `vyn.invoke` events** | `ev := lumina_poll_event(mut app)` | Zero-IPC in-process queue (`ev.has_event`, `ev.cmd`, `ev.arg`) |
 | **Run ES6+ JavaScript** | `lumina_eval_es6(mut app, js_code)` | Executes inside sandboxed `JsVm` (note: JS `el.innerHTML` strips ALL `on*` for CWE-79!) |
 | **3D PBR Viewport** | `lumina_viewport_3d` + `lumina_bind_3d` + `lumina_sync_3d` | Embeds interactive OrbitControls 3D scene inside any HTML card |
 | **AOT `.axwb` Bundle** | `ui_aot_compile_bundle` + `lumina_from_bundle` | Zero-parse instant binary hydration |
@@ -426,15 +426,15 @@ Supported icon names include:
 
 | # | Bug Symptom | Root Cause (Engine Layer) | Permanent Root-Cause Fix | Rule to Never Break It |
 |---:|---|---|---|---|
-| **1** | **Clicking a tab works ONCE, then ALL tabs & newly rendered buttons become 100% dead** | `dom_parse_fragment_into` conflated untrusted JS `el.innerHTML` with trusted host `lumina_set_html` and stripped ALL `onclick`/`onchange` handlers | Split trust domains: `allow_trusted_events: bool = false` default (JS `el.innerHTML` still strips ALL `on*`), `document_set_inner_html_trusted` (`true`) preserves ONLY `onclick`/`onchange`/`onsubmit`/`onenter` while still blocking `<script>`/`<style>`/`onerror`/`onload`/`onmouseover`/unsafe URIs | NEVER strip `onclick` inside `lumina_set_html`, and NEVER pass `allow_trusted_events = true` from `std/ui_js_vm.ax`! |
+| **1** | **Clicking a tab works ONCE, then ALL tabs & newly rendered buttons become 100% dead** | `dom_parse_fragment_into` conflated untrusted JS `el.innerHTML` with trusted host `lumina_set_html` and stripped ALL `onclick`/`onchange` handlers | Split trust domains: `allow_trusted_events: bool = false` default (JS `el.innerHTML` still strips ALL `on*`), `document_set_inner_html_trusted` (`true`) preserves ONLY `onclick`/`onchange`/`onsubmit`/`onenter` while still blocking `<script>`/`<style>`/`onerror`/`onload`/`onmouseover`/unsafe URIs | NEVER strip `onclick` inside `lumina_set_html`, and NEVER pass `allow_trusted_events = true` from `std/ui_js_vm.vyn`! |
 | **2** | **Single `lumina_set_html` (toast/theme bar) skips layout or leaves stale boxes** | `ui_set_html_deferred` set `style_dirty` on single `nid` WITHOUT `app.layout_dirty = true`; recycled slots had identical CSS hashes so `layout_compute_into` was skipped | `ui_set_html_deferred`, `ui_append_html_deferred`, and trusted variants ALWAYS set `app.layout_dirty = true` | Any DOM-structure mutation MUST set BOTH `style_dirty` AND `layout_dirty = true` |
 | **3** | **Recycled DOM slots inherit dead node's input type (`__type:range`), scroll offset, focus, or hover** | `_dom_detach_subtree` cleared `attrs` but forgot `tree.placeholders`; `ui_set_html_deferred` forgot `node_scrolls`/`focused_idx`; `lumina_set_html` kept `hovered` | Tombstone & reuse `tree.placeholders` in `_dom_detach_subtree` + `dom_set_placeholder`; clear `node_scrolls`/`focused_idx` in `_ui_clear_subtree_runtime_state`; reset `hovered`/`active_node` in `lumina_set_html` + auto-re-hit-test in `lumina_step` | Whenever adding ANY per-node auxiliary table keyed by `node_idx`, ALWAYS clean it on subtree detach! |
-| **4** | **`<input type="range" class="w-full">` & `<select class="w-full">` stuck at tiny `160px`/`180px` width** | `w-full` in `ui_tailwind.ax` & `width: 100%` in `css.ax` set `-1` (same as `auto`), AND `ui_layout.ax` checked `if box_w < 0` instead of `if box_w == -1` | Encoded `w-full` & `width: 100%` as `-1100` (100%); intrinsic fallbacks in `ui_layout.ax` trigger ONLY when `box_w == -1` | NEVER conflate `auto` (`-1`) with `100%` (`-1100`)! Caught forever by `E_FULLWIDTH_STUNTED` |
-| **5** | **Area/Bar SVG charts stop halfway across wide `1920px` cards while X-axis labels span 100%** | `lumina_area_chart_svg` / `lumina_bar_chart_svg` emitted `max-width:{w}px` on `<svg>` while X-axis `<div>` had no `max-width`; `<circle>` markers stretched into ovals | Removed fixed `max-width` from responsive chart SVGs (`width:100%;height:{h}px`); kept small `<circle r<=8>` markers uniform in `ui_svg.ax` | NEVER put fixed `max-width` on a responsive chart `<svg>` inside a fluid card! Caught forever by `E_FULLWIDTH_STUNTED` + `W_CHART_AXIS_MISMATCH` |
-| **6** | **Bottom row of `flex-wrap` chips becomes unclickable at `390px`/`640px`** | `ui_layout.ax` applied global `items-center` `cross_shift = (total_wrapped_h - item_h)/2` to multi-line `flex-wrap` children, pushing lower rows out of their card onto sibling cards | Skipped global single-line alignment shift whenever `wrapped_total_h > 0` | NEVER apply single-line cross-axis centering across wrapped multi-line flex rows! Caught forever by `E_DEAD_INTERACTIVE` |
+| **4** | **`<input type="range" class="w-full">` & `<select class="w-full">` stuck at tiny `160px`/`180px` width** | `w-full` in `ui_tailwind.vyn` & `width: 100%` in `css.vyn` set `-1` (same as `auto`), AND `ui_layout.vyn` checked `if box_w < 0` instead of `if box_w == -1` | Encoded `w-full` & `width: 100%` as `-1100` (100%); intrinsic fallbacks in `ui_layout.vyn` trigger ONLY when `box_w == -1` | NEVER conflate `auto` (`-1`) with `100%` (`-1100`)! Caught forever by `E_FULLWIDTH_STUNTED` |
+| **5** | **Area/Bar SVG charts stop halfway across wide `1920px` cards while X-axis labels span 100%** | `lumina_area_chart_svg` / `lumina_bar_chart_svg` emitted `max-width:{w}px` on `<svg>` while X-axis `<div>` had no `max-width`; `<circle>` markers stretched into ovals | Removed fixed `max-width` from responsive chart SVGs (`width:100%;height:{h}px`); kept small `<circle r<=8>` markers uniform in `ui_svg.vyn` | NEVER put fixed `max-width` on a responsive chart `<svg>` inside a fluid card! Caught forever by `E_FULLWIDTH_STUNTED` + `W_CHART_AXIS_MISMATCH` |
+| **6** | **Bottom row of `flex-wrap` chips becomes unclickable at `390px`/`640px`** | `ui_layout.vyn` applied global `items-center` `cross_shift = (total_wrapped_h - item_h)/2` to multi-line `flex-wrap` children, pushing lower rows out of their card onto sibling cards | Skipped global single-line alignment shift whenever `wrapped_total_h > 0` | NEVER apply single-line cross-axis centering across wrapped multi-line flex rows! Caught forever by `E_DEAD_INTERACTIVE` |
 | **7** | **Phantom root scrollbar & fixed `100vh` shell scrolling on desktop** | `_ui_compute_doc_height` looped over every node `0..tree.count`, ignoring `.lm-shell { overflow: hidden }` and `#lm-content { overflow-y: auto }` | Replaced flat loop with tree walk `_ui_doc_height_rec` that stops descending at `display: none`, `overflow: hidden`, and `overflow-y: auto` | Caught forever by `E_PHANTOM_ROOT_SCROLL` |
 | **8** | **SVG donut gauges have geometric holes/notches in Direct2D 1.1** | `_p2d_build_svg_stroke_pg` drew stroke quads CCW while end-cap octagons were CW -> `D2D1_FILL_MODE_WINDING` cancelled overlapping areas to 0! | Flipped stroke quad winding to CW to match octagon caps in both `_p2d_build_svg_stroke_pg` and `_p2d_build_svg_multi_pg` | All sub-figures merged into one `D2D1_FILL_MODE_WINDING` `PathGeometry` MUST share identical CW winding |
-| **9** | **`flex-col` puts `<span>` children side-by-side; `inline-flex` badges stretch to 100% width** | `display: inline-flex` was missing in `css.ax`; `has_inline_flow` triggered on `flex-col` containers; `w-fit` didn't clamp single-line height | Added `inline-flex`/`inline-grid` + `width: fit-content` (`-3`); restricted `has_inline_flow` to `display == 0` (`block`); added `shrink-0` to donuts/avatars | Use `lumina_donut_chart_svg` (`shrink-0`) + `flex-1` fluid sibling inside wide `lumina_row`s |
+| **9** | **`flex-col` puts `<span>` children side-by-side; `inline-flex` badges stretch to 100% width** | `display: inline-flex` was missing in `css.vyn`; `has_inline_flow` triggered on `flex-col` containers; `w-fit` didn't clamp single-line height | Added `inline-flex`/`inline-grid` + `width: fit-content` (`-3`); restricted `has_inline_flow` to `display == 0` (`block`); added `shrink-0` to donuts/avatars | Use `lumina_donut_chart_svg` (`shrink-0`) + `flex-1` fluid sibling inside wide `lumina_row`s |
 | **10** | **Theme hot-swap leaves cards stuck in old theme color for 1–2 frames** | `lumina_set_theme` set `trans_count = 0` without `buf_truncate(trans_entries, 0)` | Added `photon_d2d_reset_transitions(mut app.d2d)` (`trans_count = 0` + `buf_truncate`) | Always reset transition buffers on instant theme switches |
 | **11** | **Toast notifications cover the `28px` statusbar at bottom-right** | `.lm-toast-stack` used `bottom: 16px` directly on top of `.lm-statusbar` (`28px`) | Raised `.lm-toast-stack` to `bottom: 42px; right: 16px;` | Caught forever by `E_OVERLAY_STATUSBAR_CLASH` |
 | **12** | **Clicking switch/checkbox text doesn't toggle; clicking icon inside `disabled` button still fires** | Switches/checkboxes wrapped in `<div>` instead of `<label>`; `disabled` only checked leaf `node_idx` | Switched to W3C `<label>` + HTML5 label-to-input click forwarding & ancestor `disabled` guard in `ui_dispatch_click_node` | Use `<label>` wrappers for checkbox/radio/switch controls |
@@ -444,11 +444,11 @@ Supported icon names include:
 
 ## 9. Lumina UI Doctor: 7 Viewports × 20 Automated Defect Detectors
 
-**Lumina UI Doctor** (`std/ui_audit.ax` + `std/lumina.ax`) is a built-in, zero-window, sub-10ms headless verification engine designed specifically so **neither humans nor AI agents can ever ship a broken, clipped, low-contrast, stunted, or unclickable UI again**.
+**Lumina UI Doctor** (`std/ui_audit.vyn` + `std/lumina.vyn`) is a built-in, zero-window, sub-10ms headless verification engine designed specifically so **neither humans nor AI agents can ever ship a broken, clipped, low-contrast, stunted, or unclickable UI again**.
 
 ### 9.1 One-Line Usage in Tests & CI
 
-```axon
+```vyn
 // 1. Strict pass/fail gate (returns true ONLY when 0 critical & 0 error across all 7 viewports 390..1920px!)
 if not lumina_ui_doctor_assert(mut app) {
     println(lumina_ui_doctor_markdown(mut app))
@@ -499,7 +499,7 @@ ui_audit_report_free(move rep)
 
 Never test dynamic clicks by calling your event handler directly — **always simulate real mouse coordinates through `ui_dispatch_click` AFTER `lumina_set_html`!**
 
-```axon
+```vyn
 // Flush layout, read real box center, click via real hit-test + bubbling + JS invoke:
 _ := ui_flush_layout(mut app.ui)
 nid := dom_find_by_id(app.ui.tree, "nav-analytics")
@@ -521,7 +521,7 @@ assert(ev.has_event and str_eq(ev.cmd, "tab") and str_eq(ev.arg, "1"))
    - **Untrusted JS VM (`el.innerHTML`, `document_set_inner_html`, `dom_parse_fragment_into` default `allow_trusted_events = false`):**
      - Strips `<script>`, `<style>`, `srcdoc`, **ALL `on*` attributes** (including `onclick`, `onchange`, `onerror`, `onload`, `onmouseover`), unsafe URIs (`javascript:`, `vbscript:`, `data:text/html`), and unsafe CSS (`expression()`, `@import`, `behavior:`, `url(javascript:...)`).
      - Hard-capped at **64 KB** fragment size and **32,768** DOM nodes (CWE-400).
-   - **Trusted Axon Host (`lumina_set_html`, `lumina_append_html` -> `allow_trusted_events = true`):**
+   - **Trusted Vyn Host (`lumina_set_html`, `lumina_append_html` -> `allow_trusted_events = true`):**
      - Preserves **ONLY** the 4 explicit interactive UI handlers (`onclick`, `onchange`, `onsubmit`, `onenter`) so host-built buttons/tabs/sliders remain interactive.
      - **STILL strips** `<script>`, `<style>`, `srcdoc`, `onerror`, `onload`, `onmouseover`, `onfocus`, unsafe URIs, and unsafe CSS!
      - Never interpolate raw untrusted user strings directly into raw HTML tags — ALWAYS pass user strings through `lumina_*` builders (which call `lumina_escape`) or call `lumina_escape(user_str)` explicitly!
@@ -546,19 +546,19 @@ assert(ev.has_event and str_eq(ev.cmd, "tab") and str_eq(ev.arg, "1"))
 
 ## 12. Mandatory Pre-Ship Verification Checklist (Humans & AI Agents)
 
-Before committing **any** change to `std/lumina.ax`, `std/ui*.ax`, `std/html.ax`, `std/css.ax`, `std/gui.ax`, or any Lumina app:
+Before committing **any** change to `std/lumina.vyn`, `std/ui*.vyn`, `std/html.vyn`, `std/css.vyn`, `std/gui.vyn`, or any Lumina app:
 
-- [ ] **Gate 1 — Static Safety Check:** `bin\axc.exe check path\to\app.ax` exits `0` (Perceus 0-GC, Taint `E0502`, Unsafe `E0503`, `@no_alloc` clean).
+- [ ] **Gate 1 — Static Safety Check:** `bin\vync.exe check path\to\app.vyn` exits `0` (Perceus 0-GC, Taint `E0502`, Unsafe `E0503`, `@no_alloc` clean).
 - [ ] **Gate 2 — Lumina UI Doctor (7 Viewports × 20 Detectors):** `lumina_ui_doctor_assert(mut app)` returns `true` (`0 critical, 0 error`, score `>= 95/100`) on **EVERY tab/view** and **BOTH Dark (`Linear` #8) & Light (`AppleLight` #9) themes**!
 - [ ] **Gate 3 — E2E Mouse-Coordinate Click Loop:** Simulate clicking EVERY interactive tab/button/toast/switch/slider via `ui_dispatch_click(mut app.ui, cx, cy)` **AFTER** `lumina_set_html` replacements — verify you can switch forward AND back repeatedly (`0 -> 1 -> 2 -> 3 -> 0`).
 - [ ] **Gate 4 — Security Boundary Check:** Verify JS VM `el.innerHTML` still strips `onclick`/`onerror`/`<script>` and trusted `lumina_set_html` still strips `onmouseover`/`onerror`/`<script>`/`javascript:`.
 - [ ] **Gate 5 — Real GPU Visual Inspection:** Capture real Direct2D 1.1 backbuffer screenshots at **BOTH `1280×800` AND `1920×1080`** (testing wide-screen charts, sliders, chat bubbles, donuts, toasts, and statusbar!) and inspect them visually.
-- [ ] **Gate 6 — Full UI Regression Suite:** Run all `tests\pass\*ui*.ax` suites — **100% PASS (41/41)** with zero performance regression.
+- [ ] **Gate 6 — Full UI Regression Suite:** Run all `tests\pass\*ui*.vyn` suites — **100% PASS (41/41)** with zero performance regression.
 
 ```powershell
 # Quick one-liner to run ALL 41 UI regression suites on Windows:
-Get-ChildItem tests\pass\*ui*.ax | Sort-Object Name | ForEach-Object {
-    .\bin\axc.exe run $_.FullName
+Get-ChildItem tests\pass\*ui*.vyn | Sort-Object Name | ForEach-Object {
+    .\bin\vync.exe run $_.FullName
     if ($LASTEXITCODE -ne 0) { throw "FAILED: $($_.Name)" }
 }
 ```

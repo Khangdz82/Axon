@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Axon v1.2.4 Ultra-Strict Reproducible Multi-Language Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
-- 100% identical algorithms across Axon (-O3 / -Os --strip), C++20 (/O2 /arch:AVX2), Rust (-O3 target-cpu=native),
+Vyn v1.2.4 Ultra-Strict Reproducible Multi-Language Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
+- 100% identical algorithms across Vyn (-O3 / -Os --strip), C++20 (/O2 /arch:AVX2), Rust (-O3 target-cpu=native),
   Go, C# (.NET 10), Java 21 LTS, Bun, Node.js, and Python 3.
 - Verifies BIT-IDENTICAL checksums across EVERY language before reporting any number.
 - Strict statistical protocol: 1 warmup + n=7 independent process trials (median, min, p95, stdev),
@@ -27,16 +27,16 @@ BENCHES = ["sieve2m", "splitmix20m", "bytesum64m", "sort200k", "fib35", "matmul1
 BENCHES_NO_FIB = ["sieve2m", "splitmix20m", "bytesum64m", "sort200k", "matmul192"]
 
 
-def find_axc():
+def find_vync():
     cands = [
         os.path.join(ROOT, "bin", "vync.exe" if IS_WIN else "vync-linux-x64"),
-        os.path.join(ROOT, "bin", "axc"),
-        shutil.which("axc") or "",
+        os.path.join(ROOT, "bin", "vync"),
+        shutil.which("vync") or "",
     ]
     for c in cands:
         if c and os.path.isfile(c):
             return c
-    raise RuntimeError("axc compiler binary not found")
+    raise RuntimeError("vync compiler binary not found")
 
 
 def find_vcvars64():
@@ -63,7 +63,7 @@ def load_vcvars_env(vcvars_path):
     if not vcvars_path or not os.path.isfile(vcvars_path):
         return None
     bat = os.path.normpath(vcvars_path)
-    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"axon_vcenv_{os.getpid()}.cmd")
+    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"vyn_vcenv_{os.getpid()}.cmd")
     try:
         with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
             wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
@@ -203,9 +203,9 @@ def main():
     ap.add_argument("--include-python", action="store_true", help="Include CPython 3 (1 trial)")
     args = ap.parse_args()
 
-    axc = find_axc()
+    vync = find_vync()
     vcvars = find_vcvars64()
-    tmp = tempfile.mkdtemp(prefix="axon_fair_strict_")
+    tmp = tempfile.mkdtemp(prefix="vyn_fair_strict_")
     report = {
         "protocol": {
             "warmup_runs": 1,
@@ -231,12 +231,12 @@ def main():
     try:
         targets = []
 
-        # 1. Axon (-O3) & Axon (-Os --strip)
-        ax_o3 = os.path.join(tmp, f"axon_fair_o3{EXE}")
-        ax_os = os.path.join(tmp, f"axon_fair_os{EXE}")
-        report["toolchains"]["Axon"] = f"axc v1.2.4 ({report['environment']['git_commit']})"
-        targets.append(("Axon (-O3)", [axc, "build", os.path.join(SUITE, "axon_fair.vyn"), "-O3", "-o", ax_o3], None, [ax_o3], ax_o3, args.trials, 1, None))
-        targets.append(("Axon (-Os --strip)", [axc, "build", os.path.join(SUITE, "axon_fair.vyn"), "-Os", "--strip", "-o", ax_os], None, [ax_os], ax_os, args.trials, 1, None))
+        # 1. Vyn (-O3) & Vyn (-Os --strip)
+        ax_o3 = os.path.join(tmp, f"vyn_fair_o3{EXE}")
+        ax_os = os.path.join(tmp, f"vyn_fair_os{EXE}")
+        report["toolchains"]["Vyn"] = f"vync v1.2.4 ({report['environment']['git_commit']})"
+        targets.append(("Vyn (-O3)", [vync, "build", os.path.join(SUITE, "vyn_fair.vyn"), "-O3", "-o", ax_o3], None, [ax_o3], ax_o3, args.trials, 1, None))
+        targets.append(("Vyn (-Os --strip)", [vync, "build", os.path.join(SUITE, "vyn_fair.vyn"), "-Os", "--strip", "-o", ax_os], None, [ax_os], ax_os, args.trials, 1, None))
 
         # 2. C++20 (MSVC /O2 /arch:AVX2 or clang++/g++ -O3 -march=native)
         cpp_src = os.path.join(SUITE, "cpp_fair.cpp")

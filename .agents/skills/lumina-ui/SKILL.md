@@ -1,11 +1,11 @@
 ---
 name: lumina-ui
-description: Zero-mistake, pit-of-success Pure Axon Desktop UI builder using `std::lumina` (Lumina v4 Direct2D 1.1 + 12 WCAG-AA themes + 66 Lucide icons + 7-viewport x 22-detector UI Doctor). Activate whenever building, editing, styling, fixing, or reviewing ANY Axon desktop GUI, dashboard, form, chart, modal, or Lumina `.ax` application.
+description: Zero-mistake, pit-of-success Pure Vyn Desktop UI builder using `std::lumina` (Lumina v4 Direct2D 1.1 + 12 WCAG-AA themes + 66 Lucide icons + 7-viewport x 22-detector UI Doctor). Activate whenever building, editing, styling, fixing, or reviewing ANY Vyn desktop GUI, dashboard, form, chart, modal, or Lumina `.vyn` application.
 ---
 
 # `lumina-ui` — Zero-Mistake Pit-of-Success Desktop UI Guide (`std::lumina` v4)
 
-Build fast, browser-grade native desktop apps in **100% Pure Axon (`.ax`)** (~4–38 MB RAM, 0.00% idle CPU, Direct2D 1.1 GPU) with **zero raw HTML/CSS boilerplate** and **zero broken JS strings**.
+Build fast, browser-grade native desktop apps in **100% Pure Vyn (`.vyn`)** (~4–38 MB RAM, 0.00% idle CPU, Direct2D 1.1 GPU) with **zero raw HTML/CSS boilerplate** and **zero broken JS strings**.
 
 - **Mandatory Rules:** Follow [`.agents/rules/lumina-ui-rules.md`](../../rules/lumina-ui-rules.md).
 - **Deep Reference & 13-Bug Playbook:** Read [`docs/guides/LUMINA_UI_MASTER_GUIDE.md`](../../../docs/guides/LUMINA_UI_MASTER_GUIDE.md) whenever debugging engine internals, custom CSS, or responsive layout.
@@ -14,9 +14,9 @@ Build fast, browser-grade native desktop apps in **100% Pure Axon (`.ax`)** (~4�
 
 ## 1. Copy-Paste 40-Line Starter Template (Zero Raw HTML / Zero JS Quotes)
 
-Use `lumina_workspace` + `"cmd:arg"` shorthand + `lumina_switch_view` + `lumina_switch_theme` + `lumina_toast` + `lumina_verify`. Never hand-write `<div class="lm-shell">` or `onclick="axon.invoke(...)"`!
+Use `lumina_workspace` + `"cmd:arg"` shorthand + `lumina_switch_view` + `lumina_switch_theme` + `lumina_toast` + `lumina_verify`. Never hand-write `<div class="lm-shell">` or `onclick="vyn.invoke(...)"`!
 
-```axon
+```vyn
 use std::os
 use std::str
 use std::lumina
@@ -58,7 +58,7 @@ fn main() -> i64 {
 
     html := lumina_workspace(
         "MyApp", "v1.0", build_nav(tab),
-        "Overview", "Native Pure-Axon Desktop UI",
+        "Overview", "Native Pure-Vyn Desktop UI",
         lumina_button("btn-run", "Run", "primary", "toast:Build succeeded!"),
         build_view(tab, theme_id, gpu_on, vol),
         theme_id, "", "MyApp · Overview", "Theme: Linear"
@@ -106,11 +106,11 @@ fn main() -> i64 {
 | `lumina_modal_show(mut app, title, body_html, footer_html="") -> bool` | Opens modal in `#lm-modal-slot` (`_lm_modal_close` handled automatically!) |
 | `lumina_sync_slider(mut app, slider_id) -> str` | Reads slider value, updates `<slider_id>-val`, returns value string |
 | `lumina_theme_id(name) -> i64` | Name -> ID: `"Obsidian"`(0), `"Midnight"`(1), `"Nord"`(2), `"Dracula"`(3), `"Emerald"`(4), `"Daylight"`(5), `"RosePine"`(6), `"TokyoNight"`(7), `"Linear"`(8), `"AppleLight"`(9), `"Catppuccin"`(10), `"AmberGlass"`(11) |
-| `lumina_action(cmd, arg="") -> str` | Safe quote-escaped `axon.invoke('cmd','arg')` (or just pass `"cmd:arg"` / `"cmd"` directly to ANY widget!) |
+| `lumina_action(cmd, arg="") -> str` | Safe quote-escaped `vyn.invoke('cmd','arg')` (or just pass `"cmd:arg"` / `"cmd"` directly to ANY widget!) |
 
 ### Layout & Display Widgets
 - **Containers:** `lumina_grid(cols, gap_px, children)`, `lumina_auto_grid(min_col_px, gap_px, children)`, `lumina_row(gap_px, children)`, `lumina_col(gap_px, children)`, `lumina_card(title, body, subtitle="", footer="", id="")`, `lumina_glass_card(title, body, accent="#6366F1", id="")`, `lumina_divider()`
-- **Metrics & Data:** `lumina_stat_card(label, value, delta="", positive=true, value_id="")`, `lumina_table(cols_pipe, rows_html)`, `lumina_table_row(cells_pipe, highlight=false)`, `lumina_kv_row(key, val, val_id="")`, `lumina_progress(id, pct, label="", color_hex="")`, `lumina_code_block(code, lang="axon")`, `lumina_empty_state(title, desc, action_html="")`
+- **Metrics & Data:** `lumina_stat_card(label, value, delta="", positive=true, value_id="")`, `lumina_table(cols_pipe, rows_html)`, `lumina_table_row(cells_pipe, highlight=false)`, `lumina_kv_row(key, val, val_id="")`, `lumina_progress(id, pct, label="", color_hex="")`, `lumina_code_block(code, lang="vyn")`, `lumina_empty_state(title, desc, action_html="")`
 - **Charts (Responsive `width:100%` SVG):** `lumina_area_chart_svg(csv, labels_pipe="", stroke="#6366F1", fill="#6366F128", w=360, h=140)`, `lumina_bar_chart_svg(csv, accent="#6366F1", w=320, h=120)`, `lumina_donut_chart_svg(pct, label="", accent="#38BDF8", size_px=96)`, `lumina_sparkline_svg(csv, stroke="#38BDF8", fill="#38BDF828", w=240, h=64)`
 - **Badges, Avatars & Feed:** `lumina_badge(text, variant="neutral|accent|success|warn|danger")`, `lumina_kbd(keys)`, `lumina_avatar(initials, size_px=36, status="", color="#6366F1")`, `lumina_avatar_group(initials_pipe, size_px=32, max_show=4)`, `lumina_callout(title, body, variant="info|success|warn|danger", icon="")`, `lumina_alert(title, msg, variant)`, `lumina_chat_bubble(role="user|ai", author, msg, time="", avatar="")`, `lumina_timeline(items)`, `lumina_timeline_item(title, desc, time="", status="accent")`, `lumina_tooltip(content_html, tip_text)`
 
@@ -135,6 +135,6 @@ fn main() -> i64 {
 ## 3. Mandatory Pre-Ship Verification Loop (NEVER Skip!)
 
 Before declaring ANY Lumina UI done:
-1. **Static Check:** `.\bin\axc.exe check <app.ax>` -> MUST exit `0` (`0` errors).
+1. **Static Check:** `.\bin\vync.exe check <app.vyn>` -> MUST exit `0` (`0` errors).
 2. **Headless 7-Viewport × 22-Detector Gate:** Ensure `lumina_verify(mut app, true)` returns `true` for EVERY tab/view of your app (tests `390px..1920px` + hit-test clickability + WCAG AA + duplicate IDs + broken event handlers).
 3. **Never write raw HTML pills/tables/buttons** when a `lumina_*` widget exists — widgets guarantee hardware DirectWrite centering, XSS escaping, theme contrast, and responsive wrapping.

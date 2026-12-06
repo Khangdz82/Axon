@@ -1,4 +1,4 @@
-"""Live verification of Axon v1.2.4 `--py-ext` native Python extension bridge."""
+"""Live verification of Vyn v1.2.4 `--py-ext` native Python extension bridge."""
 import os
 import sys
 import time
@@ -23,5 +23,5 @@ assert ax_fib == py_fib == 2178309, f"mismatch: {ax_fib} vs {py_fib}"
 assert fast_kernel.sum_squares(1000) == 333833500
 assert abs(fast_kernel.hypot_sq(3.0, 4.0) - 25.0) < 1e-9
 
-print(f"[PASS] Python -> Axon native --py-ext bridge verified!")
-print(f"       fib(32) = {ax_fib}: Axon={ax_ms:.2f}ms vs Python={py_ms:.2f}ms ({py_ms / max(ax_ms, 0.001):.1f}x speedup)")
+print(f"[PASS] Python -> Vyn native --py-ext bridge verified!")
+print(f"       fib(32) = {ax_fib}: Vyn={ax_ms:.2f}ms vs Python={py_ms:.2f}ms ({py_ms / max(ax_ms, 0.001):.1f}x speedup)")

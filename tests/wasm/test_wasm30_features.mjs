@@ -1,11 +1,11 @@
-// Axon v1.2.4 — WebAssembly 3.0 End-to-End Verification & Benchmark Suite
+// Vyn v1.2.4 — WebAssembly 3.0 End-to-End Verification & Benchmark Suite
 // Runs on BOTH Node.js 24 (V8) and Bun 1.4 (JSC)!
 // Verifies:
 //   1. Wasm 3.0 Relaxed SIMD (`f32x4.relaxed_madd`, `f64x2.relaxed_madd`, `i32x4.relaxed_dot_i8x16_i7x16_add_s`, `i8x16.relaxed_swizzle`)
 //   2. Wasm 3.0 Native Tail Calls (`0x12 return_call` 1M depth + `0x13 return_call_indirect` 200K depth)
 //   3. Custom `"name"` section (`--emit-names`) + stripping under `-Os`
 //   4. W3C Component Model WIT (`--emit-wit`) + Streaming ESM `.mjs` + `.d.ts` bindings (`--emit-js`)
-//   5. Self-Hosted Browser Compiler (`axc.wasm` v1.2.4) compiling & running Axon -> Wasm 3.0 INSIDE WebAssembly!
+//   5. Self-Hosted Browser Compiler (`vync.wasm` v1.2.4) compiling & running Vyn -> Wasm 3.0 INSIDE WebAssembly!
 //   6. Live speed & binary-size comparison: Wasm 3.0 (`-O3 --wasm-3`) vs Wasm 2.0 (`-O2`) vs Scalar (`--simd=scalar`)
 
 import { readFileSync, writeFileSync, rmSync, mkdirSync, existsSync } from "node:fs";
@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { inspectWasmBinary } from "../../docs/wasm-demo/wasm_xray.js";
 
 const root = process.cwd();
-const axc = (process.env.VYNC_BIN || process.env.AXC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.AXC_BIN)) : resolve(root, "bin/vync.exe");
+const vync = (process.env.VYNC_BIN || process.env.VYNC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.VYNC_BIN)) : resolve(root, "bin/vync.exe");
 const outDir = resolve(root, "tests/wasm/_tmp_w3");
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
@@ -57,12 +57,12 @@ try {
   const osNamesPath = resolve(outDir, "os_names.wasm");
 
   // 1. Compile in 6 modes: Wasm 3.0, Wasm 2.0 (--no-relaxed-simd), pure Wasm 2.0 (--wasm-2), Scalar, -Os, -Os --emit-names
-  execFileSync(axc, ["build", srcPath, "--target", "wasm32-web", "-O3", "--wasm-3", "--emit-js", "--emit-wit", "--emit-names", "-o", w3Path], { stdio: "pipe" });
-  execFileSync(axc, ["build", srcPath, "--target", "wasm32-web", "-O2", "--no-relaxed-simd", "-o", w2Path], { stdio: "pipe" });
-  execFileSync(axc, ["build", srcPath, "--target", "wasm32-web", "-O2", "--wasm-2", "-o", pureW2Path], { stdio: "pipe" });
-  execFileSync(axc, ["build", srcPath, "--target", "wasm32-web", "-O2", "--simd=scalar", "-o", scPath], { stdio: "pipe" });
-  execFileSync(axc, ["build", srcPath, "--target", "wasm32-web", "-Os", "-o", osPath], { stdio: "pipe" });
-  execFileSync(axc, ["build", srcPath, "--target", "wasm32-web", "-Os", "--emit-names", "-o", osNamesPath], { stdio: "pipe" });
+  execFileSync(vync, ["build", srcPath, "--target", "wasm32-web", "-O3", "--wasm-3", "--emit-js", "--emit-wit", "--emit-names", "-o", w3Path], { stdio: "pipe" });
+  execFileSync(vync, ["build", srcPath, "--target", "wasm32-web", "-O2", "--no-relaxed-simd", "-o", w2Path], { stdio: "pipe" });
+  execFileSync(vync, ["build", srcPath, "--target", "wasm32-web", "-O2", "--wasm-2", "-o", pureW2Path], { stdio: "pipe" });
+  execFileSync(vync, ["build", srcPath, "--target", "wasm32-web", "-O2", "--simd=scalar", "-o", scPath], { stdio: "pipe" });
+  execFileSync(vync, ["build", srcPath, "--target", "wasm32-web", "-Os", "-o", osPath], { stdio: "pipe" });
+  execFileSync(vync, ["build", srcPath, "--target", "wasm32-web", "-Os", "--emit-names", "-o", osNamesPath], { stdio: "pipe" });
 
   // 2. X-Ray binary inspection
   const w3Bytes = new Uint8Array(readFileSync(w3Path));
@@ -100,7 +100,7 @@ try {
 
   // Verify Custom `"name"` section payload contains expected module & function names
   const nameTxt = extractNameSectionText(w3Bytes);
-  assert(nameTxt.includes("axon_module"), "Custom 'name' section missing module name");
+  assert(nameTxt.includes("vyn_module"), "Custom 'name' section missing module name");
   assert(nameTxt.includes("wasm3_verify_all") && nameTxt.includes("wasm3_mutual_tco") && nameTxt.includes("wasm3_dot_f32"), "Custom 'name' section missing expected function names");
 
   // 3. Verify W3C Component Model WIT + TypeScript declarations
@@ -109,7 +109,7 @@ try {
   const mjsPath = resolve(outDir, "w3.mjs");
   assert(existsSync(witPath) && existsSync(dtsPath) && existsSync(mjsPath), "missing .wit / .d.ts / .mjs sidecars");
   const witTxt = readFileSync(witPath, "utf8");
-  assert(witTxt.includes("package axon:w3@1.2.4;"), "invalid WIT package header");
+  assert(witTxt.includes("package vyn:w3@1.2.4;"), "invalid WIT package header");
   assert(witTxt.includes("wasm3-mutual-tco: func(depth: s64) -> s64;"), "missing WIT mutual-tco signature");
   assert(witTxt.includes("wasm3-greet: func(name: string) -> string;"), "missing WIT string signature");
   assert(witTxt.includes("world w3 {"), "missing WIT world block");
@@ -129,9 +129,9 @@ try {
     "fn __leading__trailing__(result: i64) -> i64 { return result }",
     "fn main() -> i32 { return 0 }",
   ].join("\n"));
-  execFileSync(axc, ["build", witEdgeAx, "--target", "wasm32-web", "--emit-wit", "-o", witEdgeWasm], { stdio: "pipe" });
+  execFileSync(vync, ["build", witEdgeAx, "--target", "wasm32-web", "--emit-wit", "-o", witEdgeWasm], { stdio: "pipe" });
   const witEdgeTxt = readFileSync(resolve(outDir, "05_wit_edge.wit"), "utf8");
-  assert(witEdgeTxt.includes("package axon:m05-wit-edge@1.2.4;"), `WIT leading-digit sanitize failed: ${witEdgeTxt}`);
+  assert(witEdgeTxt.includes("package vyn:m05-wit-edge@1.2.4;"), `WIT leading-digit sanitize failed: ${witEdgeTxt}`);
   assert(witEdgeTxt.includes("mat4x4: func(%from: s64, %type: s64, %error-context: s64) -> s64;"), `WIT keyword/digit sanitize failed: ${witEdgeTxt}`);
   assert(witEdgeTxt.includes("leading-trailing: func(%result: s64) -> s64;"), `WIT dash collapse/trim failed: ${witEdgeTxt}`);
   assert(witEdgeTxt.includes("world m05-wit-edge {"), `WIT world sanitize failed: ${witEdgeTxt}`);
@@ -149,11 +149,11 @@ try {
     "fn call3_no_tbl(fp: i64, p: i64, x: i64) -> i64 { r := unsafe { fn_call3(fp, bump(p, x), 1, 2) }; return r }",
     "fn main() -> i32 { return 0 }",
   ].join("\n"));
-  execFileSync(axc, ["build", c1Ax, "--target", "wasm32-web", "-O3", "--wasm-3", "-o", c1Wasm], { stdio: "pipe" });
+  execFileSync(vync, ["build", c1Ax, "--target", "wasm32-web", "-O3", "--wasm-3", "-o", c1Wasm], { stdio: "pipe" });
   const c1Bytes = new Uint8Array(readFileSync(c1Wasm));
   assert(WebAssembly.validate(c1Bytes), "C1 regression: fn_call1/2/3 without fn_addr failed WebAssembly.validate!");
   const { instance: c1Inst } = await WebAssembly.instantiate(c1Bytes);
-  const c1Slot = c1Inst.exports.axon_alloc(16) >>> 0;
+  const c1Slot = c1Inst.exports.vyn_alloc(16) >>> 0;
   assert(c1Inst.exports.call1_no_tbl(0n, BigInt(c1Slot), 42n) === 0n, "C1 call1_no_tbl(0) != 0");
   assert(new DataView(c1Inst.exports.memory.buffer).getBigInt64(c1Slot, true) === 49n, "C1 call1_no_tbl arg side effect lost");
   assert(c1Inst.exports.call2_no_tbl(0n, BigInt(c1Slot), 100n) === 0n, "C1 call2_no_tbl(0) != 0");
@@ -173,7 +173,7 @@ try {
   assert(w3.wasm3_simd_tier() === 2n, `expected simd_tier=2, got ${w3.wasm3_simd_tier()}`);
   assert(w3.wasm3_has_relaxed() === true, "expected wasm3_has_relaxed=true");
   assert(w3.wasm3_verify_all() === 0n, `wasm3_verify_all failed with rc=${w3.wasm3_verify_all()}`);
-  assert(w3.wasm3_greet("axon") === "wasm3:axon", "string interop mismatch");
+  assert(w3.wasm3_greet("vyn") === "wasm3:vyn", "string interop mismatch");
   assert(w3.memoryPages() >= 3, `expected >= 3 pages after growth, got ${w3.memoryPages()}`);
 
   const w2 = await loader.instantiate(w2Mod);
@@ -234,13 +234,13 @@ try {
   const msScGemm = performance.now() - t3;
   const speedupGemm = msScGemm / Math.max(msW3Gemm, 0.01);
 
-  // 6. Self-Hosted Browser Compiler (`axc.wasm` v1.2.4) compiling Axon -> Wasm 3.0 INSIDE WebAssembly!
+  // 6. Self-Hosted Browser Compiler (`vync.wasm` v1.2.4) compiling Vyn -> Wasm 3.0 INSIDE WebAssembly!
   const shSrc = resolve(root, "compiler/backend/wasm_selfhost.vyn");
-  const axcWasmPath = resolve(outDir, "axc_selfhost.wasm");
-  execFileSync(axc, ["build", shSrc, "--target", "wasm32-web", "-O3", "--wasm-3", "--emit-js", "-o", axcWasmPath], { stdio: "pipe" });
-  const shLoader = await import(pathToFileURL(resolve(outDir, "axc_selfhost.mjs")).href);
-  const shAxc = await shLoader.instantiate(new Uint8Array(readFileSync(axcWasmPath)));
-  assert(shAxc.axc_wasm_version() === 10204n, `expected axc_wasm_version=10204, got ${shAxc.axc_wasm_version()}`);
+  const vyncWasmPath = resolve(outDir, "vync_selfhost.wasm");
+  execFileSync(vync, ["build", shSrc, "--target", "wasm32-web", "-O3", "--wasm-3", "--emit-js", "-o", vyncWasmPath], { stdio: "pipe" });
+  const shLoader = await import(pathToFileURL(resolve(outDir, "vync_selfhost.mjs")).href);
+  const shVync = await shLoader.instantiate(new Uint8Array(readFileSync(vyncWasmPath)));
+  assert(shVync.vync_wasm_version() === 10204n, `expected vync_wasm_version=10204, got ${shVync.vync_wasm_version()}`);
 
   const innerSrc = [
     "@export",
@@ -252,9 +252,9 @@ try {
     "}",
     "fn main() -> i32 { return 0 }",
   ].join("\n");
-  const innerWit = shAxc.axc_wasm_emit_wit(innerSrc);
+  const innerWit = shVync.vync_wasm_emit_wit(innerSrc);
   assert(innerWit.includes("sum-sq: func(n: s64) -> s64;"), `selfhost WIT mismatch: ${innerWit}`);
-  const innerHex = shAxc.axc_wasm_compile_wasm3_hex(innerSrc);
+  const innerHex = shVync.vync_wasm_compile_wasm3_hex(innerSrc);
   assert(innerHex.startsWith("0061736d01000000"), `selfhost compile failed: ${innerHex.slice(0, 80)}`);
   const innerBytes = new Uint8Array(innerHex.length >>> 1);
   for (let i = 0; i < innerBytes.length; i++) innerBytes[i] = Number.parseInt(innerHex.slice(i * 2, i * 2 + 2), 16);
@@ -267,7 +267,7 @@ try {
     `size(w3=${w3Bytes.length}B, w2=${w2Bytes.length}B, -Os=${osBytes.length}B) | ` +
     `INT8-Relaxed ${speedupI8.toFixed(2)}x (${msW3I8.toFixed(1)}ms vs ${msScI8.toFixed(1)}ms) | ` +
     `GEMM-f64 ${speedupGemm.toFixed(2)}x (${msW3Gemm.toFixed(1)}ms vs ${msScGemm.toFixed(1)}ms) | ` +
-    `axc.wasm=${readFileSync(axcWasmPath).length}B -> inner=${innerBytes.length}B`
+    `vync.wasm=${readFileSync(vyncWasmPath).length}B -> inner=${innerBytes.length}B`
   );
 } finally {
   rmSync(outDir, { recursive: true, force: true });

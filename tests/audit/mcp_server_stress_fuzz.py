@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Axon v1.0.0 MCP Server In-Depth Stress & Security Fuzzer
+Vyn v1.0.0 MCP Server In-Depth Stress & Security Fuzzer
 (tests/audit/mcp_server_stress_fuzz.py)
 
 Comprehensive stress, adversarial fuzzing, and security verification
-for Axon's built-in Model Context Protocol (MCP) server (`axc.exe mcp`):
+for Vyn's built-in Model Context Protocol (MCP) server (`vync.exe mcp`):
 
 1. Protocol Handshake: initialize, ping, notifications/initialized, tools/list
 2. Garbage / Adversarial JSON-RPC Input Fuzzing (binary, truncated, non-object)
@@ -20,12 +20,12 @@ import subprocess
 import json
 import time
 
-AXC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe"))
+VYNC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe"))
 
 class McpClient:
     def __init__(self):
         self.proc = subprocess.Popen(
-            [AXC, "mcp"],
+            [VYNC, "mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -174,10 +174,10 @@ def test_path_traversal_fuzz(client: McpClient):
         "foo.cmd",
         "foo.dll",
         "foo.vbs",
-        "test.ax; rm -rf /",
-        "test.ax | whoami",
-        "test.ax & dir",
-        "test.ax\x00.h",
+        "test.vyn; rm -rf /",
+        "test.vyn | whoami",
+        "test.vyn & dir",
+        "test.vyn\x00.h",
         "A" * 3000 + ".vyn",
     ]
 
@@ -187,14 +187,14 @@ def test_path_traversal_fuzz(client: McpClient):
         is_error = res.get("result", {}).get("isError", False)
         # Must be rejected cleanly
         assert is_error or "Invalid or unsafe path" in content or "missing `path`" in content, (
-            f"Path traversal not safely rejected in axon_check: path='{p}', response={content}"
+            f"Path traversal not safely rejected in vyn_check: path='{p}', response={content}"
         )
 
         res_ast = client.call_tool("vyn_ast", {"path": p})
         content_ast = res_ast.get("result", {}).get("content", [{}])[0].get("text", "")
         is_error_ast = res_ast.get("result", {}).get("isError", False)
         assert is_error_ast or "Invalid or unsafe path" in content_ast, (
-            f"Path traversal not safely rejected in axon_ast: path='{p}', response={content_ast}"
+            f"Path traversal not safely rejected in vyn_ast: path='{p}', response={content_ast}"
         )
 
     print(f"      OK: All {len(dangerous_paths)} path traversal & device attacks safely blocked.")
@@ -210,8 +210,8 @@ def test_command_injection_fuzz(client: McpClient):
         "$(whoami)",
         "|| powershell",
         "&& netstat -ano",
-        "test.ax\ncalc.exe",
-        "test.ax\r\ncmd.exe",
+        "test.vyn\ncalc.exe",
+        "test.vyn\r\ncmd.exe",
         "; rm -rf /",
     ]
     for inj in injections:
@@ -231,53 +231,53 @@ def test_command_injection_fuzz(client: McpClient):
 def test_compiler_tools(client: McpClient):
     print("[5/6] Testing In-Memory Compiler & Analysis Engine Tools...")
 
-    # 1. axon_check with valid code
+    # 1. vyn_check with valid code
     valid_src = "fn main() -> i64 { return 42; }"
     res = client.call_tool("vyn_check", {"code": valid_src})
-    assert not res.get("result", {}).get("isError", False), f"axon_check valid code failed: {res}"
+    assert not res.get("result", {}).get("isError", False), f"vyn_check valid code failed: {res}"
     data = json.loads(res["result"]["content"][0]["text"])
     assert data.get("ok") is True, f"Expected ok:true in check report: {data}"
 
-    # 2. axon_check with syntax error
+    # 2. vyn_check with syntax error
     bad_src = "fn main() -> i64 { return ; }"
     res_err = client.call_tool("vyn_check", {"code": bad_src})
     assert res_err.get("result", {}).get("isError", False) is True, "Expected isError:true for syntax error"
     err_data = json.loads(res_err["result"]["content"][0]["text"])
     assert err_data.get("ok") is False, "Expected ok:false in error report"
 
-    # 3. axon_check with deep parens (depth=2000)
+    # 3. vyn_check with deep parens (depth=2000)
     deep_src = "fn main() -> i64 { return " + "(" * 2000 + "42" + ")" * 2000 + "; }"
     res_deep = client.call_tool("vyn_check", {"code": deep_src})
     assert res_deep.get("result", {}).get("isError", False) is True, "Expected safe reject for deep parens"
 
-    # 4. axon_ast
+    # 4. vyn_ast
     res_ast = client.call_tool("vyn_ast", {"code": valid_src})
     assert not res_ast.get("result", {}).get("isError", False)
     assert "main" in res_ast["result"]["content"][0]["text"]
 
-    # 5. axon_sym
+    # 5. vyn_sym
     res_sym = client.call_tool("vyn_sym", {"code": valid_src})
     assert not res_sym.get("result", {}).get("isError", False)
     assert "main" in res_sym["result"]["content"][0]["text"]
 
-    # 6. axon_asm
+    # 6. vyn_asm
     res_dis = client.call_tool("vyn_asm", {"path": "tests/pass/core_error_union_or.vyn"})
     assert not res_dis.get("result", {}).get("isError", False)
     assert "win-x64" in res_dis["result"]["content"][0]["text"] or "PE" in res_dis["result"]["content"][0]["text"]
 
-    # 7. axon_leak_check
+    # 7. vyn_leak_check
     perceus_src = "fn consume(s: str) -> i64 { return str_len(s); }\nfn main() -> i64 { s := \"hello\"; return consume(move s); }"
     res_per = client.call_tool("vyn_leak_check", {"code": perceus_src})
     assert not res_per.get("result", {}).get("isError", False)
 
-    # 8. axon_security_audit (tainted exec check)
+    # 8. vyn_security_audit (tainted exec check)
     tainted_src = "fn test(cmd: str) -> i64 { return os_exec(cmd); }\nfn main() -> i64 { return 0; }"
     res_sec = client.call_tool("vyn_security_audit", {"code": tainted_src})
     assert not res_sec.get("result", {}).get("isError", False)
     sec_txt = res_sec["result"]["content"][0]["text"]
     assert "os_exec" in sec_txt or "taint" in sec_txt.lower() or "Audit Passed" in sec_txt
 
-    # 9. axon_fmt
+    # 9. vyn_fmt
     unfmt_src = "fn main() -> i64 {\n        x := 10\n    return x;\n}"
     res_fmt = client.call_tool("vyn_fmt", {"code": unfmt_src})
     assert not res_fmt.get("result", {}).get("isError", False)
@@ -315,7 +315,7 @@ def test_high_volume_burst(client: McpClient, count: int = 200):
 
 def main():
     print("=" * 70)
-    print("Axon v1.0.0 Built-in MCP Server Continuous Stress & Security Fuzzer")
+    print("Vyn v1.0.0 Built-in MCP Server Continuous Stress & Security Fuzzer")
     print("=" * 70)
 
     client = McpClient()
@@ -338,7 +338,7 @@ def main():
     finally:
         client.close()
         # Clean up any temporary files left behind
-        for tmp in [".axon_mcp_tmp.vyn", ".axon_mcp_sym_tmp.vyn", ".axon_mcp_ast_tmp.vyn"]:
+        for tmp in [".vyn_mcp_tmp.vyn", ".vyn_mcp_sym_tmp.vyn", ".vyn_mcp_ast_tmp.vyn"]:
             if os.path.exists(tmp):
                 try:
                     os.remove(tmp)

@@ -1,4 +1,4 @@
-// Zero-dependency local HTTP server for Axon WebAssembly 3.0 Studio
+// Zero-dependency local HTTP server for Vyn WebAssembly 3.0 Studio
 // Sets COOP + COEP headers so SharedArrayBuffer & W3C WebAssembly Threads work on localhost.
 import http from "node:http";
 import fs from "node:fs/promises";
@@ -12,7 +12,7 @@ const ROOT_PREFIX = ROOT_REAL.endsWith(path.sep) ? ROOT_REAL : ROOT_REAL + path.
 const rawPort = process.env.PORT || process.argv[2] || "8080";
 const PORT = /^\d+$/.test(String(rawPort)) ? Number(rawPort) : NaN;
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-  console.error(`[Axon Wasm 3.0 Studio] Invalid PORT "${rawPort}": must be an integer in 1..65535.`);
+  console.error(`[Vyn Wasm 3.0 Studio] Invalid PORT "${rawPort}": must be an integer in 1..65535.`);
   process.exit(1);
 }
 
@@ -23,7 +23,7 @@ const MIME = {
   ".css": "text/css; charset=utf-8",
   ".wasm": "application/wasm",
   ".wit": "text/plain; charset=utf-8",
-  ".ax": "text/plain; charset=utf-8",
+  ".vyn": "text/plain; charset=utf-8",
   ".ts": "text/plain; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
@@ -147,5 +147,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`[Axon Wasm 3.0 Studio] http://127.0.0.1:${PORT}/ (COOP+COEP enabled)`);
+  console.log(`[Vyn Wasm 3.0 Studio] http://127.0.0.1:${PORT}/ (COOP+COEP enabled)`);
 });

@@ -1,4 +1,4 @@
-// Axon v1.2.4 — Real Multi-Core Web Worker (`SharedArrayBuffer` + W3C `0xFE` Atomics)
+// Vyn v1.2.4 — Real Multi-Core Web Worker (`SharedArrayBuffer` + W3C `0xFE` Atomics)
 let cachedApi = null;
 
 self.onmessage = async (ev) => {

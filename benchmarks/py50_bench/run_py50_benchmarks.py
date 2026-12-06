@@ -1,5 +1,5 @@
 """
-Differential Parity & Performance Benchmark Harness: Pure Axon (-O3) vs Python 3.11
+Differential Parity & Performance Benchmark Harness: Pure Vyn (-O3) vs Python 3.11
 Compares 16 representative workloads across all 7 Tiers of the 50-library std/py ecosystem.
 Measures real wall-clock median latency (ms), exact parity checksums, and real speedup ratios.
 """
@@ -83,7 +83,7 @@ def bench_05_jinja2():
     total_len = 0
     for _ in range(5000):
         t = jinja2.Template(tmpl_str)
-        out = t.render(name="axon_engine", score=99, items=items)
+        out = t.render(name="vyn_engine", score=99, items=items)
         total_len += len(out)
     ms = (time.perf_counter() - t0) * 1000.0
     return ms, float(total_len)
@@ -330,22 +330,22 @@ PY_BENCHES = [
 def main():
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     is_win = sys.platform == "win32" or os.name == "nt"
-    axc_bin = "vync.exe" if is_win else "vync"
-    axc = os.path.join(root, "bin", axc_bin)
-    if not os.path.exists(axc):
-        alt = os.path.join(root, ".tmp_axc_s1.exe" if is_win else ".tmp_axc_s1")
+    vync_bin = "vync.exe" if is_win else "vync"
+    vync = os.path.join(root, "bin", vync_bin)
+    if not os.path.exists(vync):
+        alt = os.path.join(root, ".tmp_vync_s1.exe" if is_win else ".tmp_vync_s1")
         if os.path.exists(alt):
-            axc = alt
-    ax_src = os.path.join(root, "benchmarks", "py50_bench", "axon_py50_bench.vyn")
+            vync = alt
+    ax_src = os.path.join(root, "benchmarks", "py50_bench", "vyn_py50_bench.vyn")
 
     ax_times = collections.defaultdict(list)
     ax_chks = {}
     with tempfile.TemporaryDirectory(prefix="py50_bench_") as tmpdir:
         ax_exe = os.path.join(tmpdir, "py50_bench.exe" if is_win else "py50_bench")
 
-        print("Building Axon -O3 benchmark binary...")
+        print("Building Vyn -O3 benchmark binary...")
         t_b = time.perf_counter()
-        cp = subprocess.run([axc, "build", ax_src, "-O3", "-o", ax_exe], cwd=root, capture_output=True, text=True, timeout=120)
+        cp = subprocess.run([vync, "build", ax_src, "-O3", "-o", ax_exe], cwd=root, capture_output=True, text=True, timeout=120)
         if cp.returncode != 0:
             print("BUILD FAILED:", cp.stdout, cp.stderr)
             sys.exit(1)
@@ -353,11 +353,11 @@ def main():
         exe_bytes = os.path.getsize(ax_exe)
         print(f"Built {exe_bytes:,} bytes in {build_ms:.1f} ms")
 
-        # Run Axon binary 3 times, take median per benchmark
+        # Run Vyn binary 3 times, take median per benchmark
         for rnd in range(3):
             rp = subprocess.run([ax_exe], cwd=root, capture_output=True, text=True, timeout=120)
             if rp.returncode != 0:
-                print("AXON RUN FAILED:", rp.stdout, rp.stderr)
+                print("VYN RUN FAILED:", rp.stdout, rp.stderr)
                 sys.exit(1)
             for line in rp.stdout.splitlines():
                 if line.startswith("BENCH|"):
@@ -369,11 +369,11 @@ def main():
 
     rows = []
     speedups = []
-    print(f"\n{'Benchmark':<46} | {'Python ms':>9} | {'Axon ms':>8} | {'Speedup':>8} | {'Parity'}")
+    print(f"\n{'Benchmark':<46} | {'Python ms':>9} | {'Vyn ms':>8} | {'Speedup':>8} | {'Parity'}")
     print("-" * 100)
     for bid, desc, fn in PY_BENCHES:
         if not ax_times[bid]:
-            print(f"MISSING AXON BENCHMARK RESULT: {bid}")
+            print(f"MISSING VYN BENCHMARK RESULT: {bid}")
             sys.exit(1)
         py_t = []
         py_chk = 0.0
@@ -396,15 +396,15 @@ def main():
     print("-" * 100)
     print(f"Geometric Mean Speedup: {gmean:.2f}x | Median Speedup: {med_sp:.2f}x | Max Speedup: {max(speedups):.1f}x")
 
-    # Capture live git commit & axc version metadata (zero stale hardcoded strings)
+    # Capture live git commit & vync version metadata (zero stale hardcoded strings)
     try:
         git_sha = subprocess.check_output(["git", "-C", root, "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
     except Exception:
         git_sha = "unknown"
     try:
-        axc_ver_line = subprocess.check_output([axc, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0].strip()
+        vync_ver_line = subprocess.check_output([vync, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0].strip()
     except Exception:
-        axc_ver_line = "axc v1.2.4-selfhosted"
+        vync_ver_line = "vync v1.2.4-selfhosted"
 
     import importlib
     def _pkg_ver(mod_name):
@@ -416,24 +416,24 @@ def main():
     # Write docs/specs/PY50_BENCHMARK_REPORT.md
     md_path = os.path.join(root, "docs", "specs", "PY50_BENCHMARK_REPORT.md")
     with open(md_path, "w", encoding="utf-8") as f:
-        f.write("# PY50 Pure-Axon vs Python 3.11 Benchmark & Parity Report\n\n")
+        f.write("# PY50 Pure-Vyn vs Python 3.11 Benchmark & Parity Report\n\n")
         f.write(f"- **Git Commit:** `{git_sha}`\n")
-        f.write(f"- **Axon Compiler:** `{axc_ver_line}` (`-O3`, standalone `{exe_bytes:,}` B binary built in `{build_ms:.1f} ms`)\n")
+        f.write(f"- **Vyn Compiler:** `{vync_ver_line}` (`-O3`, standalone `{exe_bytes:,}` B binary built in `{build_ms:.1f} ms`)\n")
         f.write(
             f"- **Python Baseline:** `Python {sys.version.split()[0]}` "
             f"(NumPy `{_pkg_ver('numpy')}`, SciPy `{_pkg_ver('scipy')}`, scikit-learn `{_pkg_ver('sklearn')}`, "
             f"PyTorch `{_pkg_ver('torch')}`, NetworkX `{_pkg_ver('networkx')}`, msgpack `{_pkg_ver('msgpack')}`, Jinja2 `{_pkg_ver('jinja2')}`)\n"
         )
-        f.write("- **Protocol:** Median of 3 runs (Axon `-O3`) vs median of 2 runs (Python 3.11); relative numerical parity checked per workload (`EXACT < 1e-4`, `CLOSE < 5e-2`).\n")
+        f.write("- **Protocol:** Median of 3 runs (Vyn `-O3`) vs median of 2 runs (Python 3.11); relative numerical parity checked per workload (`EXACT < 1e-4`, `CLOSE < 5e-2`).\n")
         f.write("- **Reproduce:** `python benchmarks/py50_bench/run_py50_benchmarks.py`\n")
         f.write(f"- **Summary:** **{gmean:.2f}x Geometric Mean Speedup** | **{med_sp:.2f}x Median Speedup** | **{max(speedups):.1f}x Peak Speedup**\n\n")
-        f.write("| # | Workload | Python 3.11 (ms) | Axon `-O3` (ms) | Speedup | Parity |\n")
+        f.write("| # | Workload | Python 3.11 (ms) | Vyn `-O3` (ms) | Speedup | Parity |\n")
         f.write("|---|---|---:|---:|---:|---|\n")
         for idx, (bid, desc, py_ms, ax_ms, sp, parity, ax_c, py_c) in enumerate(rows, 1):
             f.write(f"| {idx} | {desc} | {py_ms:.2f} | {ax_ms:.2f} | **{sp:.1f}x** | {parity} |\n")
         f.write("\n## Baseline Transparency Notes\n\n")
-        f.write("- **Compiled C/C++/Cython/oneDNN Baselines (#1–#4, #6–#11):** Compare pure Axon (`.ax`) directly against compiled native extensions (`collections.OrderedDict` C, `itertools` C, `math.fsum` C, `msgpack` C, `scipy.optimize` C++, `scipy.ndimage` C, `scipy.special` C/Fortran, `scipy.spatial.KDTree` C++, `scikit-learn` Cython GBDT, `torch` multi-threaded Intel oneDNN C++ JIT).\n")
-        f.write("- **Pure-Python Baselines (#5, #12–#16):** Compare pure Axon against pure-Python / mixed-Python reference packages (`Jinja2`, `HNSW` Python reference, `Levenshtein` DP, `NLTK` Porter Stemmer, `NetworkX`, `Gymnasium` CartPole).\n")
+        f.write("- **Compiled C/C++/Cython/oneDNN Baselines (#1–#4, #6–#11):** Compare pure Vyn (`.vyn`) directly against compiled native extensions (`collections.OrderedDict` C, `itertools` C, `math.fsum` C, `msgpack` C, `scipy.optimize` C++, `scipy.ndimage` C, `scipy.special` C/Fortran, `scipy.spatial.KDTree` C++, `scikit-learn` Cython GBDT, `torch` multi-threaded Intel oneDNN C++ JIT).\n")
+        f.write("- **Pure-Python Baselines (#5, #12–#16):** Compare pure Vyn against pure-Python / mixed-Python reference packages (`Jinja2`, `HNSW` Python reference, `Levenshtein` DP, `NLTK` Porter Stemmer, `NetworkX`, `Gymnasium` CartPole).\n")
         f.write("- **Non-EXACT Parity (`CLOSE`):** Expected floating-point / randomized / tie-breaking tolerances in iterative GBDT, HNSW graph construction, and PageRank convergence — all within `< 5e-3` relative tolerance.\n")
     print(f"\nSaved benchmark report to {md_path}")
 

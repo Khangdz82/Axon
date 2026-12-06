@@ -1,11 +1,11 @@
 # Vyn Programming Language (`.vyn`) — v1.2.4
 
-**Self-hosted multi-OS native systems, WebAssembly 3.0 (`Relaxed SIMD` + `Tail Calls` + `WIT` + `axc.wasm`), Lumina v4 Desktop UI, GPU (`SPIR-V` / `PTX` / `Metal` / `WGSL`), and scientific/AI programming language — direct machine-code emission, Perceus deterministic memory management (0-GC), compile-time capability sandboxing (`E0504`), in-process `W^X` JIT, semantic `vync lsp`, and 18-tool `vync mcp`.**
+**Self-hosted multi-OS native systems, WebAssembly 3.0 (`Relaxed SIMD` + `Tail Calls` + `WIT` + `vync.wasm`), Lumina v4 Desktop UI, GPU (`SPIR-V` / `PTX` / `Metal` / `WGSL`), and scientific/AI programming language — direct machine-code emission, Perceus deterministic memory management (0-GC), compile-time capability sandboxing (`E0504`), in-process `W^X` JIT, semantic `vync lsp`, and 18-tool `vync mcp`.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release: v1.2.4](https://img.shields.io/badge/Release-v1.2.4-blue.svg)](https://github.com/Khangdz82/Axon/releases/tag/v1.2.4)
-[![CI Protect](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml)
-[![WASM Studio](https://img.shields.io/badge/Demo-WebAssembly_3.0_Studio-orange.svg)](https://khangdz82.github.io/Axon/)
+[![Release: v1.2.4](https://img.shields.io/badge/Release-v1.2.4-blue.svg)](https://github.com/Khangdz82/Vyn/releases/tag/v1.2.4)
+[![CI Protect](https://github.com/Khangdz82/Vyn/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Vyn/actions/workflows/ci-protect.yml)
+[![WASM Studio](https://img.shields.io/badge/Demo-WebAssembly_3.0_Studio-orange.svg)](https://khangdz82.github.io/Vyn/)
 [![Compiler: Self-Hosted Vyn](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Vyn%20(76%20files)-blueviolet.svg)](compiler/README.md)
 [![Stdlib: 230 Modules](https://img.shields.io/badge/stdlib-230%20pure--Vyn%20modules-brightgreen.svg)](std/README.md)
 [![Targets: 14 Backends](https://img.shields.io/badge/targets-14%20native%20%2B%20WASM3%20%2B%20GPU-orange.svg)](#cross-compilation-targets)
@@ -16,11 +16,11 @@
 
 ## Core Architecture
 
-- **100% Self-Hosted Compiler ([`compiler/`](compiler/README.md)):** `76` pure-Axon files (`126,128` LOC, every file `<= 4.6k` LOC) organized into **9 layered subsystems** (`frontend`, `sema`, `middle`, `codegen`, `backend`, `linker`, `jit`, `security`, `tooling`) implementing lexer, Pratt/recursive-descent parser, `@cImport`, `comptime`, Perceus 0-GC, Micro-SMT refinement prover, affine typestates, algebraic effects, lossless 32-bit wrapper type encoding (`ty_wrap`/`ty_unwrap`), default-`-O3` `AxIR`/`AxMIR` + E-Graph + RegAlloc v2 optimizer, forward/reverse autodiff, PGO/BOLT layout, direct `PE32+` / `ELF64` / `Mach-O 64` (with native `LC_CODE_SIGNATURE`) / `DWARF5` / `PDB` / `WASM 3.0` / `SPIR-V` / `PTX` / `Metal` / `WGSL` emitters, and 3-stage deterministic self-hosting on both Windows x64 and Apple Silicon ARM64.
-- **Deterministic Memory Safety & Hardened Security (0-GC):** Compile-time Perceus linear ownership (`E0201`–`E0205`), non-escaping `&T` borrows (`E0101`–`E0102`), enforced `unsafe { ... }` boundaries (`E0503`), static taint flow (`tainted[str]`, `E0502`), `@no_alloc` verification (`E0601`), slab double-free/UAF traps, Linux zero-libc direct kernel syscall `openat2`/`O_NOFOLLOW` + `PR_SET_NO_NEW_PRIVS` + Landlock ABI v1–v3 capability confinement (`std/cap.ax`, `std/sandbox.ax`), Static-PIE ELF64 + Intel CET (`ENDBR64` / `CETCOMPAT`) + ARM64 `BTI`/`PAC` + native Mach-O `LC_CODE_SIGNATURE`, `--shield` Zero-on-Free + Safe-Linking, Lockfile v2, CycloneDX v1.5 SBOM, and Ed25519 SLSA-4 capability attestation (`E0726`–`E0727`).
-- **Compile-Time Package Capability Sandbox (`E0504`):** Dependencies declared in `vyn.toml` (with transitional `axon.toml` fallback) receive zero ambient OS/FS/Net/`unsafe` capabilities unless explicitly granted.
-- **Batteries-Included Pure-Vyn Standard Library ([`std/`](std/README.md)):** `230` modules (`180` core `std/*.vyn` + `50` `std/py/*.vyn`, `154,909` LOC) covering TCP/UDP, TLS 1.2/1.3, HTTP/1.1, WebSockets, gRPC/Protobuf, PostgreSQL/MySQL/SQLite/Redis/ACID KV, AEAD/Ed25519/PQC (ML-KEM/ML-DSA)/Argon2id/TOTP/DPAPI, OS sandboxing, AI firewall, linear algebra/ML/DataFrames, **Lumina v4 Desktop UI** (Direct2D 1.1 + DirectWrite, 12 WCAG-AA themes, 66 Lucide SVG icons, pit-of-success agent kit, 7-viewport × 22-detector `lumina_verify` UI Doctor), and 16-arg Win64/SysV C-ABI FFI.
-- **WebAssembly 3.0, GPU, Autodiff, COM & W^X JIT:** Direct `--target wasm32` / `wasm32-web` emission (`--wasm-3`, `--wasm-threads`, `--emit-js`, `--emit-wit`) plus self-hosted in-browser `axc.wasm` ([Live Studio](https://khangdz82.github.io/Axon/)), `@repr(std430)` CPU-GPU layout validation + `spirv-val --target-env vulkan1.3` CI gate, forward-mode `dual_f32` autodiff, Perceus-managed `@com_interface`, `@frame_pure` + BLAKE2b frame caching, in-process W^X JIT (`bin/vync_jit.dll`), and byte-span `vync hot-compile`.
+- **100% Self-Hosted Compiler ([`compiler/`](compiler/README.md)):** `76` pure-Vyn files (`126,488` LOC, every file `<= 4.6k` LOC) organized into **9 layered subsystems** (`frontend`, `sema`, `middle`, `codegen`, `backend`, `linker`, `jit`, `security`, `tooling`) implementing lexer, Pratt/recursive-descent parser, `@cImport`, `comptime`, Perceus 0-GC, Micro-SMT refinement prover, affine typestates, algebraic effects, lossless 32-bit wrapper type encoding (`ty_wrap`/`ty_unwrap`), default-`-O3` `VynIR`/`VynMIR` + E-Graph + RegAlloc v2 optimizer, 15-class 2 MB slab freelist, Dekker physical-core AI pool, 16-wide 4-acc AVX2 `f64` vectorization, forward/reverse autodiff, PGO/BOLT layout, direct `PE32+` / `ELF64` / `Mach-O 64` (with native `LC_CODE_SIGNATURE`) / `DWARF5` / `PDB` / `WASM 3.0` / `SPIR-V` / `PTX` / `Metal` / `WGSL` emitters, and 3-stage deterministic self-hosting on both Windows x64 and Apple Silicon ARM64.
+- **Deterministic Memory Safety & Hardened Security (0-GC):** Compile-time Perceus linear ownership (`E0201`–`E0205`), non-escaping `&T` borrows (`E0101`–`E0102`), enforced `unsafe { ... }` boundaries (`E0503`), static taint flow (`tainted[str]`, `E0502`), `@no_alloc` verification (`E0601`), slab double-free/UAF traps, Linux zero-libc direct kernel syscall `openat2`/`O_NOFOLLOW` + `PR_SET_NO_NEW_PRIVS` + Landlock ABI v1–v3 capability confinement (`std/cap.vyn`, `std/sandbox.vyn`), Static-PIE ELF64 + Intel CET (`ENDBR64` / `CETCOMPAT`) + ARM64 `BTI`/`PAC` + native Mach-O `LC_CODE_SIGNATURE`, `--shield` Zero-on-Free + Safe-Linking, Lockfile v2, CycloneDX v1.5 SBOM, and Ed25519 SLSA-4 capability attestation (`E0726`–`E0727`).
+- **Compile-Time Package Capability Sandbox (`E0504`):** Dependencies declared in `vyn.toml` receive zero ambient OS/FS/Net/`unsafe` capabilities unless explicitly granted.
+- **Batteries-Included Pure-Vyn Standard Library ([`std/`](std/README.md)):** `230` modules (`180` core `std/*.vyn` + `50` `std/py/*.vyn`, `155,014` LOC) covering TCP/UDP, TLS 1.2/1.3, HTTP/1.1, WebSockets, gRPC/Protobuf, PostgreSQL/MySQL/SQLite/Redis/ACID KV, AEAD/Ed25519/PQC (ML-KEM/ML-DSA)/Argon2id/TOTP/DPAPI, OS sandboxing, AI firewall, linear algebra/ML/DataFrames, **Lumina v4 Desktop UI** (Direct2D 1.1 + DirectWrite, 12 WCAG-AA themes, 66 Lucide SVG icons, pit-of-success agent kit, 7-viewport × 22-detector `lumina_verify` UI Doctor), and 16-arg Win64/SysV C-ABI FFI.
+- **WebAssembly 3.0, GPU, Autodiff, COM & W^X JIT:** Direct `--target wasm32` / `wasm32-web` emission (`--wasm-3`, `--wasm-threads`, `--emit-js`, `--emit-wit`) plus self-hosted in-browser `vync.wasm` ([Live Studio](https://khangdz82.github.io/Vyn/)), `@repr(std430)` CPU-GPU layout validation + `spirv-val --target-env vulkan1.3` CI gate, forward-mode `dual_f32` autodiff, Perceus-managed `@com_interface`, `@frame_pure` + BLAKE2b frame caching, in-process W^X JIT (`bin/vync_jit.dll`), and byte-span `vync hot-compile`.
 
 ---
 
@@ -34,7 +34,7 @@ Every metric below is directly reproducible from this repository (measured live 
 | **Win64 PE32+ SEH Unwind Audit** | `vync run tools/verify_gate.vyn -- --audit-seh=bin/vync.exe --strict-seh` | **PASS** — `0` under-described prologues (`S1`) |
 | **Negative Safety / Reject Suite** | `vync check` across `tests/fail_compile/*.vyn` | **`185 / 185`** rejected (`0` unexpected pass) |
 | **Positive Static Check Suite** | `vync check` across `tests/pass/*.vyn` | **`186 / 186`** passed |
-| **Optimization, Fuzz & ABI Gates** | `alive_check.vyn`, `axsmith_fuzz.vyn`, `gpu_std430_abi_gate.vyn`, `com_vtable_perceus_o0_o3.vyn` | **PASS** (`Alive2-lite` + `AxSmith` + `std430`/SPIR-V 1.6 & COM vtable parity at `-O0`/`-O3`) |
+| **Optimization, Fuzz & ABI Gates** | `alive_check.vyn`, `vynsmith_fuzz.vyn`, `gpu_std430_abi_gate.vyn`, `com_vtable_perceus_o0_o3.vyn` | **PASS** (`Alive2-lite` + `VynSmith` + `std430`/SPIR-V 1.6 & COM vtable parity at `-O0`/`-O3`) |
 | **WebAssembly 3.0 & Studio Gate** | `node tests/wasm/run_all_wasm_tests.mjs` & `docs/wasm-demo/dist/` | **PASS** — **`163 / 163`** WASM suites |
 
 ---
@@ -45,46 +45,46 @@ Full protocol, raw JSON statistics (`median`, `min`, `p95`, `stdev`), and **expl
 
 ### 1. Safe-vs-Safe 9-Language Suite (`benchmarks/fair_suite/`, `n = 7` Median)
 
-Zero `unsafe` blocks in Axon, Rust, Go, C#, and Java; bit-identical checksums verified across all 10 targets on Intel Core i5-10400F (Windows 10 x64, live `v1.2.4`).  
+Zero `unsafe` blocks in Vyn, Rust, Go, C#, and Java; bit-identical checksums verified across all 10 targets on Intel Core i5-10400F (Windows 10 x64, live `v1.2.4`).  
 Reproduce: `python benchmarks/fair_suite/run_fair_benchmarks.py --trials 7 --include-python`
 
 | Language / Toolchain | Cold Build | Binary Size | `sieve2m` | `splitmix20m` | `bytesum64m` | `sort200k`¹ | `matmul192` | `fib35`² | GeoMean vs Rust (`5*` / all-6) | GeoMean vs C++ (`5*` / all-6) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Axon v1.2.4 (`-O3`)** | **`15.4 ms`** | **`22.5 KB`** | **`1.12 ms`** | **`11.24 ms`** | **`4.33 ms`** | **`1.73 ms`** | **`0.22 ms`** | **`2.67 ms`** | **`2.36x` / `2.92x`** | **`4.52x` / `5.41x`** |
-| **Axon v1.2.4 (`-Os --strip`)** | **`15.2 ms`** | **`12.0 KB`** | `4.58 ms` | `20.33 ms` | **`4.79 ms`** | **`1.77 ms`** | `1.96 ms` | **`2.60 ms`** | `0.99x` / **`1.43x`** | **`1.91x` / `2.65x`** |
-| **Rust 1.100 (`-O3 native`)** | `445.1 ms` | `165.5 KB` | `3.86 ms` | `11.74 ms` | `6.20 ms` | `2.99 ms` | `1.79 ms` | `22.74 ms` | `1.00x` / `1.00x` | `1.92x` / `1.85x` |
-| **C++20 (`MSVC /O2 AVX2`)** | `1,993.7 ms` | `156.0 KB` | `3.78 ms` | `17.27 ms` | `12.28 ms` | `12.41 ms` | `3.92 ms` | `35.44 ms` | `0.52x` / `0.54x` | `1.00x` / `1.00x` |
-| **Go 1.26.4** | `332.1 ms` | `1,659.0 KB` | `6.27 ms` | `41.00 ms` | `36.02 ms` | `13.00 ms` | `5.00 ms` | `42.02 ms` | `0.30x` / `0.33x` | `0.58x` / `0.62x` |
-| **C# (.NET 10)** | `2,927.3 ms` | `7.0 KB†` | `17.67 ms` | `35.94 ms` | `23.74 ms` | `39.21 ms` | `10.12 ms` | `45.98 ms` | `0.19x` / `0.22x` | `0.37x` / `0.41x` |
-| **Java 21 (HotSpot C2)** | `603.4 ms` | `2.8 KB†` | `22.14 ms` | `23.79 ms` | `23.72 ms` | `62.34 ms` | `14.56 ms` | `36.64 ms` | `0.17x` / `0.21x` | `0.32x` / `0.39x` |
-| **Node.js v24 (V8)** | — | — | `12.26 ms` | `288.83 ms` | `72.78 ms` | `12.04 ms` | `20.25 ms` | `103.74 ms` | `0.12x` / `0.13x` | `0.23x` / `0.24x` |
-| **Bun 1.4.3 (JSC)** | — | — | `11.58 ms` | `8,997.77 ms` | `84.06 ms` | `1.46 ms` | `18.08 ms` | `70.99 ms` | `0.09x` / `0.11x` | `0.18x` / `0.21x` |
-| **Python 3.11** *(1 trial)* | — | — | `15.99 ms` | `23,748.07 ms` | `1,098.56 ms` | `42.25 ms` | `775.00 ms` | `2,052.97 ms` | `0.01x` / `0.01x` | `0.02x` / `0.02x` |
+| **Vyn v1.2.4 (`-O3`)** | **`17.5 ms`** | **`22.5 KB`** | **`1.05 ms`** | `11.96 ms` | **`3.88 ms`** | **`1.80 ms`** | **`0.20 ms`** | **`2.67 ms`** | **`2.47x` / `3.06x`** | **`5.04x` / `6.01x`** |
+| **Vyn v1.2.4 (`-Os --strip`)** | **`15.6 ms`** | **`12.0 KB`** | `4.82 ms` | `21.09 ms` | **`3.98 ms`** | **`1.56 ms`** | `1.92 ms` | **`2.57 ms`** | **`1.06x` / `1.52x`** | **`2.16x` / `2.99x`** |
+| **Rust 1.100 (`-O3 native`)** | `480.0 ms` | `165.5 KB` | `4.06 ms` | **`11.85 ms`** | `5.92 ms` | `3.08 ms` | `1.82 ms` | `23.94 ms` | `1.00x` / `1.00x` | `2.04x` / `1.97x` |
+| **C++20 (`MSVC /O2 AVX2`)** | `1,815.6 ms` | `156.0 KB` | `3.83 ms` | `18.25 ms` | `15.90 ms` | `12.78 ms` | `4.00 ms` | `38.86 ms` | `0.49x` / `0.51x` | `1.00x` / `1.00x` |
+| **Go 1.26.4** | `361.6 ms` | `1,659.0 KB` | `6.30 ms` | `43.11 ms` | `37.71 ms` | `13.12 ms` | `5.00 ms` | `44.10 ms` | `0.30x` / `0.33x` | `0.61x` / `0.65x` |
+| **C# (.NET 10)** | `1,706.9 ms` | `7.0 KB†` | `19.18 ms` | `37.92 ms` | `26.11 ms` | `43.03 ms` | `10.44 ms` | `49.03 ms` | `0.18x` / `0.21x` | `0.37x` / `0.42x` |
+| **Java 21 (HotSpot C2)** | `667.4 ms` | `2.8 KB†` | `21.32 ms` | `25.62 ms` | `25.08 ms` | `60.78 ms` | `16.10 ms` | `38.33 ms` | `0.16x` / `0.21x` | `0.34x` / `0.40x` |
+| **Node.js v24 (V8)** | — | — | `13.16 ms` | `316.74 ms` | `77.76 ms` | `12.21 ms` | `21.50 ms` | `109.87 ms` | `0.11x` / `0.13x` | `0.23x` / `0.25x` |
+| **Bun 1.4.3 (JSC)** | — | — | `12.09 ms` | `9,477.37 ms` | `90.69 ms` | `1.46 ms` | `19.68 ms` | `74.75 ms` | `0.09x` / `0.11x` | `0.18x` / `0.22x` |
+| **Python 3.11** *(1 trial)* | — | — | `15.83 ms` | `24,108.59 ms` | `1,144.40 ms` | `34.89 ms` | `731.02 ms` | `1,869.23 ms` | `0.01x` / `0.01x` | `0.02x` / `0.02x` |
 
 **Additional `v1.2.4` Suites ([`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md)):**
-- **Algorithmic Stress (`benchmarks/suite_hard/`, 7 languages, `n = 5` median):** Axon `-O3` (`19.5 KB`, `5 ms` build) sweeps **6/6** vs C (`MSVC /O2 AVX2`, **`3.09x`** GeoMean) and **6/6** vs Rust (`-O3 native`, **`2.29x`** GeoMean: `nbody` `1.87 ms`, `matmul64` `0.27 ms`, `arx` `6.02 ms`, `dijkstra` `0.79 ms`, `knapsack` `0.49 ms`, `hashmap` `2.98 ms` — **12/12 wins combined with `fair_suite`**!).
-- **Production 30-Workload Suite (`benchmarks/suite_30/`, vs C `MSVC /O2 AVX2`):** Axon `-O3` (`843,776 B`) wins **29/30** (**`9.18x`** GeoMean, **`73.89 ms`** vs **`1,343.39 ms`** = **`18.18x`** aggregate speedup, **`1.68x`** faster compile at `247.9 ms` vs `417.3 ms`, `30/30` bit-exact checksums, `leaks: 0`; `B11` DOM+CSS+Flexbox is `8.09 ms` vs `6.23 ms` after DOM/CSS security hardening).
+- **Algorithmic Stress (`benchmarks/suite_hard/`, 7 languages, `n = 5` median):** Vyn `-O3` (`19.5 KB`, `6 ms` build) sweeps **6/6** vs C (`MSVC /O2 AVX2`, **`3.16x`** GeoMean) and **6/6** vs Rust (`-O3 native`, **`2.63x`** GeoMean: `nbody` `1.95 ms`, `matmul64` `0.27 ms`, `arx` `6.03 ms`, `dijkstra` `0.94 ms`, `knapsack` `0.49 ms`, `hashmap` `3.22 ms`).
+- **Production 30-Workload Suite (`benchmarks/suite_30/`, vs C `MSVC /O2 AVX2`):** Vyn `-O3` (`856,576 B`) sweeps **`30/30`** (**`9.92x`** GeoMean, **`70.69 ms`** vs **`1,449.07 ms`** = **`20.50x`** aggregate speedup, **`1.72x`** faster compile at `274.0 ms` vs `472.3 ms`, `30/30` bit-exact checksums, `leaks: 0`; `B11` DOM+CSS+Flexbox `5.16 ms` vs `6.24 ms` = `1.21x`).
 
 **Methodology Notes (Full details in [`benchmarks/README.md`](benchmarks/README.md)):**
 - `5*` is the primary **non-recursive** Geometric Mean across `sieve2m`, `splitmix20m`, `bytesum64m`, `sort200k`, and `matmul192`.
-- `†` C# `.dll` and Java `.class` require the `.NET` / `JVM` runtime (~70–200 MB); Axon, Rust, C++20, and Go outputs are standalone native executables.
-- ¹ `sort200k` compares each language's standard-library integer sort (`std::algo::sort_i64` $O(N)$ LSD radix sort in Axon vs $O(N \log N)$ comparison sorts in Rust/C++/Go).
-- ² `fib35` triggers `axc`'s binary-recursion shrink-wrap + small-`n` unrolling (`n <= 7`) + tail-accumulator pass (`try_emit_fast_rec_fn_ax`), which Rust/MSVC do not apply; use `5*` when comparing general non-recursive codegen.
-- At `-O3`, `axc` also applies polyhedral `24 KB` L1D cache-strip tiling (`sieve2m`) and L1D-packed `4×12` FMA3 / `4×16` `VPMADDWD` AVX2 GEMM synthesis (`matmul192`).
+- `†` C# `.dll` and Java `.class` require the `.NET` / `JVM` runtime (~70–200 MB); Vyn, Rust, C++20, and Go outputs are standalone native executables.
+- ¹ `sort200k` compares each language's standard-library integer sort (`std::algo::sort_i64` $O(N)$ LSD radix sort in Vyn vs $O(N \log N)$ comparison sorts in Rust/C++/Go).
+- ² `fib35` triggers `vync`'s binary-recursion shrink-wrap + small-`n` unrolling (`n <= 7`) + tail-accumulator pass (`try_emit_fast_rec_fn_ax`), which Rust/MSVC do not apply; use `5*` when comparing general non-recursive codegen.
+- At `-O3`, `vync` also applies polyhedral `24 KB` L1D cache-strip tiling (`sieve2m`) and L1D-packed `4×12` FMA3 / `4×16` `VPMADDWD` AVX2 GEMM synthesis (`matmul192`).
 
 ### 2. PY50 Scientific & Python-Ecosystem Parity Suite (`benchmarks/py50_bench/`)
 
-Live-measured on `v1.2.4` (`180,736 B` standalone `-O3` binary built in `108.7 ms`) against Python `3.11.0` (`NumPy 1.23.5`, `SciPy 1.15.3`, `scikit-learn 1.7.2`, `PyTorch 2.14.1+cpu`, `NetworkX 3.6.1`, `msgpack 1.2.3`, `Jinja2 3.1.6`).  
-**Summary:** **`22.83x` Geometric Mean** | **`26.07x` Median Speedup** | **`3,639.4x` Peak Speedup** across 16 workloads; beats **9 of 10** compiled C/C++/Cython extensions (`2.5x`–`1,167.8x`) and runs at `0.9x` vs multi-threaded Intel oneDNN C++ JIT `torch.nn.functional.conv2d` (`7.82 ms` vs `7.31 ms`, `EXACT` parity).  
+Live-measured on `v1.2.4` (`182,784 B` standalone `-O3` binary built in `120.3 ms`) against Python `3.11.0` (`NumPy 1.23.5`, `SciPy 1.15.3`, `scikit-learn 1.7.2`, `PyTorch 2.14.1+cpu`, `NetworkX 3.6.1`, `msgpack 1.2.3`, `Jinja2 3.1.6`).  
+**Summary:** **`16 / 16` SWEEP** — **`24.27x` Geometric Mean** | **`26.91x` Median Speedup** | **`2,429.4x` Peak Speedup** across 16 workloads; beats **all 10 of 10** compiled C/C++/Cython/oneDNN extensions (`1.1x`–`37.2x`), including `torch.nn.functional.conv2d` (`1.88 ms` vs multi-threaded Intel oneDNN C++ JIT `2.16 ms`, `EXACT` parity).  
 Full 16-row table & reproduction: [`docs/specs/PY50_BENCHMARK_REPORT.md`](docs/specs/PY50_BENCHMARK_REPORT.md) (`python benchmarks/py50_bench/run_py50_benchmarks.py`).
 
 ---
 
 ## Language Overview
 
-Axon supports both **Flow Syntax** (`data`, `var`, `when`, `guard`, `=>`, `do ... end`, backtick templates) and **Classic Syntax** (`struct`, `mut`, `let`, `match`, `{ ... }`, `f"..."`, `use std::mod`):
+Vyn supports both **Flow Syntax** (`data`, `var`, `when`, `guard`, `=>`, `do ... end`, backtick templates) and **Classic Syntax** (`struct`, `mut`, `let`, `match`, `{ ... }`, `f"..."`, `use std::mod`):
 
-```axon
+```vyn
 use std.{str, prelude}
 
 const MAX_SCORE = 100
@@ -112,7 +112,7 @@ fn average(total, count: int) -> int ! int do
 end
 
 // Zero-boilerplate top-level execution
-show "=== Axon ==="
+show "=== Vyn ==="
 times := [45, 30, 25]                  // Owned list literal (Perceus auto-freed, 0-GC)
 var total = 0                          // Explicit mutability (`:=` immutable, `var` mutable)
 for i in 0..len(times) => total += times[i]
@@ -183,7 +183,7 @@ Compilation aborted for `examples/systems/capability_sandbox_demo/blocked_supply
 
 ## Cross-Compilation Targets
 
-Verify locally with `axc targets` (**14** built-in direct backends, zero external cross-toolchains):
+Verify locally with `vync targets` (**14** built-in direct backends, zero external cross-toolchains):
 
 | Support Tier | Target (`--target`) | Output Format | Notes |
 | :--- | :--- | :--- | :--- |
@@ -197,7 +197,7 @@ Verify locally with `axc targets` (**14** built-in direct backends, zero externa
 | **Tier 2 (Cross-Compiled)** | `macos-x64` | Intel macOS `Mach-O 64` | Direct Darwin BSD `SYSCALL` |
 | **Tier 2 (GPU)** | `ptx` | NVIDIA CUDA `PTX 8.0` (`sm_80`) | Direct PTX emission without `nvcc` |
 | **Tier 2 (GPU)** | `metal` | Apple Metal Shading Language 3.1 (`.metal`) | Direct MSL compute shader emission |
-| **Tier 2 (GPU)** | `wgsl` | W3C WebGPU Compute Shader (`.wgsl`) | Direct WGSL emission (also available in-browser via `axc.wasm`) |
+| **Tier 2 (GPU)** | `wgsl` | W3C WebGPU Compute Shader (`.wgsl`) | Direct WGSL emission (also available in-browser via `vync.wasm`) |
 | **Bare-Metal / Embedded** | `unikernel-x64` | Multiboot2 `ELF` | QEMU `-kernel` / GRUB2, COM1 UART |
 | **Bare-Metal / Embedded** | `freestanding-x64` | Zero-OS `ELF64` | Direct `port_in`/`port_out` + MMIO |
 | **Bare-Metal / Embedded** | `freestanding-riscv64` | `RV64GC` `ELF64` | Bare-metal & Linux RISC-V 64-bit |
@@ -210,12 +210,12 @@ Installers verify SHA-256 checksums against `SHA256SUMS.txt` on release download
 
 ```bash
 # Linux / macOS (release download or local checkout)
-curl -fsSL https://raw.githubusercontent.com/Khangdz82/Axon/master/install.sh -o install.sh && sh install.sh
+curl -fsSL https://raw.githubusercontent.com/Khangdz82/Vyn/master/install.sh -o install.sh && sh install.sh
 ```
 
 ```powershell
 # Windows x64 (release download or local checkout)
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/Khangdz82/Axon/master/install.ps1 -OutFile install.ps1; .\install.ps1
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/Khangdz82/Vyn/master/install.ps1 -OutFile install.ps1; .\install.ps1
 ```
 
 Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew](packaging/homebrew/vyn.rb) · [Scoop](packaging/scoop/vyn.json) · [Nix Flakes](flake.nix).
@@ -226,25 +226,25 @@ Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew]
 
 ```text
 .
-├── compiler/       # Self-hosted compiler in 9 layered subsystems (76 .vyn files, 126,128 LOC, <= 4.6k LOC/file)
+├── compiler/       # Self-hosted compiler in 9 layered subsystems (76 .vyn files, 126,488 LOC, <= 4.6k LOC/file)
 │   ├── frontend/   # ast, diagnostics, lexer, parser_{expr,stmt}, parser, syntax_v2, polyglot_lower, c_import, comptime
 │   ├── sema/       # generics, effects, effect_lower, types, expr_check, perceus, smt, typestate, pass_registry
-│   ├── middle/     # axir_opt, mir, mir_egraph, mir_regalloc, autodiff_*, async_sm, multiversion, pgo_bolt
+│   ├── middle/     # vynir_opt, mir, mir_egraph, mir_regalloc, autodiff_*, async_sm, multiversion, pgo_bolt
 │   ├── codegen/    # x86_asm, runtime_{core,ai_simd}, intrinsics_*, calls, x86_64/* (6 files), arm64*, rv64, mc_*
 │   ├── backend/    # gpu_abi_gate, gpu_tile, gpu_metal_wgsl, gpu_spirv*, gpu_ptx, wasm_runtime, wasm, wasm_opt, wasm_selfhost
 │   ├── linker/     # pe, unix_bare, debug_info (DWARF5/PDB)
 │   ├── jit/        # core, dll_api, hot_swap, merkle_cache
 │   ├── security/   # sha256 (shared FIPS 180-4), supply_chain (Lock-v2/SBOM), attest (Ed25519 SLSA-4)
-│   └── tooling/    # axpm, pkg_mcp, lsp_doc, span_patch
-├── std/            # Pure-Vyn standard library (180 core std/*.vyn + 50 std/py/*.vyn, 154,909 LOC)
+│   └── tooling/    # vynpm, pkg_mcp, lsp_doc, span_patch
+├── std/            # Pure-Vyn standard library (180 core std/*.vyn + 50 std/py/*.vyn, 155,014 LOC)
 ├── tests/          # 186 pass/, 185 fail_compile/ (domain-prefixed), wasm/ (163 suites), audit/, fixtures/
 ├── benchmarks/     # 7 reproducible suites (fair_suite, py50_bench, suite_30, suite_hard, suite_multilang, vs_rust_*)
 ├── examples/       # Runnable demos grouped by domain (hello.vyn, basics/, ui/, systems/, integrations/)
 ├── docs/           # Architecture map, specifications, guides/, specs/, wasm-demo/, internal/, VYN_MERGE_PLAYBOOK.md
-├── playground/     # Browser WASM playgrounds (index.html, axc_wasm/)
+├── playground/     # Browser WASM playgrounds (index.html, vync_wasm/)
 ├── editors/        # VS Code extension (vscode-vyn/) & Tree-sitter grammar (tree-sitter-vyn/)
 ├── packaging/      # Docker, Homebrew & Scoop manifests
-├── tools/          # Pure-Vyn regression/SEH gate, Alive2-lite verifier, AxSmith fuzzer, migrate_to_vyn.py, hygiene & packager
+├── tools/          # Pure-Vyn regression/SEH gate, Alive2-lite verifier, VynSmith fuzzer, migrate_to_vyn.py, hygiene & packager
 └── bin/            # Self-hosted bootstrap binaries (vync.exe, vync-linux-x64, vync-macos-arm64, vync_jit.dll)
 ```
 
@@ -252,6 +252,6 @@ Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew]
 
 - **Architecture & Documentation Hub:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/README.md`](docs/README.md) · [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) · [`docs/TRUST_AND_BOOTSTRAP.md`](docs/TRUST_AND_BOOTSTRAP.md) · [`VYN_LLM_SPEC.md`](VYN_LLM_SPEC.md)
 - **Subsystem Indexes:** [`compiler/README.md`](compiler/README.md) · [`std/README.md`](std/README.md) · [`examples/README.md`](examples/README.md) · [`tests/README.md`](tests/README.md)
-- **Tutorials:** [`docs/guides/LEARN_AXON_EN.md`](docs/guides/LEARN_AXON_EN.md) · [`docs/guides/LEARN_AXON_VI.md`](docs/guides/LEARN_AXON_VI.md)
+- **Tutorials:** [`docs/guides/LEARN_VYN_EN.md`](docs/guides/LEARN_VYN_EN.md) · [`docs/guides/LEARN_VYN_VI.md`](docs/guides/LEARN_VYN_VI.md)
 - **Project Governance:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`CHANGELOG.md`](CHANGELOG.md)
 - **License:** MIT — see [`LICENSE`](LICENSE).

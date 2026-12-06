@@ -1,6 +1,6 @@
-// Axon v1.2.4 WebAssembly 3.0 Studio — Interactive Controller
-// Zero external dependencies. 100% Pure Axon `.wasm` engines + self-hosted `axc.wasm` in-browser compiler.
-import { instantiate as initStudio, detectWasmFeatures } from "./dist/axon_studio.mjs";
+// Vyn v1.2.4 WebAssembly 3.0 Studio — Interactive Controller
+// Zero external dependencies. 100% Pure Vyn `.wasm` engines + self-hosted `vync.wasm` in-browser compiler.
+import { instantiate as initStudio, detectWasmFeatures } from "./dist/vyn_studio.mjs";
 import { inspectWasmBinary } from "./wasm_xray.js";
 
 function makeEl(tag, className, text) {
@@ -19,7 +19,7 @@ const MANDEL_SPOTS = [
 ];
 
 const IDE_PRESETS = {
-  shader: `// Live 60 FPS Procedural Plasma Shader compiled INSIDE your browser by axc.wasm v1.2.4!
+  shader: `// Live 60 FPS Procedural Plasma Shader compiled INSIDE your browser by vync.wasm v1.2.4!
 // Edit the wave frequencies or colors below and press Ctrl+Enter -> instant ~1.2 KB Wasm 3.0!
 @no_alloc
 fn fast_sin(x: f64) -> f64 {
@@ -68,7 +68,7 @@ fn render_shader(fb: i64, w: i64, h: i64, time: f64) -> i64 {
 }
 `,
   tco: `// WebAssembly 3.0 Native Tail Calls (0x12 return_call) — O(1) Stack at 1,000,000 Depth!
-// JavaScript crashes with RangeError at ~10,000 calls; Axon Wasm 3.0 finishes 1,000,000 in ~2 ms.
+// JavaScript crashes with RangeError at ~10,000 calls; Vyn Wasm 3.0 finishes 1,000,000 in ~2 ms.
 fn ping(n: i64, acc: i64) -> i64 {
     if n <= 0 { return acc }
     return pong(n - 1, acc + 1)
@@ -185,7 +185,7 @@ const state = {
   // Tab 3: Wasm 3.0 Arena
   simdDone: false,
   simdRunning: false,
-  // Tab 4: Live In-Browser Compiler (`axc.wasm`)
+  // Tab 4: Live In-Browser Compiler (`vync.wasm`)
   ide: {
     worker: null,
     runWorker: null,
@@ -309,14 +309,14 @@ function drawSparkline(canvasId, hist, targetMs = 16.6) {
   }
 }
 
-// --- Bootstrapping: Load 4 tiny studio .wasm artifacts in parallel (axc.wasm lazy-loaded on demand!) ---
+// --- Bootstrapping: Load 4 tiny studio .wasm artifacts in parallel (vync.wasm lazy-loaded on demand!) ---
 async function boot() {
   const caps = detectWasmFeatures();
   const [bStudio, bScalar, bOs, bThreads] = await Promise.all([
-    fetchBytes("./dist/axon_studio.wasm"),
-    fetchBytes("./dist/axon_studio_scalar.wasm"),
-    fetchBytes("./dist/axon_studio_os.wasm"),
-    fetchBytes("./dist/axon_threads.wasm"),
+    fetchBytes("./dist/vyn_studio.wasm"),
+    fetchBytes("./dist/vyn_studio_scalar.wasm"),
+    fetchBytes("./dist/vyn_studio_os.wasm"),
+    fetchBytes("./dist/vyn_threads.wasm"),
   ]);
 
   const [modStudio, modScalar, modOs, modThreads] = await Promise.all([
@@ -327,10 +327,10 @@ async function boot() {
   ]);
 
   state.bins = {
-    studio: { bytes: bStudio, mod: modStudio, wasmUrl: "./dist/axon_studio.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts", witUrl: "./dist/axon_studio.wit" },
-    studio_os: { bytes: bOs, mod: modOs, wasmUrl: "./dist/axon_studio_os.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts", witUrl: "./dist/axon_studio.wit" },
-    studio_scalar: { bytes: bScalar, mod: modScalar, wasmUrl: "./dist/axon_studio_scalar.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts", witUrl: "./dist/axon_studio.wit" },
-    threads: { bytes: bThreads, mod: modThreads, wasmUrl: "./dist/axon_threads.wasm", mjsUrl: "./dist/axon_threads.mjs", dtsUrl: "./dist/axon_threads.d.ts", witUrl: null },
+    studio: { bytes: bStudio, mod: modStudio, wasmUrl: "./dist/vyn_studio.wasm", mjsUrl: "./dist/vyn_studio.mjs", dtsUrl: "./dist/vyn_studio.d.ts", witUrl: "./dist/vyn_studio.wit" },
+    studio_os: { bytes: bOs, mod: modOs, wasmUrl: "./dist/vyn_studio_os.wasm", mjsUrl: "./dist/vyn_studio.mjs", dtsUrl: "./dist/vyn_studio.d.ts", witUrl: "./dist/vyn_studio.wit" },
+    studio_scalar: { bytes: bScalar, mod: modScalar, wasmUrl: "./dist/vyn_studio_scalar.wasm", mjsUrl: "./dist/vyn_studio.mjs", dtsUrl: "./dist/vyn_studio.d.ts", witUrl: "./dist/vyn_studio.wit" },
+    threads: { bytes: bThreads, mod: modThreads, wasmUrl: "./dist/vyn_threads.wasm", mjsUrl: "./dist/vyn_threads.mjs", dtsUrl: "./dist/vyn_threads.d.ts", witUrl: null },
   };
 
   for (const [k, v] of Object.entries(state.bins)) {
@@ -625,7 +625,7 @@ async function runSimdArena() {
     if (!simd || !scal) return;
     const results = [];
 
-    // 0. Live Tail-Call Showdown: Axon Wasm 3.0 (0x12 return_call) vs Browser JS Stack Overflow!
+    // 0. Live Tail-Call Showdown: Vyn Wasm 3.0 (0x12 return_call) vs Browser JS Stack Overflow!
     {
       const DEPTH = 1000000;
       let wRes = null;
@@ -666,7 +666,7 @@ async function runSimdArena() {
       } else {
         $("tco-wasm-res").textContent = `PASS \u00b7 depth ${DEPTH.toLocaleString()} \u2192 ${Number(wRes).toLocaleString()} (${wMs.toFixed(2)} ms)`;
         $("tco-wasm-res").style.color = "var(--forest)";
-        $("tco-wasm-detail").textContent = `Exact O(1) stack via 0x12 return_call (decoded live in axon_studio.wasm)`;
+        $("tco-wasm-detail").textContent = `Exact O(1) stack via 0x12 return_call (decoded live in vyn_studio.wasm)`;
       }
       $("tco-js-res").textContent = jsErr.startsWith("Completed") ? jsErr : `Stack overflow at depth ${jsDepth.toLocaleString()}`;
       $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--forest)" : "var(--vermilion)";
@@ -998,8 +998,8 @@ async function runSimdArena() {
         brow.append(lbl, track, val);
         barsCol.appendChild(brow);
       };
-      addBar(r.hero ? "Axon Wasm 3.0" : "Axon SIMD128", r.barType, `${r.msSimd.toFixed(2)} ms`, true);
-      addBar("Axon Scalar", "scalar", `${r.msScal.toFixed(2)} ms`, false);
+      addBar(r.hero ? "Vyn Wasm 3.0" : "Vyn SIMD128", r.barType, `${r.msSimd.toFixed(2)} ms`, true);
+      addBar("Vyn Scalar", "scalar", `${r.msScal.toFixed(2)} ms`, false);
       addBar("JS Engine JIT", "js", `${r.msJs.toFixed(2)} ms`, false);
 
       const spCol = makeEl("div", "speedup-col");
@@ -1039,7 +1039,7 @@ async function runSimdArena() {
   }
 }
 
-// --- Engine 4: Self-Hosted In-Browser Compiler (`axc.wasm` v1.2.4) ---
+// --- Engine 4: Self-Hosted In-Browser Compiler (`vync.wasm` v1.2.4) ---
 const IDE_SANDBOX_WORKER_SRC = `
 const MAX_STDOUT_BYTES = ${MAX_STDOUT_BYTES};
 const RANDOM_CHUNK_BYTES = ${RANDOM_CHUNK_BYTES};
@@ -1094,12 +1094,12 @@ self.onmessage = async (ev) => {
 
     const imports = {
       env: {
-        axon_log: (ptr, len) => {
+        vyn_log: (ptr, len) => {
           if (!inBounds(mem, ptr, len)) return;
           appendLog(td.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice()));
         },
-        axon_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
-        axon_random_get: (ptr, len) => fillRandomChunked(mem, ptr, len),
+        vyn_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
+        vyn_random_get: (ptr, len) => fillRandomChunked(mem, ptr, len),
       },
       wasi_snapshot_preview1: {
         fd_write: (_fd, iovs, cnt, nwritten) => {
@@ -1224,19 +1224,19 @@ function sendIdeWorker(payload) {
 async function ensureIdeCompiler() {
   const ide = state.ide;
   if (ide.ready) return;
-  $("ide-compiler-status").textContent = "Loading axc.wasm (755 KB)...";
+  $("ide-compiler-status").textContent = "Loading vync.wasm (755 KB)...";
   $("ide-compiler-status").style.color = "";
   const res = await sendIdeWorker({ action: "init" });
   if (res.ok) {
     ide.ready = true;
-    $("ide-compiler-status").textContent = `axc.wasm 1.2.4 ready (${fmtBytes(res.compilerBytes)}, ${res.loadMs.toFixed(0)} ms)`;
+    $("ide-compiler-status").textContent = `vync.wasm 1.2.4 ready (${fmtBytes(res.compilerBytes)}, ${res.loadMs.toFixed(0)} ms)`;
     $("ide-compiler-status").style.color = "var(--forest)";
     return;
   }
   ide.ready = false;
-  $("ide-compiler-status").textContent = "axc.wasm init error";
+  $("ide-compiler-status").textContent = "vync.wasm init error";
   $("ide-compiler-status").style.color = "var(--vermilion)";
-  throw new Error(res.diagnostics || "axc.wasm failed to initialize");
+  throw new Error(res.diagnostics || "vync.wasm failed to initialize");
 }
 
 function clearIdeArtifacts(msg) {
@@ -1375,12 +1375,12 @@ async function runIdeCompile() {
     renderOpcodeTags($("ide-xray-ops"), info);
 
     // Update WIT & WGSL tabs
-    appendHighlightedAxon($("ide-wit-code"), ide.lastWit || "// No @export functions found.");
-    appendHighlightedAxon($("ide-wgsl-code"), ide.lastWgsl || "// Add an @gpu kernel function (see 'SMT @verified + WGSL' preset) to emit WebGPU WGSL.");
+    appendHighlightedVyn($("ide-wit-code"), ide.lastWit || "// No @export functions found.");
+    appendHighlightedVyn($("ide-wgsl-code"), ide.lastWgsl || "// Add an @gpu kernel function (see 'SMT @verified + WGSL' preset) to emit WebGPU WGSL.");
 
     const hasShader =
       info.exports.some((e) => e.kind === "function" && e.name === "render_shader") &&
-      info.exports.some((e) => e.kind === "function" && e.name === "axon_alloc");
+      info.exports.some((e) => e.kind === "function" && e.name === "vyn_alloc");
 
     if (hasShader) {
       // Live 60 FPS Shader Mode on main thread with bounded imports & framebuffer checks
@@ -1398,13 +1398,13 @@ async function runIdeCompile() {
       };
       const imports = {
         env: {
-          axon_log: (ptr, len) => {
+          vyn_log: (ptr, len) => {
             const mem = getMem();
             if (!inBounds(mem, ptr, len)) return;
             appendLog(td.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0).slice()));
           },
-          axon_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
-          axon_random_get: (ptr, len) => fillRandomChunked(getMem(), ptr, len),
+          vyn_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
+          vyn_random_get: (ptr, len) => fillRandomChunked(getMem(), ptr, len),
         },
         wasi_snapshot_preview1: {
           fd_write: (_fd, iovs, cnt, nwritten) => {
@@ -1438,7 +1438,7 @@ async function runIdeCompile() {
       instRef = await WebAssembly.instantiate(mod, imports);
       const ex = instRef.exports;
       const fbBytes = ide.shaderW * ide.shaderH * 4;
-      const fbPtr = Number(ex.axon_alloc(fbBytes)) >>> 0;
+      const fbPtr = Number(ex.vyn_alloc(fbBytes)) >>> 0;
       if (!fbPtr || !ex.memory || !inBounds(ex.memory, fbPtr, fbBytes)) {
         throw new RangeError(`Shader framebuffer allocation failed or out of bounds (ptr=${fbPtr})`);
       }
@@ -1450,13 +1450,13 @@ async function runIdeCompile() {
       ide.shaderFpsTimer = performance.now();
       tickIdeShader(performance.now());
       con.textContent =
-        `[axc.wasm v1.2.4] Compiled ${bytes.length.toLocaleString()} bytes of ${res.target === "wasm3" ? "WebAssembly 3.0 (-O3)" : "WebAssembly 2.0 (-O2)"} in ${res.compileMs.toFixed(1)} ms.\n` +
+        `[vync.wasm v1.2.4] Compiled ${bytes.length.toLocaleString()} bytes of ${res.target === "wasm3" ? "WebAssembly 3.0 (-O3)" : "WebAssembly 2.0 (-O2)"} in ${res.compileMs.toFixed(1)} ms.\n` +
         `[LIVE SHADER] Streaming @export fn render_shader(${ide.shaderW}x${ide.shaderH}) directly from fresh WASM linear memory (0 WebGL, ${info.imports.length} host imports)!`;
     } else {
       $("ide-canvas-wrap").style.display = "none";
       const exec = await runIdeModuleInWorker(bytes);
       con.textContent =
-        `[axc.wasm v1.2.4] Compiled ${bytes.length.toLocaleString()} B (${res.target === "wasm3" ? "WebAssembly 3.0 -O3" : "WebAssembly 2.0 -O2"}) in ${res.compileMs.toFixed(1)} ms | Executed in ${exec.runMs.toFixed(2)} ms (exit=${exec.rc ?? 0})\n` +
+        `[vync.wasm v1.2.4] Compiled ${bytes.length.toLocaleString()} B (${res.target === "wasm3" ? "WebAssembly 3.0 -O3" : "WebAssembly 2.0 -O2"}) in ${res.compileMs.toFixed(1)} ms | Executed in ${exec.runMs.toFixed(2)} ms (exit=${exec.rc ?? 0})\n` +
         `----------------------------------------------------------------\n` +
         (exec.outText || "(no stdout output)");
     }
@@ -1493,8 +1493,8 @@ function triggerDownload(filename, content, mime) {
 // --- Engine 5: W3C WebAssembly Threads (`SharedArrayBuffer` + `0xFE` Atomics) ---
 function initThreadsBanner() {
   const banner = $("mt-status-banner");
-  const maxC = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 8));
-  $("mt-wcount").max = String(maxC);
+  const workerLimit = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 8));
+  $("mt-wcount").max = String(workerLimit);
   $("mt-wcount").value = String(state.mt.workerCount);
   $("mt-wcount-val").textContent = String(state.mt.workerCount);
   $("mt-workers-hud").textContent = String(state.mt.workerCount);
@@ -1506,7 +1506,7 @@ function initThreadsBanner() {
     msg.appendChild(document.createTextNode(" Real "));
     msg.appendChild(makeEl("code", "", "SharedArrayBuffer"));
     msg.appendChild(document.createTextNode(" shared across up to "));
-    msg.appendChild(makeEl("strong", "", `${maxC} CPU workers`));
+    msg.appendChild(makeEl("strong", "", `${workerLimit} CPU workers`));
     msg.appendChild(document.createTextNode(" executing "));
     msg.appendChild(makeEl("code", "", "0xFE"));
     msg.appendChild(document.createTextNode(" atomic ops."));
@@ -1524,7 +1524,7 @@ function initThreadsBanner() {
     msg.appendChild(document.createTextNode("."));
     const btn = makeEl("button", "ctrl-btn", "Retry COOP");
     btn.addEventListener("click", () => {
-      safeStorageRemove(sessionStorage, "axon_coi_reloaded");
+      safeStorageRemove(sessionStorage, "vyn_coi_reloaded");
       location.reload();
     });
     banner.replaceChildren(msg, btn);
@@ -1537,7 +1537,7 @@ async function ensureThreadsRuntime() {
   if (!window.crossOriginIsolated || typeof SharedArrayBuffer === "undefined" || !mt.wasmModule) return false;
   if (!mt.initPromise) {
     mt.initPromise = (async () => {
-      const { instantiate } = await import("./dist/axon_threads.mjs");
+      const { instantiate } = await import("./dist/vyn_threads.mjs");
       const sharedMem = new WebAssembly.Memory({ initial: 64, maximum: 4096, shared: true });
       const mainApi = await instantiate(mt.wasmModule, { memory: sharedMem });
       const fb = mainApi.alloc(mt.w * mt.h * 4);
@@ -1612,7 +1612,7 @@ async function renderMandelbrotThreads() {
     if (!ready) return;
 
     const nWorkers = mt.workerCount;
-    const mjsUrl = new URL("./dist/axon_threads.mjs", import.meta.url).href;
+    const mjsUrl = new URL("./dist/vyn_threads.mjs", import.meta.url).href;
     const pool = ensureWorkerPool(nWorkers);
 
     mt.mainApi.mt_atomic_store_at(BigInt(mt.qptr), 0n, 0n);
@@ -1698,7 +1698,7 @@ async function runAtomicStress() {
     const nWorkers = mt.workerCount;
     const ITERS = 50000;
     const ALLOCS = 400;
-    const mjsUrl = new URL("./dist/axon_threads.mjs", import.meta.url).href;
+    const mjsUrl = new URL("./dist/vyn_threads.mjs", import.meta.url).href;
     const pool = ensureWorkerPool(nWorkers);
 
     mt.mainApi.mt_atomic_store_at(BigInt(mt.cptr), 0n, 0n);
@@ -1754,16 +1754,16 @@ async function runAtomicStress() {
 // --- Engine 6: Live Binary X-Ray & Source / WIT Viewer ---
 async function renderXray(binKey) {
   state.activeBinKey = binKey;
-  if (binKey === "axc" && !state.bins.axc) {
-    $("xray-total-badge").textContent = "Loading axc.wasm (755 KB)...";
+  if (binKey === "vync" && !state.bins.vync) {
+    $("xray-total-badge").textContent = "Loading vync.wasm (755 KB)...";
     try {
-      const bAxc = await fetchBytes("./dist/axc.wasm");
-      const modAxc = await compileOptional(bAxc);
-      state.bins.axc = {
-        bytes: bAxc, mod: modAxc,
-        wasmUrl: "./dist/axc.wasm", mjsUrl: "./dist/axc.mjs", dtsUrl: "./dist/axc.d.ts", witUrl: "./dist/axc.wit",
+      const bVync = await fetchBytes("./dist/vync.wasm");
+      const modVync = await compileOptional(bVync);
+      state.bins.vync = {
+        bytes: bVync, mod: modVync,
+        wasmUrl: "./dist/vync.wasm", mjsUrl: "./dist/vync.mjs", dtsUrl: "./dist/vync.d.ts", witUrl: "./dist/vync.wit",
       };
-      state.xrayCache.axc = inspectWasmBinary(bAxc, modAxc);
+      state.xrayCache.vync = inspectWasmBinary(bVync, modVync);
     } catch (err) {
       if (state.activeBinKey !== binKey) return;
       $("xray-total-badge").textContent = `Load error: ${String(err?.message || err)}`;
@@ -1824,7 +1824,7 @@ async function renderXray(binKey) {
   renderOpcodeTags($("xray-opcodes"), info);
 }
 
-function appendHighlightedAxon(preEl, code) {
+function appendHighlightedVyn(preEl, code) {
   const frag = document.createDocumentFragment();
   const tokRe = /(\/\/[^\n]*|@(?:export|no_alloc|test|verified|gpu|gpu_tile)|\b(?:fn|mut|if|else|while|for|in|return|unsafe|use|and|or|not|break|true|false|as|package|interface|world|export|func)\b|\b(?:i64|i32|f64|f32|u8|s64|bool|str|string|ByteBuf|IntBuf)\b|\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b)/g;
   let last = 0;
@@ -1845,11 +1845,11 @@ function appendHighlightedAxon(preEl, code) {
 
 async function loadSourceTab(key) {
   const map = {
-    studio: "./src/axon_studio.ax",
-    threads: "./src/axon_threads.ax",
-    wit: "./dist/axon_studio.wit",
-    dts: "./dist/axon_studio.d.ts",
-    axc_wit: "./dist/axc.wit",
+    studio: "./src/vyn_studio.vyn",
+    threads: "./src/vyn_threads.vyn",
+    wit: "./dist/vyn_studio.wit",
+    dts: "./dist/vyn_studio.d.ts",
+    vync_wit: "./dist/vync.wit",
   };
   if (!map[key]) return;
   state.activeSrcKey = key;
@@ -1859,7 +1859,7 @@ async function loadSourceTab(key) {
       state.sources[key] = await fetchText(map[key]);
     }
     if (state.activeSrcKey !== key) return;
-    appendHighlightedAxon($("xray-source"), state.sources[key]);
+    appendHighlightedVyn($("xray-source"), state.sources[key]);
     $("xray-source").scrollTop = 0;
   } catch (err) {
     if (state.activeSrcKey !== key) return;
@@ -1937,10 +1937,10 @@ function initUI() {
       const isNight = document.documentElement.getAttribute("data-theme") === "night";
       if (isNight) {
         document.documentElement.removeAttribute("data-theme");
-        safeStorageSet(localStorage, "axon_monograph_theme", "paper");
+        safeStorageSet(localStorage, "vyn_monograph_theme", "paper");
       } else {
         document.documentElement.setAttribute("data-theme", "night");
-        safeStorageSet(localStorage, "axon_monograph_theme", "night");
+        safeStorageSet(localStorage, "vyn_monograph_theme", "night");
       }
       syncThemeLabel();
     });
@@ -2067,7 +2067,7 @@ function initUI() {
   // Tab 3: Wasm 3.0 Arena
   $("simd-run-btn").addEventListener("click", runSimdArena);
 
-  // Tab 4: Live In-Browser Compiler (`axc.wasm`)
+  // Tab 4: Live In-Browser Compiler (`vync.wasm`)
   const ed = $("ide-editor");
   ed.value = IDE_PRESETS.shader;
   ed.addEventListener("keydown", (e) => {
@@ -2109,10 +2109,10 @@ function initUI() {
   });
   $("ide-run-btn").addEventListener("click", runIdeCompile);
   $("ide-dl-wasm").addEventListener("click", () => {
-    if (state.ide.lastBytes) triggerDownload(`axon_${state.ide.preset}_${state.ide.target}.wasm`, state.ide.lastBytes, "application/wasm");
+    if (state.ide.lastBytes) triggerDownload(`vyn_${state.ide.preset}_${state.ide.target}.wasm`, state.ide.lastBytes, "application/wasm");
   });
   $("ide-dl-wit").addEventListener("click", () => {
-    if (state.ide.lastWit) triggerDownload(`axon_${state.ide.preset}.wit`, state.ide.lastWit, "text/plain");
+    if (state.ide.lastWit) triggerDownload(`vyn_${state.ide.preset}.wit`, state.ide.lastWit, "text/plain");
   });
 
   // Tab 5: W3C Threads
@@ -2170,7 +2170,7 @@ function initUI() {
 }
 
 boot().catch((err) => {
-  console.error("Axon Studio boot error:", err);
+  console.error("Vyn Studio boot error:", err);
   initUI();
   $("hdr-size").textContent = "BOOT ERR";
 });

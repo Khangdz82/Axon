@@ -27,7 +27,7 @@ if (!isMainThread) {
   const root = process.cwd();
   const tmpDir = resolve(root, "tests/wasm/_tmp_threads");
   mkdirSync(tmpDir, { recursive: true });
-  const axc = (process.env.VYNC_BIN || process.env.AXC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.AXC_BIN)) : resolve(root, "bin/vync.exe");
+  const vync = (process.env.VYNC_BIN || process.env.VYNC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.VYNC_BIN)) : resolve(root, "bin/vync.exe");
   const srcAx = resolve(root, "tests/wasm/04_wasm32_threads_and_wasi.vyn");
   const wasmPath = resolve(tmpDir, "mt_lib.wasm");
   const mjsPath = resolve(tmpDir, "mt_lib.mjs");
@@ -35,11 +35,11 @@ if (!isMainThread) {
 
   try {
     const t0 = performance.now();
-    const b = spawnSync(axc, ["build", "--target", "wasm32-web", "--wasm-threads", "--emit-js", srcAx, "-o", wasmPath], { encoding: "utf8" });
+    const b = spawnSync(vync, ["build", "--target", "wasm32-web", "--wasm-threads", "--emit-js", srcAx, "-o", wasmPath], { encoding: "utf8" });
     const compileMs = performance.now() - t0;
     if (b.status !== 0) throw new Error(`build failed: ${b.stdout}\n${b.stderr}`);
 
-    const bOs = spawnSync(axc, ["build", "--target", "wasm32-web", "--wasm-threads", "-Os", srcAx, "-o", wasmOsPath], { encoding: "utf8" });
+    const bOs = spawnSync(vync, ["build", "--target", "wasm32-web", "--wasm-threads", "-Os", srcAx, "-o", wasmOsPath], { encoding: "utf8" });
     if (bOs.status !== 0) throw new Error(`-Os build failed: ${bOs.stdout}\n${bOs.stderr}`);
 
     const wasmBytes = readFileSync(wasmPath);
@@ -66,7 +66,7 @@ if (!isMainThread) {
     const { instantiate } = await import(mjsUrl);
     const api = await instantiate(wasmModule, { memory: sharedMem });
 
-    // Allocate shared atomic slots via thread-safe `axon_alloc`!
+    // Allocate shared atomic slots via thread-safe `vyn_alloc`!
     const counterPtr = api.alloc(64);
     api.mt_atomic_store_i64(BigInt(counterPtr), 0n);
 

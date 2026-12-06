@@ -32,7 +32,7 @@ Vyn (`.vyn`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native
    - Arrow expression functions (auto-infers static return type if `-> T` omitted):
      `fn double(x: int) => x * 2`
      `fn greet(name: str) => show `Hi {name}``
-   - Named/default args ALWAYS use `=`: `connect(host = "axon.io", port = 443)`
+   - Named/default args ALWAYS use `=`: `connect(host = "vyn.io", port = 443)`
    - Pass modes: `mut acc: int` (in-place mutable), `move buf: ByteBuf` (linear move), `isolated x: T` (spawn-safe)
 6. **1-Line `data` Records, `struct`, `enum`, `impl`, `interface`:**
    - `enum Status { Ok, Retry = 10, Failed = -1 }` -> accessed as `Status.Ok` or `Status::Ok`, usable as type `s: Status` (zero-cost compile-time integer folding across all 11 targets).

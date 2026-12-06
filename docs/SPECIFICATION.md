@@ -1,12 +1,12 @@
-# Axon Language Specification & Stability Policy (`v1.2.4`)
+# Vyn Language Specification & Stability Policy (`v1.2.4`)
 
-This document defines the normative core grammar, static type and ownership model, security boundaries, ABI guarantees, and SemVer stability tiers of the Axon programming language (`.ax`).
+This document defines the normative core grammar, static type and ownership model, security boundaries, ABI guarantees, and SemVer stability tiers of the Vyn programming language (`.vyn`).
 
 ---
 
 ## 1. Lexical Structure & Core Grammar (EBNF)
 
-Axon source files are UTF-8 encoded. Whitespace separates tokens; statement termination is newline- or semicolon-delimited (indentation is **not** semantically significant). Both brace blocks (`{ ... }`), `do ... end` blocks, and single-statement `=>` arrows are accepted.
+Vyn source files are UTF-8 encoded. Whitespace separates tokens; statement termination is newline- or semicolon-delimited (indentation is **not** semantically significant). Both brace blocks (`{ ... }`), `do ... end` blocks, and single-statement `=>` arrows are accepted.
 
 ```ebnf
 Program       ::= { TopItem } ;
@@ -57,14 +57,14 @@ DeferStmt     ::= "defer" ( Block | Stmt ) ;
 | **Primitives** | `bool`, `str`, `void` | `str` = `{ ptr, len }` fat slice |
 | **Error Unions** | `T ! E` | Register-carried tagged result (`ok(v)` / `err(e)`); unwrapped via `expr or fallback` or `expr or return [v]` |
 | **Owned Containers** | `ByteBuf`, `IntBuf`, `Table[T]` | Bounds-checked heap buffers & SoA tables; trap with `exit 101` + stack backtrace on OOB |
-| **Generics** | `struct S[T]`, `fn f[T](...)` | Zero-cost compile-time monomorphization (`compiler/sema/generics.ax`) |
+| **Generics** | `struct S[T]`, `fn f[T](...)` | Zero-cost compile-time monomorphization (`compiler/sema/generics.vyn`) |
 | **Algebraic Types** | `enum` + `match` | Tagged flat structs (SRoA-eligible); exhaustive pattern checking |
 
 ---
 
 ## 3. Memory Model & Perceus Linear Ownership (0-GC)
 
-Axon performs **no stop-the-world garbage collection**. Ownership and lifetimes are verified statically in `compiler/sema/perceus.ax`:
+Vyn performs **no stop-the-world garbage collection**. Ownership and lifetimes are verified statically in `compiler/sema/perceus.vyn`:
 
 1. **Immutability by Default (`E0301`):** Bindings created with `:=` or `let` cannot be mutated unless declared `mut` or `var`.
 2. **Linear Ownership & Move Semantics (`E0201`–`E0205`):**
@@ -84,31 +84,31 @@ Axon performs **no stop-the-world garbage collection**. Ownership and lifetimes 
 | **`E0501`** | Capability Attenuation | Ambient I/O rejected in capability-scoped functions unless explicit `RootCap`/`FsCap`/`NetCap` token is passed |
 | **`E0502`** | Static Taint Tracking | Values of type `tainted[str]` cannot reach SQL, shell, FFI (`dll_load`/`dll_sym`), or unsanitized sinks without explicit sanitizer |
 | **`E0503`** | Enforced `unsafe` Boundary | Raw pointers (`ptr_read_*`, `ptr_write_*`), raw aligned allocations, `dll_load`/`dll_sym`/`c_call_v`, and Ring-0 intrinsics require `unsafe { ... }` or `unsafe fn` |
-| **`E0504`** | Package Capability Sandbox & `@frame_pure` | Dependencies in `axon.toml` receive `caps = []` by default; undeclared OS/FS/Net/`unsafe` calls fail compilation. `@frame_pure` functions reject non-deterministic I/O |
+| **`E0504`** | Package Capability Sandbox & `@frame_pure` | Dependencies in `vyn.toml` receive `caps = []` by default; undeclared OS/FS/Net/`unsafe` calls fail compilation. `@frame_pure` functions reject non-deterministic I/O |
 
 ---
 
 ## 5. ABI, GPU Layout & Runtime Invariants
 
 - **C FFI (`std::ffi` & `@cImport`):** Direct calling-convention lowering for Win64 x64 and System V AMD64 ABI (up to 16 arguments via `ffi_call_arr`).
-- **GPU Struct Layout (`@repr(std430)` & `@align(N)`):** Enforced exact byte offset/stride parity between CPU structs and Khronos `SPIR-V` / Vulkan 1.3 `std430` storage buffers (`compiler/backend/gpu_abi_gate.ax`), validated in CI against `spirv-val --target-env vulkan1.3`.
-- **Win64 SEH Unwind Tables:** All generated `PE32+` executables emit `.pdata` `RUNTIME_FUNCTION` and `.xdata` `UNWIND_INFO` descriptors audited by `tools/verify_gate.ax -- --strict-seh` (`0` under-described prologues).
-- **W^X Memory Protection:** Native executables and in-process JIT slabs (`bin/axc_jit.dll`) never map pages simultaneously writable and executable (`RW` -> `RX`).
+- **GPU Struct Layout (`@repr(std430)` & `@align(N)`):** Enforced exact byte offset/stride parity between CPU structs and Khronos `SPIR-V` / Vulkan 1.3 `std430` storage buffers (`compiler/backend/gpu_abi_gate.vyn`), validated in CI against `spirv-val --target-env vulkan1.3`.
+- **Win64 SEH Unwind Tables:** All generated `PE32+` executables emit `.pdata` `RUNTIME_FUNCTION` and `.xdata` `UNWIND_INFO` descriptors audited by `tools/verify_gate.vyn -- --strict-seh` (`0` under-described prologues).
+- **W^X Memory Protection:** Native executables and in-process JIT slabs (`bin/vync_jit.dll`) never map pages simultaneously writable and executable (`RW` -> `RX`).
 
 ---
 
 ## 6. SemVer Stability Tiers & Evolution Process (RFCs)
 
-Axon follows [Semantic Versioning 2.0.0](https://semver.org/):
+Vyn follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 | Tier | Scope | Stability Commitment |
 | :--- | :--- | :--- |
-| **Tier 1 — Stable Core** | Core syntax, `axc` CLI flags, `E0101`–`E0605` safety gates, and canonical `std` core modules (`core`, `str`, `fmt`, `ds`, `algo`, `fs`, `path`, `net`, `tls`, `http`, `json`, `crypto`, `ffi`, `threading`, `sync`, `cap`, `taint`) | Backward-compatible across minor releases (`1.x`); deprecations require at least one minor release cycle |
-| **Tier 2 — Official Domain Suites** | Bundled vertical suites (`std/py/*`, Lumina/Photon desktop UI, databases, AI/GPU, SecTest, game/physics) | Active evolution; planned modular distribution via `axpm` packages in `v2.0` |
+| **Tier 1 — Stable Core** | Core syntax, `vync` CLI flags, `E0101`–`E0605` safety gates, and canonical `std` core modules (`core`, `str`, `fmt`, `ds`, `algo`, `fs`, `path`, `net`, `tls`, `http`, `json`, `crypto`, `ffi`, `threading`, `sync`, `cap`, `taint`) | Backward-compatible across minor releases (`1.x`); deprecations require at least one minor release cycle |
+| **Tier 2 — Official Domain Suites** | Bundled vertical suites (`std/py/*`, Lumina/Photon desktop UI, databases, AI/GPU, SecTest, game/physics) | Active evolution; planned modular distribution via `vynpm` packages in `v2.0` |
 | **Experimental** | Bare-metal freestanding targets, in-process JIT ABI internals, `@frame_pure` cache internals | May evolve between minor versions with changelog notice |
 
 ### Proposing Changes (RFCs)
-Substantial changes to grammar, type/ownership rules, ABI, or Tier 1 APIs should be proposed via a [Feature Request / RFC](https://github.com/Khangdz82/Axon/issues/new?template=feature_request.yml) detailing:
+Substantial changes to grammar, type/ownership rules, ABI, or Tier 1 APIs should be proposed via a [Feature Request / RFC](https://github.com/Khangdz82/Vyn/issues/new?template=feature_request.yml) detailing:
 1. Motivation and real-world use case
 2. Exact semantics and safety-gate impact (`E0101`–`E0605`)
 3. Target backend coverage (`win-x64`, `linux-x64`, `macos-arm64`, `wasm32`, `spirv`)

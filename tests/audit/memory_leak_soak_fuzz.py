@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Axon v1.0.0 Continuous Memory Leak & Long-Run Soak Fuzzer
+Vyn v1.0.0 Continuous Memory Leak & Long-Run Soak Fuzzer
 (tests/audit/memory_leak_soak_fuzz.py)
 
 Proves Perceus FBIP zero-GC memory model has zero memory leaks and constant RSS:
-1. Repeatedly compiles 100 varied programs through `axc check` in-process/CLI.
+1. Repeatedly compiles 100 varied programs through `vync check` in-process/CLI.
 2. Measures memory usage across iterations to guarantee stable heap.
 3. Tests extreme string and buffer churn (10,000 allocations/destructions).
 4. Verifies anti-crack shield virtualization and zero memory regressions.
@@ -15,7 +15,7 @@ import sys
 import subprocess
 import time
 
-AXC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe"))
+VYNC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe"))
 
 def test_compiler_memory_stability(iterations=60):
     print(f"[*] Running {iterations} consecutive compilation iterations to test memory stability...")
@@ -48,7 +48,7 @@ fn main() -> i64 {
 
     t0 = time.perf_counter()
     for i in range(iterations):
-        p = subprocess.run([AXC, "check", tmp_path], capture_output=True, text=True)
+        p = subprocess.run([VYNC, "check", tmp_path], capture_output=True, text=True)
         if p.returncode != 0:
             raise RuntimeError(f"Iteration {i} failed: {p.stdout} {p.stderr}")
     el_s = time.perf_counter() - t0
@@ -65,7 +65,7 @@ def test_runtime_soak_exec():
     soak_src = "tests/pass/perceus_longrun_stability_soak.vyn"
     if os.path.exists(soak_src):
         t0 = time.perf_counter()
-        p = subprocess.run([AXC, "run", soak_src], capture_output=True, text=True)
+        p = subprocess.run([VYNC, "run", soak_src], capture_output=True, text=True)
         if p.returncode != 0:
             raise RuntimeError(f"Runtime soak failed: {p.stdout} {p.stderr}")
         el_s = time.perf_counter() - t0
@@ -74,7 +74,7 @@ def test_runtime_soak_exec():
 
 def main():
     print("=" * 70)
-    print("Axon v1.0.0 Memory Leak & Long-Run Soak Fuzzer")
+    print("Vyn v1.0.0 Memory Leak & Long-Run Soak Fuzzer")
     print("=" * 70)
     test_compiler_memory_stability(iterations=50)
     test_runtime_soak_exec()

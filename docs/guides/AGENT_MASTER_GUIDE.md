@@ -1,31 +1,31 @@
-# AI Agent Master Guide for Axon (`docs/guides/AGENT_MASTER_GUIDE.md`)
+# AI Agent Master Guide for Vyn (`docs/guides/AGENT_MASTER_GUIDE.md`)
 
-> **Zero-Hallucination Specification, Standard Library Lookup Matrix (`218` modules: `168` core `std/*.ax` + `50` `std/py/*.ax`), Error Dictionary (`E0001..E0604`), and Full-Stack Templates (`axc` v1.2.4).**
-> Read this guide to generate **100% first-try compiling, zero-leak, memory-safe pure Axon (`.ax`)** without falling back to C, Python, Node.js, or PowerShell.
+> **Zero-Hallucination Specification, Standard Library Lookup Matrix (`218` modules: `168` core `std/*.vyn` + `50` `std/py/*.vyn`), Error Dictionary (`E0001..E0604`), and Full-Stack Templates (`vync` v1.2.4).**
+> Read this guide to generate **100% first-try compiling, zero-leak, memory-safe pure Vyn (`.vyn`)** without falling back to C, Python, Node.js, or PowerShell.
 
 ---
 
 ## 1. Sub-Second Agent Verification Loop
 
-Always verify every `.ax` file immediately after writing or editing:
+Always verify every `.vyn` file immediately after writing or editing:
 
 ```powershell
 # 1. Structured JSON static check (~10-35 ms: syntax, types, Perceus 0-GC, taint E0502, unsafe E0503)
-.\bin\axc.exe check --json path/to/file.ax
+.\bin\vync.exe check --json path/to/file.vyn
 
 # 2. Run unit tests (`@test fn ...`) or execute directly
-.\bin\axc.exe test path/to/file.ax
-.\bin\axc.exe run path/to/file.ax
+.\bin\vync.exe test path/to/file.vyn
+.\bin\vync.exe run path/to/file.vyn
 
 # 3. Production build with overflow/integrity Shield + symbol map
-.\bin\axc.exe build path/to/file.ax --shield --emit-map -o app.exe
+.\bin\vync.exe build path/to/file.vyn --shield --emit-map -o app.exe
 ```
 
 ---
 
 ## 2. Zero-Hallucination Grammar Rules (DO vs NEVER DO)
 
-| Rule | CORRECT Axon (`.ax`) | FORBIDDEN (Will Fail Compile!) |
+| Rule | CORRECT Vyn (`.vyn`) | FORBIDDEN (Will Fail Compile!) |
 | :--- | :--- | :--- |
 | **Boolean Logic** | `if a and b or not c { ... }` | `&&`, `||`, `!c` |
 | **Immutable / Mutable** | `x := 10` / `mut y := 20` | `let x = 10`, `const x = 10`, `var y = 20` |
@@ -109,7 +109,7 @@ Always verify every `.ax` file immediately after writing or editing:
 
 ## 5. Production Copy-Paste Full-Stack Template (HTTP + Router + JWT + SQLite)
 
-```axon
+```vyn
 use std::str
 use std::net
 use std::http

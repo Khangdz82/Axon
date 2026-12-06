@@ -39,7 +39,7 @@ static double bench_01(int64_t *out_chk) {
         snprintf(buf, sizeof(buf), "  -%d  ", 482719 + (i & 15));
         int64_t v = strtoll(buf, NULL, 10);
         uint64_t h = 1469598103934665603ULL;
-        for (const char *p = "axon-desktop-ui-engine-v1"; *p; p++) {
+        for (const char *p = "vyn-desktop-ui-engine-v1"; *p; p++) {
             h = (h ^ (uint8_t)(*p)) * 1099511628211ULL;
         }
         int64_t c = (v < -1000) ? -1000 : ((v > 1000) ? 1000 : v);
@@ -78,7 +78,7 @@ static double bench_03(int64_t *out_chk) {
         "# Production Desktop & AI Config\n"
         "export APP_ENV = \"production\"\n"
         "[window]\n"
-        "title = \"Axon Studio Pro\"\n"
+        "title = \"Vyn Studio Pro\"\n"
         "width = 1920\n"
         "height = 1080\n"
         "vsync = true\n"
@@ -122,7 +122,7 @@ static double bench_03(int64_t *out_chk) {
 
 /* B04: RFC-4180 CSV Parse & Column Sum with heap cells (2,500 rows) */
 static double bench_04(int64_t *out_chk) {
-    const char *row_s = "101,\"Axon Desktop Pro\",240,12,9950\n102,\"Zero-GC Engine\",360,8,14200\n103,\"Native UI Kit\",480,4,18900\n104,\"AI PagedKV\",512,16,22100\n105,\"ECS Physics\",600,6,31000\n";
+    const char *row_s = "101,\"Vyn Desktop Pro\",240,12,9950\n102,\"Zero-GC Engine\",360,8,14200\n103,\"Native UI Kit\",480,4,18900\n104,\"AI PagedKV\",512,16,22100\n105,\"ECS Physics\",600,6,31000\n";
     char *big = (char *)malloc(32768);
     strcpy_s(big, 32768, "id,name,fps,latency_us,score\n");
     for (int k = 0; k < 50; k++) strcat_s(big, 32768, row_s);
@@ -200,7 +200,7 @@ static double bench_06(int64_t *out_chk) {
 static double bench_07(int64_t *out_chk) {
     int w = 640, h = 360;
     volatile uint8_t *px = (volatile uint8_t *)calloc((size_t)w * h * 4, 1);
-    const char *line = "AXON DESKTOP UI 240FPS ZERO-LAG ENGINE 1234567890!";
+    const char *line = "VYN DESKTOP UI 240FPS ZERO-LAG ENGINE 1234567890!";
     double t0 = now_ms();
     for (int i = 0; i < 1200; i++) {
         int tx = 8, ty = (i * 9) % 330;
@@ -290,7 +290,7 @@ static double bench_11(int64_t *out_chk) {
             nodes[n] = (DomN *)calloc(1, sizeof(DomN));
             nodes[n]->tag = _strdup((n % 3 == 0) ? "div" : "span");
             nodes[n]->cls = _strdup("card p-6 bg-slate-800 rounded-xl flex flex-col");
-            nodes[n]->txt = _strdup("Axon Desktop Studio Native Framebuffer");
+            nodes[n]->txt = _strdup("Vyn Desktop Studio Native Framebuffer");
             if (strstr(nodes[n]->cls, "p-6")) { nodes[n]->w = 320; nodes[n]->h = 120; }
             chk += nodes[n]->w + nodes[n]->h;
         }

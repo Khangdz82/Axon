@@ -1,4 +1,4 @@
-; Axon v1.2.4 Locals / Scoping Queries
+; Vyn v1.2.4 Locals / Scoping Queries
 (function_declaration) @local.scope
 (block) @local.scope
 (for_statement) @local.scope

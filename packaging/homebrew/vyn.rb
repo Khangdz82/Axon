@@ -2,20 +2,20 @@
 # into `release_assets/vyn.rb` when publishing a tagged release.
 class Vyn < Formula
   desc "Self-hosted Pythonic native systems language (.vyn) with Perceus 0-GC, capability security, LSP & MCP"
-  homepage "https://github.com/Khangdz82/Axon"
+  homepage "https://github.com/Khangdz82/Vyn"
   version "1.2.4"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/Khangdz82/Axon/releases/download/v1.2.4/vyn-v1.2.4-macos-arm64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.4/vyn-v1.2.4-macos-arm64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_ARM64"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/Khangdz82/Axon/releases/download/v1.2.4/vyn-v1.2.4-linux-x64.tar.gz"
+      url "https://github.com/Khangdz82/Vyn/releases/download/v1.2.4/vyn-v1.2.4-linux-x64.tar.gz"
       sha256 "REPLACE_WITH_RELEASE_SHA256_LINUX_X64"
     end
   end

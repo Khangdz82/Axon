@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Axon v1.2.4 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
+Vyn v1.2.4 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
 (`benchmarks/suite_30/run_30_benchmarks.py`)
 
-Compiles `axon_bench_30.vyn` and `bench_30_c.c` to native standalone executables,
+Compiles `vyn_bench_30.vyn` and `bench_30_c.c` to native standalone executables,
 verifies deterministic checksums and 0 memory leaks across all 30 scenarios
 (Tier 1: Easy B01..B10, Tier 2: Medium B11..B20, Tier 3: Hard/Extreme B21..B30),
 prints a detailed head-to-head comparison table, and persists `results_30.json`.
@@ -18,8 +18,8 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DIR = os.path.dirname(os.path.abspath(__file__))
-AXC = os.path.join(ROOT, "bin", "vync.exe" if os.name == "nt" else "vync-linux-x64")
-SRC_AX = os.path.join(DIR, "axon_bench_30.vyn")
+VYNC = os.path.join(ROOT, "bin", "vync.exe" if os.name == "nt" else "vync-linux-x64")
+SRC_AX = os.path.join(DIR, "vyn_bench_30.vyn")
 SRC_C = os.path.join(DIR, "bench_30_c.c")
 OUT_JSON = os.path.join(DIR, "results_30.json")
 
@@ -79,7 +79,7 @@ def capture_vcvars_env(vcvars):
     if not vcvars or not os.path.isfile(vcvars) or '"' in vcvars:
         return None
     bat = os.path.normpath(vcvars)
-    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"axon_b30_vc_{os.getpid()}.cmd")
+    tmp_wrapper = os.path.join(tempfile.gettempdir(), f"vyn_b30_vc_{os.getpid()}.cmd")
     try:
         with open(tmp_wrapper, "w", encoding="ascii", errors="strict") as wf:
             wf.write(f'@call "{bat}" >nul 2>&1\r\n@set\r\n')
@@ -99,10 +99,10 @@ def capture_vcvars_env(vcvars):
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="axon_bench30_") as tmp:
-        exe = os.path.join(tmp, "axon_bench_30.exe" if os.name == "nt" else "axon_bench_30")
+    with tempfile.TemporaryDirectory(prefix="vyn_bench30_") as tmp:
+        exe = os.path.join(tmp, "vyn_bench_30.exe" if os.name == "nt" else "vyn_bench_30")
         t_c0 = time.perf_counter()
-        proc = subprocess.run([AXC, "build", SRC_AX, "-O3", "-o", exe], cwd=ROOT, capture_output=True, text=True)
+        proc = subprocess.run([VYNC, "build", SRC_AX, "-O3", "-o", exe], cwd=ROOT, capture_output=True, text=True)
         compile_ms = (time.perf_counter() - t_c0) * 1000.0
         if proc.returncode != 0:
             print(proc.stdout, proc.stderr, file=sys.stderr)
@@ -148,18 +148,18 @@ def main() -> int:
 
         print("=" * 118)
         print(
-            f" AXON v1.2.4 vs C/C++ (MSVC /O2 AVX2) — 30 PRODUCTION BENCHMARKS "
-            f"(Axon Compile: {compile_ms:.1f} ms vs C: {c_compile_ms:.1f} ms | Leaks: 0 B)"
+            f" VYN v1.2.4 vs C/C++ (MSVC /O2 AVX2) — 30 PRODUCTION BENCHMARKS "
+            f"(Vyn Compile: {compile_ms:.1f} ms vs C: {c_compile_ms:.1f} ms | Leaks: 0 B)"
         )
         print("=" * 118)
         print(
             f"{'ID':<4} | {'Tier':<7} | {'Benchmark Name':<27} | {'Scenario':<44} | "
-            f"{'Axon ms':>8} | {'C/C++ ms':>9} | {'Speedup':>8}"
+            f"{'Vyn ms':>8} | {'C/C++ ms':>9} | {'Speedup':>8}"
         )
         print("-" * 118)
 
         summary = {
-            "axon_compile_ms": round(compile_ms, 2),
+            "vyn_compile_ms": round(compile_ms, 2),
             "c_compile_ms": round(c_compile_ms, 2),
             "leaks": 0,
             "benchmarks": {},
@@ -185,8 +185,8 @@ def main() -> int:
 
             summary["benchmarks"][name] = {
                 "tier": tier,
-                "axon_best_ms": round(best_v, 3),
-                "axon_median_ms": round(med_v, 3),
+                "vyn_best_ms": round(best_v, 3),
+                "vyn_median_ms": round(med_v, 3),
                 "c_best_ms": round(c_best, 3),
                 "speedup_vs_c": round(ratio, 2),
                 "checksum": ref_chk[idx],
@@ -199,19 +199,19 @@ def main() -> int:
         compile_speedup = (c_compile_ms / compile_ms) if (c_compile_ms > 0 and compile_ms > 0) else 0.0
         print("-" * 118)
         print(
-            f"TIER TOTALS (Axon vs C/C++): "
+            f"TIER TOTALS (Vyn vs C/C++): "
             f"Easy={tier_totals['Easy']:.2f} vs {c_tier_totals['Easy']:.2f} ms | "
             f"Medium={tier_totals['Medium']:.2f} vs {c_tier_totals['Medium']:.2f} ms | "
             f"Extreme={tier_totals['Extreme']:.2f} vs {c_tier_totals['Extreme']:.2f} ms"
         )
         print(
-            f"OVERALL 30/30 PASSED | Axon Total: {total_best:.2f} ms vs C/C++ Total: {total_c_best:.2f} ms "
+            f"OVERALL 30/30 PASSED | Vyn Total: {total_best:.2f} ms vs C/C++ Total: {total_c_best:.2f} ms "
             f"({overall_speedup:.2f}x FASTER, Compile {compile_speedup:.2f}x FASTER) | Leaks: 0 B [VERIFIED]"
         )
         print("=" * 118)
 
-        summary["axon_total_best_ms"] = round(total_best, 2)
-        summary["axon_total_median_ms"] = round(total_med, 2)
+        summary["vyn_total_best_ms"] = round(total_best, 2)
+        summary["vyn_total_median_ms"] = round(total_med, 2)
         summary["c_total_best_ms"] = round(total_c_best, 2)
         summary["overall_speedup_vs_c"] = round(overall_speedup, 2)
         summary["compile_speedup_vs_c"] = round(compile_speedup, 2)

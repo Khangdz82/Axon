@@ -2,12 +2,12 @@
 # Vyn Self-Hosted Multi-OS Native Toolchain Installer (Linux & macOS)
 # Usage:
 #   Local checkout : ./install.sh --local
-#   Release install: curl -fsSL https://raw.githubusercontent.com/Khangdz82/Axon/master/install.sh -o install.sh && sh install.sh
+#   Release install: curl -fsSL https://raw.githubusercontent.com/Khangdz82/Vyn/master/install.sh -o install.sh && sh install.sh
 #   Uninstall      : ./install.sh --uninstall
 set -euo pipefail
 
 VYN_VERSION="${VYN_VERSION:-1.2.4}"
-VYN_REPO="${VYN_REPO:-Khangdz82/Axon}"
+VYN_REPO="${VYN_REPO:-Khangdz82/Vyn}"
 VYN_ROOT="${VYN_HOME:-${HOME}/.vyn}"
 INSTALL_BIN="${VYN_ROOT}/bin"
 INSTALL_STD="${VYN_ROOT}/std"

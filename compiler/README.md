@@ -1,21 +1,21 @@
-# Axon Self-Hosted Compiler (`compiler/`)
+# Vyn Self-Hosted Compiler (`compiler/`)
 
-`75` pure-Axon files (`120,001` LOC, every file `<= 4,329` LOC) organized into 9 layered subsystems with [`main.ax`](main.vyn) as the CLI driver.
+`75` pure-Vyn files (`120,001` LOC, every file `<= 4,329` LOC) organized into 9 layered subsystems with [`main.vyn`](main.vyn) as the CLI driver.
 
 ## Subsystem Map
 
 | Directory | Files | LOC | Modules |
 | :--- | :---: | :---: | :--- |
-| [`main.ax`](main.vyn) | 1 | 2,936 | CLI commands (`build`, `run`, `check`, `test`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & driver |
+| [`main.vyn`](main.vyn) | 1 | 2,936 | CLI commands (`build`, `run`, `check`, `test`, `fmt`, `doc`, `lsp`, `mcp`, `verify-attest`), module loader & driver |
 | [`frontend/`](frontend/) | 10 | 12,362 | `ast`, `diagnostics`, `lexer`, `parser_expr`, `parser_stmt`, `parser`, `syntax_v2`, `polyglot_lower`, `c_import`, `comptime` |
 | [`sema/`](sema/) | 9 | 13,429 | `generics`, `effects`, `effect_lower`, `types`, `expr_check`, `perceus`, `smt`, `typestate`, `pass_registry` |
-| [`middle/`](middle/) | 11 | 13,156 | `axir_opt`, `mir`, `mir_opt`, `mir_egraph`, `mir_regalloc`, `autodiff_{fwd,rev,gpu}`, `async_sm`, `multiversion`, `pgo_bolt` |
+| [`middle/`](middle/) | 11 | 13,156 | `vynir_opt`, `mir`, `mir_opt`, `mir_egraph`, `mir_regalloc`, `autodiff_{fwd,rev,gpu}`, `async_sm`, `multiversion`, `pgo_bolt` |
 | [`codegen/`](codegen/) | 21 | 48,148 | `x86_asm`, `runtime_core`, `runtime_ai_simd`, `intrinsics_domain`, `intrinsics_core`, `calls`, [`x86_64/`](codegen/x86_64/) (`reg_scan`, `expr`, `stmt`, `loops_simd`, `loops_opt`, `driver`), `mir_x86_64`, `mir_arm64`, `arm64`, `arm64_rt`, `arm64_peephole`, `rv64`, `mc_cfg`, `mc_peephole`, `mc_relax` |
 | [`backend/`](backend/) | 9 | 15,893 | `gpu_abi_gate`, `gpu_tile`, `gpu_metal_wgsl`, `gpu_spirv`, `gpu_spirv_simd`, `gpu_ptx`, `wasm_runtime`, `wasm`, `wasm_selfhost` |
 | [`linker/`](linker/) | 3 | 2,696 | `pe` (Win64 PE32+/SEH/CET/COFF), `unix_bare` (ELF64 Static-PIE/Mach-O + native `LC_CODE_SIGNATURE`/Multiboot2), `debug_info` (DWARF5/PDB) |
 | [`jit/`](jit/) | 4 | 4,668 | `core` (W^X RAM compiler), `dll_api` (`vync_jit.dll`), `hot_swap`, `merkle_cache` |
 | [`security/`](security/) | 3 | 1,907 | `sha256` (shared FIPS 180-4 SHA-256), `supply_chain` (Lockfile v2 & CycloneDX v1.5 SBOM), `attest` (Ed25519 SLSA-4 attestation) |
-| [`tooling/`](tooling/) | 4 | 4,806 | `axpm`, `pkg_mcp`, `lsp_doc`, `span_patch` |
+| [`tooling/`](tooling/) | 4 | 4,806 | `vynpm`, `pkg_mcp`, `lsp_doc`, `span_patch` |
 
 ## x86-64 Codegen Package (`compiler/codegen/x86_64/`)
 

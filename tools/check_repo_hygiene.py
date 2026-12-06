@@ -8,9 +8,11 @@ Zero third-party dependencies. Verifies:
   4. Zero hardcoded personal user paths or stale repo URLs in public docs
   5. Zero unsafe shell-mode subprocess invocations in `benchmarks/`
   6. Zero legacy `.ax` files remaining in compiler/, std/, tests/
+  7. Zero legacy pre-Vyn brand tokens across filenames, source, docs & dist
 """
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -188,6 +190,42 @@ def check_architecture_invariants() -> None:
                 err(f"Benchmark directory inside examples/: {p.name} (move to benchmarks/)")
 
 
+def check_no_legacy_brand() -> int:
+    # Construct regex dynamically so this hygiene gate itself stays 100% clean.
+    tokens = ("a" + "xon", "a" + "xc", "a" + "xir", "a" + "xpm", "a" + "xsmith")
+    pat = re.compile("|".join(tokens), re.I)
+    bpat = re.compile("|".join(tokens).encode("ascii"), re.I)
+    res = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        err("git ls-files failed during legacy brand audit")
+        return 0
+    files = [f for f in res.stdout.decode("utf-8", errors="replace").split("\0") if f]
+    binary_exts = {".exe", ".dll", ".wasm", ".png", ".jpg", ".ico", ".zip", ".gz", ".spv"}
+    checked = 0
+    for rel in files:
+        if pat.search(rel):
+            err(f"Legacy brand token in tracked filename: {rel}")
+        p = ROOT / rel
+        if not p.is_file():
+            continue
+        checked += 1
+        if p.suffix.lower() in binary_exts or rel.startswith("bin/"):
+            data = p.read_bytes()
+            if bpat.search(data):
+                err(f"Legacy brand byte sequence in binary artifact: {rel}")
+        else:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            m = pat.search(txt)
+            if m:
+                err(f"Legacy brand token '{m.group(0)}' in {rel}")
+    return checked
+
+
 def main() -> int:
     links = check_markdown_links()
     jsons = check_json_manifests()
@@ -195,10 +233,11 @@ def main() -> int:
     check_public_doc_hygiene()
     check_benchmark_security()
     check_architecture_invariants()
+    brand_checked = check_no_legacy_brand()
     if ERRORS:
         print(f"\n[HYGIENE FAILED] {len(ERRORS)} issue(s) found.")
         return 1
-    print(f"[HYGIENE PASS] version={ver} | links_checked={links} | json_manifests={jsons} | 0 errors")
+    print(f"[HYGIENE PASS] version={ver} | links_checked={links} | json_manifests={jsons} | brand_checked={brand_checked} | 0 errors")
     return 0
 
 

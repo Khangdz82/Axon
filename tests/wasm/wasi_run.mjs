@@ -39,11 +39,11 @@ for (const f of files) {
     ? new WebAssembly.Memory({ initial: 16, maximum: 4096, shared: true })
     : null;
   const env = {
-    axon_log: (p, l) => {
+    vyn_log: (p, l) => {
       if (mem) process.stdout.write(td.decode(new Uint8Array(mem.buffer, p >>> 0, l >>> 0).slice()));
     },
-    axon_clock_ns: () => process.hrtime.bigint(),
-    axon_random_get: (p, l) => {
+    vyn_clock_ns: () => process.hrtime.bigint(),
+    vyn_random_get: (p, l) => {
       if (!mem) return 1;
       const tmp = new Uint8Array(l >>> 0);
       globalThis.crypto.getRandomValues(tmp);

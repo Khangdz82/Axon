@@ -1,6 +1,6 @@
-# Axon Documentation Index (`v1.2.4`)
+# Vyn Documentation Index (`v1.2.4`)
 
-Canonical engineering documentation for the Axon programming language (`.ax`), self-hosted 9-subsystem compiler ([`compiler/`](../compiler/README.md)), and pure-Axon standard library ([`std/`](../std/README.md)).
+Canonical engineering documentation for the Vyn programming language (`.vyn`), self-hosted 9-subsystem compiler ([`compiler/`](../compiler/README.md)), and pure-Vyn standard library ([`std/`](../std/README.md)).
 
 ## Architecture & Language Specification
 
@@ -16,21 +16,21 @@ Canonical engineering documentation for the Axon programming language (`.ax`), s
 
 | Document | Audience | Description |
 | :--- | :--- | :--- |
-| [`guides/LEARN_AXON_EN.md`](guides/LEARN_AXON_EN.md) | Developers (English) | Comprehensive language tutorial covering Flow Syntax, types, Perceus 0-GC, and systems workflows |
-| [`guides/LEARN_AXON_VI.md`](guides/LEARN_AXON_VI.md) | Developers (Vietnamese) | Full Vietnamese Axon language curriculum |
-| [`guides/LEARN_AXON_HUMAN.md`](guides/LEARN_AXON_HUMAN.md) | Developers | Concise developer handbook from scripts to native apps |
+| [`guides/LEARN_VYN_EN.md`](guides/LEARN_VYN_EN.md) | Developers (English) | Comprehensive language tutorial covering Flow Syntax, types, Perceus 0-GC, and systems workflows |
+| [`guides/LEARN_VYN_VI.md`](guides/LEARN_VYN_VI.md) | Developers (Vietnamese) | Full Vietnamese Vyn language curriculum |
+| [`guides/LEARN_VYN_HUMAN.md`](guides/LEARN_VYN_HUMAN.md) | Developers | Concise developer handbook from scripts to native apps |
 | [`guides/AGENT_MASTER_GUIDE.md`](guides/AGENT_MASTER_GUIDE.md) | AI Coding Agents | Module lookup matrix, error code dictionary, and grammar rules |
-| [`guides/AGENT_FULLSTACK_GUIDE.md`](guides/AGENT_FULLSTACK_GUIDE.md) | AI Coding Agents | End-to-end pure-Axon networking, TLS, database, gRPC, GUI, and FFI patterns |
+| [`guides/AGENT_FULLSTACK_GUIDE.md`](guides/AGENT_FULLSTACK_GUIDE.md) | AI Coding Agents | End-to-end pure-Vyn networking, TLS, database, gRPC, GUI, and FFI patterns |
 
 ## Standard Library & Domain Specs (`docs/specs/`)
 
 | Document | Scope | Description |
 | :--- | :--- | :--- |
-| [`STDLIB_ARCHITECTURE.md`](STDLIB_ARCHITECTURE.md) | `std/` (`229` modules) | Two-tier standard library architecture (`179` core `std/*.ax` + `50` `std/py/*.ax`) |
-| [`STDLIB_FULL_REFERENCE.md`](STDLIB_FULL_REFERENCE.md) | `std/*.ax` | Core standard library API index (run `axc doc std` for live source signatures) |
+| [`STDLIB_ARCHITECTURE.md`](STDLIB_ARCHITECTURE.md) | `std/` (`229` modules) | Two-tier standard library architecture (`179` core `std/*.vyn` + `50` `std/py/*.vyn`) |
+| [`STDLIB_FULL_REFERENCE.md`](STDLIB_FULL_REFERENCE.md) | `std/*.vyn` | Core standard library API index (run `vync doc std` for live source signatures) |
 | [`specs/COMPILER_SUBSYSTEMS.md`](specs/COMPILER_SUBSYSTEMS.md) | `compiler/` (`71` files) | SMT refinement types, reverse-mode autodiff, E-Graph MIR, GPU Tile-IR/Metal/WGSL, algebraic effects, PGO/BOLT, DWARF5/PDB & Ed25519 attestation |
-| [`specs/PY50_CATALOG.md`](specs/PY50_CATALOG.md) | `std/py/*.ax` (`50` modules) | Catalog of pure-Axon scientific, ML, serialization, and utility libraries |
-| [`specs/PY50_BENCHMARK_REPORT.md`](specs/PY50_BENCHMARK_REPORT.md) | `benchmarks/py50_bench/` | Live-measured PY50 pure-Axon vs Python 3.11 + C/C++/Cython parity and timing report |
+| [`specs/PY50_CATALOG.md`](specs/PY50_CATALOG.md) | `std/py/*.vyn` (`50` modules) | Catalog of pure-Vyn scientific, ML, serialization, and utility libraries |
+| [`specs/PY50_BENCHMARK_REPORT.md`](specs/PY50_BENCHMARK_REPORT.md) | `benchmarks/py50_bench/` | Live-measured PY50 pure-Vyn vs Python 3.11 + C/C++/Cython parity and timing report |
 | [`specs/SEMICONDUCTOR_IOT_AI_SPEC.md`](specs/SEMICONDUCTOR_IOT_AI_SPEC.md) | Hardware & AI | Bare-metal IoT, semiconductor register interfaces, NPU, and quantized inference specs |
 
 ## Benchmarks, Examples & Demos

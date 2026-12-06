@@ -1,4 +1,4 @@
-/* Real C Header parsed directly by Axon v7.0 @cImport with zero libclang */
+/* Real C Header parsed directly by Vyn v7.0 @cImport with zero libclang */
 #ifndef C_DEMO_HEADER_H
 #define C_DEMO_HEADER_H
 

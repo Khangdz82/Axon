@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Axon v1.0.0 Automated Compiler & Parser Continuous Stress Fuzzer
+Vyn v1.0.0 Automated Compiler & Parser Continuous Stress Fuzzer
 (tests/audit/parser_stress_fuzz.py)
 
-Generates 60+ adversarial, high-depth, extreme-size, and malformed Axon programs
-and feeds them to `axc check --json` to verify:
+Generates 60+ adversarial, high-depth, extreme-size, and malformed Vyn programs
+and feeds them to `vync check --json` to verify:
   1. ZERO crashes / SIGSEGV / stack overflow
   2. Sub-millisecond deterministic error recovery
   3. Structured JSON diagnostic output
@@ -16,16 +16,16 @@ import subprocess
 import json
 import time
 
-AXC = os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe")
+VYNC = os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe")
 TMP_FILE = ".fuzz_tmp_case.vyn"
 
-def run_axc_check(source_code: str):
+def run_vync_check(source_code: str):
     with open(TMP_FILE, "w", encoding="utf-8", errors="replace") as f:
         f.write(source_code)
     try:
         t0 = time.perf_counter_ns()
         p = subprocess.run(
-            [AXC, "check", TMP_FILE, "--json"],
+            [VYNC, "check", TMP_FILE, "--json"],
             capture_output=True,
             text=True,
             timeout=5.0
@@ -130,7 +130,7 @@ def test_cases():
 
 def main():
     print("=" * 70)
-    print("Axon v1.0.0 Continuous Compiler & Parser Stress Fuzzer")
+    print("Vyn v1.0.0 Continuous Compiler & Parser Stress Fuzzer")
     print("=" * 70)
 
     cases = test_cases()
@@ -138,10 +138,10 @@ def main():
     passed = 0
     failed = 0
 
-    print(f"[*] Running {total} adversarial stress test cases against axc check...")
+    print(f"[*] Running {total} adversarial stress test cases against vync check...")
 
     for idx, (name, src, expected_ok) in enumerate(cases, 1):
-        ok, res, el_us = run_axc_check(src)
+        ok, res, el_us = run_vync_check(src)
         if not ok:
             print(f"  [{idx:02d}/{total}] CRASH / BUG: {name} -> {res}")
             failed += 1

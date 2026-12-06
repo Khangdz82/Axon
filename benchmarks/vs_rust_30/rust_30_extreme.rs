@@ -1,5 +1,5 @@
 // Rust (`rustc -C opt-level=3 -C target-cpu=native`) — 30-Benchmark "Light to Impossible" Baseline
-// Exact 1-to-1 algorithmic, input, and checksum parity with `axon_30_extreme.ax`.
+// Exact 1-to-1 algorithmic, input, and checksum parity with `vyn_30_extreme.vyn`.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -123,7 +123,7 @@ fn b11_mem_find_4m(hay: &str) -> i64 {
     let mut pos = 0usize;
     let mut acc: i64 = 0;
     let mut hits: i64 = 0;
-    while let Some(rel) = hay[pos..].find("AXON_NEEDLE!") {
+    while let Some(rel) = hay[pos..].find("VYN_NEEDLE!") {
         let idx = pos + rel;
         acc = acc.wrapping_add(idx as i64);
         hits += 1;
@@ -659,7 +659,7 @@ fn main() {
     let mut hay_bytes = vec![b'a'; n4m];
     for k in 0..2000usize {
         let off = k * 2048 + 100;
-        hay_bytes[off..off + 12].copy_from_slice(b"AXON_NEEDLE!");
+        hay_bytes[off..off + 12].copy_from_slice(b"VYN_NEEDLE!");
     }
     let hay_str = String::from_utf8(hay_bytes).unwrap();
 

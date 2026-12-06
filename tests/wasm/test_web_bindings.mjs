@@ -61,7 +61,7 @@ assert(scalarApi.has_simd() === false, 'scalarApi.has_simd() should be false');
 assert(Math.abs(simdApi.add_f64(4.0, 2.0) - 11.0) < 1e-9, 'add_f64(4, 2) == 11');
 assert(simdApi.is_even(42) === true && simdApi.is_even(43) === false, 'is_even bool wrapper');
 assert(simdApi.tail_sum(200000, 0) === 20000100000n, 'tail_sum(200000, 0) O(1) stack');
-assert(simdApi.greet_upper('Axon Wasm 2.0') === 'HELLO, AXON WASM 2.0!', 'greet_upper string interop');
+assert(simdApi.greet_upper('Vyn Wasm 2.0') === 'HELLO, VYN WASM 2.0!', 'greet_upper string interop');
 
 const pA = simdApi.writeF32Array(new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]));
 const pB = simdApi.writeF32Array(new Float32Array([2, 2, 2, 2, 2, 2, 2, 2]));
@@ -93,8 +93,8 @@ function setupBench(api) {
   const f64B = new Float64Array(api.memory.buffer, Number(pdB), N_F64);
   for (let i = 0; i < N_F64; i++) { f64A[i] = (i % 17) * 0.5; f64B[i] = (i % 19) * 0.25; }
 
-  const s1 = 'Axon_WebAssembly_2_0_SIMD128_ZeroGC_'.repeat(64);
-  const s2 = 'Axon_WebAssembly_2_0_SIMD128_ZeroGC_'.repeat(64);
+  const s1 = 'Vyn_WebAssembly_2_0_SIMD128_ZeroGC_'.repeat(64);
+  const s2 = 'Vyn_WebAssembly_2_0_SIMD128_ZeroGC_'.repeat(64);
   return { pa, pb, N_F32, pma, pmb, pmc, M, pu8, N_U8, pdA, pdB, N_F64, s1, s2 };
 }
 

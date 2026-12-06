@@ -1,6 +1,6 @@
 # Lumina Desktop UI Coding Rules (Zero-Mistake Agent Contract)
 
-Apply these rules automatically whenever creating, editing, or fixing ANY desktop UI using `std::lumina` (`*.ax`). Read [`.agents/skills/lumina-ui/SKILL.md`](../skills/lumina-ui/SKILL.md) before coding.
+Apply these rules automatically whenever creating, editing, or fixing ANY desktop UI using `std::lumina` (`*.vyn`). Read [`.agents/skills/lumina-ui/SKILL.md`](../skills/lumina-ui/SKILL.md) before coding.
 
 1. **Use `lumina_workspace(...)`, NEVER hand-assemble raw shells:**
    - `lumina_workspace` guarantees canonical slot IDs (`#lm-nav`, `#lm-view`, `#lm-content`, `#lm-topbar-title`, `#lm-status-left`, `#lm-status-right`, `#lm-toasts`, `#lm-modal-slot`) + theme stylesheet + toast/modal mounts.
@@ -8,7 +8,7 @@ Apply these rules automatically whenever creating, editing, or fixing ANY deskto
    - Switch themes via `lumina_switch_theme(mut app, tid, picker_id, "theme", status_right)` (never replace a picker element with another wrapper sharing the same ID).
    - Show notifications via `lumina_toast(mut app, title, msg, variant)` and modals via `lumina_modal_show(mut app, title, body, footer)` — dismiss/close events are auto-handled inside `lumina_poll_event`.
 
-2. **ZERO hand-written `onclick="axon.invoke('...','...')"` strings:**
+2. **ZERO hand-written `onclick="vyn.invoke('...','...')"` strings:**
    - Pass clean shorthand `"cmd:arg"` (e.g. `"tab:1"`, `"toggle:gpu"`, `"slider:sl-vol"`, `"toast:Saved!"`) or `"cmd"` directly to ANY `lumina_*` interactive widget, or use `lumina_action(cmd, arg)` for dynamic strings containing `:`.
    - NEVER write raw JS function calls (`onclick="handleSave()"`) without a `<script>` definition — UI Doctor Detector #22 (`E_BAD_EVENT_HANDLER`) will reject them.
 
@@ -25,6 +25,6 @@ Apply these rules automatically whenever creating, editing, or fixing ANY deskto
    - Use `lumina_grid(cols, gap, children)` or `lumina_auto_grid(min_px, gap, children)` — they auto-collapse cleanly on narrow viewports.
    - Always sync sliders via `lumina_sync_slider(mut app, ev.arg)`.
 
-6. **Mandatory Pre-Ship Gate (`axc check` + `lumina_verify`):**
-   - Run `.\bin\axc.exe check <file.ax>` (`0` errors).
+6. **Mandatory Pre-Ship Gate (`vync check` + `lumina_verify`):**
+   - Run `.\bin\vync.exe check <file.vyn>` (`0` errors).
    - Verify `lumina_verify(mut app, true)` returns `true` (0 critical, 0 error across all 7 viewports `390..1920px` and all 22 detectors) on every major view before completing the task.

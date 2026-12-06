@@ -9,9 +9,9 @@
 
 ## Verification Evidence
 <!-- Paste verbatim verification outputs or check off applicable gates. -->
-- [ ] Pure Axon (`.ax`) policy respected for compiler & stdlib (no unapproved external runtime/build dependencies)
-- [ ] Static check passes: `axc check compiler/main.ax`
-- [ ] Negative compile gates pass: `tests/fail_compile/*.ax` (`147/147` rejected)
-- [ ] Positive test suite passes: `tests/pass/*.ax` static check & relevant runtime `@test` cases
+- [ ] Pure Vyn (`.vyn`) policy respected for compiler & stdlib (no unapproved external runtime/build dependencies)
+- [ ] Static check passes: `vync check compiler/main.vyn`
+- [ ] Negative compile gates pass: `tests/fail_compile/*.vyn` (`147/147` rejected)
+- [ ] Positive test suite passes: `tests/pass/*.vyn` static check & relevant runtime `@test` cases
 - [ ] **If `compiler/` changed:** 3-stage deterministic bootstrap verified (`SHA256(s2) == SHA256(s3)`), PE SEH audit (`0` S1), Alive2-lite & GPU/ABI gates verified
 - [ ] **If benchmarks/metrics changed:** Raw reproducible script output & exact commit hash attached
