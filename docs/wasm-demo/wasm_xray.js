@@ -1,4 +1,4 @@
-// Real W3C WebAssembly Binary X-Ray Parser (Sections, Imports/Exports, 0xFD SIMD128 & 0xFE Atomics Decoder)
+// Real W3C WebAssembly 3.0 Binary X-Ray Parser (Sections, Imports/Exports, 0xFD SIMD128 & Relaxed SIMD, 0x12/0x13 Tail Calls & 0xFE Atomics Decoder)
 const SECTION_NAMES = {
   0: "Custom",
   1: "Type",
@@ -43,11 +43,13 @@ const SIMD_OP_NAMES = {
   31: "f32x4.extract_lane",
   33: "f64x2.extract_lane",
   35: "i8x16.eq",
+  42: "i8x16.le_u",
+  44: "i8x16.ge_u",
   78: "v128.and",
   80: "v128.or",
   82: "v128.any_true",
-  99: "i8x16.bitmask",
-  100: "i8x16.all_true",
+  99: "i8x16.all_true",
+  100: "i8x16.bitmask",
   124: "i16x8.extadd_pairwise_i8x16_s",
   125: "i16x8.extadd_pairwise_i8x16_u",
   126: "i32x4.extadd_pairwise_i16x8_s",
@@ -64,6 +66,10 @@ const SIMD_OP_NAMES = {
   240: "f64x2.add",
   241: "f64x2.sub",
   242: "f64x2.mul",
+  256: "i8x16.relaxed_swizzle",
+  261: "f32x4.relaxed_madd",
+  263: "f64x2.relaxed_madd",
+  275: "i32x4.relaxed_dot_i8x16_i7x16_add_s",
 };
 
 const ATOMIC_OP_NAMES = {
@@ -101,7 +107,7 @@ function skipSleb(bytes, pos) {
   return pos;
 }
 
-function scanCodeBody(bytes, start, end, simdCounts, atomicCounts) {
+function scanCodeBody(bytes, start, end, simdCounts, atomicCounts, w3Stats) {
   // Skip local decls first
   let [locDecls, p] = readUleb(bytes, start);
   for (let i = 0; i < locDecls && p < end; i++) {
@@ -114,13 +120,15 @@ function scanCodeBody(bytes, start, end, simdCounts, atomicCounts) {
     insnCount++;
     if (op === 0x02 || op === 0x03 || op === 0x04) {
       p += 1; // blocktype (single byte in Axon)
-    } else if (op === 0x0C || op === 0x0D || op === 0x10 || (op >= 0x20 && op <= 0x24)) {
+    } else if (op === 0x0C || op === 0x0D || op === 0x10 || op === 0x12 || (op >= 0x20 && op <= 0x24)) {
+      if (op === 0x12) w3Stats.tailCalls++;
       [, p] = readUleb(bytes, p);
     } else if (op === 0x0E) {
       let n;
       [n, p] = readUleb(bytes, p);
       for (let i = 0; i <= n && p < end; i++) [, p] = readUleb(bytes, p);
-    } else if (op === 0x11 || (op >= 0x28 && op <= 0x3E)) {
+    } else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3E)) {
+      if (op === 0x13) w3Stats.tailCalls++;
       [, p] = readUleb(bytes, p);
       [, p] = readUleb(bytes, p);
     } else if (op === 0x3F || op === 0x40) {
@@ -141,9 +149,14 @@ function scanCodeBody(bytes, start, end, simdCounts, atomicCounts) {
       [sub, p] = readUleb(bytes, p);
       const name = SIMD_OP_NAMES[sub] || `simd.0x${sub.toString(16)}`;
       simdCounts[name] = (simdCounts[name] || 0) + 1;
-      if (sub <= 11) {
+      if (sub >= 256) w3Stats.relaxedSimd++;
+      if (sub <= 11 || sub === 92 || sub === 93) {
         [, p] = readUleb(bytes, p);
         [, p] = readUleb(bytes, p);
+      } else if (sub >= 84 && sub <= 91) {
+        [, p] = readUleb(bytes, p);
+        [, p] = readUleb(bytes, p);
+        p += 1;
       } else if (sub === 12 || sub === 13) {
         p += 16;
       } else if (sub >= 21 && sub <= 34) {
@@ -170,6 +183,7 @@ export function inspectWasmBinary(bytes, wasmModule) {
   const sections = [];
   const simdCounts = {};
   const atomicCounts = {};
+  const w3Stats = { relaxedSimd: 0, tailCalls: 0 };
   let funcCount = 0;
   let totalInsns = 0;
 
@@ -195,7 +209,7 @@ export function inspectWasmBinary(bytes, wasmModule) {
       for (let i = 0; i < funcCount && p < bodyEnd; i++) {
         let fsz;
         [fsz, p] = readUleb(bytes, p);
-        totalInsns += scanCodeBody(bytes, p, Math.min(p + fsz, bodyEnd), simdCounts, atomicCounts);
+        totalInsns += scanCodeBody(bytes, p, Math.min(p + fsz, bodyEnd), simdCounts, atomicCounts, w3Stats);
         p += fsz;
       }
     }
@@ -217,6 +231,8 @@ export function inspectWasmBinary(bytes, wasmModule) {
     exports,
     simdCounts,
     simdTotal,
+    relaxedSimdTotal: w3Stats.relaxedSimd,
+    tailCallTotal: w3Stats.tailCalls,
     atomicCounts,
     atomicTotal,
   };

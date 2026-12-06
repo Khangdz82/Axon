@@ -165,8 +165,16 @@ self.addEventListener("message", async (ev) => {
       self.postMessage({ id, ok, action, ms, text: msl });
       return;
     }
-    if (action === "run") {
-      const hex = axc.axc_wasm_compile_wasm_hex(src);
+    if (action === "wit") {
+      const wit = axc.axc_wasm_emit_wit(src);
+      const ms = (performance.now() - t0).toFixed(2);
+      const ok = wit.includes("package axon:");
+      self.postMessage({ id, ok, action, ms, text: wit });
+      return;
+    }
+    if (action === "run" || action === "run3") {
+      const useWasm3 = action === "run3" && typeof axc.axc_wasm_compile_wasm3_hex === "function";
+      const hex = useWasm3 ? axc.axc_wasm_compile_wasm3_hex(src) : axc.axc_wasm_compile_wasm_hex(src);
       const compileMs = (performance.now() - t0).toFixed(2);
       if (hex.startsWith("{\"ok\":false") || hex.startsWith("ERR:")) {
         self.postMessage({ id, ok: false, action, ms: compileMs, text: hex });
@@ -177,8 +185,8 @@ self.addEventListener("message", async (ev) => {
       const exec = await runCompiledWasm(bytes);
       const runMs = (performance.now() - t1).toFixed(2);
       const summary = [
-        `[axc.wasm] Compiled ${bytes.length} bytes of WebAssembly 2.0 in ${compileMs} ms`,
-        `[sandbox]  Executed main() -> exit=${exec.exitCode} in ${runMs} ms`,
+        `[axc.wasm v1.2.3] Compiled ${bytes.length} bytes of ${useWasm3 ? "WebAssembly 3.0 (-O3 Relaxed SIMD + Tail Calls)" : "WebAssembly 2.0 (-O2 SIMD128)"} in ${compileMs} ms`,
+        `[sandbox]         Executed main() -> exit=${exec.exitCode} in ${runMs} ms`,
         "--- stdout ---",
         exec.stdout || "(no output)",
       ].join("\n");

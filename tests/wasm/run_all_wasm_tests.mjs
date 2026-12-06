@@ -7,28 +7,42 @@ import { resolve, basename } from "node:path";
 import { cpus } from "node:os";
 
 const root = process.cwd();
-const axc = resolve(root, "bin/axc.exe");
+const axc = process.env.AXC_BIN ? resolve(root, process.env.AXC_BIN) : resolve(root, "bin/axc.exe");
 const tmpDir = resolve(root, "tests/wasm/_tmp_runner");
 const maxWorkers = Math.max(4, Math.min(cpus().length, 12));
 
-// Known native-host-only tests requiring OS DLLs (sqlite3/msvcrt/Direct2D/SharedMem), TCP sockets, or child `axc.exe` subprocesses
+// Known native-host-only tests requiring OS DLLs (sqlite3/msvcrt/Direct2D/DirectWrite/DXGI/SharedMem), Win32 COM/IOCP/GUI,
+// Linux direct syscall6, OS thread_spawn/GoSched, `@extern_callback` JIT, or x86-64 `@repr(std430)` CPU-GPU stack ABI
 const NATIVE_ONLY = new Set([
   "systems_multicore_par_iocp.ax",
+  "async_proactor_structured.ax",
   "ffi_cimport_dll.ax",
+  "com_interface_mock_perceus.ax",
+  "com_windows_dwrite_dxgi.ax",
   "tooling_lsp_repl.ax",
   "sec_audit_fixes.ax",
+  "sec_linux_syscall_sandbox.ax",
+  "sec_polyglot_hostile_audit.ax",
   "ui_web_fidelity_and_sec.ax",
+  "ui_ux_vn_scroll_caret_responsive_audit.ax",
   "sec_hostile_zero_trust.ax",
   "stdlib_python_ai_harness_hostile.ax",
   "sec_test_library_suite.ax",
   "stdlib_ds_math_auth_db_ir.ax",
+  "stdlib_polyglot_suite.ax",
+  "std_perf_sec_opt_round4.ax",
+  "std_perf_sec_opt_round5_sec.ax",
   "async_threading_socket_requests_hostile.ax",
   "frame_pure_blake2b_vram_cache.ax",
+  "frame_pure_hostile_stress.ax",
   "ffi_extern_callback_abi_audio.ax",
   "ui_fonts_3d_tex_aot_suite.ax",
   "sec_hardening_hostile_round4.ax",
   "ui_perf_fidelity_deep_sec_audit.ax",
   "jit_in_process_hot_reload.ax",
+  "jit_merkle_incr_hotswap.ax",
+  "gpu_std430_layout_parity.ax",
+  "gpu_unified_simd_math_f32_sroa.ax",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {
@@ -94,6 +108,7 @@ try {
       },
     },
     { name: "04_wasm32_threads + SharedArrayBuffer", run: () => execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_wasm_threads.mjs"], 45000) },
+    { name: "05_wasm30_supercharged (Wasm 3.0 + WIT + axc.wasm)", run: () => execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_wasm30_features.mjs"], 60000) },
   ];
 
   // Phase 2: All portable tests/pass/*.ax (build + WebAssembly.validate + WASI execute!)

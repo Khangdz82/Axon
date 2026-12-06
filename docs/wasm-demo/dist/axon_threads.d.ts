@@ -1,4 +1,14 @@
-// Auto-generated TypeScript declarations by Axon v1.2.2 (`--emit-js`)
+// Auto-generated TypeScript declarations by Axon v1.2.3 (`--emit-js` — WebAssembly 3.0)
+
+export interface WasmFeatureSupport {
+  simd128: boolean;
+  relaxedSimd: boolean;
+  tailCall: boolean;
+  memory64: boolean;
+  threads: boolean;
+}
+
+export function detectWasmFeatures(): WasmFeatureSupport;
 
 export interface AxonWasmOptions {
   memory?: WebAssembly.Memory;
@@ -22,6 +32,14 @@ export interface AxonWasmModule {
   readBytes(ptr: bigint | number, len: number): Uint8Array;
   writeF32Array(arr: ArrayLike<number>): bigint;
   readF32Array(ptr: bigint | number, len: number): Float32Array;
+  writeF64Array(arr: ArrayLike<number>): bigint;
+  readF64Array(ptr: bigint | number, len: number): Float64Array;
+  writeI32Array(arr: ArrayLike<number>): bigint;
+  readI32Array(ptr: bigint | number, len: number): Int32Array;
+  writeI64Array(arr: ArrayLike<bigint>): bigint;
+  readI64Array(ptr: bigint | number, len: number): BigInt64Array;
+  memoryBytes(): number;
+  memoryPages(): number;
   mt_mandelbrot_worksteal(fb: bigint | number, width: bigint | number, height: bigint | number, queue_ptr: bigint | number, stats_ptr: bigint | number, tile_h: bigint | number, cx: number, cy: number, scale: number, max_iter: bigint | number, worker_id: bigint | number, show_workers: bigint | number): bigint;
   mt_atomic_stress(counter_ptr: bigint | number, iters: bigint | number, alloc_cycles: bigint | number, wid: bigint | number): bigint;
   mt_atomic_load_at(ptr: bigint | number, idx: bigint | number): bigint;
