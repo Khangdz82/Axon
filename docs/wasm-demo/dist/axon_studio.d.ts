@@ -40,7 +40,10 @@ export interface AxonWasmModule {
   readI64Array(ptr: bigint | number, len: number): BigInt64Array;
   memoryBytes(): number;
   memoryPages(): number;
+  render_blackhole(fb: bigint | number, width: bigint | number, height: bigint | number, time_sec: number, yaw: number, pitch: number, pulse: number): bigint;
   render_raymarch(fb: bigint | number, width: bigint | number, height: bigint | number, time_sec: number, yaw: number, pitch: number, pulse: number, preset: bigint | number): bigint;
+  fluid_init(st: bigint | number, w: bigint | number, h: bigint | number): bigint;
+  fluid_step_render(fb: bigint | number, st: bigint | number, w: bigint | number, h: bigint | number, time_sec: number, mx: number, my: number, mdx: number, mdy: number, active: bigint | number, auto_jets: bigint | number): bigint;
   particles_init(px: bigint | number, py: bigint | number, vx: bigint | number, vy: bigint | number, count: bigint | number, width: bigint | number, height: bigint | number): bigint;
   particles_step_render(fb: bigint | number, width: bigint | number, height: bigint | number, px: bigint | number, py: bigint | number, vx: bigint | number, vy: bigint | number, count: bigint | number, mx: number, my: number, repel: bigint | number): bigint;
   get_simd_tier(): bigint;

@@ -6,10 +6,10 @@ $src = Join-Path $PSScriptRoot "src"
 $dist = Join-Path $PSScriptRoot "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
 
-& $axc build --target wasm32-web -O3 --wasm-3 --emit-js --emit-wit (Join-Path $src "axon_studio.ax") -o (Join-Path $dist "axon_studio.wasm")
-& $axc build --target wasm32-web -O2 --simd=scalar (Join-Path $src "axon_studio.ax") -o (Join-Path $dist "axon_studio_scalar.wasm")
-& $axc build --target wasm32-web -Os (Join-Path $src "axon_studio.ax") -o (Join-Path $dist "axon_studio_os.wasm")
-& $axc build --target wasm32-web -O3 --wasm-3 --wasm-threads --emit-js (Join-Path $src "axon_threads.ax") -o (Join-Path $dist "axon_threads.wasm")
-& $axc build --target wasm32-web -O3 --wasm-3 --emit-js --emit-wit (Join-Path $root "compiler\backend\wasm_selfhost.ax") -o (Join-Path $dist "axc.wasm")
+& $axc build --target wasm32-web -O3 --wasm-3 --emit-js --emit-wit (Join-Path $src "axon_studio.ax") -o (Join-Path $dist "axon_studio.wasm"); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $axc build --target wasm32-web -O2 --simd=scalar (Join-Path $src "axon_studio.ax") -o (Join-Path $dist "axon_studio_scalar.wasm"); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $axc build --target wasm32-web -Os (Join-Path $src "axon_studio.ax") -o (Join-Path $dist "axon_studio_os.wasm"); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $axc build --target wasm32-web -O3 --wasm-3 --wasm-threads --emit-js (Join-Path $src "axon_threads.ax") -o (Join-Path $dist "axon_threads.wasm"); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $axc build --target wasm32-web -O3 --wasm-3 --emit-js --emit-wit (Join-Path $root "compiler\backend\wasm_selfhost.ax") -o (Join-Path $dist "axc.wasm"); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize

@@ -121,14 +121,20 @@ function scanCodeBody(bytes, start, end, simdCounts, atomicCounts, w3Stats) {
     if (op === 0x02 || op === 0x03 || op === 0x04) {
       p += 1; // blocktype (single byte in Axon)
     } else if (op === 0x0C || op === 0x0D || op === 0x10 || op === 0x12 || (op >= 0x20 && op <= 0x24)) {
-      if (op === 0x12) w3Stats.tailCalls++;
+      if (op === 0x12) {
+        w3Stats.tailCalls++;
+        w3Stats.tailCounts["return_call"] = (w3Stats.tailCounts["return_call"] || 0) + 1;
+      }
       [, p] = readUleb(bytes, p);
     } else if (op === 0x0E) {
       let n;
       [n, p] = readUleb(bytes, p);
       for (let i = 0; i <= n && p < end; i++) [, p] = readUleb(bytes, p);
     } else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3E)) {
-      if (op === 0x13) w3Stats.tailCalls++;
+      if (op === 0x13) {
+        w3Stats.tailCalls++;
+        w3Stats.tailCounts["return_call_indirect"] = (w3Stats.tailCounts["return_call_indirect"] || 0) + 1;
+      }
       [, p] = readUleb(bytes, p);
       [, p] = readUleb(bytes, p);
     } else if (op === 0x3F || op === 0x40) {
@@ -149,7 +155,10 @@ function scanCodeBody(bytes, start, end, simdCounts, atomicCounts, w3Stats) {
       [sub, p] = readUleb(bytes, p);
       const name = SIMD_OP_NAMES[sub] || `simd.0x${sub.toString(16)}`;
       simdCounts[name] = (simdCounts[name] || 0) + 1;
-      if (sub >= 256) w3Stats.relaxedSimd++;
+      if (sub >= 256) {
+        w3Stats.relaxedSimd++;
+        w3Stats.relaxedCounts[name] = (w3Stats.relaxedCounts[name] || 0) + 1;
+      }
       if (sub <= 11 || sub === 92 || sub === 93) {
         [, p] = readUleb(bytes, p);
         [, p] = readUleb(bytes, p);
@@ -183,7 +192,7 @@ export function inspectWasmBinary(bytes, wasmModule) {
   const sections = [];
   const simdCounts = {};
   const atomicCounts = {};
-  const w3Stats = { relaxedSimd: 0, tailCalls: 0 };
+  const w3Stats = { relaxedSimd: 0, tailCalls: 0, relaxedCounts: {}, tailCounts: {} };
   let funcCount = 0;
   let totalInsns = 0;
 
@@ -232,7 +241,9 @@ export function inspectWasmBinary(bytes, wasmModule) {
     simdCounts,
     simdTotal,
     relaxedSimdTotal: w3Stats.relaxedSimd,
+    relaxedCounts: w3Stats.relaxedCounts,
     tailCallTotal: w3Stats.tailCalls,
+    tailCallCounts: w3Stats.tailCounts,
     atomicCounts,
     atomicTotal,
   };

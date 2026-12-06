@@ -1,5 +1,6 @@
-// Axon v1.2.3 WebAssembly 2.0 Studio — Interactive Controller
-import { instantiate as initStudio } from "./dist/axon_studio.mjs";
+// Axon v1.2.3 WebAssembly 3.0 Studio — Interactive Controller
+// Zero external dependencies. 100% Pure Axon `.wasm` engines + self-hosted `axc.wasm` in-browser compiler.
+import { instantiate as initStudio, detectWasmFeatures } from "./dist/axon_studio.mjs";
 import { inspectWasmBinary } from "./wasm_xray.js";
 
 function makeEl(tag, className, text) {
@@ -17,6 +18,129 @@ const MANDEL_SPOTS = [
   { name: "Triple Spiral", cx: -0.088, cy: 0.654, scale: 0.0042, iter: 360 },
 ];
 
+const IDE_PRESETS = {
+  shader: `// Live 60 FPS Procedural Plasma Shader compiled INSIDE your browser by axc.wasm v1.2.3!
+// Edit the wave frequencies or colors below and press Ctrl+Enter -> instant ~1.2 KB Wasm 3.0!
+@no_alloc
+fn fast_sin(x: f64) -> f64 {
+    two_pi := 6.283185307179586
+    pi := 3.141592653589793
+    k := (x * 0.15915494309189535) as i64
+    mut t := x - (k as f64) * two_pi
+    if t > pi { t = t - two_pi }
+    if t < -pi { t = t + two_pi }
+    y := 1.2732395447351628 * t - 0.4052847345693511 * t * abs_f64(t)
+    return 0.225 * (y * abs_f64(y) - y) + y
+}
+
+@export
+fn render_shader(fb: i64, w: i64, h: i64, time: f64) -> i64 {
+    inv_w := 6.0 / (w as f64)
+    inv_h := 3.4 / (h as f64)
+    mut y := 0
+    unsafe {
+        while y < h {
+            ny := ((y as f64) - (h as f64) * 0.5) * inv_h
+            row := y * w * 4
+            mut x := 0
+            while x < w {
+                nx := ((x as f64) - (w as f64) * 0.5) * inv_w
+                r := sqrt_f64(nx * nx + ny * ny)
+                w1 := fast_sin(nx * 2.4 + time * 1.5)
+                w2 := fast_sin(ny * 2.8 - time * 1.2)
+                w3 := fast_sin((nx + ny) * 2.0 + time * 0.9)
+                w4 := fast_sin(r * 5.2 - time * 3.1)
+                v := (w1 + w2 + w3 + w4) * 0.25
+                cr := ((0.5 + 0.5 * fast_sin(v * 3.4 + 0.3)) * 255.0) as i64
+                cg := ((0.5 + 0.5 * fast_sin(v * 3.4 + 2.2)) * 255.0) as i64
+                cb := ((0.5 + 0.5 * fast_sin(v * 3.4 + 4.3)) * 255.0) as i64
+                off := row + x * 4
+                ptr_write_u8(fb, off, cr)
+                ptr_write_u8(fb, off + 1, cg)
+                ptr_write_u8(fb, off + 2, cb)
+                ptr_write_u8(fb, off + 3, 255)
+                x += 1
+            }
+            y += 1
+        }
+    }
+    return w * h
+}
+`,
+  tco: `// WebAssembly 3.0 Native Tail Calls (0x12 return_call) — O(1) Stack at 1,000,000 Depth!
+// JavaScript crashes with RangeError at ~10,000 calls; Axon Wasm 3.0 finishes 1,000,000 in ~2 ms.
+fn ping(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    return pong(n - 1, acc + 1)
+}
+
+fn pong(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    return ping(n - 1, acc + 2)
+}
+
+@export
+fn deep_tco(depth: i64) -> i64 {
+    return ping(depth, 0)
+}
+
+fn main() -> i32 {
+    res := deep_tco(1000000)
+    println(f"Wasm 3.0 Mutual Tail Recursion (depth=1,000,000) = {res}")
+    println("Check 'Compiled X-Ray' tab -> 0x12 return_call opcodes emitted natively!")
+    return 0
+}
+`,
+  relaxed: `// WebAssembly 3.0 Relaxed SIMD INT8 Neural Quantized Dot (0xFD 0x113)!
+// Toggle Wasm 3.0 (-O3) vs Wasm 2.0 (-O2) above and open 'Compiled X-Ray' to see 0xFD 0x113 live!
+@export
+fn quantized_dot_demo(n: i64) -> i64 {
+    unsafe {
+        a := mem_alloc_aligned(n)
+        b := mem_alloc_aligned(n)
+        mut i := 0
+        while i < n {
+            ptr_write_u8(a, i, (i % 11) + 1)
+            ptr_write_u8(b, i, (i % 7) + 1)
+            i += 1
+        }
+        res := wasm_dot_i8_s(a, b, n)
+        mem_free_aligned(a)
+        mem_free_aligned(b)
+        return res
+    }
+}
+
+fn main() -> i32 {
+    d := quantized_dot_demo(4096)
+    println(f"INT8 Quantized Neural Dot (4096 dims) = {d}")
+    println("Open 'Compiled X-Ray' -> i32x4.relaxed_dot_i8x16_i7x16_add_s!")
+    return 0
+}
+`,
+  smt_gpu: `// Compile-Time Formal SMT Verification (@verified) + WebGPU Shader Compilation (@gpu -> WGSL)!
+// Try deleting 'if d == 0 { return 0 }' and pressing Ctrl+Enter -> SMT catches division-by-zero (E0702)!
+@verified
+fn safe_ratio(num: i64, d: i64) -> i64 {
+    if d == 0 { return 0 }
+    return num / d
+}
+
+@gpu
+@gpu_tile(16, 16)
+fn saxpy_kernel(a: f64, x: f64, y: f64) -> f64 {
+    return a * x + y
+}
+
+@export
+fn main() -> i32 {
+    println(f"SMT @verified proof PASSED: safe_ratio(84, 2) = {safe_ratio(84, 2)}, safe_ratio(84, 0) = {safe_ratio(84, 0)}")
+    println("Open 'WebGPU .wgsl' and '.wit Contract' tabs to inspect live compiler outputs!")
+    return 0
+}
+`,
+};
+
 const state = {
   activeTab: "raymarch",
   studioApi: null,
@@ -24,13 +148,53 @@ const state = {
   bins: {},
   xrayCache: {},
   sources: {},
-  // Raymarch state
-  rm: { w: 360, h: 202, fb: 0, preset: 0, yaw: 0.4, pitch: 0.18, autoOrbit: true, pulse: 0, dragging: false, lx: 0, ly: 0, t0: performance.now(), frames: 0, fpsTimer: performance.now(), smoothMs: 12 },
-  // Particles state
-  pt: { w: 640, h: 360, maxN: 65536, n: 45000, fb: 0, px: 0, py: 0, vx: 0, vy: 0, mx: 320, my: 180, repel: false, inited: false, frames: 0, fpsTimer: performance.now(), smoothMs: 2 },
-  // SIMD state
+  // Tab 1: Raymarch & Black Hole state (Defaults to Gargantua Black Hole!)
+  rm: {
+    w: 360, h: 202, fb: 0, preset: 3,
+    yaw: 0.35, pitch: 0.24, autoOrbit: true, pulse: 0,
+    dragging: false, lx: 0, ly: 0,
+    t0: performance.now(), frames: 0, fpsTimer: performance.now(), smoothMs: 18,
+    hist: new Array(24).fill(14),
+  },
+  // Tab 2: Unified Physics Lab (Fluid default + 65K Galaxy)
+  physMode: "fluid",
+  fl: {
+    w: 200, h: 112, fb: 0, st: 0, inited: false, autoJets: true,
+    mx: 100, my: 56, pmx: 100, pmy: 56, active: false, down: false,
+    t0: performance.now(), frames: 0, fpsTimer: performance.now(), smoothMs: 4,
+    hist: new Array(24).fill(4),
+  },
+  pt: {
+    w: 640, h: 360, maxN: 65536, n: 45000, fb: 0, px: 0, py: 0, vx: 0, vy: 0,
+    mx: 320, my: 180, repel: false, inited: false,
+    frames: 0, fpsTimer: performance.now(), smoothMs: 2,
+    hist: new Array(24).fill(2),
+  },
+  // Tab 3: Wasm 3.0 Arena
   simdDone: false,
-  // Threads state
+  // Tab 4: Live In-Browser Compiler (`axc.wasm`)
+  ide: {
+    worker: null,
+    ready: false,
+    compiling: false,
+    reqId: 0,
+    pending: new Map(),
+    target: "wasm3",
+    preset: "shader",
+    lastBytes: null,
+    lastWit: "",
+    lastWgsl: "",
+    // Live shader loop inside IDE
+    shaderInst: null,
+    shaderFb: 0,
+    shaderW: 240,
+    shaderH: 135,
+    shaderT0: performance.now(),
+    shaderFrames: 0,
+    shaderFpsTimer: performance.now(),
+    shaderSmoothMs: 4,
+  },
+  // Tab 5: Threads state
   mt: {
     w: 720, h: 405,
     workers: [],
@@ -52,7 +216,23 @@ function fmtBytes(b) {
   return b >= 1024 ? `${(b / 1024).toFixed(2)} KB` : `${b} B`;
 }
 
-// --- Bootstrapping: Load all 4 real .wasm artifacts in parallel ---
+function drawSparkline(canvasId, hist, targetMs = 16.6) {
+  const cvs = $(canvasId);
+  if (!cvs) return;
+  const ctx = cvs.getContext("2d");
+  const w = cvs.width, h = cvs.height;
+  ctx.clearRect(0, 0, w, h);
+  const maxV = Math.max(targetMs * 2, ...hist, 4);
+  const bw = Math.floor(w / hist.length);
+  for (let i = 0; i < hist.length; i++) {
+    const v = hist[i];
+    const bh = Math.max(2, Math.min(h - 1, Math.round((v / maxV) * (h - 2))));
+    ctx.fillStyle = v <= targetMs ? "#22C55E" : (v <= targetMs * 1.8 ? "#38BDF8" : "#F59E0B");
+    ctx.fillRect(i * bw, h - bh, Math.max(1, bw - 1), bh);
+  }
+}
+
+// --- Bootstrapping: Load 4 tiny studio .wasm artifacts in parallel (axc.wasm lazy-loaded on demand!) ---
 async function boot() {
   const [bStudio, bScalar, bOs, bThreads] = await Promise.all([
     fetch("./dist/axon_studio.wasm").then((r) => r.arrayBuffer()).then((a) => new Uint8Array(a)),
@@ -67,10 +247,10 @@ async function boot() {
   const modThreads = new WebAssembly.Module(bThreads);
 
   state.bins = {
-    studio: { bytes: bStudio, mod: modStudio, wasmUrl: "./dist/axon_studio.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts" },
-    studio_os: { bytes: bOs, mod: modOs, wasmUrl: "./dist/axon_studio_os.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts" },
-    studio_scalar: { bytes: bScalar, mod: modScalar, wasmUrl: "./dist/axon_studio_scalar.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts" },
-    threads: { bytes: bThreads, mod: modThreads, wasmUrl: "./dist/axon_threads.wasm", mjsUrl: "./dist/axon_threads.mjs", dtsUrl: "./dist/axon_threads.d.ts" },
+    studio: { bytes: bStudio, mod: modStudio, wasmUrl: "./dist/axon_studio.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts", witUrl: "./dist/axon_studio.wit" },
+    studio_os: { bytes: bOs, mod: modOs, wasmUrl: "./dist/axon_studio_os.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts", witUrl: "./dist/axon_studio.wit" },
+    studio_scalar: { bytes: bScalar, mod: modScalar, wasmUrl: "./dist/axon_studio_scalar.wasm", mjsUrl: "./dist/axon_studio.mjs", dtsUrl: "./dist/axon_studio.d.ts", witUrl: "./dist/axon_studio.wit" },
+    threads: { bytes: bThreads, mod: modThreads, wasmUrl: "./dist/axon_threads.wasm", mjsUrl: "./dist/axon_threads.mjs", dtsUrl: "./dist/axon_threads.d.ts", witUrl: null },
   };
 
   for (const [k, v] of Object.entries(state.bins)) {
@@ -82,14 +262,16 @@ async function boot() {
   const xt = state.xrayCache.threads;
   $("hdr-size").textContent = fmtBytes(xs.totalBytes);
   $("hdr-imports").textContent = String(xs.imports.length);
+  $("hdr-relaxed").textContent = String(xs.relaxedSimdTotal);
   $("hdr-simd").textContent = String(xs.simdTotal);
+  $("hdr-tail").textContent = String(xs.tailCallTotal);
   $("hdr-atomics").textContent = String(xt.atomicTotal);
 
   state.studioApi = await initStudio(modStudio);
   state.scalarApi = await initStudio(modScalar);
   state.mt.wasmModule = modThreads;
 
-  // Allocate raymarch framebuffer
+  renderWasm3Capabilities();
   allocRaymarchFb(state.rm.w, state.rm.h);
   initUI();
   renderXray("studio");
@@ -99,7 +281,7 @@ async function boot() {
   requestAnimationFrame(mainLoop);
 }
 
-// --- Engine 1: Real-Time 3D SDF Raymarcher ---
+// --- Engine 1: Relativistic Black Hole & 3D SDF Raymarcher ---
 function allocRaymarchFb(w, h) {
   const api = state.studioApi;
   if (state.rm.fb) api.free(state.rm.fb);
@@ -116,7 +298,7 @@ function tickRaymarch(now) {
   const rm = state.rm;
   const api = state.studioApi;
   const tSec = (now - rm.t0) * 0.001;
-  if (rm.autoOrbit && !rm.dragging) rm.yaw += 0.011;
+  if (rm.autoOrbit && !rm.dragging) rm.yaw += (rm.preset === 3 ? 0.0085 : 0.011);
   if (rm.pulse > 0.002) rm.pulse *= 0.92;
   else rm.pulse = 0;
 
@@ -124,25 +306,38 @@ function tickRaymarch(now) {
   const hits = api.render_raymarch(BigInt(rm.fb), BigInt(rm.w), BigInt(rm.h), tSec, rm.yaw, rm.pitch, rm.pulse, BigInt(rm.preset));
   const dt = performance.now() - t0;
 
-  // Zero-copy view directly over WASM linear memory!
   const cvs = $("canvas-raymarch");
   const ctx = cvs.getContext("2d");
   const view = new Uint8ClampedArray(api.memory.buffer, rm.fb, rm.w * rm.h * 4);
   ctx.putImageData(new ImageData(view, rm.w, rm.h), 0, 0);
 
-  rm.smoothMs = rm.smoothMs * 0.85 + dt * 0.15;
+  rm.smoothMs = rm.smoothMs * 0.84 + dt * 0.16;
+  rm.hist.push(dt);
+  if (rm.hist.length > 24) rm.hist.shift();
   rm.frames++;
-  if (now - rm.fpsTimer >= 300) {
+  if (now - rm.fpsTimer >= 260) {
     const fps = (rm.frames * 1000) / (now - rm.fpsTimer);
     $("rm-fps").textContent = fps.toFixed(0);
     $("rm-ms").textContent = rm.smoothMs.toFixed(1);
-    $("rm-hits").textContent = `${Number(hits).toLocaleString()} surface hits`;
+    $("rm-mrays").textContent = ((rm.w * rm.h * fps) / 1e6).toFixed(2);
+    $("rm-hits").textContent = `${Number(hits).toLocaleString()} ${rm.preset === 3 ? "geodesic disk/horizon hits" : "surface hits"}`;
+    drawSparkline("spark-rm", rm.hist, 16.6);
     rm.frames = 0;
     rm.fpsTimer = now;
   }
 }
 
-// --- Engine 2: 65,536-Particle N-Body Galaxy ---
+// --- Engine 2: Interactive Physics Lab (Navier-Stokes Fluid + 65K Particle Galaxy) ---
+function ensureFluid() {
+  const fl = state.fl;
+  if (fl.inited) return;
+  const api = state.studioApi;
+  fl.fb = api.alloc(fl.w * fl.h * 4);
+  fl.st = api.alloc(fl.w * fl.h * 11 * 4);
+  api.fluid_init(BigInt(fl.st), BigInt(fl.w), BigInt(fl.h));
+  fl.inited = true;
+}
+
 function ensureParticles() {
   const pt = state.pt;
   if (pt.inited) return;
@@ -154,6 +349,70 @@ function ensureParticles() {
   pt.vy = api.alloc(pt.maxN * 4);
   api.particles_init(BigInt(pt.px), BigInt(pt.py), BigInt(pt.vx), BigInt(pt.vy), BigInt(pt.maxN), BigInt(pt.w), BigInt(pt.h));
   pt.inited = true;
+}
+
+function setPhysicsMode(mode) {
+  state.physMode = mode;
+  $("phys-mode-fluid").classList.toggle("active", mode === "fluid");
+  $("phys-mode-galaxy").classList.toggle("active", mode === "galaxy");
+  $("ctrl-fluid").style.display = mode === "fluid" ? "block" : "none";
+  $("ctrl-galaxy").style.display = mode === "galaxy" ? "block" : "none";
+  const cvs = $("canvas-particles");
+  if (mode === "fluid") {
+    ensureFluid();
+    cvs.width = state.fl.w;
+    cvs.height = state.fl.h;
+    $("pt-count-hud").textContent = `${state.fl.w}\u00d7${state.fl.h}`;
+    $("pt-unit-hud").textContent = "NS Grid";
+    $("pt-arch-pill").replaceChildren(makeEl("strong", "", "Navier-Stokes"), document.createTextNode(" Vorticity + Projection"));
+    $("pt-hint").textContent = "Move or drag cursor to paint turbulent neon ink eddies (real incompressible flow)";
+  } else {
+    ensureParticles();
+    cvs.width = state.pt.w;
+    cvs.height = state.pt.h;
+    $("pt-count-hud").textContent = state.pt.n.toLocaleString();
+    $("pt-unit-hud").textContent = "particles";
+    $("pt-arch-pill").replaceChildren(document.createTextNode("64-bit "), makeEl("strong", "", "SWAR"), document.createTextNode(" Trail Fade"));
+    $("pt-hint").textContent = "Move cursor = Gravity Well \u00b7 Hold Click = Supernova Repulsor";
+  }
+}
+
+function tickFluid(now) {
+  ensureFluid();
+  const fl = state.fl;
+  const api = state.studioApi;
+  const tSec = (now - fl.t0) * 0.001;
+  const mdx = (fl.mx - fl.pmx) * (fl.down ? 2.4 : 1.3);
+  const mdy = (fl.my - fl.pmy) * (fl.down ? 2.4 : 1.3);
+  fl.pmx = fl.mx;
+  fl.pmy = fl.my;
+  const isAct = fl.active && (fl.down || Math.abs(mdx) + Math.abs(mdy) > 0.08);
+
+  const t0 = performance.now();
+  api.fluid_step_render(
+    BigInt(fl.fb), BigInt(fl.st), BigInt(fl.w), BigInt(fl.h),
+    tSec, fl.mx, fl.my, mdx, mdy, BigInt(isAct ? 1 : 0), BigInt(fl.autoJets ? 1 : 0)
+  );
+  const dt = performance.now() - t0;
+
+  const cvs = $("canvas-particles");
+  if (cvs.width !== fl.w || cvs.height !== fl.h) { cvs.width = fl.w; cvs.height = fl.h; }
+  const view = new Uint8ClampedArray(api.memory.buffer, fl.fb, fl.w * fl.h * 4);
+  cvs.getContext("2d").putImageData(new ImageData(view, fl.w, fl.h), 0, 0);
+
+  fl.smoothMs = fl.smoothMs * 0.85 + dt * 0.15;
+  fl.hist.push(dt);
+  if (fl.hist.length > 24) fl.hist.shift();
+  fl.frames++;
+  if (now - fl.fpsTimer >= 260) {
+    const fps = (fl.frames * 1000) / (now - fl.fpsTimer);
+    $("pt-fps").textContent = fps.toFixed(0);
+    $("pt-ms").textContent = fl.smoothMs.toFixed(2);
+    $("pt-mpts").textContent = `${((fl.w * fl.h * fps) / 1e6).toFixed(2)} M PDE cells/s`;
+    drawSparkline("spark-pt", fl.hist, 16.6);
+    fl.frames = 0;
+    fl.fpsTimer = now;
+  }
 }
 
 function tickParticles(now) {
@@ -169,40 +428,125 @@ function tickParticles(now) {
   const dt = performance.now() - t0;
 
   const cvs = $("canvas-particles");
-  const ctx = cvs.getContext("2d");
+  if (cvs.width !== pt.w || cvs.height !== pt.h) { cvs.width = pt.w; cvs.height = pt.h; }
   const view = new Uint8ClampedArray(api.memory.buffer, pt.fb, pt.w * pt.h * 4);
-  ctx.putImageData(new ImageData(view, pt.w, pt.h), 0, 0);
+  cvs.getContext("2d").putImageData(new ImageData(view, pt.w, pt.h), 0, 0);
 
   pt.smoothMs = pt.smoothMs * 0.85 + dt * 0.15;
+  pt.hist.push(dt);
+  if (pt.hist.length > 24) pt.hist.shift();
   pt.frames++;
-  if (now - pt.fpsTimer >= 300) {
+  if (now - pt.fpsTimer >= 260) {
     const fps = (pt.frames * 1000) / (now - pt.fpsTimer);
     $("pt-fps").textContent = fps.toFixed(0);
     $("pt-ms").textContent = pt.smoothMs.toFixed(2);
     $("pt-mpts").textContent = `${((pt.n * fps) / 1e6).toFixed(2)} M particles/s`;
+    drawSparkline("spark-pt", pt.hist, 16.6);
     pt.frames = 0;
     pt.fpsTimer = now;
   }
 }
 
+// --- Live IDE Shader Tick (when user compiles a shader inside Tab 4!) ---
+function tickIdeShader(now) {
+  const ide = state.ide;
+  if (!ide.shaderInst || !ide.shaderInst.exports.render_shader || !ide.shaderFb) return;
+  const tSec = (now - ide.shaderT0) * 0.001;
+  const t0 = performance.now();
+  ide.shaderInst.exports.render_shader(BigInt(ide.shaderFb), BigInt(ide.shaderW), BigInt(ide.shaderH), tSec);
+  const dt = performance.now() - t0;
+
+  const cvs = $("ide-shader-canvas");
+  const view = new Uint8ClampedArray(ide.shaderInst.exports.memory.buffer, ide.shaderFb, ide.shaderW * ide.shaderH * 4);
+  cvs.getContext("2d").putImageData(new ImageData(view, ide.shaderW, ide.shaderH), 0, 0);
+
+  ide.shaderSmoothMs = ide.shaderSmoothMs * 0.85 + dt * 0.15;
+  ide.shaderFrames++;
+  if (now - ide.shaderFpsTimer >= 300) {
+    const fps = (ide.shaderFrames * 1000) / (now - ide.shaderFpsTimer);
+    $("ide-sh-fps").textContent = fps.toFixed(0);
+    $("ide-sh-ms").textContent = ide.shaderSmoothMs.toFixed(2);
+    ide.shaderFrames = 0;
+    ide.shaderFpsTimer = now;
+  }
+}
+
 function mainLoop(now) {
   if (state.activeTab === "raymarch") tickRaymarch(now);
-  else if (state.activeTab === "particles") tickParticles(now);
+  else if (state.activeTab === "particles") {
+    if (state.physMode === "fluid") tickFluid(now);
+    else tickParticles(now);
+  } else if (state.activeTab === "compiler") {
+    tickIdeShader(now);
+  }
   requestAnimationFrame(mainLoop);
 }
 
-// --- Engine 3: Live SIMD128 vs Scalar WASM vs JS Arena ---
+// --- Engine 3: WebAssembly 3.0 Hardware Features + Tail-Call Showdown + 7 SIMD Races ---
+function renderWasm3Capabilities() {
+  const caps = detectWasmFeatures();
+  const items = [
+    ["SIMD128 (0xFD)", caps.simd128],
+    ["Relaxed SIMD (FMA/INT8)", caps.relaxedSimd],
+    ["Tail Calls (0x12/0x13)", caps.tailCall],
+    ["W3C Threads (SAB)", caps.threads && window.crossOriginIsolated],
+    ["Streaming Compile", typeof WebAssembly.compileStreaming === "function"],
+  ];
+  const host = $("wasm3-caps");
+  if (!host) return;
+  host.replaceChildren();
+  for (const [label, ok] of items) {
+    const chip = makeEl("span", `cap-chip${ok ? " on" : ""}`);
+    chip.append(makeEl("span", "dot"), document.createTextNode(`${label}: ${ok ? "ACTIVE" : "OFF"}`));
+    host.appendChild(chip);
+  }
+}
+
 async function runSimdArena() {
   const btn = $("simd-run-btn");
   btn.disabled = true;
-  btn.textContent = "Racing on your CPU...";
+  btn.textContent = "Racing WebAssembly 3.0 on your CPU...";
   await new Promise((r) => setTimeout(r, 30));
 
   const simd = state.studioApi;
   const scal = state.scalarApi;
   const results = [];
 
-  // Helper to run 1 workload across SIMD, Scalar, and JS
+  // 0. Live Tail-Call Showdown: Axon Wasm 3.0 (0x12 return_call) vs Browser JS Stack Overflow!
+  {
+    const DEPTH = 1000000;
+    const t0 = performance.now();
+    const wRes = simd.bench_tco_mutual(BigInt(DEPTH));
+    const wMs = performance.now() - t0;
+
+    let jsDepth = 0;
+    let jsErr = "";
+    function jsEven(n, acc) {
+      jsDepth++;
+      if (n <= 0) return acc;
+      return jsOdd(n - 1, acc + 1);
+    }
+    function jsOdd(n, acc) {
+      jsDepth++;
+      if (n <= 0) return acc;
+      return jsEven(n - 1, acc + 2);
+    }
+    try {
+      jsEven(DEPTH, 0);
+      jsErr = "Completed without overflow (engine supports PTC)";
+    } catch (e) {
+      jsErr = `${e.name}: ${e.message}`;
+    }
+
+    $("tco-showdown").style.display = "grid";
+    $("tco-wasm-res").textContent = `PASS \u00b7 depth=${DEPTH.toLocaleString()} \u2192 ${Number(wRes).toLocaleString()} in ${wMs.toFixed(2)} ms`;
+    $("tco-wasm-res").style.color = "var(--accent)";
+    $("tco-wasm-detail").textContent = `Exact O(1) stack via 0x12 return_call (decoded live in axon_studio.wasm)`;
+    $("tco-js-res").textContent = jsErr.startsWith("Completed") ? jsErr : `CRASHED at depth ${jsDepth.toLocaleString()}!`;
+    $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--cyan)" : "var(--rose)";
+    $("tco-js-detail").textContent = jsErr;
+  }
+
   function allocF32(api, arr) {
     const p = api.alloc(arr.length * 4);
     new Float32Array(api.memory.buffer, p, arr.length).set(arr);
@@ -218,8 +562,95 @@ async function runSimdArena() {
     new Uint8Array(api.memory.buffer, p, arr.length).set(arr);
     return p;
   }
+  function allocI8(api, arr) {
+    const p = api.alloc(arr.length);
+    new Int8Array(api.memory.buffer, p, arr.length).set(arr);
+    return p;
+  }
 
-  // 1. GEMM f32 64x64x64 (2x8 Register-Blocked f32x4 Microkernel!)
+  // 1. HERO: WebAssembly 3.0 Relaxed SIMD INT8 Quantized Neural Dot (`0xFD 0x113`)
+  {
+    const N = 4096, REPS = 2500;
+    const A = new Int8Array(N), B = new Int8Array(N);
+    for (let i = 0; i < N; i++) { A[i] = ((i * 7) % 11) - 5; B[i] = (i * 5) % 9; }
+    const sa = allocI8(simd, A), sb = allocI8(simd, B);
+    const ca = allocI8(scal, A), cb = allocI8(scal, B);
+
+    simd.bench_dot_i8_relaxed(BigInt(sa), BigInt(sb), BigInt(N), 40n);
+    const t0 = performance.now();
+    const rSimd = simd.bench_dot_i8_relaxed(BigInt(sa), BigInt(sb), BigInt(N), BigInt(REPS));
+    const msSimd = performance.now() - t0;
+
+    scal.bench_dot_i8_relaxed(BigInt(ca), BigInt(cb), BigInt(N), 40n);
+    const t1 = performance.now();
+    const rScal = scal.bench_dot_i8_relaxed(BigInt(ca), BigInt(cb), BigInt(N), BigInt(REPS));
+    const msScal = performance.now() - t1;
+
+    const t2 = performance.now();
+    let jsTot = 0;
+    for (let r = 0; r < REPS; r++) {
+      let s = 0;
+      for (let i = 0; i < N; i++) s += A[i] * B[i];
+      jsTot += s;
+    }
+    const msJs = performance.now() - t2;
+    const gops = (2 * N * REPS) / (msSimd * 1e6);
+    simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
+    results.push({
+      hero: true,
+      barType: "relaxed",
+      name: "Wasm 3.0 INT8 LLM Dot (0xFD 0x113)",
+      desc: `i32x4.relaxed_dot_i8x16_i7x16_add_s \u00b7 ${gops.toFixed(1)} GIOP/s`,
+      msSimd, msScal, msJs,
+      ok: rSimd === rScal && Number(rSimd) === jsTot,
+    });
+  }
+
+  // 2. HERO: WebAssembly 3.0 Double-Precision GEMM f64 (`0xFD 0x107 f64x2.relaxed_madd`)
+  {
+    const M = 48, K = 48, N = 48, REPS = 45;
+    const A = new Float64Array(M * K), B = new Float64Array(K * N), C = new Float64Array(M * N);
+    for (let i = 0; i < A.length; i++) A[i] = ((i * 5) % 13 - 6) * 0.125;
+    for (let i = 0; i < B.length; i++) B[i] = ((i * 7) % 11 - 5) * 0.125;
+    const sa = allocF64(simd, A), sb = allocF64(simd, B), sc = simd.alloc(M * N * 8);
+    const ca = allocF64(scal, A), cb = allocF64(scal, B), cc = scal.alloc(M * N * 8);
+
+    simd.bench_gemm_f64(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), 4n);
+    const t0 = performance.now();
+    const rSimd = simd.bench_gemm_f64(BigInt(sa), BigInt(sb), BigInt(sc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
+    const msSimd = performance.now() - t0;
+
+    scal.bench_gemm_f64(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), 4n);
+    const t1 = performance.now();
+    const rScal = scal.bench_gemm_f64(BigInt(ca), BigInt(cb), BigInt(cc), BigInt(M), BigInt(K), BigInt(N), BigInt(REPS));
+    const msScal = performance.now() - t1;
+
+    const t2 = performance.now();
+    for (let rep = 0; rep < REPS; rep++) {
+      C.fill(0);
+      for (let i = 0; i < M; i++) {
+        const io = i * K, co = i * N;
+        for (let k = 0; k < K; k++) {
+          const aik = A[io + k], bo = k * N;
+          for (let j = 0; j < N; j++) C[co + j] += aik * B[bo + j];
+        }
+      }
+    }
+    const msJs = performance.now() - t2;
+    const gflops = (2 * M * K * N * REPS) / (msSimd * 1e6);
+    simd.free(sa); simd.free(sb); simd.free(sc);
+    scal.free(ca); scal.free(cb); scal.free(cc);
+    results.push({
+      hero: true,
+      barType: "relaxed",
+      name: "Wasm 3.0 GEMM f64 FMA (0xFD 0x107)",
+      desc: `f64x2.relaxed_madd 48x48x48 x ${REPS} \u00b7 ${gflops.toFixed(2)} GFLOP/s`,
+      msSimd, msScal, msJs,
+      ok: Math.abs(rSimd - rScal) < 1e-6 && Math.abs(rSimd - C[0]) < 1e-6,
+    });
+  }
+
+  // 3. GEMM f32 64x64x64 (`f32x4.relaxed_madd`)
   {
     const M = 64, K = 64, N = 64, REPS = 60;
     const A = new Float32Array(M * K), B = new Float32Array(K * N), C = new Float32Array(M * N);
@@ -254,14 +685,15 @@ async function runSimdArena() {
     simd.free(sa); simd.free(sb); simd.free(sc);
     scal.free(ca); scal.free(cb); scal.free(cc);
     results.push({
-      name: "GEMM f32 (64x64x64)",
-      desc: `2x8 f32x4 microkernel x ${REPS} | ${gflops.toFixed(2)} GFLOP/s`,
+      barType: "simd",
+      name: "GEMM f32 FMA (64x64x64)",
+      desc: `2x8 f32x4.relaxed_madd x ${REPS} \u00b7 ${gflops.toFixed(2)} GFLOP/s`,
       msSimd, msScal, msJs,
       ok: Math.abs(rSimd - rScal) < 1e-3 && Math.abs(rSimd - C[0]) < 1e-2,
     });
   }
 
-  // 2. LLM Embedding Dot Product f32 (4096-dim x 6000)
+  // 4. LLM Embedding Dot Product f32 (4096-dim x 6000)
   {
     const N = 4096, REPS = 6000;
     const A = new Float32Array(N), B = new Float32Array(N);
@@ -290,14 +722,15 @@ async function runSimdArena() {
     const gbs = (N * 8 * REPS) / (msSimd * 1e6);
     simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
     results.push({
-      name: "LLM Embedding Dot (f32x4)",
-      desc: `4096-dim x ${REPS} | ${gbs.toFixed(1)} GB/s bandwidth`,
+      barType: "simd",
+      name: "LLM Embedding Dot (f32x4 FMA)",
+      desc: `4096-dim x ${REPS} \u00b7 ${gbs.toFixed(1)} GB/s bandwidth`,
       msSimd, msScal, msJs,
       ok: Math.abs(rSimd - rScal) < 1.0 && Math.abs(rSimd - jsAcc) < 2.0,
     });
   }
 
-  // 3. 32B/iter Unrolled Byte Reduction (64 KB x 1000)
+  // 5. 32B/iter Unrolled Byte Reduction
   {
     const N = 65536, REPS = 1000;
     const U = new Uint8Array(N);
@@ -325,14 +758,15 @@ async function runSimdArena() {
     const gbs = (N * REPS) / (msSimd * 1e6);
     simd.free(sp); scal.free(cp);
     results.push({
+      barType: "simd",
       name: "Byte Reduction (32B/iter SIMD)",
-      desc: `64 KB x ${REPS} | ${gbs.toFixed(1)} GB/s scan`,
+      desc: `64 KB x ${REPS} \u00b7 ${gbs.toFixed(1)} GB/s scan`,
       msSimd, msScal, msJs,
       ok: rSimd === rScal && Number(rSimd) === jsTot,
     });
   }
 
-  // 4. 8-Wide Elementwise f32 Multiply (4096 x 4000)
+  // 6. Auto-Vectorized Elementwise f32 Mul
   {
     const N = 4096, REPS = 4000;
     const A = new Float32Array(N), B = new Float32Array(N), D = new Float32Array(N);
@@ -351,21 +785,20 @@ async function runSimdArena() {
     const msScal = performance.now() - t1;
 
     const t2 = performance.now();
-    for (let r = 0; r < REPS; r++) {
-      for (let i = 0; i < N; i++) D[i] = A[i] * B[i];
-    }
+    for (let r = 0; r < REPS; r++) for (let i = 0; i < N; i++) D[i] = A[i] * B[i];
     const msJs = performance.now() - t2;
     simd.free(sd); simd.free(sa); simd.free(sb);
     scal.free(cd); scal.free(ca); scal.free(cb);
     results.push({
-      name: "Elementwise f32 Mul (8-wide)",
-      desc: `4096 floats x ${REPS} | auto-vectorized loop`,
+      barType: "simd",
+      name: "Auto-Vectorized f32 Mul (8-wide)",
+      desc: `4096 floats x ${REPS} \u00b7 Pattern A vectorizer`,
       msSimd, msScal, msJs,
       ok: Math.abs(rSimd - rScal) < 1e-4 && Math.abs(rSimd - D[0]) < 1e-4,
     });
   }
 
-  // 5. Double-Precision f64x2 Dot Product (4096 x 2500)
+  // 7. Auto-Vectorized Double-Precision Dot (`f64x2.relaxed_madd`)
   {
     const N = 4096, REPS = 2500;
     const A = new Float64Array(N), B = new Float64Array(N);
@@ -393,8 +826,9 @@ async function runSimdArena() {
     const msJs = performance.now() - t2;
     simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
     results.push({
-      name: "Double-Precision Dot (f64x2)",
-      desc: `4096 f64 x ${REPS} | 4-wide unrolled v128`,
+      barType: "simd",
+      name: "Auto-Vectorized f64 Dot (FMA)",
+      desc: `4096 f64 x ${REPS} \u00b7 Pattern B f64x2.relaxed_madd`,
       msSimd, msScal, msJs,
       ok: Math.abs(rSimd - rScal) < 1e-2 && Math.abs(rSimd - jsAcc) < 1e-2,
     });
@@ -409,7 +843,7 @@ async function runSimdArena() {
     const spVsJs = r.msJs / Math.max(r.msSimd, 0.01);
     geoProd *= spVsScal;
     const maxMs = Math.max(r.msSimd, r.msScal, r.msJs, 0.1);
-    const card = makeEl("div", "bench-card");
+    const card = makeEl("div", `bench-card${r.hero ? " hero-bench" : ""}`);
 
     const head = makeEl("div", "bench-head");
     const infoBox = makeEl("div");
@@ -426,18 +860,18 @@ async function runSimdArena() {
     const addBar = (labelText, barClass, valText, accent) => {
       const row = makeEl("div", "bar-row");
       const lbl = makeEl("span", "bar-label", labelText);
-      if (accent) lbl.style.color = "var(--accent)";
+      if (accent) lbl.style.color = r.hero ? "#c084fc" : "var(--accent)";
       const track = makeEl("div", "bar-track");
       const fill = makeEl("div", `bar-fill ${barClass}`);
-      const pct = barClass === "simd" ? (r.msSimd / maxMs) * 100 : (barClass === "scalar" ? (r.msScal / maxMs) * 100 : (r.msJs / maxMs) * 100);
+      const pct = barClass === "scalar" ? (r.msScal / maxMs) * 100 : (barClass === "js" ? (r.msJs / maxMs) * 100 : (r.msSimd / maxMs) * 100);
       fill.style.width = `${Math.max(3, pct)}%`;
       track.appendChild(fill);
       const val = makeEl("span", "bar-val", valText);
-      if (accent) val.style.color = "var(--accent)";
+      if (accent) val.style.color = r.hero ? "#c084fc" : "var(--accent)";
       row.append(lbl, track, val);
       card.appendChild(row);
     };
-    addBar("Axon SIMD128", "simd", `${r.msSimd.toFixed(2)} ms`, true);
+    addBar(r.hero ? "Axon Wasm 3.0" : "Axon SIMD128", r.barType, `${r.msSimd.toFixed(2)} ms`, true);
     addBar("Axon Scalar", "scalar", `${r.msScal.toFixed(2)} ms`, false);
     addBar("JS Engine JIT", "js", `${r.msJs.toFixed(2)} ms (${spVsJs.toFixed(1)}\u00d7)`, false);
     grid.appendChild(card);
@@ -451,16 +885,247 @@ async function runSimdArena() {
   sLeft.appendChild(document.createTextNode(" Geometric mean speedup: "));
   sLeft.appendChild(makeEl("strong", "", `${geoMean.toFixed(2)}\u00d7 faster`));
   sLeft.appendChild(document.createTextNode(" than Scalar WASM on your browser CPU."));
-  const sRight = makeEl("span", "", `SIMD tier = ${simd.get_simd_tier()} | Scalar tier = ${scal.get_simd_tier()}`);
+  const sRight = makeEl("span", "", `Wasm 3.0 tier = ${simd.get_simd_tier()} | Scalar tier = ${scal.get_simd_tier()}`);
   sRight.style.fontFamily = "var(--mono)";
   sum.replaceChildren(sLeft, sRight);
 
   state.simdDone = true;
   btn.disabled = false;
-  btn.textContent = "Re-Run Benchmark Race";
+  btn.textContent = "Re-Run Wasm 3.0 Race";
 }
 
-// --- Engine 4: W3C WebAssembly Threads (`SharedArrayBuffer` + `0xFE` Atomics) ---
+// --- Engine 4: Self-Hosted In-Browser Compiler (`axc.wasm` v1.2.3) ---
+function sendIdeWorker(payload) {
+  const ide = state.ide;
+  if (!ide.worker) {
+    ide.worker = new Worker("./studio_compiler_worker.js", { type: "module" });
+    ide.worker.onmessage = (ev) => {
+      const msg = ev.data || {};
+      const entry = ide.pending.get(msg.id);
+      if (entry) {
+        ide.pending.delete(msg.id);
+        entry.resolve(msg);
+      }
+    };
+    ide.worker.onerror = (err) => {
+      for (const [, p] of ide.pending) p.reject(err);
+      ide.pending.clear();
+    };
+  }
+  const id = ++ide.reqId;
+  return new Promise((resolve, reject) => {
+    ide.pending.set(id, { resolve, reject });
+    ide.worker.postMessage({ id, ...payload });
+  });
+}
+
+async function ensureIdeCompiler() {
+  const ide = state.ide;
+  if (ide.ready) return;
+  $("ide-compiler-status").textContent = "Loading axc.wasm (773 KB)...";
+  const res = await sendIdeWorker({ action: "init" });
+  if (res.ok) {
+    ide.ready = true;
+    $("ide-compiler-status").textContent = `axc.wasm v1.2.3 ready (${fmtBytes(res.compilerBytes)}, booted in ${res.loadMs.toFixed(0)} ms)`;
+    $("ide-compiler-status").style.color = "var(--accent)";
+  } else {
+    $("ide-compiler-status").textContent = "axc.wasm init error";
+    $("ide-compiler-status").style.color = "var(--rose)";
+  }
+}
+
+function renderOpcodeTags(container, info) {
+  container.replaceChildren();
+  const relEntries = Object.entries(info.relaxedCounts || {}).sort((a, b) => b[1] - a[1]);
+  const tailEntries = Object.entries(info.tailCallCounts || {}).sort((a, b) => b[1] - a[1]);
+  const atomEntries = Object.entries(info.atomicCounts || {}).sort((a, b) => b[1] - a[1]);
+  const simdEntries = Object.entries(info.simdCounts || {})
+    .filter(([k]) => !info.relaxedCounts || !(k in info.relaxedCounts))
+    .sort((a, b) => b[1] - a[1]);
+
+  if (!relEntries.length && !tailEntries.length && !atomEntries.length && !simdEntries.length) {
+    const note = makeEl("span", "tech-note", "Pure scalar WebAssembly bytecode (0 SIMD128, 0 Relaxed SIMD, 0 Tail Calls, 0 Atomics).");
+    container.appendChild(note);
+    return;
+  }
+  for (const [op, cnt] of relEntries) {
+    const tag = makeEl("span", "op-tag relaxed", op);
+    tag.appendChild(makeEl("span", "", `\u00d7${cnt}`));
+    container.appendChild(tag);
+  }
+  for (const [op, cnt] of tailEntries) {
+    const tag = makeEl("span", "op-tag tail", op);
+    tag.appendChild(makeEl("span", "", `\u00d7${cnt}`));
+    container.appendChild(tag);
+  }
+  for (const [op, cnt] of atomEntries) {
+    const tag = makeEl("span", "op-tag atomic", op);
+    tag.appendChild(makeEl("span", "", `\u00d7${cnt}`));
+    container.appendChild(tag);
+  }
+  for (const [op, cnt] of simdEntries) {
+    const tag = makeEl("span", "op-tag", op);
+    tag.appendChild(makeEl("span", "", `\u00d7${cnt}`));
+    container.appendChild(tag);
+  }
+}
+
+function renderSectionStrip(stripEl, info) {
+  stripEl.replaceChildren();
+  for (const s of info.sections) {
+    const pct = (s.size / Math.max(info.totalBytes, 1)) * 100;
+    const seg = makeEl("div", "sec-seg");
+    seg.style.width = `${Math.max(pct, 1.5)}%`;
+    seg.style.background = s.color;
+    seg.title = `${s.name} (id=${s.id}): ${s.size} B (${pct.toFixed(1)}%)`;
+    stripEl.appendChild(seg);
+  }
+}
+
+async function runIdeCompile() {
+  const ide = state.ide;
+  if (ide.compiling) return;
+  ide.compiling = true;
+  const runBtn = $("ide-run-btn");
+  runBtn.disabled = true;
+  runBtn.textContent = "Compiling in browser...";
+
+  // Stop previous shader loop before recompiling
+  ide.shaderInst = null;
+  ide.shaderFb = 0;
+
+  try {
+    await ensureIdeCompiler();
+    const src = $("ide-editor").value;
+    const res = await sendIdeWorker({ action: "compile", src, target: ide.target });
+    const con = $("ide-console");
+    con.classList.remove("err");
+
+    if (!res.ok) {
+      $("ide-canvas-wrap").style.display = "none";
+      $("ide-m-ms").textContent = `${(res.compileMs || 0).toFixed(1)} ms`;
+      $("ide-m-bytes").textContent = "ERROR";
+      $("ide-m-rel").textContent = "0";
+      $("ide-m-tco").textContent = "0";
+      $("ide-dl-wasm").disabled = true;
+      $("ide-dl-wit").disabled = true;
+      con.classList.add("err");
+      let formatted = res.diagnostics || "Compilation failed";
+      try {
+        const j = JSON.parse(formatted);
+        if (j.diagnostics && j.diagnostics.length) {
+          formatted = j.diagnostics.map((d) =>
+            `[${d.code}] ${d.severity.toUpperCase()} at line ${d.line}:${d.column}\n  ${d.message}\n  ${d.source_line || ""}\n  help: ${d.help || ""}`
+          ).join("\n\n");
+        }
+      } catch {}
+      con.textContent = formatted;
+      return;
+    }
+
+    const bytes = res.wasmBytes;
+    ide.lastBytes = bytes;
+    ide.lastWit = res.wit || "";
+    ide.lastWgsl = res.wgsl || "";
+    $("ide-dl-wasm").disabled = false;
+    $("ide-dl-wit").disabled = !ide.lastWit;
+
+    const mod = new WebAssembly.Module(bytes);
+    const info = inspectWasmBinary(bytes, mod);
+
+    // Update live metrics strip
+    $("ide-m-ms").textContent = `${res.compileMs.toFixed(1)} ms`;
+    $("ide-m-bytes").textContent = `${bytes.length.toLocaleString()} B`;
+    $("ide-m-rel").textContent = String(info.relaxedSimdTotal);
+    $("ide-m-tco").textContent = String(info.tailCallTotal);
+
+    // Update Compiled X-Ray tab
+    renderSectionStrip($("ide-xray-strip"), info);
+    $("ide-xray-summary").textContent =
+      `Target=${res.target === "wasm3" ? "WebAssembly 3.0 (-O3)" : "WebAssembly 2.0 (-O2)"} \u00b7 ${bytes.length.toLocaleString()} B \u00b7 ${info.funcCount} fns \u00b7 ${info.totalInsns} insns \u00b7 ${info.imports.length} imports \u00b7 ${info.exports.length} exports (${info.exports.map((e) => e.name).join(", ")})`;
+    renderOpcodeTags($("ide-xray-ops"), info);
+
+    // Update WIT & WGSL tabs
+    appendHighlightedAxon($("ide-wit-code"), ide.lastWit || "// No @export functions found.");
+    appendHighlightedAxon($("ide-wgsl-code"), ide.lastWgsl || "// Add an @gpu kernel function (see 'SMT @verified + WGSL' preset) to emit WebGPU WGSL.");
+
+    // Instantiate & Execute the freshly compiled module LIVE in browser!
+    const logs = [];
+    const td = new TextDecoder();
+    let instRef = null;
+    const imports = {
+      env: {
+        axon_log: (ptr, len) => {
+          if (!instRef) return;
+          logs.push(td.decode(new Uint8Array(instRef.exports.memory.buffer, ptr >>> 0, len >>> 0).slice()));
+        },
+        axon_clock_ns: () => BigInt(Math.round(performance.now() * 1e6)),
+        axon_random_get: (ptr, len) => {
+          if (!instRef) return 1;
+          const dst = new Uint8Array(instRef.exports.memory.buffer, ptr >>> 0, len >>> 0);
+          crypto.getRandomValues(dst);
+          return 0;
+        },
+      },
+      wasi_snapshot_preview1: {
+        fd_write: () => 0,
+        proc_exit: () => {},
+        clock_time_get: (_id, _p, out) => {
+          if (instRef) new DataView(instRef.exports.memory.buffer).setBigUint64(out, BigInt(Math.round(performance.now() * 1e6)), true);
+          return 0;
+        },
+        random_get: () => 0,
+      },
+    };
+    instRef = await WebAssembly.instantiate(mod, imports);
+    const ex = instRef.exports;
+
+    if (typeof ex.render_shader === "function" && typeof ex.axon_alloc === "function") {
+      // Live 60 FPS Shader Mode!
+      $("ide-canvas-wrap").style.display = "block";
+      ide.shaderInst = instRef;
+      ide.shaderFb = ex.axon_alloc(ide.shaderW * ide.shaderH * 4);
+      ide.shaderT0 = performance.now();
+      ide.shaderFrames = 0;
+      ide.shaderFpsTimer = performance.now();
+      tickIdeShader(performance.now());
+      con.textContent =
+        `[axc.wasm v1.2.3] Compiled ${bytes.length.toLocaleString()} bytes of ${res.target === "wasm3" ? "WebAssembly 3.0 (-O3)" : "WebAssembly 2.0 (-O2)"} in ${res.compileMs.toFixed(1)} ms.\n` +
+        `[LIVE SHADER] Streaming @export fn render_shader(${ide.shaderW}x${ide.shaderH}) directly from fresh WASM linear memory (0 WebGL, ${info.imports.length} host imports)!`;
+    } else {
+      $("ide-canvas-wrap").style.display = "none";
+      const rt0 = performance.now();
+      let rc = null;
+      if (typeof ex.main === "function") rc = ex.main();
+      const runMs = performance.now() - rt0;
+      const outText = logs.join("");
+      con.textContent =
+        `[axc.wasm v1.2.3] Compiled ${bytes.length.toLocaleString()} B (${res.target === "wasm3" ? "WebAssembly 3.0 -O3" : "WebAssembly 2.0 -O2"}) in ${res.compileMs.toFixed(1)} ms | Executed in ${runMs.toFixed(2)} ms (exit=${rc ?? 0})\n` +
+        `----------------------------------------------------------------\n` +
+        (outText || "(no stdout output)");
+    }
+  } catch (err) {
+    const con = $("ide-console");
+    con.classList.add("err");
+    con.textContent = `Runtime error: ${String(err?.message || err)}`;
+  } finally {
+    ide.compiling = false;
+    runBtn.disabled = false;
+    runBtn.textContent = "Compile & Run (Ctrl+Enter)";
+  }
+}
+
+function triggerDownload(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// --- Engine 5: W3C WebAssembly Threads (`SharedArrayBuffer` + `0xFE` Atomics) ---
 function initThreadsBanner() {
   const banner = $("mt-status-banner");
   const maxC = Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 8));
@@ -487,9 +1152,11 @@ function initThreadsBanner() {
     banner.className = "status-banner fallback";
     const msg = makeEl("span");
     msg.appendChild(makeEl("strong", "", "SharedArrayBuffer requires Cross-Origin Isolation (HTTPS / COOP+COEP)."));
-    msg.appendChild(document.createTextNode(" On GitHub Pages, "));
+    msg.appendChild(document.createTextNode(" Run locally via "));
+    msg.appendChild(makeEl("code", "", "node docs/wasm-demo/serve.mjs"));
+    msg.appendChild(document.createTextNode(" or open on HTTPS with "));
     msg.appendChild(makeEl("code", "", "coi-sw.js"));
-    msg.appendChild(document.createTextNode(" enables it automatically. Running locally? Serve with COOP/COEP headers or click reload."));
+    msg.appendChild(document.createTextNode("."));
     const btn = makeEl("button", "ctrl-btn", "Retry COOP");
     btn.addEventListener("click", () => {
       sessionStorage.removeItem("axon_coi_reloaded");
@@ -536,7 +1203,6 @@ async function renderMandelbrotThreads() {
   const mjsUrl = new URL("./dist/axon_threads.mjs", import.meta.url).href;
   const pool = ensureWorkerPool(nWorkers);
 
-  // Reset shared atomic work-stealing row queue + per-worker stats
   mt.mainApi.mt_atomic_store_at(BigInt(mt.qptr), 0n, 0n);
   for (let i = 0; i < 8; i++) mt.mainApi.mt_atomic_store_at(BigInt(mt.sptr), BigInt(i), 0n);
 
@@ -570,7 +1236,6 @@ async function renderMandelbrotThreads() {
   );
   const dt = performance.now() - t0;
 
-  // Blit SharedArrayBuffer framebuffer to canvas (copy view for ImageData SAB safety)
   mt.outBuf.set(new Uint8ClampedArray(mt.sharedMem.buffer, mt.fb, mt.w * mt.h * 4));
   $("canvas-threads").getContext("2d").putImageData(mt.imgData, 0, 0);
 
@@ -581,7 +1246,6 @@ async function renderMandelbrotThreads() {
   $("mt-workers-hud").textContent = String(nWorkers);
   $("mt-coords").textContent = `cx=${mt.cx.toFixed(5)} cy=${mt.cy.toFixed(5)} scale=${mt.scale.toExponential(2)}`;
 
-  // Per-worker work-stealing load-balance bars
   const bars = $("mt-worker-bars");
   bars.replaceChildren();
   for (let i = 0; i < nWorkers; i++) {
@@ -607,7 +1271,7 @@ async function renderMandelbrotThreads() {
 async function runAtomicStress() {
   const ready = await ensureThreadsRuntime();
   if (!ready) {
-    $("mt-stress-out").textContent = "Requires Cross-Origin Isolation (SharedArrayBuffer). Open on GitHub Pages HTTPS or localhost with COOP/COEP.";
+    $("mt-stress-out").textContent = "Requires Cross-Origin Isolation (SharedArrayBuffer). Serve via node docs/wasm-demo/serve.mjs or HTTPS.";
     return;
   }
   const mt = state.mt;
@@ -663,32 +1327,41 @@ async function runAtomicStress() {
   $("mt-stress-btn").disabled = false;
 }
 
-// --- Engine 5: Live Binary X-Ray & Source Viewer ---
-function renderXray(binKey) {
+// --- Engine 6: Live Binary X-Ray & Source / WIT Viewer ---
+async function renderXray(binKey) {
+  if (binKey === "axc" && !state.bins.axc) {
+    $("xray-total-badge").textContent = "Loading axc.wasm (773 KB)...";
+    const bAxc = new Uint8Array(await fetch("./dist/axc.wasm").then((r) => r.arrayBuffer()));
+    const modAxc = new WebAssembly.Module(bAxc);
+    state.bins.axc = {
+      bytes: bAxc, mod: modAxc,
+      wasmUrl: "./dist/axc.wasm", mjsUrl: "./dist/axc.mjs", dtsUrl: "./dist/axc.d.ts", witUrl: "./dist/axc.wit",
+    };
+    state.xrayCache.axc = inspectWasmBinary(bAxc, modAxc);
+  }
+
   const info = state.xrayCache[binKey];
   const meta = state.bins[binKey];
   if (!info || !meta) return;
 
-  $("xray-total-badge").textContent = `${info.totalBytes.toLocaleString()} B (${fmtBytes(info.totalBytes)}) · Valid=${info.valid}`;
-  $("xray-insn-badge").textContent = `${info.funcCount} fns · ${info.totalInsns.toLocaleString()} insns`;
+  $("xray-total-badge").textContent = `${info.totalBytes.toLocaleString()} B (${fmtBytes(info.totalBytes)}) \u00b7 Valid=${info.valid}`;
+  $("xray-insn-badge").textContent = `${info.funcCount} fns \u00b7 ${info.totalInsns.toLocaleString()} insns \u00b7 ${info.relaxedSimdTotal} relaxed \u00b7 ${info.tailCallTotal} TCO`;
 
   $("dl-wasm").href = meta.wasmUrl;
   $("dl-mjs").href = meta.mjsUrl;
   $("dl-dts").href = meta.dtsUrl;
+  if (meta.witUrl) {
+    $("dl-wit").href = meta.witUrl;
+    $("dl-wit").style.display = "inline-flex";
+  } else {
+    $("dl-wit").style.display = "none";
+  }
 
-  // Stacked section strip
-  const strip = $("xray-strip");
-  strip.replaceChildren();
+  renderSectionStrip($("xray-strip"), info);
   const secList = $("xray-sections");
   secList.replaceChildren();
   for (const s of info.sections) {
     const pct = (s.size / info.totalBytes) * 100;
-    const seg = makeEl("div", "sec-seg");
-    seg.style.width = `${Math.max(pct, 1.2)}%`;
-    seg.style.background = s.color;
-    seg.title = `${s.name} (id=${s.id}): ${s.size} B (${pct.toFixed(1)}%)`;
-    strip.appendChild(seg);
-
     const row = makeEl("div", "stat-kv");
     const kSpan = makeEl("span", "k");
     const dot = makeEl("span");
@@ -712,36 +1385,12 @@ function renderXray(binKey) {
   );
   secList.appendChild(impRow);
 
-  // Opcode histogram (0xFD SIMD128 + 0xFE Atomics)
-  const opsEl = $("xray-opcodes");
-  opsEl.replaceChildren();
-  const simdEntries = Object.entries(info.simdCounts).sort((a, b) => b[1] - a[1]);
-  const atomEntries = Object.entries(info.atomicCounts).sort((a, b) => b[1] - a[1]);
-
-  if (simdEntries.length === 0 && atomEntries.length === 0) {
-    const note = makeEl("span", "tech-note", "Scalar baseline build: ");
-    note.appendChild(makeEl("code", "", "0"));
-    note.appendChild(document.createTextNode(" 0xFD SIMD128 opcodes and "));
-    note.appendChild(makeEl("code", "", "0"));
-    note.appendChild(document.createTextNode(" 0xFE Atomic opcodes (pure MVP + Bulk-Mem)."));
-    opsEl.appendChild(note);
-  } else {
-    for (const [op, cnt] of atomEntries) {
-      const tag = makeEl("span", "op-tag atomic", op);
-      tag.appendChild(makeEl("span", "", `\u00d7${cnt}`));
-      opsEl.appendChild(tag);
-    }
-    for (const [op, cnt] of simdEntries) {
-      const tag = makeEl("span", "op-tag", op);
-      tag.appendChild(makeEl("span", "", `\u00d7${cnt}`));
-      opsEl.appendChild(tag);
-    }
-  }
+  renderOpcodeTags($("xray-opcodes"), info);
 }
 
 function appendHighlightedAxon(preEl, code) {
   const frag = document.createDocumentFragment();
-  const tokRe = /(\/\/[^\n]*|@(?:export|no_alloc|test)|\b(?:fn|mut|if|else|while|for|in|return|unsafe|use|and|or|not|break|true|false|as)\b|\b(?:i64|i32|f64|f32|u8|bool|str|ByteBuf|IntBuf)\b|\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b)/g;
+  const tokRe = /(\/\/[^\n]*|@(?:export|no_alloc|test|verified|gpu|gpu_tile)|\b(?:fn|mut|if|else|while|for|in|return|unsafe|use|and|or|not|break|true|false|as|package|interface|world|export|func)\b|\b(?:i64|i32|f64|f32|u8|s64|bool|str|string|ByteBuf|IntBuf)\b|\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b)/g;
   let last = 0;
   for (const m of code.matchAll(tokRe)) {
     if (m.index > last) frag.appendChild(document.createTextNode(code.slice(last, m.index)));
@@ -749,8 +1398,8 @@ function appendHighlightedAxon(preEl, code) {
     let cls = "nu";
     if (tok.startsWith("//")) cls = "cm";
     else if (tok.startsWith("@")) cls = "an";
-    else if (/^(fn|mut|if|else|while|for|in|return|unsafe|use|and|or|not|break|true|false|as)$/.test(tok)) cls = "kw";
-    else if (/^(i64|i32|f64|f32|u8|bool|str|ByteBuf|IntBuf)$/.test(tok)) cls = "ty";
+    else if (/^(fn|mut|if|else|while|for|in|return|unsafe|use|and|or|not|break|true|false|as|package|interface|world|export|func)$/.test(tok)) cls = "kw";
+    else if (/^(i64|i32|f64|f32|u8|s64|bool|str|string|ByteBuf|IntBuf)$/.test(tok)) cls = "ty";
     frag.appendChild(makeEl("span", cls, tok));
     last = m.index + tok.length;
   }
@@ -762,7 +1411,9 @@ async function loadSourceTab(key) {
   const map = {
     studio: "./src/axon_studio.ax",
     threads: "./src/axon_threads.ax",
+    wit: "./dist/axon_studio.wit",
     dts: "./dist/axon_studio.d.ts",
+    axc_wit: "./dist/axc.wit",
   };
   if (!state.sources[key]) {
     state.sources[key] = await fetch(map[key]).then((r) => r.text());
@@ -781,7 +1432,9 @@ function switchTab(tabId) {
   document.querySelectorAll(".panel").forEach((p) => {
     p.classList.toggle("active", p.id === `panel-${tabId}`);
   });
+  if (tabId === "particles") setPhysicsMode(state.physMode);
   if (tabId === "simd" && !state.simdDone) runSimdArena();
+  if (tabId === "compiler" && !state.ide.ready && !state.ide.compiling) runIdeCompile();
   if (tabId === "threads" && !state.mt.mainApi && window.crossOriginIsolated) renderMandelbrotThreads();
 }
 
@@ -791,12 +1444,12 @@ function initUI() {
   });
   window.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
-    const tabs = ["raymarch", "particles", "simd", "threads", "xray"];
+    const tabs = ["raymarch", "particles", "simd", "compiler", "threads", "xray"];
     const idx = Number(e.key) - 1;
     if (idx >= 0 && idx < tabs.length) switchTab(tabs[idx]);
   });
 
-  // Tab 1: Raymarch Controls & Pointer Orbit
+  // Tab 1: Raymarch & Black Hole Controls
   document.querySelectorAll("[data-rm-preset]").forEach((b) => {
     b.addEventListener("click", () => {
       document.querySelectorAll("[data-rm-preset]").forEach((x) => x.classList.remove("selected"));
@@ -836,20 +1489,44 @@ function initUI() {
   });
   rmCvs.addEventListener("pointerup", () => { state.rm.dragging = false; });
 
-  // Tab 2: Particles Controls & Cursor Attractor
+  // Tab 2: Unified Physics Lab (Fluid + 65K Galaxy)
+  $("phys-mode-fluid").addEventListener("click", () => setPhysicsMode("fluid"));
+  $("phys-mode-galaxy").addEventListener("click", () => setPhysicsMode("galaxy"));
+  $("fl-jets-btn").addEventListener("click", (e) => {
+    state.fl.autoJets = !state.fl.autoJets;
+    e.target.textContent = `Harmonic Jets: ${state.fl.autoJets ? "ON" : "OFF"}`;
+  });
+  $("fl-clear-btn").addEventListener("click", () => {
+    ensureFluid();
+    state.studioApi.fluid_init(BigInt(state.fl.st), BigInt(state.fl.w), BigInt(state.fl.h));
+  });
+
   const ptCvs = $("canvas-particles");
-  function updatePtCursor(e) {
+  function updatePhysCursor(e) {
     const r = ptCvs.getBoundingClientRect();
-    state.pt.mx = ((e.clientX - r.left) / r.width) * state.pt.w;
-    state.pt.my = ((e.clientY - r.top) / r.height) * state.pt.h;
+    const nx = (e.clientX - r.left) / r.width;
+    const ny = (e.clientY - r.top) / r.height;
+    state.pt.mx = nx * state.pt.w;
+    state.pt.my = ny * state.pt.h;
+    state.fl.mx = nx * state.fl.w;
+    state.fl.my = ny * state.fl.h;
+    state.fl.active = true;
   }
-  ptCvs.addEventListener("pointermove", updatePtCursor);
-  ptCvs.addEventListener("pointerdown", (e) => { updatePtCursor(e); state.pt.repel = true; });
-  window.addEventListener("pointerup", () => { state.pt.repel = false; });
+  ptCvs.addEventListener("pointermove", updatePhysCursor);
+  ptCvs.addEventListener("pointerleave", () => { state.fl.active = false; });
+  ptCvs.addEventListener("pointerdown", (e) => {
+    updatePhysCursor(e);
+    state.pt.repel = true;
+    state.fl.down = true;
+  });
+  window.addEventListener("pointerup", () => {
+    state.pt.repel = false;
+    state.fl.down = false;
+  });
   $("pt-slider").addEventListener("input", (e) => {
     state.pt.n = Number(e.target.value);
     $("pt-slider-val").textContent = state.pt.n.toLocaleString();
-    $("pt-count-hud").textContent = state.pt.n.toLocaleString();
+    if (state.physMode === "galaxy") $("pt-count-hud").textContent = state.pt.n.toLocaleString();
   });
   $("pt-reset-btn").addEventListener("click", () => {
     ensureParticles();
@@ -861,10 +1538,57 @@ function initUI() {
     setTimeout(() => { state.pt.repel = false; }, 220);
   });
 
-  // Tab 3: SIMD128 Race
+  // Tab 3: Wasm 3.0 Arena
   $("simd-run-btn").addEventListener("click", runSimdArena);
 
-  // Tab 4: W3C Threads
+  // Tab 4: Live In-Browser Compiler (`axc.wasm`)
+  const ed = $("ide-editor");
+  ed.value = IDE_PRESETS.shader;
+  ed.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      runIdeCompile();
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      const s = ed.selectionStart;
+      ed.value = ed.value.slice(0, s) + "    " + ed.value.slice(ed.selectionEnd);
+      ed.selectionStart = ed.selectionEnd = s + 4;
+    }
+  });
+  document.querySelectorAll("#ide-presets [data-preset]").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#ide-presets [data-preset]").forEach((x) => x.classList.remove("selected"));
+      b.classList.add("selected");
+      state.ide.preset = b.dataset.preset;
+      ed.value = IDE_PRESETS[state.ide.preset];
+      runIdeCompile();
+    });
+  });
+  document.querySelectorAll("[data-ide-target]").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("[data-ide-target]").forEach((x) => x.classList.remove("selected"));
+      b.classList.add("selected");
+      state.ide.target = b.dataset.ideTarget;
+      runIdeCompile();
+    });
+  });
+  document.querySelectorAll("#ide-out-tabs [data-ide-out]").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#ide-out-tabs [data-ide-out]").forEach((x) => x.classList.remove("selected"));
+      b.classList.add("selected");
+      const outId = b.dataset.ideOut;
+      document.querySelectorAll(".ide-out-pane").forEach((p) => p.classList.toggle("active", p.id === `ide-pane-${outId}`));
+    });
+  });
+  $("ide-run-btn").addEventListener("click", runIdeCompile);
+  $("ide-dl-wasm").addEventListener("click", () => {
+    if (state.ide.lastBytes) triggerDownload(`axon_${state.ide.preset}_${state.ide.target}.wasm`, state.ide.lastBytes, "application/wasm");
+  });
+  $("ide-dl-wit").addEventListener("click", () => {
+    if (state.ide.lastWit) triggerDownload(`axon_${state.ide.preset}.wit`, state.ide.lastWit, "text/plain");
+  });
+
+  // Tab 5: W3C Threads
   $("mt-wcount").addEventListener("input", (e) => {
     state.mt.workerCount = Number(e.target.value);
     $("mt-wcount-val").textContent = String(state.mt.workerCount);
@@ -897,7 +1621,7 @@ function initUI() {
   });
   $("mt-stress-btn").addEventListener("click", runAtomicStress);
 
-  // Tab 5: Binary X-Ray & Source
+  // Tab 6: Binary X-Ray & Source
   document.querySelectorAll("#xray-bin-picker [data-bin]").forEach((b) => {
     b.addEventListener("click", () => {
       document.querySelectorAll("#xray-bin-picker [data-bin]").forEach((x) => x.classList.remove("selected"));

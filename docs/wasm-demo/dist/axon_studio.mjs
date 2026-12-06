@@ -90,8 +90,20 @@ export async function instantiate(source = new URL("./axon_studio.wasm", import.
   };
   const readI64Array = (ptr, len) => new BigInt64Array(mem.buffer, Number(BigInt(ptr) & 0xFFFFFFFFn), len).slice();
   const api = { module: mod, memory: mem, raw, alloc: raw.axon_alloc, free: raw.axon_free, writeString, readString, writeBytes, readBytes, writeF32Array, readF32Array, writeF64Array, readF64Array, writeI32Array, readI32Array, writeI64Array, readI64Array, memoryBytes: () => mem.buffer.byteLength, memoryPages: () => mem.buffer.byteLength >>> 16 };
+  api.render_blackhole = (fb, width, height, time_sec, yaw, pitch, pulse) => {
+    const _r = raw.render_blackhole(BigInt(fb), BigInt(width), BigInt(height), Number(time_sec), Number(yaw), Number(pitch), Number(pulse));
+    return _r;
+  };
   api.render_raymarch = (fb, width, height, time_sec, yaw, pitch, pulse, preset) => {
     const _r = raw.render_raymarch(BigInt(fb), BigInt(width), BigInt(height), Number(time_sec), Number(yaw), Number(pitch), Number(pulse), BigInt(preset));
+    return _r;
+  };
+  api.fluid_init = (st, w, h) => {
+    const _r = raw.fluid_init(BigInt(st), BigInt(w), BigInt(h));
+    return _r;
+  };
+  api.fluid_step_render = (fb, st, w, h, time_sec, mx, my, mdx, mdy, active, auto_jets) => {
+    const _r = raw.fluid_step_render(BigInt(fb), BigInt(st), BigInt(w), BigInt(h), Number(time_sec), Number(mx), Number(my), Number(mdx), Number(mdy), BigInt(active), BigInt(auto_jets));
     return _r;
   };
   api.particles_init = (px, py, vx, vy, count, width, height) => {
