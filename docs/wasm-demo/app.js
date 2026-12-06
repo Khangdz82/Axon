@@ -10,7 +10,7 @@ function makeEl(tag, className, text) {
   return node;
 }
 
-const WORKER_COLORS = ["#FF4F00", "#16A34A", "#2563EB", "#D97706", "#DC2626", "#0D9488", "#7C3AED", "#52525B"];
+const WORKER_COLORS = ["#B83214", "#1B6B3A", "#27536B", "#9A5B13", "#6B3A5E", "#3B6E6C", "#7A4B2A", "#524E47"];
 const MANDEL_SPOTS = [
   { name: "Full Set", cx: -0.5, cy: 0.0, scale: 2.55, iter: 180 },
   { name: "Seahorse Valley", cx: -0.7453, cy: 0.1127, scale: 0.052, iter: 280 },
@@ -143,6 +143,7 @@ fn main() -> i32 {
 
 const state = {
   activeTab: "raymarch",
+  visible: new Set(["raymarch"]),
   studioApi: null,
   scalarApi: null,
   bins: {},
@@ -222,9 +223,9 @@ function drawSparkline(canvasId, hist, targetMs = 16.6) {
   const ctx = cvs.getContext("2d");
   const w = cvs.width, h = cvs.height;
   ctx.clearRect(0, 0, w, h);
-  const isPaper = document.documentElement.getAttribute("data-theme") === "paper";
-  const accentCol = isPaper ? "#D93800" : "#FF4F00";
-  const quietCol = isPaper ? "#52525B" : "#71717A";
+  const isNight = document.documentElement.getAttribute("data-theme") === "night";
+  const accentCol = isNight ? "#E85D38" : "#B83214";
+  const quietCol = isNight ? "#857E73" : "#787268";
   const maxV = Math.max(targetMs * 2, ...hist, 4);
   const bw = Math.floor(w / hist.length);
   for (let i = 0; i < hist.length; i++) {
@@ -277,6 +278,7 @@ async function boot() {
   renderWasm3Capabilities();
   allocRaymarchFb(state.rm.w, state.rm.h);
   initUI();
+  initScrollObserver();
   renderXray("studio");
   loadSourceTab("studio");
   initThreadsBanner();
@@ -366,17 +368,15 @@ function setPhysicsMode(mode) {
     cvs.width = state.fl.w;
     cvs.height = state.fl.h;
     $("pt-count-hud").textContent = `${state.fl.w}\u00d7${state.fl.h}`;
-    $("pt-unit-hud").textContent = "NS Grid";
-    $("pt-arch-pill").replaceChildren(makeEl("strong", "", "Navier-Stokes"), document.createTextNode(" Vorticity + Projection"));
-    $("pt-hint").textContent = "Move or drag cursor to paint turbulent neon ink eddies (real incompressible flow)";
+    $("pt-unit-hud").textContent = "grid";
+    $("pt-hint").textContent = "Move or drag across the plate to stir turbulent fluid eddies.";
   } else {
     ensureParticles();
     cvs.width = state.pt.w;
     cvs.height = state.pt.h;
     $("pt-count-hud").textContent = state.pt.n.toLocaleString();
     $("pt-unit-hud").textContent = "particles";
-    $("pt-arch-pill").replaceChildren(document.createTextNode("64-bit "), makeEl("strong", "", "SWAR"), document.createTextNode(" Trail Fade"));
-    $("pt-hint").textContent = "Move cursor = Gravity Well \u00b7 Hold Click = Supernova Repulsor";
+    $("pt-hint").textContent = "Move cursor to pull stars; hold click to trigger a repulsive wave.";
   }
 }
 
@@ -475,22 +475,21 @@ function tickIdeShader(now) {
 }
 
 function mainLoop(now) {
-  if (state.activeTab === "raymarch") tickRaymarch(now);
-  else if (state.activeTab === "particles") {
+  if (state.visible.has("raymarch")) tickRaymarch(now);
+  if (state.visible.has("particles")) {
     if (state.physMode === "fluid") tickFluid(now);
     else tickParticles(now);
-  } else if (state.activeTab === "compiler") {
-    tickIdeShader(now);
   }
+  if (state.visible.has("compiler")) tickIdeShader(now);
   requestAnimationFrame(mainLoop);
 }
 
-// --- Engine 3: WebAssembly 3.0 Hardware Features + Tail-Call Showdown + 7 SIMD Races ---
+// --- Engine 3: WebAssembly 3.0 Hardware Features + Tail-Call Proof + Tufte Benchmark Table ---
 function renderWasm3Capabilities() {
   const caps = detectWasmFeatures();
   const items = [
     ["SIMD128 (0xFD)", caps.simd128],
-    ["Relaxed SIMD (FMA/INT8)", caps.relaxedSimd],
+    ["Relaxed SIMD", caps.relaxedSimd],
     ["Tail Calls (0x12/0x13)", caps.tailCall],
     ["W3C Threads (SAB)", caps.threads && window.crossOriginIsolated],
     ["Streaming Compile", typeof WebAssembly.compileStreaming === "function"],
@@ -499,9 +498,9 @@ function renderWasm3Capabilities() {
   if (!host) return;
   host.replaceChildren();
   for (const [label, ok] of items) {
-    const chip = makeEl("span", `cap-chip${ok ? " on" : ""}`);
-    chip.append(makeEl("span", "dot"), document.createTextNode(`${label}: ${ok ? "ACTIVE" : "OFF"}`));
-    host.appendChild(chip);
+    const item = makeEl("span", `cap-item${ok ? " on" : ""}`);
+    item.append(makeEl("span", "cap-mark", ok ? "\u2713" : "\u2014"), document.createTextNode(label));
+    host.appendChild(item);
   }
 }
 
@@ -542,11 +541,11 @@ async function runSimdArena() {
     }
 
     $("tco-showdown").style.display = "grid";
-    $("tco-wasm-res").textContent = `PASS \u00b7 depth=${DEPTH.toLocaleString()} \u2192 ${Number(wRes).toLocaleString()} in ${wMs.toFixed(2)} ms`;
-    $("tco-wasm-res").style.color = "var(--ok)";
+    $("tco-wasm-res").textContent = `PASS \u00b7 depth ${DEPTH.toLocaleString()} \u2192 ${Number(wRes).toLocaleString()} (${wMs.toFixed(2)} ms)`;
+    $("tco-wasm-res").style.color = "var(--forest)";
     $("tco-wasm-detail").textContent = `Exact O(1) stack via 0x12 return_call (decoded live in axon_studio.wasm)`;
-    $("tco-js-res").textContent = jsErr.startsWith("Completed") ? jsErr : `CRASHED at depth ${jsDepth.toLocaleString()}!`;
-    $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--ok)" : "var(--err)";
+    $("tco-js-res").textContent = jsErr.startsWith("Completed") ? jsErr : `Stack overflow at depth ${jsDepth.toLocaleString()}`;
+    $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--forest)" : "var(--vermilion)";
     $("tco-js-detail").textContent = jsErr;
   }
 
@@ -838,7 +837,7 @@ async function runSimdArena() {
     });
   }
 
-  // Render Arena Cards
+  // Render Booktabs / Tufte Benchmark Rows
   const grid = $("simd-grid");
   grid.replaceChildren();
   let geoProd = 1;
@@ -847,55 +846,61 @@ async function runSimdArena() {
     const spVsJs = r.msJs / Math.max(r.msSimd, 0.01);
     geoProd *= spVsScal;
     const maxMs = Math.max(r.msSimd, r.msScal, r.msJs, 0.1);
-    const card = makeEl("div", `bench-card${r.hero ? " hero-bench" : ""}${r.lead ? " lead-span" : ""}`);
+    const rowEl = makeEl("div", `bench-row${r.lead ? " lead-row" : ""}`);
 
-    const head = makeEl("div", "bench-head");
     const infoBox = makeEl("div");
     infoBox.appendChild(makeEl("div", "bench-name", r.name));
     const desc = makeEl("div", "bench-desc", `${r.desc} \u00b7 `);
-    const statusSpan = makeEl("span", "", r.ok ? "EXACT MATCH" : "DIFF");
-    statusSpan.style.color = r.ok ? "var(--ok)" : "var(--err)";
+    const statusSpan = makeEl("span", "", r.ok ? "verified" : "mismatch");
+    statusSpan.style.color = r.ok ? "var(--forest)" : "var(--vermilion)";
     desc.appendChild(statusSpan);
     infoBox.appendChild(desc);
-    head.appendChild(infoBox);
-    head.appendChild(makeEl("span", "speedup-badge", `${spVsScal.toFixed(2)}\u00d7 vs Scalar`));
-    card.appendChild(head);
 
-    const addBar = (labelText, barClass, valText, accent) => {
-      const row = makeEl("div", "bar-row");
+    const barsCol = makeEl("div", "bar-stack");
+    const addBar = (labelText, barClass, valText, emphasize) => {
+      const brow = makeEl("div", "bar-row");
       const lbl = makeEl("span", "bar-label", labelText);
-      if (accent) lbl.style.color = "var(--accent)";
+      if (emphasize) lbl.style.color = r.lead ? "var(--vermilion)" : "var(--ink)";
       const track = makeEl("div", "bar-track");
       const fill = makeEl("div", `bar-fill ${barClass}`);
       const pct = barClass === "scalar" ? (r.msScal / maxMs) * 100 : (barClass === "js" ? (r.msJs / maxMs) * 100 : (r.msSimd / maxMs) * 100);
-      fill.style.width = `${Math.max(3, pct)}%`;
+      fill.style.width = `${Math.max(2.5, pct)}%`;
       track.appendChild(fill);
       const val = makeEl("span", "bar-val", valText);
-      if (accent) val.style.color = "var(--accent)";
-      row.append(lbl, track, val);
-      card.appendChild(row);
+      if (emphasize) {
+        val.style.color = r.lead ? "var(--vermilion)" : "var(--ink)";
+        val.style.fontWeight = "600";
+      }
+      brow.append(lbl, track, val);
+      barsCol.appendChild(brow);
     };
     addBar(r.hero ? "Axon Wasm 3.0" : "Axon SIMD128", r.barType, `${r.msSimd.toFixed(2)} ms`, true);
     addBar("Axon Scalar", "scalar", `${r.msScal.toFixed(2)} ms`, false);
-    addBar("JS Engine JIT", "js", `${r.msJs.toFixed(2)} ms (${spVsJs.toFixed(1)}\u00d7)`, false);
-    grid.appendChild(card);
+    addBar("JS Engine JIT", "js", `${r.msJs.toFixed(2)} ms`, false);
+
+    const spCol = makeEl("div", "speedup-col");
+    spCol.appendChild(makeEl("div", "speedup-num", `${spVsJs.toFixed(1)}\u00d7`));
+    spCol.appendChild(makeEl("div", "speedup-sub", `vs JS (${spVsScal.toFixed(2)}\u00d7 scal)`));
+
+    rowEl.append(infoBox, barsCol, spCol);
+    grid.appendChild(rowEl);
   }
 
   const geoMean = Math.pow(geoProd, 1 / results.length);
   const sum = $("simd-summary");
   sum.style.display = "flex";
   const sLeft = makeEl("span");
-  sLeft.appendChild(makeEl("strong", "", `All ${results.length}/${results.length} numerical checksums verified exact.`));
+  sLeft.appendChild(makeEl("strong", "", `Table 1. All ${results.length}/${results.length} numerical checksums verified.`));
   sLeft.appendChild(document.createTextNode(" Geometric mean speedup: "));
-  sLeft.appendChild(makeEl("strong", "", `${geoMean.toFixed(2)}\u00d7 faster`));
-  sLeft.appendChild(document.createTextNode(" than Scalar WASM on your browser CPU."));
-  const sRight = makeEl("span", "", `Wasm 3.0 tier = ${simd.get_simd_tier()} | Scalar tier = ${scal.get_simd_tier()}`);
+  sLeft.appendChild(makeEl("strong", "", `${geoMean.toFixed(2)}\u00d7 vs Scalar WASM`));
+  sLeft.appendChild(document.createTextNode(" on this CPU."));
+  const sRight = makeEl("span", "", `SIMD tier ${simd.get_simd_tier()} vs Scalar tier ${scal.get_simd_tier()}`);
   sRight.style.fontFamily = "var(--mono)";
   sum.replaceChildren(sLeft, sRight);
 
   state.simdDone = true;
   btn.disabled = false;
-  btn.textContent = "Re-Run Wasm 3.0 Race";
+  btn.textContent = "Re-Run Benchmarks";
 }
 
 // --- Engine 4: Self-Hosted In-Browser Compiler (`axc.wasm` v1.2.3) ---
@@ -931,10 +936,10 @@ async function ensureIdeCompiler() {
   if (res.ok) {
     ide.ready = true;
     $("ide-compiler-status").textContent = `axc.wasm 1.2.3 ready (${fmtBytes(res.compilerBytes)}, ${res.loadMs.toFixed(0)} ms)`;
-    $("ide-compiler-status").style.color = "var(--ok)";
+    $("ide-compiler-status").style.color = "var(--forest)";
   } else {
     $("ide-compiler-status").textContent = "axc.wasm init error";
-    $("ide-compiler-status").style.color = "var(--err)";
+    $("ide-compiler-status").style.color = "var(--vermilion)";
   }
 }
 
@@ -1115,7 +1120,7 @@ async function runIdeCompile() {
   } finally {
     ide.compiling = false;
     runBtn.disabled = false;
-    runBtn.textContent = "Compile & Run (Ctrl+Enter)";
+    runBtn.textContent = "Compile & Run";
   }
 }
 
@@ -1139,21 +1144,21 @@ function initThreadsBanner() {
   $("mt-workers-hud").textContent = String(state.mt.workerCount);
 
   if (window.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined") {
-    banner.className = "status-banner isolated";
+    banner.className = "coi-notice isolated";
     const msg = makeEl("span");
-    msg.appendChild(makeEl("strong", "", "W3C WebAssembly Threads Active (Cross-Origin Isolated):"));
+    msg.appendChild(makeEl("strong", "", "Cross-Origin Isolation active:"));
     msg.appendChild(document.createTextNode(" Real "));
     msg.appendChild(makeEl("code", "", "SharedArrayBuffer"));
     msg.appendChild(document.createTextNode(" shared across up to "));
-    msg.appendChild(makeEl("strong", "", `${maxC} hardware threads`));
-    msg.appendChild(document.createTextNode(" executing Axon "));
+    msg.appendChild(makeEl("strong", "", `${maxC} CPU workers`));
+    msg.appendChild(document.createTextNode(" executing "));
     msg.appendChild(makeEl("code", "", "0xFE"));
-    msg.appendChild(document.createTextNode(" atomic opcodes."));
+    msg.appendChild(document.createTextNode(" atomic ops."));
     const tag = makeEl("span", "", "COOP/COEP: ACTIVE");
     tag.style.fontFamily = "var(--mono)";
     banner.replaceChildren(msg, tag);
   } else {
-    banner.className = "status-banner fallback";
+    banner.className = "coi-notice";
     const msg = makeEl("span");
     msg.appendChild(makeEl("strong", "", "SharedArrayBuffer requires Cross-Origin Isolation (HTTPS / COOP+COEP)."));
     msg.appendChild(document.createTextNode(" Run locally via "));
@@ -1314,18 +1319,18 @@ async function runAtomicStress() {
   const outEl = $("mt-stress-out");
   if (ok) {
     const lead = makeEl("strong", "", `PASS (0 data races in ${dt.toFixed(1)} ms):`);
-    lead.style.color = "var(--ok)";
+    lead.style.color = "var(--forest)";
     outEl.replaceChildren(
       lead,
       document.createTextNode(` ${nWorkers} workers \u00d7 ${ITERS.toLocaleString()} `),
       makeEl("code", "", "i64.atomic.rmw.add"),
       document.createTextNode(" = "),
       makeEl("code", "", got.toLocaleString()),
-      document.createTextNode(` + ${(nWorkers * ALLOCS).toLocaleString()} concurrent atomic-spinlock slab alloc/free cycles.`)
+      document.createTextNode(` + ${(nWorkers * ALLOCS).toLocaleString()} concurrent spinlock slab alloc/free cycles.`)
     );
   } else {
     const lead = makeEl("strong", "", "MISMATCH:");
-    lead.style.color = "var(--err)";
+    lead.style.color = "var(--vermilion)";
     outEl.replaceChildren(lead, document.createTextNode(` got ${got}, expected ${want}`));
   }
   $("mt-stress-btn").disabled = false;
@@ -1423,55 +1428,96 @@ async function loadSourceTab(key) {
     state.sources[key] = await fetch(map[key]).then((r) => r.text());
   }
   appendHighlightedAxon($("xray-source"), state.sources[key]);
+  $("xray-source").scrollTop = 0;
 }
 
-// --- UI Event Wiring ---
-function switchTab(tabId) {
-  state.activeTab = tabId;
-  document.querySelectorAll(".tab-btn").forEach((b) => {
-    const active = b.dataset.tab === tabId;
-    b.classList.toggle("active", active);
-    b.setAttribute("aria-selected", String(active));
+// --- Scroll Visibility & Lazy Chapter Activation (Only visible plates animate!) ---
+function syncActiveChapterNav() {
+  const sections = document.querySelectorAll(".chapter[data-section]");
+  let current = "raymarch";
+  for (const s of sections) {
+    if (s.getBoundingClientRect().top <= 190) current = s.dataset.section;
+  }
+  state.activeTab = current;
+  document.querySelectorAll(".chap-link").forEach((a) => {
+    a.classList.toggle("active", a.dataset.chap === current);
   });
-  document.querySelectorAll(".panel").forEach((p) => {
-    p.classList.toggle("active", p.id === `panel-${tabId}`);
-  });
-  if (tabId === "particles") setPhysicsMode(state.physMode);
-  if (tabId === "simd" && !state.simdDone) runSimdArena();
-  if (tabId === "compiler" && !state.ide.ready && !state.ide.compiling) runIdeCompile();
-  if (tabId === "threads" && !state.mt.mainApi && window.crossOriginIsolated) renderMandelbrotThreads();
+}
+
+function activateChapter(secId) {
+  if (secId === "particles" && !state.fl.inited && !state.pt.inited) setPhysicsMode(state.physMode);
+  if (secId === "simd" && !state.simdDone) runSimdArena();
+  if (secId === "compiler" && !state.ide.ready && !state.ide.compiling) runIdeCompile();
+  if (secId === "threads" && !state.mt.mainApi && window.crossOriginIsolated) renderMandelbrotThreads();
+  const now = performance.now();
+  if (secId === "raymarch") { state.rm.frames = 0; state.rm.fpsTimer = now; }
+  if (secId === "particles") {
+    state.fl.frames = 0; state.fl.fpsTimer = now;
+    state.pt.frames = 0; state.pt.fpsTimer = now;
+  }
+  if (secId === "compiler") { state.ide.shaderFrames = 0; state.ide.shaderFpsTimer = now; }
+  syncActiveChapterNav();
+}
+
+function initScrollObserver() {
+  const sections = document.querySelectorAll(".chapter[data-section]");
+  window.addEventListener("scroll", syncActiveChapterNav, { passive: true });
+  if (!("IntersectionObserver" in window)) {
+    state.visible.add("raymarch");
+    return;
+  }
+  const obs = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        const id = e.target.dataset.section;
+        if (e.isIntersecting) {
+          state.visible.add(id);
+          activateChapter(id);
+        } else {
+          state.visible.delete(id);
+        }
+      }
+      syncActiveChapterNav();
+    },
+    { threshold: 0.12 }
+  );
+  sections.forEach((s) => obs.observe(s));
+  syncActiveChapterNav();
 }
 
 function initUI() {
-  // Theme Switcher (Carbon Dark <-> Swiss Paper Light)
+  // Paper (Light default) <-> Night (Warm Charcoal) Theme Toggle
   const themeBtn = $("theme-toggle");
   const syncThemeLabel = () => {
-    const isPaper = document.documentElement.getAttribute("data-theme") === "paper";
-    $("theme-label").textContent = isPaper ? "Carbon" : "Paper";
+    const isNight = document.documentElement.getAttribute("data-theme") === "night";
+    if (themeBtn) themeBtn.textContent = isNight ? "Paper" : "Night";
   };
   syncThemeLabel();
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
-      const isPaper = document.documentElement.getAttribute("data-theme") === "paper";
-      if (isPaper) {
+      const isNight = document.documentElement.getAttribute("data-theme") === "night";
+      if (isNight) {
         document.documentElement.removeAttribute("data-theme");
-        localStorage.setItem("axon_studio_theme", "carbon");
+        localStorage.setItem("axon_monograph_theme", "paper");
       } else {
-        document.documentElement.setAttribute("data-theme", "paper");
-        localStorage.setItem("axon_studio_theme", "paper");
+        document.documentElement.setAttribute("data-theme", "night");
+        localStorage.setItem("axon_monograph_theme", "night");
       }
       syncThemeLabel();
     });
   }
 
-  document.querySelectorAll(".tab-btn").forEach((b) => {
-    b.addEventListener("click", () => switchTab(b.dataset.tab));
+  document.querySelectorAll(".chap-link").forEach((a) => {
+    a.addEventListener("click", () => activateChapter(a.dataset.chap));
   });
   window.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
-    const tabs = ["raymarch", "particles", "simd", "compiler", "threads", "xray"];
+    const ids = ["ch-raymarch", "ch-physics", "ch-benchmarks", "ch-compiler", "ch-threads", "ch-xray"];
     const idx = Number(e.key) - 1;
-    if (idx >= 0 && idx < tabs.length) switchTab(tabs[idx]);
+    if (idx >= 0 && idx < ids.length) {
+      const el = $(ids[idx]);
+      if (el) el.scrollIntoView({ behavior: "smooth" });
+    }
   });
 
   // Tab 1: Raymarch & Black Hole Controls
@@ -1586,6 +1632,7 @@ function initUI() {
       b.classList.add("selected");
       state.ide.preset = b.dataset.preset;
       ed.value = IDE_PRESETS[state.ide.preset];
+      ed.scrollTop = 0;
       runIdeCompile();
     });
   });
