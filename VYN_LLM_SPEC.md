@@ -1,18 +1,18 @@
-# Axon v1.2.4 Compact Language Specification (`AXON_LLM_SPEC.md`)
+# Vyn Programming Language v1.2.4 Compact Language Specification (`VYN_LLM_SPEC.md`)
 
-Axon (`.ax`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native systems & data-science language featuring **Axon Flow Syntax** (cleaner and easier to learn than Python, yet uniquely Axon), sub-millisecond static verification (`axc check --json <file.ax>`), a **143-module (`3,208`-API) pure-Axon standard library**, and an embedded JSON-RPC 2.0 MCP server (`axc mcp`).
+Vyn (`.vyn`) is a zero-GC, zero-lifetime-annotation (`0 'a`), self-hosted native systems & data-science language featuring **Vyn Flow Syntax** (cleaner and easier to learn than Python, yet uniquely Vyn), sub-millisecond static verification (`vync check --json <file.vyn>`), a **230-module pure-Vyn standard library**, and an embedded JSON-RPC 2.0 MCP server (`vync mcp`).
 
 ## 1. Fast Feedback Loop
 - Verify syntax, types, Perceus ownership, taint, `@no_alloc`, `par_for` data races, and tensor shapes in `< 1 ms`:
-  `axc check --json path/to/file.ax`
+  `vync check --json path/to/file.vyn`
 - Run, test, format, and build:
-  `axc run path/to/file.ax`
-  `axc test path/to/file.ax`
-  `axc fmt path/to/file.ax -w`
-  `axc build path/to/file.ax -O3 --shield --emit-map -o app.exe --target win-x64`
+  `vync run path/to/file.vyn`
+  `vync test path/to/file.vyn`
+  `vync fmt path/to/file.vyn -w`
+  `vync build path/to/file.vyn -O3 --shield --emit-map -o app.exe --target win-x64`
 - 11 native targets (`--target`): `win-x64`, `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `wasm32`, `unikernel-x64`, `freestanding-x64`, `freestanding-riscv64`, `spirv`, `ptx`.
 
-## 2. Axon Flow Syntax (Distinct, Zero-Ceremony, 100% Static)
+## 2. Vyn Flow Syntax (Distinct, Zero-Ceremony, 100% Static)
 1. **Zero-Boilerplate Top-Level Scripts & Output:**
    - Top-level executable statements auto-synthesize `fn main() -> i32 { <stmts>; return 0 }` when no explicit `fn main` is present.
    - `show "x =", x, "y =", y` prints space-separated values + newline (zero parens required); `print(...)` / `println(...)` also supported.

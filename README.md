@@ -1,16 +1,16 @@
-# Axon Programming Language (`.ax`) — v1.2.4
+# Vyn Programming Language (`.vyn`) — v1.2.4
 
-**Self-hosted multi-OS native systems, WebAssembly 3.0 (`Relaxed SIMD` + `Tail Calls` + `WIT` + `axc.wasm`), Lumina v4 Desktop UI, GPU (`SPIR-V` / `PTX` / `Metal` / `WGSL`), and scientific/AI programming language — direct machine-code emission, Perceus deterministic memory management (0-GC), compile-time capability sandboxing (`E0504`), in-process `W^X` JIT, semantic `axc lsp`, and 18-tool `axc mcp`.**
+**Self-hosted multi-OS native systems, WebAssembly 3.0 (`Relaxed SIMD` + `Tail Calls` + `WIT` + `axc.wasm`), Lumina v4 Desktop UI, GPU (`SPIR-V` / `PTX` / `Metal` / `WGSL`), and scientific/AI programming language — direct machine-code emission, Perceus deterministic memory management (0-GC), compile-time capability sandboxing (`E0504`), in-process `W^X` JIT, semantic `vync lsp`, and 18-tool `vync mcp`.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release: v1.2.4](https://img.shields.io/badge/Release-v1.2.4-blue.svg)](https://github.com/Khangdz82/Axon/releases/tag/v1.2.4)
 [![CI Protect](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml/badge.svg)](https://github.com/Khangdz82/Axon/actions/workflows/ci-protect.yml)
 [![WASM Studio](https://img.shields.io/badge/Demo-WebAssembly_3.0_Studio-orange.svg)](https://khangdz82.github.io/Axon/)
-[![Compiler: Self-Hosted Axon](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Axon%20(76%20files)-blueviolet.svg)](compiler/README.md)
-[![Stdlib: 230 Modules](https://img.shields.io/badge/stdlib-230%20pure--Axon%20modules-brightgreen.svg)](std/README.md)
+[![Compiler: Self-Hosted Vyn](https://img.shields.io/badge/compiler-100%25%20self--hosted%20Vyn%20(76%20files)-blueviolet.svg)](compiler/README.md)
+[![Stdlib: 230 Modules](https://img.shields.io/badge/stdlib-230%20pure--Vyn%20modules-brightgreen.svg)](std/README.md)
 [![Targets: 14 Backends](https://img.shields.io/badge/targets-14%20native%20%2B%20WASM3%20%2B%20GPU-orange.svg)](#cross-compilation-targets)
 
-**Axon** compiles `.ax` source files and `.h` C headers directly in memory into standalone executables, shared libraries (`--shared` / `--py-ext`), WebAssembly 3.0 modules (`0xFD` SIMD128 & Relaxed SIMD, `0x12`/`0x13` Tail Calls, `0xFE` Atomics, W3C Component Model `--emit-wit`), and GPU compute kernels (`SPIR-V` / `PTX` / `Metal` / `WGSL`) across **14 direct backends** — with **zero** dependency on LLVM, Clang, GCC, MSVC, `link.exe`, `lld`, Emscripten, Binaryen, or external SDKs.
+**Vyn** compiles `.vyn` source files (with transitional `.ax` fallback) and `.h` C headers directly in memory into standalone executables, shared libraries (`--shared` / `--py-ext`), WebAssembly 3.0 modules (`0xFD` SIMD128 & Relaxed SIMD, `0x12`/`0x13` Tail Calls, `0xFE` Atomics, W3C Component Model `--emit-wit`), and GPU compute kernels (`SPIR-V` / `PTX` / `Metal` / `WGSL`) across **14 direct backends** — with **zero** dependency on LLVM, Clang, GCC, MSVC, `link.exe`, `lld`, Emscripten, Binaryen, or external SDKs.
 
 ---
 
@@ -18,9 +18,9 @@
 
 - **100% Self-Hosted Compiler ([`compiler/`](compiler/README.md)):** `76` pure-Axon files (`126,128` LOC, every file `<= 4.6k` LOC) organized into **9 layered subsystems** (`frontend`, `sema`, `middle`, `codegen`, `backend`, `linker`, `jit`, `security`, `tooling`) implementing lexer, Pratt/recursive-descent parser, `@cImport`, `comptime`, Perceus 0-GC, Micro-SMT refinement prover, affine typestates, algebraic effects, lossless 32-bit wrapper type encoding (`ty_wrap`/`ty_unwrap`), default-`-O3` `AxIR`/`AxMIR` + E-Graph + RegAlloc v2 optimizer, forward/reverse autodiff, PGO/BOLT layout, direct `PE32+` / `ELF64` / `Mach-O 64` (with native `LC_CODE_SIGNATURE`) / `DWARF5` / `PDB` / `WASM 3.0` / `SPIR-V` / `PTX` / `Metal` / `WGSL` emitters, and 3-stage deterministic self-hosting on both Windows x64 and Apple Silicon ARM64.
 - **Deterministic Memory Safety & Hardened Security (0-GC):** Compile-time Perceus linear ownership (`E0201`–`E0205`), non-escaping `&T` borrows (`E0101`–`E0102`), enforced `unsafe { ... }` boundaries (`E0503`), static taint flow (`tainted[str]`, `E0502`), `@no_alloc` verification (`E0601`), slab double-free/UAF traps, Linux zero-libc direct kernel syscall `openat2`/`O_NOFOLLOW` + `PR_SET_NO_NEW_PRIVS` + Landlock ABI v1–v3 capability confinement (`std/cap.ax`, `std/sandbox.ax`), Static-PIE ELF64 + Intel CET (`ENDBR64` / `CETCOMPAT`) + ARM64 `BTI`/`PAC` + native Mach-O `LC_CODE_SIGNATURE`, `--shield` Zero-on-Free + Safe-Linking, Lockfile v2, CycloneDX v1.5 SBOM, and Ed25519 SLSA-4 capability attestation (`E0726`–`E0727`).
-- **Compile-Time Package Capability Sandbox (`E0504`):** Dependencies declared in `axon.toml` receive zero ambient OS/FS/Net/`unsafe` capabilities unless explicitly granted.
-- **Batteries-Included Pure-Axon Standard Library ([`std/`](std/README.md)):** `230` modules (`180` core `std/*.ax` + `50` `std/py/*.ax`, `154,909` LOC) covering TCP/UDP, TLS 1.2/1.3, HTTP/1.1, WebSockets, gRPC/Protobuf, PostgreSQL/MySQL/SQLite/Redis/ACID KV, AEAD/Ed25519/PQC (ML-KEM/ML-DSA)/Argon2id/TOTP/DPAPI, OS sandboxing, AI firewall, linear algebra/ML/DataFrames, **Lumina v4 Desktop UI** (Direct2D 1.1 + DirectWrite, 12 WCAG-AA themes, 66 Lucide SVG icons, pit-of-success agent kit, 7-viewport × 22-detector `lumina_verify` UI Doctor), and 16-arg Win64/SysV C-ABI FFI.
-- **WebAssembly 3.0, GPU, Autodiff, COM & W^X JIT:** Direct `--target wasm32` / `wasm32-web` emission (`--wasm-3`, `--wasm-threads`, `--emit-js`, `--emit-wit`) plus self-hosted in-browser `axc.wasm` ([Live Studio](https://khangdz82.github.io/Axon/)), `@repr(std430)` CPU-GPU layout validation + `spirv-val --target-env vulkan1.3` CI gate, forward-mode `dual_f32` autodiff, Perceus-managed `@com_interface`, `@frame_pure` + BLAKE2b frame caching, in-process W^X JIT (`bin/axc_jit.dll`), and byte-span `axc hot-compile`.
+- **Compile-Time Package Capability Sandbox (`E0504`):** Dependencies declared in `vyn.toml` (with transitional `axon.toml` fallback) receive zero ambient OS/FS/Net/`unsafe` capabilities unless explicitly granted.
+- **Batteries-Included Pure-Vyn Standard Library ([`std/`](std/README.md)):** `230` modules (`180` core `std/*.vyn` + `50` `std/py/*.vyn`, `154,909` LOC) covering TCP/UDP, TLS 1.2/1.3, HTTP/1.1, WebSockets, gRPC/Protobuf, PostgreSQL/MySQL/SQLite/Redis/ACID KV, AEAD/Ed25519/PQC (ML-KEM/ML-DSA)/Argon2id/TOTP/DPAPI, OS sandboxing, AI firewall, linear algebra/ML/DataFrames, **Lumina v4 Desktop UI** (Direct2D 1.1 + DirectWrite, 12 WCAG-AA themes, 66 Lucide SVG icons, pit-of-success agent kit, 7-viewport × 22-detector `lumina_verify` UI Doctor), and 16-arg Win64/SysV C-ABI FFI.
+- **WebAssembly 3.0, GPU, Autodiff, COM & W^X JIT:** Direct `--target wasm32` / `wasm32-web` emission (`--wasm-3`, `--wasm-threads`, `--emit-js`, `--emit-wit`) plus self-hosted in-browser `axc.wasm` ([Live Studio](https://khangdz82.github.io/Axon/)), `@repr(std430)` CPU-GPU layout validation + `spirv-val --target-env vulkan1.3` CI gate, forward-mode `dual_f32` autodiff, Perceus-managed `@com_interface`, `@frame_pure` + BLAKE2b frame caching, in-process W^X JIT (`bin/vync_jit.dll`), and byte-span `vync hot-compile`.
 
 ---
 
@@ -30,12 +30,12 @@ Every metric below is directly reproducible from this repository (measured live 
 
 | Verification Gate | Command | Verified Result |
 | :--- | :--- | :--- |
-| **3-Stage Deterministic Bootstrap** | `axc build compiler/main.ax -Os` (Stage 1 -> 2 -> 3) | **PASS** — `SHA256(S2) == SHA256(S3)` (`8A00EECC...`, `2,314,752 B`, `-73.7 KB` vs `v1.2.3`) + Apple Silicon ARM64 3-stage CI |
-| **Win64 PE32+ SEH Unwind Audit** | `axc run tools/verify_gate.ax -- --audit-seh=bin/axc.exe --strict-seh` | **PASS** — `2,062` `RUNTIME_FUNCTION`s, `169` unique `UNWIND_INFO`s, `0` under-described prologues (`S1`) |
-| **Negative Safety / Reject Suite** | `axc check` across `tests/fail_compile/*.ax` | **`185 / 185`** rejected (`0` unexpected pass) |
-| **Positive Static Check Suite** | `axc check` across `tests/pass/*.ax` | **`186 / 186`** passed |
-| **Optimization, Fuzz & ABI Gates** | `alive_check.ax`, `axsmith_fuzz.ax`, `gpu_std430_abi_gate.ax`, `com_vtable_perceus_o0_o3.ax` | **PASS** (`Alive2-lite` `hash=-8909866419306925689` + `20/20` AxSmith across 6 configs + `std430`/SPIR-V 1.6 & COM vtable parity at `-O0`/`-O3`) |
-| **WebAssembly 3.0 & Studio Gate** | `node tests/wasm/run_all_wasm_tests.mjs` & `docs/wasm-demo/dist/` | **PASS** — **`163 / 163`** WASM suites; `axon_studio.wasm` = **`21,952 B`** (`-O3 --wasm-3`), `axon_threads.wasm` = **`2,668 B`** (`0xFE` Atomics), `axc.wasm` = **`780,795 B`** |
+| **3-Stage Deterministic Bootstrap** | `vync build compiler/main.vyn -Os` (Stage 1 -> 2 -> 3) | **PASS** — `SHA256(S2) == SHA256(S3)` + Apple Silicon ARM64 3-stage CI |
+| **Win64 PE32+ SEH Unwind Audit** | `vync run tools/verify_gate.vyn -- --audit-seh=bin/vync.exe --strict-seh` | **PASS** — `0` under-described prologues (`S1`) |
+| **Negative Safety / Reject Suite** | `vync check` across `tests/fail_compile/*.vyn` | **`185 / 185`** rejected (`0` unexpected pass) |
+| **Positive Static Check Suite** | `vync check` across `tests/pass/*.vyn` | **`186 / 186`** passed |
+| **Optimization, Fuzz & ABI Gates** | `alive_check.vyn`, `axsmith_fuzz.vyn`, `gpu_std430_abi_gate.vyn`, `com_vtable_perceus_o0_o3.vyn` | **PASS** (`Alive2-lite` + `AxSmith` + `std430`/SPIR-V 1.6 & COM vtable parity at `-O0`/`-O3`) |
+| **WebAssembly 3.0 & Studio Gate** | `node tests/wasm/run_all_wasm_tests.mjs` & `docs/wasm-demo/dist/` | **PASS** — **`163 / 163`** WASM suites |
 
 ---
 
@@ -124,7 +124,7 @@ if 0 < avg <= 60 => show `Total={total}m | Avg={avg}m`
 
 ## Capability-Sandboxed Dependencies (`E0504`)
 
-Dependencies declared in `axon.toml` cannot access the filesystem, network, processes, or `unsafe` APIs unless explicitly granted:
+Dependencies declared in `vyn.toml` cannot access the filesystem, network, processes, or `unsafe` APIs unless explicitly granted:
 
 ```toml
 [dependencies]
@@ -132,17 +132,17 @@ pure_math  = { path = "packages/pure_math",  caps = [] }      # Pure computation
 trusted_io = { path = "packages/trusted_io", caps = ["fs"] }  # Explicitly granted filesystem access
 ```
 
-Verbatim compiler output from `./bin/axc.exe check examples/systems/capability_sandbox_demo/blocked_supply_chain.ax`:
+Verbatim compiler output from `./bin/vync.exe check examples/systems/capability_sandbox_demo/blocked_supply_chain.vyn`:
 
 ```text
-[SAFETY ERROR E0504] error[E0504]: Security/purity violation: ungranted package capability (`axon.toml`) or non-deterministic I/O inside `@frame_pure`
-  --> evil_dep/steal.ax:4:10
+[SAFETY ERROR E0504] error[E0504]: Security/purity violation: ungranted package capability (`vyn.toml`) or non-deterministic I/O inside `@frame_pure`
+  --> evil_dep/steal.vyn:4:10
    |
- 4 |     b := fs_read_file("axon.toml") or buf_new(0)
+ 4 |     b := fs_read_file("vyn.toml") or buf_new(0)
    |          ^~~~~~~~~~~~
    |
-   = help: Grant explicit capability in `axon.toml` (e.g. `caps = ["fs"]`), or remove wall-clock/RNG/net/unsafe/external-FS calls from `@frame_pure`.
-Compilation aborted for `examples/systems/capability_sandbox_demo/blocked_supply_chain.ax`
+   = help: Grant explicit capability in `vyn.toml` (e.g. `caps = ["fs"]`), or remove wall-clock/RNG/net/unsafe/external-FS calls from `@frame_pure`.
+Compilation aborted for `examples/systems/capability_sandbox_demo/blocked_supply_chain.vyn`
 ```
 
 ---
@@ -151,33 +151,33 @@ Compilation aborted for `examples/systems/capability_sandbox_demo/blocked_supply
 
 ```powershell
 # Run examples directly in memory (zero temporary build files left behind)
-.\bin\axc.exe run examples/hello.ax
-.\bin\axc.exe run examples/basics/flow_syntax_showcase.ax
+.\bin\vync.exe run examples/hello.vyn
+.\bin\vync.exe run examples/basics/flow_syntax_showcase.vyn
 
 # Sub-millisecond static verification (types, Perceus 0-GC, taint, unsafe, capabilities)
-.\bin\axc.exe check --json examples/basics/flow_syntax_showcase.ax
+.\bin\vync.exe check --json examples/basics/flow_syntax_showcase.vyn
 
 # Built-in @test runner
-.\bin\axc.exe test tests/pass/core_flow_syntax.ax
+.\bin\vync.exe test tests/pass/core_flow_syntax.vyn
 
 # Hardened production build (-O3, overflow/integrity --shield, debug info, symbol map)
-.\bin\axc.exe build examples/basics/flow_syntax_showcase.ax -O3 --shield -g --emit-map -o app.exe
+.\bin\vync.exe build examples/basics/flow_syntax_showcase.vyn -O3 --shield -g --emit-map -o app.exe
 
 # Native Python C-extension (.pyd / .so)
-.\bin\axc.exe build examples/integrations/python_bridge/fast_kernel.ax --py-ext -O3
+.\bin\vync.exe build examples/integrations/python_bridge/fast_kernel.vyn --py-ext -O3
 ```
 
 | Command | Description |
 | :--- | :--- |
-| `axc init [name]` / `axc add` / `axc remove` / `axc audit` | Capability-sandboxed project scaffolding & supply-chain audit (`E0504`) |
-| `axc check <file.ax> [--json]` | Static verification (types, Perceus 0-GC, `match` exhaustiveness, taint, `unsafe`, caps) |
-| `axc run <file.ax> [-- args...]` | Compile and execute directly (auto-cleans temp executable) |
-| `axc test <file.ax> [-O0\|-O3]` | Discover and execute all `@test` functions |
-| `axc build <file.ax> [flags] -o <out>` | Build standalone native, shared, WASM, or GPU outputs (`-O0\|-O2\|-O3\|-Os`, `--target`, `--shield`, `-g`) |
-| `axc hot-compile` / `axc fmt` / `axc doc` | AST byte-span hot-patching, formatter, and Markdown API doc generator |
-| `axc lsp` / `axc repl` / `axc mcp` | Semantic JSON-RPC 2.0 LSP, interactive REPL, and 18-tool AI MCP server ([`axon_mcp.json`](axon_mcp.json)) |
+| `vync init [name]` / `vync add` / `vync remove` / `vync audit` | Capability-sandboxed project scaffolding (`vyn.toml` + `main.vyn` + `vyn.lock`) & supply-chain audit (`E0504`) |
+| `vync check <file.vyn> [--json]` | Static verification (types, Perceus 0-GC, `match` exhaustiveness, taint, `unsafe`, caps) |
+| `vync run <file.vyn> [-- args...]` | Compile and execute directly (auto-cleans temp executable) |
+| `vync test <file.vyn> [-O0\|-O3]` | Discover and execute all `@test` functions |
+| `vync build <file.vyn> [flags] -o <out>` | Build standalone native, shared, WASM, or GPU outputs (`-O0\|-O2\|-O3\|-Os`, `--target`, `--shield`, `-g`) |
+| `vync hot-compile` / `vync fmt` / `vync doc` | AST byte-span hot-patching, formatter, and Markdown API doc generator |
+| `vync lsp` / `vync repl` / `vync mcp` | Semantic JSON-RPC 2.0 LSP, interactive REPL, and 18-tool AI MCP server ([`vyn_mcp.json`](vyn_mcp.json)) |
 
-**Editor Integrations:** [`editors/vscode-axon/`](editors/vscode-axon/) (VS Code / Cursor / Antigravity) · [`editors/tree-sitter-axon/`](editors/tree-sitter-axon/) (Neovim / Zed / Helix).
+**Editor Integrations:** [`editors/vscode-vyn/`](editors/vscode-vyn/) (VS Code / Cursor / Antigravity) · [`editors/tree-sitter-vyn/`](editors/tree-sitter-vyn/) (Neovim / Zed / Helix).
 
 ---
 
@@ -206,7 +206,7 @@ Verify locally with `axc targets` (**14** built-in direct backends, zero externa
 
 ## Installation & Packaging
 
-Installers verify SHA-256 checksums against `SHA256SUMS.txt` on release downloads and install all `230` standard library modules (`std/*.ax` and `std/py/*.ax`):
+Installers verify SHA-256 checksums against `SHA256SUMS.txt` on release downloads and install all `230` standard library modules (`std/*.vyn` and `std/py/*.vyn`):
 
 ```bash
 # Linux / macOS (release download or local checkout)
@@ -218,7 +218,7 @@ curl -fsSL https://raw.githubusercontent.com/Khangdz82/Axon/master/install.sh -o
 Invoke-WebRequest -Uri https://raw.githubusercontent.com/Khangdz82/Axon/master/install.ps1 -OutFile install.ps1; .\install.ps1
 ```
 
-Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew](packaging/homebrew/axon.rb) · [Scoop](packaging/scoop/axon.json) · [Nix Flakes](flake.nix).
+Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew](packaging/homebrew/vyn.rb) · [Scoop](packaging/scoop/vyn.json) · [Nix Flakes](flake.nix).
 
 ---
 
@@ -226,7 +226,7 @@ Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew]
 
 ```text
 .
-├── compiler/       # Self-hosted compiler in 9 layered subsystems (76 .ax files, 126,128 LOC, <= 4.6k LOC/file)
+├── compiler/       # Self-hosted compiler in 9 layered subsystems (76 .vyn files, 126,128 LOC, <= 4.6k LOC/file)
 │   ├── frontend/   # ast, diagnostics, lexer, parser_{expr,stmt}, parser, syntax_v2, polyglot_lower, c_import, comptime
 │   ├── sema/       # generics, effects, effect_lower, types, expr_check, perceus, smt, typestate, pass_registry
 │   ├── middle/     # axir_opt, mir, mir_egraph, mir_regalloc, autodiff_*, async_sm, multiversion, pgo_bolt
@@ -236,21 +236,21 @@ Additional packaging manifests: [Dockerfile](packaging/Dockerfile) · [Homebrew]
 │   ├── jit/        # core, dll_api, hot_swap, merkle_cache
 │   ├── security/   # sha256 (shared FIPS 180-4), supply_chain (Lock-v2/SBOM), attest (Ed25519 SLSA-4)
 │   └── tooling/    # axpm, pkg_mcp, lsp_doc, span_patch
-├── std/            # Pure-Axon standard library (180 core std/*.ax + 50 std/py/*.ax, 154,909 LOC)
+├── std/            # Pure-Vyn standard library (180 core std/*.vyn + 50 std/py/*.vyn, 154,909 LOC)
 ├── tests/          # 186 pass/, 185 fail_compile/ (domain-prefixed), wasm/ (163 suites), audit/, fixtures/
 ├── benchmarks/     # 7 reproducible suites (fair_suite, py50_bench, suite_30, suite_hard, suite_multilang, vs_rust_*)
-├── examples/       # Runnable demos grouped by domain (hello.ax, basics/, ui/, systems/, integrations/)
-├── docs/           # Architecture map, specifications, guides/, specs/, wasm-demo/, internal/
+├── examples/       # Runnable demos grouped by domain (hello.vyn, basics/, ui/, systems/, integrations/)
+├── docs/           # Architecture map, specifications, guides/, specs/, wasm-demo/, internal/, VYN_MERGE_PLAYBOOK.md
 ├── playground/     # Browser WASM playgrounds (index.html, axc_wasm/)
-├── editors/        # VS Code extension & Tree-sitter grammar
+├── editors/        # VS Code extension (vscode-vyn/) & Tree-sitter grammar (tree-sitter-vyn/)
 ├── packaging/      # Docker, Homebrew & Scoop manifests
-├── tools/          # Pure-Axon regression/SEH gate, Alive2-lite verifier, AxSmith fuzzer, repo hygiene & packager
-└── bin/            # Self-hosted bootstrap binaries (win-x64, linux-x64, macos-arm64, axc_jit.dll)
+├── tools/          # Pure-Vyn regression/SEH gate, Alive2-lite verifier, AxSmith fuzzer, migrate_to_vyn.py, hygiene & packager
+└── bin/            # Self-hosted bootstrap binaries (vync.exe, vync-linux-x64, vync-macos-arm64, vync_jit.dll)
 ```
 
 ## Documentation & Governance
 
-- **Architecture & Documentation Hub:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/README.md`](docs/README.md) · [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) · [`docs/TRUST_AND_BOOTSTRAP.md`](docs/TRUST_AND_BOOTSTRAP.md) · [`AXON_LLM_SPEC.md`](AXON_LLM_SPEC.md)
+- **Architecture & Documentation Hub:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/README.md`](docs/README.md) · [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) · [`docs/TRUST_AND_BOOTSTRAP.md`](docs/TRUST_AND_BOOTSTRAP.md) · [`VYN_LLM_SPEC.md`](VYN_LLM_SPEC.md)
 - **Subsystem Indexes:** [`compiler/README.md`](compiler/README.md) · [`std/README.md`](std/README.md) · [`examples/README.md`](examples/README.md) · [`tests/README.md`](tests/README.md)
 - **Tutorials:** [`docs/guides/LEARN_AXON_EN.md`](docs/guides/LEARN_AXON_EN.md) · [`docs/guides/LEARN_AXON_VI.md`](docs/guides/LEARN_AXON_VI.md)
 - **Project Governance:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`CHANGELOG.md`](CHANGELOG.md)

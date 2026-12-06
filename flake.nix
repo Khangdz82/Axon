@@ -1,5 +1,5 @@
 {
-  description = "Axon v1.2.4 — Self-hosted multi-OS native systems language with Perceus 0-GC, capability security, LSP & MCP";
+  description = "Vyn v1.2.4 — Self-hosted multi-OS native systems language (.vyn) with Perceus 0-GC, capability security, LSP & MCP";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -13,19 +13,19 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          binSrc = if system == "x86_64-linux" then ./bin/axc-linux-x64 else ./bin/axc-macos-arm64;
+          binSrc = if system == "x86_64-linux" then ./bin/vync-linux-x64 else ./bin/vync-macos-arm64;
         in {
           default = pkgs.stdenvNoCC.mkDerivation {
-            pname = "axon";
+            pname = "vyn";
             version = "1.2.4";
             src = ./.;
             installPhase = ''
               mkdir -p $out/bin $out/std
-              cp ${binSrc} $out/bin/axc
-              chmod +x $out/bin/axc
+              cp ${binSrc} $out/bin/vync
+              chmod +x $out/bin/vync
               cp -r std/. $out/std/
-              [ -f AXON_LLM_SPEC.md ] && cp AXON_LLM_SPEC.md $out/ || true
-              [ -f axon_mcp.json ] && cp axon_mcp.json $out/ || true
+              [ -f VYN_LLM_SPEC.md ] && cp VYN_LLM_SPEC.md $out/ || true
+              [ -f vyn_mcp.json ] && cp vyn_mcp.json $out/ || true
             '';
           };
         });

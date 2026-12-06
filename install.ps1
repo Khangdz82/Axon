@@ -1,7 +1,7 @@
-﻿# Axon Self-Hosted Multi-OS Native Toolchain Installer (Windows x64)
+﻿# Vyn Self-Hosted Multi-OS Native Toolchain Installer (Windows x64)
 # Usage:
-#   Local checkout : .\install.ps1
-#   One-liner      : irm https://raw.githubusercontent.com/Khangdz82/Axon/master/install.ps1 | iex
+#   Local checkout : .\install.ps1 -Local
+#   Release install: irm https://raw.githubusercontent.com/Khangdz82/Axon/master/install.ps1 | iex
 #   Uninstall      : .\install.ps1 -Uninstall
 param(
     [switch]$Uninstall,
@@ -18,65 +18,65 @@ if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Repo.Contains('..')
     throw "Invalid Repo format: $Repo"
 }
 
-$AxonRoot = if ($env:AXON_HOME) { $env:AXON_HOME } else { Join-Path $env:USERPROFILE ".axon" }
-$InstallBin = Join-Path $AxonRoot "bin"
-$InstallStd = Join-Path $AxonRoot "std"
-$AxcExe = Join-Path $InstallBin "axc.exe"
+$VynRoot = if ($env:VYN_HOME) { $env:VYN_HOME } else { Join-Path $env:USERPROFILE ".vyn" }
+$InstallBin = Join-Path $VynRoot "bin"
+$InstallStd = Join-Path $VynRoot "std"
+$VyncExe = Join-Path $InstallBin "vync.exe"
 
 if ($Uninstall) {
-    $ResolvedRoot = [System.IO.Path]::GetFullPath($AxonRoot).TrimEnd('\', '/')
+    $ResolvedRoot = [System.IO.Path]::GetFullPath($VynRoot).TrimEnd('\', '/')
     $ResolvedHome = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/')
     if ([string]::IsNullOrWhiteSpace($ResolvedRoot) -or $ResolvedRoot.Length -le 3 -or $ResolvedRoot -ieq $ResolvedHome) {
-        throw "Refusing to remove unsafe AXON_HOME path: $AxonRoot"
+        throw "Refusing to remove unsafe VYN_HOME path: $VynRoot"
     }
-    if (Test-Path -LiteralPath $AxonRoot) { Remove-Item -LiteralPath $AxonRoot -Recurse -Force }
+    if (Test-Path -LiteralPath $VynRoot) { Remove-Item -LiteralPath $VynRoot -Recurse -Force }
     $UserPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)
     if ($UserPath) {
         $Norm = $InstallBin.TrimEnd('\').ToLowerInvariant()
         $Kept = @($UserPath -split ';' | Where-Object { $_.Trim().Length -gt 0 -and $_.Trim().TrimEnd('\').ToLowerInvariant() -ne $Norm })
         [Environment]::SetEnvironmentVariable("Path", ($Kept -join ';'), [EnvironmentVariableTarget]::User)
     }
-    Write-Host "[+] Uninstalled Axon from $AxonRoot" -ForegroundColor Green
+    Write-Host "[+] Uninstalled Vyn from $VynRoot" -ForegroundColor Green
     exit 0
 }
 
-Write-Host "[*] Installing Axon v$Version (win-x64) Self-Hosted Native Toolchain..." -ForegroundColor Cyan
+Write-Host "[*] Installing Vyn v$Version (win-x64) Self-Hosted Native Toolchain..." -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Path $InstallBin -Force | Out-Null
 New-Item -ItemType Directory -Path $InstallStd -Force | Out-Null
 
 # Require explicit `-Local` to install from local checkout/CWD (prevents CWD binary hijack on `irm ... | iex` — CWE-426)
 $LocalRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-$CurrentAxc = Join-Path $LocalRoot "bin\axc.exe"
+$CurrentVync = Join-Path $LocalRoot "bin\vync.exe"
 $LocalStd = Join-Path $LocalRoot "std"
-$ZipPkg = Join-Path $LocalRoot "dist\axon-v$Version-win-x64.zip"
+$ZipPkg = Join-Path $LocalRoot "dist\vyn-v$Version-win-x64.zip"
 
-if ($Local -and (Test-Path -LiteralPath $CurrentAxc) -and (Test-Path -LiteralPath $LocalStd)) {
-    Copy-Item -LiteralPath $CurrentAxc -Destination $AxcExe -Force
-    $CurrentJit = Join-Path $LocalRoot "bin\axc_jit.dll"
+if ($Local -and (Test-Path -LiteralPath $CurrentVync) -and (Test-Path -LiteralPath $LocalStd)) {
+    Copy-Item -LiteralPath $CurrentVync -Destination $VyncExe -Force
+    $CurrentJit = Join-Path $LocalRoot "bin\vync_jit.dll"
     if (Test-Path -LiteralPath $CurrentJit) {
-        Copy-Item -LiteralPath $CurrentJit -Destination (Join-Path $InstallBin "axc_jit.dll") -Force
+        Copy-Item -LiteralPath $CurrentJit -Destination (Join-Path $InstallBin "vync_jit.dll") -Force
     }
     if (Test-Path -LiteralPath $InstallStd) { Remove-Item -LiteralPath $InstallStd -Recurse -Force }
     New-Item -ItemType Directory -Path $InstallStd -Force | Out-Null
     Copy-Item -Path (Join-Path $LocalStd "*") -Destination $InstallStd -Recurse -Force
-    foreach ($extra in @("AXON_LLM_SPEC.md", "axon_mcp.json")) {
+    foreach ($extra in @("VYN_LLM_SPEC.md", "vyn_mcp.json")) {
         $p = Join-Path $LocalRoot $extra
-        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $AxonRoot -Force }
+        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $VynRoot -Force }
     }
 } elseif ($Local -and (Test-Path -LiteralPath $ZipPkg)) {
     Write-Host "[*] Extracting local package ($ZipPkg)..." -ForegroundColor Cyan
-    Expand-Archive -LiteralPath $ZipPkg -DestinationPath $AxonRoot -Force
+    Expand-Archive -LiteralPath $ZipPkg -DestinationPath $VynRoot -Force
 } elseif ($Local) {
-    throw "-Local specified but neither bin\axc.exe + std\ nor $ZipPkg found in $LocalRoot"
+    throw "-Local specified but neither bin\vync.exe + std\ nor $ZipPkg found in $LocalRoot"
 } else {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $ArchiveName = "axon-v$Version-win-x64.zip"
+    $ArchiveName = "vyn-v$Version-win-x64.zip"
     $BaseUrl = "https://github.com/$Repo/releases/download/v$Version"
     $ArchiveUrl = "$BaseUrl/$ArchiveName"
     $SumsUrl = "$BaseUrl/SHA256SUMS.txt"
 
-    $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("axon-install-" + [Guid]::NewGuid().ToString("N"))
+    $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vyn-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
     try {
         $TmpZip = Join-Path $TmpDir $ArchiveName
@@ -95,7 +95,7 @@ if ($Local -and (Test-Path -LiteralPath $CurrentAxc) -and (Test-Path -LiteralPat
             throw "SHA-256 mismatch for $ArchiveName! Expected $ExpectedSha, got $ActualSha"
         }
         Write-Host "[+] SHA-256 verified ($ActualSha)" -ForegroundColor Green
-        Expand-Archive -LiteralPath $TmpZip -DestinationPath $AxonRoot -Force
+        Expand-Archive -LiteralPath $TmpZip -DestinationPath $VynRoot -Force
     } finally {
         Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -113,7 +113,7 @@ if (-not $AlreadyInPath) {
     Write-Host "[+] Added $InstallBin to User PATH." -ForegroundColor Green
 }
 
-$TotalBytes = (Get-ChildItem -Path $AxonRoot -Recurse -File | Measure-Object -Property Length -Sum).Sum
+$TotalBytes = (Get-ChildItem -Path $VynRoot -Recurse -File | Measure-Object -Property Length -Sum).Sum
 $TotalKB = [math]::Round($TotalBytes / 1KB, 1)
-Write-Host "[+] Installed Axon v$Version ($TotalKB KB: 11-target compiler + linker + axpm + LSP + MCP + stdlib) to $AxonRoot" -ForegroundColor Green
-& $AxcExe version
+Write-Host "[+] Installed Vyn v$Version ($TotalKB KB: 11-target compiler + linker + vynpm + LSP + MCP + stdlib) to $VynRoot" -ForegroundColor Green
+& $VyncExe version

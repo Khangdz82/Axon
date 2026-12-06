@@ -209,7 +209,7 @@ def bench_13_levenshtein_py():
     return ms, float(tot * 20)
 
 def bench_14_porter_py():
-    # Exact full 5-step Porter stemmer (matching std/py/nltk_nlp.ax 100%)
+    # Exact full 5-step Porter stemmer (matching std/py/nltk_nlp.vyn 100%)
     words = ["relational", "caresses", "ponies", "organization", "electrification", "hoping", "running", "sensational", "happiness", "nationalization"]
     vowels = set("aeiou")
     def is_cons(w, i):
@@ -330,13 +330,13 @@ PY_BENCHES = [
 def main():
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     is_win = sys.platform == "win32" or os.name == "nt"
-    axc_bin = "axc.exe" if is_win else "axc"
+    axc_bin = "vync.exe" if is_win else "vync"
     axc = os.path.join(root, "bin", axc_bin)
     if not os.path.exists(axc):
         alt = os.path.join(root, ".tmp_axc_s1.exe" if is_win else ".tmp_axc_s1")
         if os.path.exists(alt):
             axc = alt
-    ax_src = os.path.join(root, "benchmarks", "py50_bench", "axon_py50_bench.ax")
+    ax_src = os.path.join(root, "benchmarks", "py50_bench", "axon_py50_bench.vyn")
 
     ax_times = collections.defaultdict(list)
     ax_chks = {}

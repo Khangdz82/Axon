@@ -105,7 +105,7 @@ def main():
 
     # 9. Axon
     print("[9/9] Running Axon (v8.0 Native Zero-GC)...")
-    out_axon = run_command([".\\bin\\axc.exe", "run", "benchmarks/suite_multilang/axon_bench.ax"])
+    out_axon = run_command([".\\bin\\vync.exe", "run", "benchmarks/suite_multilang/axon_bench.vyn"])
     data_axon = extract_json(out_axon) if out_axon else None
     if data_axon: results.append(data_axon)
 

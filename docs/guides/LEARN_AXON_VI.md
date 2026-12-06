@@ -798,7 +798,7 @@ sqlite_close(db)
 ## Bài 21: Nhóm Desktop GUI Native (Photon-D2D & WebView) & Game 2D/3D + Phần Cứng
 **23 modules:**
 - **Desktop GUI (11 modules):** `std.{photon, ui, gui, html, css, ui_tailwind, ui_layout, ui_render, ui_js, ui_signal, webview}`
-  - **Photon-D2D (`std.ui` + `std.gui` + `std.photon`):** Ứng dụng desktop thuần HTML5 + CSS3 + Tailwind + JS với tăng tốc phần cứng Direct2D HiDPI, tốn **< 12 MB RAM**, **0 Electron / 0 WebView**! Xem mẫu hoàn chỉnh tại [`examples/ui/antigravity_ui.ax`](../../examples/ui/antigravity_ui.ax) và [`examples/ui/responsive_dashboard.ax`](../../examples/ui/responsive_dashboard.ax).
+  - **Photon-D2D (`std.ui` + `std.gui` + `std.photon`):** Ứng dụng desktop thuần HTML5 + CSS3 + Tailwind + JS với tăng tốc phần cứng Direct2D HiDPI, tốn **< 12 MB RAM**, **0 Electron / 0 WebView**! Xem mẫu hoàn chỉnh tại [`examples/ui/antigravity_ui.ax`](../../examples/ui/antigravity_ui.vyn) và [`examples/ui/responsive_dashboard.ax`](../../examples/ui/responsive_dashboard.vyn).
   - **WebView (`std.webview`):** Host Chromium/Edge nhẹ gọn khi cần đầy đủ chuẩn trình duyệt.
 - **Game Engine & Audio (8 modules):** `std.{game, game2d, game3d, game_ecs, game_physics, game_render, math3d, audio}` — ECS hướng dữ liệu, vật lý vật rắn, toán học 3D SIMD (`vec3`, `vec4`, `quat`, `mat4`), âm thanh WASAPI.
 - **Hệ điều hành, IoT & Bán dẫn (4 modules):** `std.{kernel, ring_bridge, iot, semiconductor}` — thanh ghi Ring-0/MMIO, cầu nối giao tiếp, mô phỏng mạch/IoT.

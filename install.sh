@@ -1,42 +1,42 @@
 #!/usr/bin/env bash
-# Axon Self-Hosted Multi-OS Native Toolchain Installer (Linux & macOS)
+# Vyn Self-Hosted Multi-OS Native Toolchain Installer (Linux & macOS)
 # Usage:
-#   Local checkout : ./install.sh
+#   Local checkout : ./install.sh --local
 #   Release install: curl -fsSL https://raw.githubusercontent.com/Khangdz82/Axon/master/install.sh -o install.sh && sh install.sh
 #   Uninstall      : ./install.sh --uninstall
 set -euo pipefail
 
-AXON_VERSION="${AXON_VERSION:-1.2.4}"
-AXON_REPO="${AXON_REPO:-Khangdz82/Axon}"
-AXON_ROOT="${AXON_HOME:-${HOME}/.axon}"
-INSTALL_BIN="${AXON_ROOT}/bin"
-INSTALL_STD="${AXON_ROOT}/std"
-AXC_BIN="${INSTALL_BIN}/axc"
+VYN_VERSION="${VYN_VERSION:-1.2.4}"
+VYN_REPO="${VYN_REPO:-Khangdz82/Axon}"
+VYN_ROOT="${VYN_HOME:-${HOME}/.vyn}"
+INSTALL_BIN="${VYN_ROOT}/bin"
+INSTALL_STD="${VYN_ROOT}/std"
+VYNC_BIN="${INSTALL_BIN}/vync"
 
 # Strict validation of version & repo inputs (CWE-78 / CWE-22 defense)
-if ! printf '%s' "${AXON_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$'; then
-    echo "[-] Invalid AXON_VERSION format: ${AXON_VERSION}" >&2
+if ! printf '%s' "${VYN_VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9]+)?$'; then
+    echo "[-] Invalid VYN_VERSION format: ${VYN_VERSION}" >&2
     exit 1
 fi
-if ! printf '%s' "${AXON_REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s' "${AXON_REPO}" | grep -Fq '..'; then
-    echo "[-] Invalid AXON_REPO format: ${AXON_REPO}" >&2
+if ! printf '%s' "${VYN_REPO}" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s' "${VYN_REPO}" | grep -Fq '..'; then
+    echo "[-] Invalid VYN_REPO format: ${VYN_REPO}" >&2
     exit 1
 fi
-# Strict validation of AXON_ROOT against shell metacharacters & newlines (CWE-78)
-if [ -z "${AXON_ROOT}" ] || printf '%s' "${AXON_ROOT}" | grep -Eq '["`$;|&<>'\''\\[:cntrl:]]'; then
-    echo "[-] Invalid AXON_HOME path (contains disallowed shell metacharacters): ${AXON_ROOT}" >&2
+# Strict validation of VYN_ROOT against shell metacharacters & newlines (CWE-78)
+if [ -z "${VYN_ROOT}" ] || printf '%s' "${VYN_ROOT}" | grep -Eq '["`$;|&<>'\''\\[:cntrl:]]'; then
+    echo "[-] Invalid VYN_HOME path (contains disallowed shell metacharacters): ${VYN_ROOT}" >&2
     exit 1
 fi
 
 if [ "${1:-}" = "--uninstall" ]; then
-    case "${AXON_ROOT}" in
+    case "${VYN_ROOT}" in
         ""|"/"|"."|".."|"${HOME}"|"${HOME}/")
-            echo "[-] Refusing to remove unsafe AXON_HOME path: ${AXON_ROOT}" >&2
+            echo "[-] Refusing to remove unsafe VYN_HOME path: ${VYN_ROOT}" >&2
             exit 1
             ;;
     esac
-    rm -rf "${AXON_ROOT}"
-    echo "[+] Uninstalled Axon from ${AXON_ROOT}"
+    rm -rf "${VYN_ROOT}"
+    echo "[+] Uninstalled Vyn from ${VYN_ROOT}"
     exit 0
 fi
 
@@ -44,33 +44,33 @@ OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 TARGET=""
 case "${OS_NAME}-${ARCH_NAME}" in
-    Linux-x86_64|Linux-amd64)   TARGET="linux-x64" ;;
-    Linux-aarch64|Linux-arm64)  TARGET="linux-arm64" ;;
+    Linux-x86_64|Linux-amd64)    TARGET="linux-x64" ;;
+    Linux-aarch64|Linux-arm64)   TARGET="linux-arm64" ;;
     Darwin-arm64|Darwin-aarch64) TARGET="macos-arm64" ;;
-    Darwin-x86_64)              TARGET="macos-x64" ;;
+    Darwin-x86_64)               TARGET="macos-x64" ;;
     *)
         echo "[-] Unsupported platform: ${OS_NAME}-${ARCH_NAME}" >&2
         exit 1
         ;;
 esac
 
-echo "[*] Installing Axon v${AXON_VERSION} (${TARGET}) to ${AXON_ROOT}..."
+echo "[*] Installing Vyn v${VYN_VERSION} (${TARGET}) to ${VYN_ROOT}..."
 mkdir -p "${INSTALL_BIN}" "${INSTALL_STD}"
 
 # Require explicit `--local` to install from CWD (prevents CWD binary hijack on curl|sh — CWE-426)
 INSTALLED_LOCAL=0
 if [ "${1:-}" = "--local" ]; then
-    if [ -f "./bin/axc" ] && [ -d "./std" ]; then
-        cp "./bin/axc" "${AXC_BIN}"
+    if [ -f "./bin/vync" ] && [ -d "./std" ]; then
+        cp "./bin/vync" "${VYNC_BIN}"
         INSTALLED_LOCAL=1
-    elif [ "${TARGET}" = "linux-x64" ] && [ -f "./bin/axc-linux-x64" ] && [ -d "./std" ]; then
-        cp "./bin/axc-linux-x64" "${AXC_BIN}"
+    elif [ "${TARGET}" = "linux-x64" ] && [ -f "./bin/vync-linux-x64" ] && [ -d "./std" ]; then
+        cp "./bin/vync-linux-x64" "${VYNC_BIN}"
         INSTALLED_LOCAL=1
-    elif [ "${TARGET}" = "macos-arm64" ] && [ -f "./bin/axc-macos-arm64" ] && [ -d "./std" ]; then
-        cp "./bin/axc-macos-arm64" "${AXC_BIN}"
+    elif [ "${TARGET}" = "macos-arm64" ] && [ -f "./bin/vync-macos-arm64" ] && [ -d "./std" ]; then
+        cp "./bin/vync-macos-arm64" "${VYNC_BIN}"
         INSTALLED_LOCAL=1
     else
-        echo "[-] --local specified but ./bin/axc* or ./std not found in current directory" >&2
+        echo "[-] --local specified but ./bin/vync* or ./std not found in current directory" >&2
         exit 1
     fi
 fi
@@ -79,15 +79,15 @@ if [ "${INSTALLED_LOCAL}" = "1" ]; then
     rm -rf "${INSTALL_STD}"
     mkdir -p "${INSTALL_STD}"
     cp -R ./std/. "${INSTALL_STD}/"
-    for f in AXON_LLM_SPEC.md axon_mcp.json; do
-        [ -f "./${f}" ] && cp "./${f}" "${AXON_ROOT}/"
+    for f in VYN_LLM_SPEC.md vyn_mcp.json; do
+        [ -f "./${f}" ] && cp "./${f}" "${VYN_ROOT}/"
     done
 else
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "${TMP_DIR}"' EXIT
 
-    ARCHIVE="axon-v${AXON_VERSION}-${TARGET}.tar.gz"
-    BASE_URL="https://github.com/${AXON_REPO}/releases/download/v${AXON_VERSION}"
+    ARCHIVE="vyn-v${VYN_VERSION}-${TARGET}.tar.gz"
+    BASE_URL="https://github.com/${VYN_REPO}/releases/download/v${VYN_VERSION}"
     ARCHIVE_URL="${BASE_URL}/${ARCHIVE}"
     SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
 
@@ -123,16 +123,16 @@ else
     echo "[+] SHA-256 verified (${ACTUAL_SHA})"
 
     tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
-    cp "${TMP_DIR}/bin/axc" "${AXC_BIN}"
+    cp "${TMP_DIR}/bin/vync" "${VYNC_BIN}"
     rm -rf "${INSTALL_STD}"
     mkdir -p "${INSTALL_STD}"
     cp -R "${TMP_DIR}/std/." "${INSTALL_STD}/"
-    for f in AXON_LLM_SPEC.md axon_mcp.json; do
-        [ -f "${TMP_DIR}/${f}" ] && cp "${TMP_DIR}/${f}" "${AXON_ROOT}/"
+    for f in VYN_LLM_SPEC.md vyn_mcp.json; do
+        [ -f "${TMP_DIR}/${f}" ] && cp "${TMP_DIR}/${f}" "${VYN_ROOT}/"
     done
 fi
 
-chmod +x "${AXC_BIN}"
+chmod +x "${VYNC_BIN}"
 
 SHELL_PROFILE="${HOME}/.bashrc"
 [ -f "${HOME}/.zshrc" ] && SHELL_PROFILE="${HOME}/.zshrc"
@@ -141,5 +141,5 @@ if ! printf '%s' "${PATH}" | grep -Fq "${INSTALL_BIN}" && ! grep -Fq "${INSTALL_
     echo "[+] Added ${INSTALL_BIN} to PATH in ${SHELL_PROFILE}"
 fi
 
-echo "[+] Installed Axon v${AXON_VERSION} (${TARGET}) to ${AXON_ROOT}"
-"${AXC_BIN}" version
+echo "[+] Installed Vyn v${VYN_VERSION} (${TARGET}) to ${VYN_ROOT}"
+"${VYNC_BIN}" version

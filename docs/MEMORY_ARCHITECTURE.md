@@ -1,6 +1,6 @@
 # Axon v1.2.4 — Memory Architecture & Zero-Leak Guide
 
-Axon achieves **zero garbage-collector pauses** and **0 B memory leaks** through compile-time **Perceus linear ownership** paired with deterministic runtime memory primitives in [`std/mem_guard.ax`](../std/mem_guard.ax).
+Axon achieves **zero garbage-collector pauses** and **0 B memory leaks** through compile-time **Perceus linear ownership** paired with deterministic runtime memory primitives in [`std/mem_guard.ax`](../std/mem_guard.vyn).
 
 ---
 
@@ -34,4 +34,4 @@ Axon achieves **zero garbage-collector pauses** and **0 B memory leaks** through
 ## 3. Ring 0 <-> Ring 3 & Security Boundaries
 
 - **Overflow-Proof Bounds Trapping:** Intrinsics like `buf_fill_u32` and `buf_get`/`ibuf_get` validate `(buf.len - byte_off) >> 2 >= count_u32` without integer wrap-around, trapping to `h_sec_trap` with a PIE-safe stack backtrace.
-- **Ring 0 <-> Ring 3 Bridge ([`std/ring_bridge.ax`](../std/ring_bridge.ax)):** `IoRingBridge` isolates SQ/CQ indices on separate 64-byte cache lines and validates every user-space pointer via `ring0_probe_user_range(addr, len)` (`0x10000..0x00007FFFFFFFFFFF`) with bounded batch sizes.
+- **Ring 0 <-> Ring 3 Bridge ([`std/ring_bridge.ax`](../std/ring_bridge.vyn)):** `IoRingBridge` isolates SQ/CQ indices on separate 64-byte cache lines and validates every user-space pointer via `ring0_probe_user_range(addr, len)` (`0x10000..0x00007FFFFFFFFFFF`) with bounded batch sizes.

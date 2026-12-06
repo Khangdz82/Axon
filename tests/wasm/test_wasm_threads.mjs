@@ -27,8 +27,8 @@ if (!isMainThread) {
   const root = process.cwd();
   const tmpDir = resolve(root, "tests/wasm/_tmp_threads");
   mkdirSync(tmpDir, { recursive: true });
-  const axc = process.env.AXC_BIN ? resolve(root, process.env.AXC_BIN) : resolve(root, "bin/axc.exe");
-  const srcAx = resolve(root, "tests/wasm/04_wasm32_threads_and_wasi.ax");
+  const axc = (process.env.VYNC_BIN || process.env.AXC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.AXC_BIN)) : resolve(root, "bin/vync.exe");
+  const srcAx = resolve(root, "tests/wasm/04_wasm32_threads_and_wasi.vyn");
   const wasmPath = resolve(tmpDir, "mt_lib.wasm");
   const mjsPath = resolve(tmpDir, "mt_lib.mjs");
   const wasmOsPath = resolve(tmpDir, "mt_lib_os.wasm");

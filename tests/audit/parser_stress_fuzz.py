@@ -16,8 +16,8 @@ import subprocess
 import json
 import time
 
-AXC = os.path.join(os.path.dirname(__file__), "..", "..", "bin", "axc.exe")
-TMP_FILE = ".fuzz_tmp_case.ax"
+AXC = os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe")
+TMP_FILE = ".fuzz_tmp_case.vyn"
 
 def run_axc_check(source_code: str):
     with open(TMP_FILE, "w", encoding="utf-8", errors="replace") as f:

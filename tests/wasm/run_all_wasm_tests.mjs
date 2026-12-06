@@ -1,48 +1,48 @@
 // Axon v1.2.4 — Ultra-Fast Parallel WebAssembly Full Verification Runner
 // Runs all dedicated `tests/wasm/*` suites (WASI, `@test`, Web `--emit-js`, SIMD128 benchmarks,
-// W3C Threads / SharedArrayBuffer 4-worker concurrency) + all 75 portable `tests/pass/*.ax` in parallel!
+// W3C Threads / SharedArrayBuffer 4-worker concurrency) + all 75 portable `tests/pass/*.vyn` in parallel!
 import { readdirSync, readFileSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { resolve, basename } from "node:path";
 import { cpus } from "node:os";
 
 const root = process.cwd();
-const axc = process.env.AXC_BIN ? resolve(root, process.env.AXC_BIN) : resolve(root, "bin/axc.exe");
+const axc = (process.env.VYNC_BIN || process.env.AXC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.AXC_BIN)) : resolve(root, "bin/vync.exe");
 const tmpDir = resolve(root, "tests/wasm/_tmp_runner");
 const maxWorkers = Math.max(4, Math.min(cpus().length, 12));
 
 // Known native-host-only tests requiring OS DLLs (sqlite3/msvcrt/Direct2D/DirectWrite/DXGI/SharedMem), Win32 COM/IOCP/GUI,
 // Linux direct syscall6, OS thread_spawn/GoSched, `@extern_callback` JIT, or x86-64 `@repr(std430)` CPU-GPU stack ABI
 const NATIVE_ONLY = new Set([
-  "systems_multicore_par_iocp.ax",
-  "async_proactor_structured.ax",
-  "ffi_cimport_dll.ax",
-  "com_interface_mock_perceus.ax",
-  "com_windows_dwrite_dxgi.ax",
-  "tooling_lsp_repl.ax",
-  "sec_audit_fixes.ax",
-  "sec_linux_syscall_sandbox.ax",
-  "sec_polyglot_hostile_audit.ax",
-  "ui_web_fidelity_and_sec.ax",
-  "ui_ux_vn_scroll_caret_responsive_audit.ax",
-  "sec_hostile_zero_trust.ax",
-  "stdlib_python_ai_harness_hostile.ax",
-  "sec_test_library_suite.ax",
-  "stdlib_ds_math_auth_db_ir.ax",
-  "stdlib_polyglot_suite.ax",
-  "std_perf_sec_opt_round4.ax",
-  "std_perf_sec_opt_round5_sec.ax",
-  "async_threading_socket_requests_hostile.ax",
-  "frame_pure_blake2b_vram_cache.ax",
-  "frame_pure_hostile_stress.ax",
-  "ffi_extern_callback_abi_audio.ax",
-  "ui_fonts_3d_tex_aot_suite.ax",
-  "sec_hardening_hostile_round4.ax",
-  "ui_perf_fidelity_deep_sec_audit.ax",
-  "jit_in_process_hot_reload.ax",
-  "jit_merkle_incr_hotswap.ax",
-  "gpu_std430_layout_parity.ax",
-  "gpu_unified_simd_math_f32_sroa.ax",
+  "systems_multicore_par_iocp.vyn",
+  "async_proactor_structured.vyn",
+  "ffi_cimport_dll.vyn",
+  "com_interface_mock_perceus.vyn",
+  "com_windows_dwrite_dxgi.vyn",
+  "tooling_lsp_repl.vyn",
+  "sec_audit_fixes.vyn",
+  "sec_linux_syscall_sandbox.vyn",
+  "sec_polyglot_hostile_audit.vyn",
+  "ui_web_fidelity_and_sec.vyn",
+  "ui_ux_vn_scroll_caret_responsive_audit.vyn",
+  "sec_hostile_zero_trust.vyn",
+  "stdlib_python_ai_harness_hostile.vyn",
+  "sec_test_library_suite.vyn",
+  "stdlib_ds_math_auth_db_ir.vyn",
+  "stdlib_polyglot_suite.vyn",
+  "std_perf_sec_opt_round4.vyn",
+  "std_perf_sec_opt_round5_sec.vyn",
+  "async_threading_socket_requests_hostile.vyn",
+  "frame_pure_blake2b_vram_cache.vyn",
+  "frame_pure_hostile_stress.vyn",
+  "ffi_extern_callback_abi_audio.vyn",
+  "ui_fonts_3d_tex_aot_suite.vyn",
+  "sec_hardening_hostile_round4.vyn",
+  "ui_perf_fidelity_deep_sec_audit.vyn",
+  "jit_in_process_hot_reload.vyn",
+  "jit_merkle_incr_hotswap.vyn",
+  "gpu_std430_layout_parity.vyn",
+  "gpu_unified_simd_math_f32_sroa.vyn",
 ]);
 
 function execAsync(cmd, args, timeoutMs = 30000) {
@@ -86,17 +86,17 @@ try {
   const webOsWasm = resolve(tmpDir, "web_os.wasm");
 
   const dedicatedTasks = [
-    { name: "01_wasm32_dynamic_growth (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/01_wasm32_dynamic_growth.ax"], 30000) },
-    { name: "02_wasm32_v2_full_suite (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.ax"], 30000) },
-    { name: "02_wasm32_v2_full_suite (axc test)", run: () => execAsync(axc, ["test", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.ax"], 30000) },
+    { name: "01_wasm32_dynamic_growth (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/01_wasm32_dynamic_growth.vyn"], 30000) },
+    { name: "02_wasm32_v2_full_suite (axc run)", run: () => execAsync(axc, ["run", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.vyn"], 30000) },
+    { name: "02_wasm32_v2_full_suite (axc test)", run: () => execAsync(axc, ["test", "--target", "wasm32", "tests/wasm/02_wasm32_v2_full_suite.vyn"], 30000) },
     {
       name: "03_wasm32_web_lib + SIMD128 bench",
       run: async () => {
         const t0 = performance.now();
         const [b1, b2, b3] = await Promise.all([
-          execAsync(axc, ["build", "--target", "wasm32-web", "--emit-js", "tests/wasm/03_wasm32_web_lib.ax", "-o", webSimdWasm], 30000),
-          execAsync(axc, ["build", "--target", "wasm32-web", "--simd=scalar", "tests/wasm/03_wasm32_web_lib.ax", "-o", webScalarWasm], 30000),
-          execAsync(axc, ["build", "--target", "wasm32-web", "-Os", "tests/wasm/03_wasm32_web_lib.ax", "-o", webOsWasm], 30000),
+          execAsync(axc, ["build", "--target", "wasm32-web", "--emit-js", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webSimdWasm], 30000),
+          execAsync(axc, ["build", "--target", "wasm32-web", "--simd=scalar", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webScalarWasm], 30000),
+          execAsync(axc, ["build", "--target", "wasm32-web", "-Os", "tests/wasm/03_wasm32_web_lib.vyn", "-o", webOsWasm], 30000),
         ]);
         if (b1.code !== 0 || b2.code !== 0 || b3.code !== 0) {
           return { code: 1, out: b1.out + b2.out + b3.out, err: b1.err + b2.err + b3.err, ms: performance.now() - t0 };
@@ -111,9 +111,9 @@ try {
     { name: "05_wasm30_supercharged (Wasm 3.0 + WIT + axc.wasm)", run: () => execAsync(process.execPath, ["--no-warnings", "tests/wasm/test_wasm30_features.mjs"], 60000) },
   ];
 
-  // Phase 2: All portable tests/pass/*.ax (build + WebAssembly.validate + WASI execute!)
+  // Phase 2: All portable tests/pass/*.vyn (build + WebAssembly.validate + WASI execute!)
   const passFiles = readdirSync(resolve(root, "tests/pass"))
-    .filter((f) => f.endsWith(".ax") && !f.startsWith("_") && !NATIVE_ONLY.has(f))
+    .filter((f) => f.endsWith(".vyn") && !f.startsWith("_") && !NATIVE_ONLY.has(f))
     .sort();
 
   const [dedRes, passRes] = await Promise.all([
@@ -155,7 +155,7 @@ try {
   const passOk = passRes.filter((r) => r.ok).length;
   const totalBytes = passRes.reduce((s, r) => s + r.size, 0);
   const avgKb = passRes.length ? (totalBytes / passRes.length / 1024).toFixed(1) : "0";
-  console.log(`\n=== Portable Standard Suites (tests/pass/*.ax -> wasm32) ===`);
+  console.log(`\n=== Portable Standard Suites (tests/pass/*.vyn -> wasm32) ===`);
   console.log(`  Passed: ${passOk}/${passRes.length} (skipped ${NATIVE_ONLY.size} native-DLL/socket/subprocess tests) | avg size: ${avgKb} KB | workers: ${maxWorkers}`);
   for (const r of passRes) {
     if (!r.ok) {

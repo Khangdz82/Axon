@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Axon Repository Hygiene & Integrity Gate (`tools/check_repo_hygiene.py`)
+Vyn Repository Hygiene & Integrity Gate (`tools/check_repo_hygiene.py`)
 Zero third-party dependencies. Verifies:
   1. Zero broken relative Markdown links across all repository docs
   2. Valid JSON across toolchain/editor/packaging/ruleset manifests
-  3. Version consistency across axon.toml, axon_mcp.json, installers & packaging
+  3. Version consistency across vyn.toml, vyn_mcp.json, installers & packaging
   4. Zero hardcoded personal user paths or stale repo URLs in public docs
   5. Zero unsafe shell-mode subprocess invocations in `benchmarks/`
+  6. Zero legacy `.ax` files remaining in compiler/, std/, tests/
 """
 import json
 import re
@@ -49,10 +50,10 @@ def check_markdown_links() -> int:
 
 def check_json_manifests() -> int:
     manifests = [
-        "axon_mcp.json",
-        "packaging/scoop/axon.json",
-        "editors/vscode-axon/package.json",
-        "editors/tree-sitter-axon/package.json",
+        "vyn_mcp.json",
+        "packaging/scoop/vyn.json",
+        "editors/vscode-vyn/package.json",
+        "editors/tree-sitter-vyn/package.json",
         ".github/rulesets/protect-master.json",
     ]
     count = 0
@@ -70,31 +71,31 @@ def check_json_manifests() -> int:
 
 
 def check_version_parity() -> str:
-    toml_txt = (ROOT / "axon.toml").read_text(encoding="utf-8")
+    toml_txt = (ROOT / "vyn.toml").read_text(encoding="utf-8")
     m = re.search(r'^version\s*=\s*"([^"]+)"', toml_txt, flags=re.M)
     if not m:
-        err("Could not parse version from axon.toml")
+        err("Could not parse version from vyn.toml")
         return "unknown"
     ver = m.group(1)
 
-    mcp_ver = json.loads((ROOT / "axon_mcp.json").read_text(encoding="utf-8")).get("version")
+    mcp_ver = json.loads((ROOT / "vyn_mcp.json").read_text(encoding="utf-8")).get("version")
     if mcp_ver != ver:
-        err(f"Version mismatch: axon_mcp.json ({mcp_ver}) != axon.toml ({ver})")
+        err(f"Version mismatch: vyn_mcp.json ({mcp_ver}) != vyn.toml ({ver})")
 
-    scoop_ver = json.loads((ROOT / "packaging/scoop/axon.json").read_text(encoding="utf-8")).get("version")
+    scoop_ver = json.loads((ROOT / "packaging/scoop/vyn.json").read_text(encoding="utf-8")).get("version")
     if scoop_ver != ver:
-        err(f"Version mismatch: packaging/scoop/axon.json ({scoop_ver}) != axon.toml ({ver})")
+        err(f"Version mismatch: packaging/scoop/vyn.json ({scoop_ver}) != vyn.toml ({ver})")
 
-    for ed_rel in ("editors/vscode-axon/package.json", "editors/tree-sitter-axon/package.json"):
+    for ed_rel in ("editors/vscode-vyn/package.json", "editors/tree-sitter-vyn/package.json"):
         ed_ver = json.loads((ROOT / ed_rel).read_text(encoding="utf-8")).get("version")
         if ed_ver != ver:
-            err(f"Version mismatch: {ed_rel} ({ed_ver}) != axon.toml ({ver})")
+            err(f"Version mismatch: {ed_rel} ({ed_ver}) != vyn.toml ({ver})")
 
     patterns = [
-        ("install.sh", rf'AXON_VERSION="\$\{{AXON_VERSION:-{re.escape(ver)}\}}"'),
+        ("install.sh", rf'VYN_VERSION="\$\{{VYN_VERSION:-{re.escape(ver)}\}}"'),
         ("install.ps1", rf'\$Version\s*=\s*"{re.escape(ver)}"'),
         ("flake.nix", rf'version\s*=\s*"{re.escape(ver)}"'),
-        ("packaging/homebrew/axon.rb", rf'version\s+"{re.escape(ver)}"'),
+        ("packaging/homebrew/vyn.rb", rf'version\s+"{re.escape(ver)}"'),
         ("tools/package_dist.ps1", rf'\$Version\s*=\s*"{re.escape(ver)}"'),
     ]
     for rel, pat in patterns:
@@ -142,7 +143,7 @@ def check_architecture_invariants() -> None:
         raw_wrap_re = re.compile(r"\bty_make\s*\(\s*(13|15|16|22)\s*,\s*([^)]+\)?)")
         raw_tag_re = re.compile(r"(?:ty_tag\([^)]+\)|\b(?:tg|et|at)\b)\s*==\s*(13|15|16|22)\b")
         prim_wraps = {"ty_str()", "ty_int()", "ty_bytebuf()", "ty_any()"}
-        for p in sorted(comp_dir.rglob("*.ax")):
+        for p in sorted(comp_dir.rglob("*.vyn")):
             rel = p.relative_to(ROOT).as_posix()
             lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
             if len(lines) > MAX_COMPILER_FILE_LOC:
@@ -176,8 +177,8 @@ def check_architecture_invariants() -> None:
         for p in sorted(tdir.iterdir()):
             if not p.is_file():
                 continue
-            if p.suffix != ".ax":
-                err(f"Non-.ax fixture inside tests/{sub}/{p.name} (move to tests/fixtures/)")
+            if p.suffix != ".vyn":
+                err(f"Non-.vyn fixture inside tests/{sub}/{p.name} (move to tests/fixtures/)")
             elif re.match(r"^\d+_", p.name):
                 err(f"Numeric prefix in tests/{sub}/{p.name} (use domain-prefixed snake_case)")
     ex_dir = ROOT / "examples"

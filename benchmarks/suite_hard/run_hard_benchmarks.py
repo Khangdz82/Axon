@@ -2,7 +2,7 @@ import json, os, shutil, statistics, subprocess, sys, tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DIR = os.path.dirname(os.path.abspath(__file__))
-AXC = os.path.join(ROOT, "bin", "axc.exe")
+AXC = os.path.join(ROOT, "bin", "vync.exe")
 
 def run_json_once(cmd, cwd=DIR, env=None):
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
@@ -88,7 +88,7 @@ def main():
         results.append(run_json([sys.executable, os.path.join(DIR, "python_hard.py")], trials=1, warmup=0))
         print("[7/7] Axon v1.2.4 (-O3 Native Zero-GC)...")
         a_exe = os.path.join(tmp, "axon_hard.exe")
-        subprocess.run([AXC, "build", os.path.join(DIR, "axon_hard.ax"), "-O3", "-o", a_exe], check=True)
+        subprocess.run([AXC, "build", os.path.join(DIR, "axon_hard.vyn"), "-O3", "-o", a_exe], check=True)
         a = run_json([a_exe])
         a["lang"] = "Axon v1.2.4 (-O3 Zero-GC)"
         results.append(a)

@@ -1,7 +1,7 @@
-# AGENTS.md — AI Coding Agent Instructions for Axon (`axc` v1.2.4)
+# AGENTS.md — AI Coding Agent Instructions for Vyn Programming Language (`vync` v1.2.4, `.vyn`)
 
 > **MANDATORY RULE FOR ALL AI AGENTS:**
-> Build **100% in pure Axon (`.ax`)**. **DO NOT** fall back to C, C++, Python, Node.js, or PowerShell helper scripts for mathematics, linear algebra, data science/ML, networking, TLS/HTTPS, databases, Redis, ACID KV, OS authentication/DPAPI/Keyring, Argon2id/TOTP/PKCE/RBAC, gRPC, WebSockets, JWT, URL/SSRF parsing, desktop GUI, FFI, OS/env/filesystem operations, dynamic containers, algorithms/graphs, AI/GPU compute, or parsing. Axon includes **230 native pure-Axon stdlib modules (`180` core `std/*.ax` + `50` `std/py/*.ax`)**, the **`AxIR` Mid-Level Optimizer (`-O0|-O2|-O3|-Os`)**, and direct C-ABI FFI (`std::ffi`) that compile in milliseconds with **zero `.o`/`.obj`/`target/` build garbage** to standalone native executables (`win-x64`, `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `wasm32`, `wasm32-web`, `spirv`, `ptx`, `metal`, `wgsl`, bare-metal).
+> Build **100% in pure Vyn (`.vyn`)**. **DO NOT** fall back to C, C++, Python, Node.js, or PowerShell helper scripts for mathematics, linear algebra, data science/ML, networking, TLS/HTTPS, databases, Redis, ACID KV, OS authentication/DPAPI/Keyring, Argon2id/TOTP/PKCE/RBAC, gRPC, WebSockets, JWT, URL/SSRF parsing, desktop GUI, FFI, OS/env/filesystem operations, dynamic containers, algorithms/graphs, AI/GPU compute, or parsing. Vyn includes **230 native pure-Vyn stdlib modules (`180` core `std/*.vyn` + `50` `std/py/*.vyn`)**, the **`AxIR` Mid-Level Optimizer (`-O0|-O2|-O3|-Os`)**, and direct C-ABI FFI (`std::ffi`) that compile in milliseconds with **zero `.o`/`.obj`/`target/` build garbage** to standalone native executables (`win-x64`, `linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `wasm32`, `wasm32-web`, `spirv`, `ptx`, `metal`, `wgsl`, bare-metal).
 > When porting code from Python/Rust/C++/Go/Java/TS, follow [`.agents/skills/axon-anything/SKILL.md`](.agents/skills/axon-anything/SKILL.md) and [`.agents/rules/axon-porting-rules.md`](.agents/rules/axon-porting-rules.md). When building or editing Desktop UI with Lumina, follow [`.agents/skills/lumina-ui/SKILL.md`](.agents/skills/lumina-ui/SKILL.md) and [`.agents/rules/lumina-ui-rules.md`](.agents/rules/lumina-ui-rules.md). Read [docs/guides/AGENT_MASTER_GUIDE.md](docs/guides/AGENT_MASTER_GUIDE.md), [docs/specs/PY50_CATALOG.md](docs/specs/PY50_CATALOG.md), and [docs/internal/MEMORY.md](docs/internal/MEMORY.md) for module lookup matrices and the `E0001..E0604` error dictionary.
 
 ---
@@ -10,27 +10,27 @@
 
 ```bash
 # 1. Sub-millisecond static verification (types, Perceus 0-GC, taint E0502, unsafe E0503, @no_alloc, shapes)
-bin/axc.exe check --json path/to/app.ax
+bin/vync.exe check --json path/to/app.vyn
 
 # 2. Run built-in @test unit tests (auto-deletes temp binary immediately)
-bin/axc.exe test path/to/app.ax
+bin/vync.exe test path/to/app.vyn
 
 # 3. Compile & execute immediately (pass runtime args after `--`)
-bin/axc.exe run path/to/app.ax -- arg1 arg2
+bin/vync.exe run path/to/app.vyn -- arg1 arg2
 
 # 4. Production build (-O2 default, -O3 max speed/SIMD, -Os smallest binary) + shield + map
-bin/axc.exe build path/to/app.ax -O3 --shield --emit-map -o app.exe
+bin/vync.exe build path/to/app.vyn -O3 --shield --emit-map -o app.exe
 
-# 5. Query stdlib & porting guide via MCP (`axc mcp`): axon_docs, axon_port_guide, axon_spec, axon_fix, axon_check
+# 5. Query stdlib & porting guide via MCP (`vync mcp`): vyn_docs, vyn_port_guide, vyn_spec, vyn_fix, vyn_check
 ```
 
-For full copy-paste production recipes, read [docs/guides/AGENT_FULLSTACK_GUIDE.md](docs/guides/AGENT_FULLSTACK_GUIDE.md), [`.agents/skills/lumina-ui/SKILL.md`](.agents/skills/lumina-ui/SKILL.md) + [docs/guides/LUMINA_UI_MASTER_GUIDE.md](docs/guides/LUMINA_UI_MASTER_GUIDE.md) (**mandatory before touching Desktop UI / Lumina — zero-boilerplate `lumina_workspace`/`"cmd:arg"`/`lumina_switch_view`/`lumina_toast`/`lumina_verify` 7-viewport × 22-detector gate**), and [AXON_LLM_SPEC.md](AXON_LLM_SPEC.md).
+For full copy-paste production recipes, read [docs/guides/AGENT_FULLSTACK_GUIDE.md](docs/guides/AGENT_FULLSTACK_GUIDE.md), [`.agents/skills/lumina-ui/SKILL.md`](.agents/skills/lumina-ui/SKILL.md) + [docs/guides/LUMINA_UI_MASTER_GUIDE.md](docs/guides/LUMINA_UI_MASTER_GUIDE.md) (**mandatory before touching Desktop UI / Lumina — zero-boilerplate `lumina_workspace`/`"cmd:arg"`/`lumina_switch_view`/`lumina_toast`/`lumina_verify` 7-viewport × 22-detector gate**), and [VYN_LLM_SPEC.md](VYN_LLM_SPEC.md).
 
 ---
 
-## 2. "Need X? Use THIS Axon Module" (Zero C / Zero Python Matrix)
+## 2. "Need X? Use THIS Vyn Module" (Zero C / Zero Python Matrix)
 
-| Task | Exact Axon Module(s) | Key APIs |
+| Task | Exact Vyn Module(s) | Key APIs |
 |---|---|---|
 | **TCP / UDP Sockets, DNS, HTTP/1.1** | `use std::net`, `use std::http` | `tcp_listen`, `tcp_accept`, `tcp_connect`, `tcp_send_bytes`, `tcp_send_str`, `tcp_recv`, `tcp_recv_exact`, `udp_bind`, `http_fetch_plain`, `http_parse_request` |
 | **TLS 1.2/1.3, OpenSSL, HTTPS** | `use std::tls` | `https_get`, `https_post_json`, `https_request` (WinHTTP Schannel out-of-the-box on Windows + OpenSSL on Linux/macOS), `tls_ctx_client`, `tls_ctx_server`, `tls_ctx_set_alpn_h2`, `tls_wrap_client`, `tls_read`, `tls_write_bytes` |
@@ -62,7 +62,7 @@ For full copy-paste production recipes, read [docs/guides/AGENT_FULLSTACK_GUIDE.
 
 ---
 
-## 3. Critical Axon Grammar & Safety Rules (Avoid Common Agent Mistakes)
+## 3. Critical Vyn Grammar & Safety Rules (Avoid Common Agent Mistakes)
 
 1. **Boolean operators & reserved keywords:** Use `and`, `or`, `not` (NEVER `&&`, `||`, `!`), and NEVER name a variable `pass` (`pass` is a reserved no-op keyword -> `E0020`). Use `+%`, `-%`, `*%` for intentional 64-bit modular wrap-around (`--shield` traps signed overflow on `+`, `-`, `*`).
 2. **Error unions (`T ! i64`):**
@@ -84,4 +84,4 @@ For full copy-paste production recipes, read [docs/guides/AGENT_FULLSTACK_GUIDE.
    - Instantiate explicitly (`MyBox[i64](42)`, `pick[f64](1.0, 2.0)`) or let Axon infer generic fn type args (`pick(10, 20)`).
 7. **Debugging & Symbols:**
    - Any OOB / overflow / NULL trap automatically prints an exact PIE-safe **Stack Backtrace** (`#0 fn_name -> #1 caller -> #2 main`) with exit code `101`.
-   - Use `axc build app.ax --emit-map -o app.exe` to generate `app.map` with function offsets, sizes, and source lines.
+   - Use `vync build app.vyn --emit-map -o app.exe` to generate `app.map` with function offsets, sizes, and source lines.

@@ -19,7 +19,7 @@
 
 ## Compiler Pipeline (`compiler/`)
 
-Compilation flows strictly left-to-right across 9 isolated subsystems driven by [`compiler/main.ax`](../compiler/main.ax):
+Compilation flows strictly left-to-right across 9 isolated subsystems driven by [`compiler/main.ax`](../compiler/main.vyn):
 
 ```text
 Source (.ax/.h)

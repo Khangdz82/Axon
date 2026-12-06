@@ -15,7 +15,7 @@ import sys
 import subprocess
 import time
 
-AXC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "axc.exe"))
+AXC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "vync.exe"))
 
 def test_compiler_memory_stability(iterations=60):
     print(f"[*] Running {iterations} consecutive compilation iterations to test memory stability...")
@@ -42,7 +42,7 @@ fn main() -> i64 {
     return process_data(100);
 }
 """
-    tmp_path = ".soak_test_tmp.ax"
+    tmp_path = ".soak_test_tmp.vyn"
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(sample_code)
 
@@ -62,7 +62,7 @@ fn main() -> i64 {
 
 def test_runtime_soak_exec():
     print("[*] Running runtime Perceus high-churn soak test program...")
-    soak_src = "tests/pass/perceus_longrun_stability_soak.ax"
+    soak_src = "tests/pass/perceus_longrun_stability_soak.vyn"
     if os.path.exists(soak_src):
         t0 = time.perf_counter()
         p = subprocess.run([AXC, "run", soak_src], capture_output=True, text=True)

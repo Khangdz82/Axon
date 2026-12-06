@@ -1,21 +1,21 @@
-# Minimal Axon v1.2.4 Native Compiler Container (Zero LLVM, Zero GCC)
+# Minimal Vyn v1.2.4 Native Compiler Container (Zero LLVM, Zero GCC)
 FROM debian:bookworm-slim
 
-LABEL org.opencontainers.image.title="Axon Programming Language"
-LABEL org.opencontainers.image.description="Self-hosted multi-OS native systems language with Perceus 0-GC, capability security, and built-in MCP/LSP"
+LABEL org.opencontainers.image.title="Vyn Programming Language"
+LABEL org.opencontainers.image.description="Self-hosted multi-OS native systems language (.vyn) with Perceus 0-GC, capability security, and built-in MCP/LSP"
 LABEL org.opencontainers.image.licenses="MIT"
 
-ENV AXON_HOME=/opt/axon
-ENV PATH="${AXON_HOME}/bin:${PATH}"
+ENV VYN_HOME=/opt/vyn
+ENV PATH="${VYN_HOME}/bin:${PATH}"
 
-WORKDIR /opt/axon
-COPY bin/axc-linux-x64 /opt/axon/bin/axc
-COPY std /opt/axon/std
-COPY AXON_LLM_SPEC.md axon_mcp.json LICENSE /opt/axon/
+WORKDIR /opt/vyn
+COPY bin/vync-linux-x64 /opt/vyn/bin/vync
+COPY std /opt/vyn/std
+COPY VYN_LLM_SPEC.md vyn_mcp.json LICENSE /opt/vyn/
 
-RUN chmod +x /opt/axon/bin/axc && useradd -m -u 10001 axonuser
-USER axonuser
+RUN chmod +x /opt/vyn/bin/vync && useradd -m -u 10001 vynuser
+USER vynuser
 WORKDIR /workspace
 
-ENTRYPOINT ["axc"]
+ENTRYPOINT ["vync"]
 CMD ["--help"]

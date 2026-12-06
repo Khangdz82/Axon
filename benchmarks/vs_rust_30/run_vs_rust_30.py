@@ -12,8 +12,8 @@ import time
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(DIR, "..", ".."))
-AXC = os.path.join(ROOT, "bin", "axc.exe" if os.name == "nt" else "axc-linux-x64")
-SRC_AX = os.path.join(DIR, "axon_30_extreme.ax")
+AXC = os.path.join(ROOT, "bin", "vync.exe" if os.name == "nt" else "vync-linux-x64")
+SRC_AX = os.path.join(DIR, "axon_30_extreme.vyn")
 SRC_RS = os.path.join(DIR, "rust_30_extreme.rs")
 OUT_JSON = os.path.join(DIR, "results_vs_rust_30.json")
 

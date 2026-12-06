@@ -10,100 +10,100 @@ import {
 
 let client: LanguageClient | undefined;
 
-function resolveAxcBinary(): string {
-  const config = vscode.workspace.getConfiguration("axon");
+function resolveVyncBinary(): string {
+  const config = vscode.workspace.getConfiguration("vyn");
   const inspected = config.inspect<string>("compilerPath");
-  // Security (CWE-426): never honor workspace-level compilerPath or workspace bin/axc in untrusted workspaces
+  // Security (CWE-426): never honor workspace-level compilerPath or workspace bin/vync in untrusted workspaces
   const cfg = vscode.workspace.isTrusted
-    ? (config.get<string>("compilerPath") || "axc")
-    : (inspected?.globalValue || "axc");
-  if (cfg !== "axc") return cfg;
+    ? (config.get<string>("compilerPath") || "vync")
+    : (inspected?.globalValue || "vync");
+  if (cfg !== "vync") return cfg;
 
   const folders = vscode.workspace.workspaceFolders;
-  const binName = process.platform === "win32" ? "axc.exe" : "axc";
+  const binName = process.platform === "win32" ? "vync.exe" : "vync";
   if (vscode.workspace.isTrusted && folders && folders.length > 0) {
     const localWin = path.join(folders[0].uri.fsPath, "bin", binName);
     if (fs.existsSync(localWin)) return localWin;
-    const localLinux = path.join(folders[0].uri.fsPath, "bin", "axc-linux-x64");
+    const localLinux = path.join(folders[0].uri.fsPath, "bin", "vync-linux-x64");
     if (process.platform === "linux" && fs.existsSync(localLinux)) return localLinux;
-    const localMac = path.join(folders[0].uri.fsPath, "bin", "axc-macos-arm64");
+    const localMac = path.join(folders[0].uri.fsPath, "bin", "vync-macos-arm64");
     if (process.platform === "darwin" && fs.existsSync(localMac)) return localMac;
   }
 
-  const homeBin = path.join(os.homedir(), ".axon", "bin", binName);
+  const homeBin = path.join(os.homedir(), ".vyn", "bin", binName);
   if (fs.existsSync(homeBin)) return homeBin;
   return binName;
 }
 
-function runInTerminal(name: string, args: string[]) {
+function runInTerminal(name: string, args: string[]): void {
   if (!vscode.workspace.isTrusted) {
-    vscode.window.showWarningMessage("Axon: Trust this workspace before running compiler commands.");
+    vscode.window.showWarningMessage("Vyn: Trust this workspace before running compiler commands.");
     return;
   }
-  const axc = resolveAxcBinary();
+  const vync = resolveVyncBinary();
   // Security (CWE-78): ProcessExecution passes argv[] directly with zero shell interpolation
   const task = new vscode.Task(
-    { type: "axon", task: name },
+    { type: "vyn", task: name },
     vscode.TaskScope.Workspace,
     name,
-    "axon",
-    new vscode.ProcessExecution(axc, args)
+    "vyn",
+    new vscode.ProcessExecution(vync, args)
   );
   task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Shared };
   void vscode.tasks.executeTask(task);
 }
 
-async function startLsp(context: vscode.ExtensionContext) {
-  const enabled = vscode.workspace.getConfiguration("axon").get<boolean>("enableLsp", true);
+async function startLsp(context: vscode.ExtensionContext): Promise<void> {
+  const enabled = vscode.workspace.getConfiguration("vyn").get<boolean>("enableLsp", true);
   if (!enabled || !vscode.workspace.isTrusted) return;
 
-  const axc = resolveAxcBinary();
+  const vync = resolveVyncBinary();
   const serverOptions: ServerOptions = {
-    command: axc,
+    command: vync,
     args: ["lsp"],
   };
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: "file", language: "axon" }],
+    documentSelector: [{ scheme: "file", language: "vyn" }],
     synchronize: {
-      fileEvents: vscode.workspace.createFileSystemWatcher("**/*.ax"),
+      fileEvents: vscode.workspace.createFileSystemWatcher("**/*.vyn"),
     },
   };
 
-  client = new LanguageClient("axonLsp", "Axon Semantic Language Server", serverOptions, clientOptions);
+  client = new LanguageClient("vynLsp", "Vyn Semantic Language Server", serverOptions, clientOptions);
   await client.start();
   context.subscriptions.push(client);
 }
 
-export async function activate(context: vscode.ExtensionContext) {
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   context.subscriptions.push(
-    vscode.commands.registerCommand("axon.runFile", () => {
+    vscode.commands.registerCommand("vyn.runFile", () => {
       const ed = vscode.window.activeTextEditor;
       if (!ed) return;
       ed.document.save();
-      runInTerminal("Axon Run", ["run", ed.document.fileName]);
+      runInTerminal("Vyn Run", ["run", ed.document.fileName]);
     }),
-    vscode.commands.registerCommand("axon.testFile", () => {
+    vscode.commands.registerCommand("vyn.testFile", () => {
       const ed = vscode.window.activeTextEditor;
       if (!ed) return;
       ed.document.save();
-      runInTerminal("Axon Test", ["test", ed.document.fileName]);
+      runInTerminal("Vyn Test", ["test", ed.document.fileName]);
     }),
-    vscode.commands.registerCommand("axon.checkFile", () => {
+    vscode.commands.registerCommand("vyn.checkFile", () => {
       const ed = vscode.window.activeTextEditor;
       if (!ed) return;
       ed.document.save();
-      runInTerminal("Axon Check", ["check", ed.document.fileName]);
+      runInTerminal("Vyn Check", ["check", ed.document.fileName]);
     }),
-    vscode.commands.registerCommand("axon.auditWorkspace", () => {
-      runInTerminal("Axon Audit", ["audit"]);
+    vscode.commands.registerCommand("vyn.auditWorkspace", () => {
+      runInTerminal("Vyn Audit", ["audit"]);
     }),
-    vscode.commands.registerCommand("axon.restartLsp", async () => {
+    vscode.commands.registerCommand("vyn.restartLsp", async () => {
       if (client) {
         await client.stop();
         client = undefined;
       }
       await startLsp(context);
-      vscode.window.showInformationMessage("Axon Language Server restarted.");
+      vscode.window.showInformationMessage("Vyn Language Server restarted.");
     })
   );
 

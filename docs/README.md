@@ -10,7 +10,7 @@ Canonical engineering documentation for the Axon programming language (`.ax`), s
 | [`SPECIFICATION.md`](SPECIFICATION.md) | Language / Systems Engineers | Normative core EBNF grammar, static type/Perceus ownership rules, security gates (`E0501`–`E0727`), ABI & SemVer policy |
 | [`TRUST_AND_BOOTSTRAP.md`](TRUST_AND_BOOTSTRAP.md) | Security / OSPO Reviewers | Self-hosted bootstrap verification, SLSA provenance, known trust-chain limitations & Stage-0 seed roadmap |
 | [`MEMORY_ARCHITECTURE.md`](MEMORY_ARCHITECTURE.md) | Compiler & Runtime | Perceus linear ownership (0-GC), `@no_alloc`, `FrameArena`, `ObjectPool`, and Ring 0/3 safety |
-| [`AXON_LLM_SPEC.md`](../AXON_LLM_SPEC.md) | Tooling / AI Agents | Compact syntax and safety quick reference |
+| [`VYN_LLM_SPEC.md`](../VYN_LLM_SPEC.md) | Tooling / AI Agents | Compact syntax and safety quick reference |
 
 ## Learning & Agent Guides (`docs/guides/`)
 

@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { inspectWasmBinary } from "../../docs/wasm-demo/wasm_xray.js";
 
 const root = process.cwd();
-const axc = process.env.AXC_BIN ? resolve(root, process.env.AXC_BIN) : resolve(root, "bin/axc.exe");
+const axc = (process.env.VYNC_BIN || process.env.AXC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.AXC_BIN)) : resolve(root, "bin/vync.exe");
 const outDir = resolve(root, "tests/wasm/_tmp_w3");
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
@@ -48,7 +48,7 @@ function extractNameSectionText(bytes) {
 }
 
 try {
-  const srcPath = resolve(root, "tests/wasm/05_wasm30_supercharged.ax");
+  const srcPath = resolve(root, "tests/wasm/05_wasm30_supercharged.vyn");
   const w3Path = resolve(outDir, "w3.wasm");
   const w2Path = resolve(outDir, "w2.wasm");
   const pureW2Path = resolve(outDir, "pure_w2.wasm");
@@ -120,7 +120,7 @@ try {
   assert(dtsTxt.includes("| WebAssembly.Module"), "missing WebAssembly.Module in .d.ts instantiate signature");
 
   // 3b. WIT sanitization edge cases (leading digits, _digit boundaries, leading/trailing _, WIT keywords)
-  const witEdgeAx = resolve(outDir, "05_wit_edge.ax");
+  const witEdgeAx = resolve(outDir, "05_wit_edge.vyn");
   const witEdgeWasm = resolve(outDir, "05_wit_edge.wasm");
   writeFileSync(witEdgeAx, [
     "@export",
@@ -137,7 +137,7 @@ try {
   assert(witEdgeTxt.includes("world m05-wit-edge {"), `WIT world sanitize failed: ${witEdgeTxt}`);
 
   // 3c. C1 regression: fn_call1/2/3 in a module with ZERO fn_addr (no Table 0) must validate & preserve side effects!
-  const c1Ax = resolve(outDir, "c1_no_table.ax");
+  const c1Ax = resolve(outDir, "c1_no_table.vyn");
   const c1Wasm = resolve(outDir, "c1_no_table.wasm");
   writeFileSync(c1Ax, [
     "fn bump(p: i64, v: i64) -> i64 { unsafe { ptr_write_i64(p, 0, v + 7) }; return v }",
@@ -235,7 +235,7 @@ try {
   const speedupGemm = msScGemm / Math.max(msW3Gemm, 0.01);
 
   // 6. Self-Hosted Browser Compiler (`axc.wasm` v1.2.4) compiling Axon -> Wasm 3.0 INSIDE WebAssembly!
-  const shSrc = resolve(root, "compiler/backend/wasm_selfhost.ax");
+  const shSrc = resolve(root, "compiler/backend/wasm_selfhost.vyn");
   const axcWasmPath = resolve(outDir, "axc_selfhost.wasm");
   execFileSync(axc, ["build", shSrc, "--target", "wasm32-web", "-O3", "--wasm-3", "--emit-js", "-o", axcWasmPath], { stdio: "pipe" });
   const shLoader = await import(pathToFileURL(resolve(outDir, "axc_selfhost.mjs")).href);

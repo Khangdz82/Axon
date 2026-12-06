@@ -29,7 +29,7 @@ BENCHES_NO_FIB = ["sieve2m", "splitmix20m", "bytesum64m", "sort200k", "matmul192
 
 def find_axc():
     cands = [
-        os.path.join(ROOT, "bin", "axc.exe" if IS_WIN else "axc-linux-x64"),
+        os.path.join(ROOT, "bin", "vync.exe" if IS_WIN else "vync-linux-x64"),
         os.path.join(ROOT, "bin", "axc"),
         shutil.which("axc") or "",
     ]
@@ -235,8 +235,8 @@ def main():
         ax_o3 = os.path.join(tmp, f"axon_fair_o3{EXE}")
         ax_os = os.path.join(tmp, f"axon_fair_os{EXE}")
         report["toolchains"]["Axon"] = f"axc v1.2.4 ({report['environment']['git_commit']})"
-        targets.append(("Axon (-O3)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-O3", "-o", ax_o3], None, [ax_o3], ax_o3, args.trials, 1, None))
-        targets.append(("Axon (-Os --strip)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-Os", "--strip", "-o", ax_os], None, [ax_os], ax_os, args.trials, 1, None))
+        targets.append(("Axon (-O3)", [axc, "build", os.path.join(SUITE, "axon_fair.vyn"), "-O3", "-o", ax_o3], None, [ax_o3], ax_o3, args.trials, 1, None))
+        targets.append(("Axon (-Os --strip)", [axc, "build", os.path.join(SUITE, "axon_fair.vyn"), "-Os", "--strip", "-o", ax_os], None, [ax_os], ax_os, args.trials, 1, None))
 
         # 2. C++20 (MSVC /O2 /arch:AVX2 or clang++/g++ -O3 -march=native)
         cpp_src = os.path.join(SUITE, "cpp_fair.cpp")

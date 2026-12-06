@@ -1,4 +1,4 @@
-# Axon MCP Server Auto-Installer for Claude Desktop & Cursor
+# Vyn MCP Server Auto-Installer for Claude Desktop & Cursor
 # Usage: powershell -ExecutionPolicy Bypass -File tools/install_mcp.ps1 [-Target claude|cursor|all]
 
 param(
@@ -9,16 +9,16 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ProjectRoot = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
-$AxcPath = Join-Path $ProjectRoot "bin\axc.exe"
-if (-not (Test-Path -LiteralPath $AxcPath)) {
-    $AxcPath = Join-Path $env:USERPROFILE ".axon\bin\axc.exe"
+$VyncPath = Join-Path $ProjectRoot "bin\vync.exe"
+if (-not (Test-Path -LiteralPath $VyncPath)) {
+    $VyncPath = Join-Path $env:USERPROFILE ".vyn\bin\vync.exe"
 }
-if (-not (Test-Path -LiteralPath $AxcPath)) {
-    throw "axc.exe not found at $AxcPath or ~/.axon/bin/axc.exe"
+if (-not (Test-Path -LiteralPath $VyncPath)) {
+    throw "vync.exe not found at $VyncPath or ~/.vyn/bin/vync.exe"
 }
 
-$AxcPath = (Resolve-Path -LiteralPath $AxcPath).Path
-Write-Host "[*] Found Axon Compiler at: $AxcPath" -ForegroundColor Cyan
+$VyncPath = (Resolve-Path -LiteralPath $VyncPath).Path
+Write-Host "[*] Found Vyn Compiler at: $VyncPath" -ForegroundColor Cyan
 
 function Register-McpConfig([string]$configPath, [string]$name) {
     $configDir = Split-Path -Parent $configPath
@@ -51,28 +51,26 @@ function Register-McpConfig([string]$configPath, [string]$name) {
         throw "Refusing to overwrite '$configPath': 'mcpServers' is not a JSON object."
     }
 
-    $axonEntry = [PSCustomObject]@{
-        command = $AxcPath
+    $vynEntry = [PSCustomObject]@{
+        command = $VyncPath
         args = @("mcp")
     }
-    $cfg.mcpServers | Add-Member -NotePropertyName "axon" -NotePropertyValue $axonEntry -Force
+    $cfg.mcpServers | Add-Member -NotePropertyName "vyn" -NotePropertyValue $vynEntry -Force
 
     $jsonStr = ($cfg | ConvertTo-Json -Depth 16) + "`n"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($configPath, $jsonStr, $utf8NoBom)
-    Write-Host "[+] Successfully registered Axon MCP Server in $name ($configPath)" -ForegroundColor Green
+    Write-Host "[+] Successfully registered Vyn MCP Server in $name ($configPath)" -ForegroundColor Green
 }
 
-# 1. Claude Desktop
 if ($Target -eq "all" -or $Target -eq "claude") {
     $claudeConfig = Join-Path $env:APPDATA "Claude\claude_desktop_config.json"
     Register-McpConfig $claudeConfig "Claude Desktop"
 }
 
-# 2. Cursor
 if ($Target -eq "all" -or $Target -eq "cursor") {
     $cursorConfig = Join-Path $env:USERPROFILE ".cursor\mcp.json"
     Register-McpConfig $cursorConfig "Cursor"
 }
 
-Write-Host "[+] Setup complete! Axon's 17 MCP tools are now available in your AI environment." -ForegroundColor Green
+Write-Host "[+] Setup complete! Vyn's 18 MCP tools are now available in your AI environment." -ForegroundColor Green

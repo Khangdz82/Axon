@@ -3,7 +3,7 @@
 Axon v1.2.4 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
 (`benchmarks/suite_30/run_30_benchmarks.py`)
 
-Compiles `axon_bench_30.ax` and `bench_30_c.c` to native standalone executables,
+Compiles `axon_bench_30.vyn` and `bench_30_c.c` to native standalone executables,
 verifies deterministic checksums and 0 memory leaks across all 30 scenarios
 (Tier 1: Easy B01..B10, Tier 2: Medium B11..B20, Tier 3: Hard/Extreme B21..B30),
 prints a detailed head-to-head comparison table, and persists `results_30.json`.
@@ -18,8 +18,8 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DIR = os.path.dirname(os.path.abspath(__file__))
-AXC = os.path.join(ROOT, "bin", "axc.exe" if os.name == "nt" else "axc-linux-x64")
-SRC_AX = os.path.join(DIR, "axon_bench_30.ax")
+AXC = os.path.join(ROOT, "bin", "vync.exe" if os.name == "nt" else "vync-linux-x64")
+SRC_AX = os.path.join(DIR, "axon_bench_30.vyn")
 SRC_C = os.path.join(DIR, "bench_30_c.c")
 OUT_JSON = os.path.join(DIR, "results_30.json")
 
