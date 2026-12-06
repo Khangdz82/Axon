@@ -10,7 +10,7 @@ function makeEl(tag, className, text) {
   return node;
 }
 
-const WORKER_COLORS = ["#38BDF8", "#22C55E", "#F59E0B", "#A855F7", "#F43F5E", "#0EA5E9", "#84CC16", "#FB923C"];
+const WORKER_COLORS = ["#FF4F00", "#16A34A", "#2563EB", "#D97706", "#DC2626", "#0D9488", "#7C3AED", "#52525B"];
 const MANDEL_SPOTS = [
   { name: "Full Set", cx: -0.5, cy: 0.0, scale: 2.55, iter: 180 },
   { name: "Seahorse Valley", cx: -0.7453, cy: 0.1127, scale: 0.052, iter: 280 },
@@ -222,12 +222,15 @@ function drawSparkline(canvasId, hist, targetMs = 16.6) {
   const ctx = cvs.getContext("2d");
   const w = cvs.width, h = cvs.height;
   ctx.clearRect(0, 0, w, h);
+  const isPaper = document.documentElement.getAttribute("data-theme") === "paper";
+  const accentCol = isPaper ? "#D93800" : "#FF4F00";
+  const quietCol = isPaper ? "#52525B" : "#71717A";
   const maxV = Math.max(targetMs * 2, ...hist, 4);
   const bw = Math.floor(w / hist.length);
   for (let i = 0; i < hist.length; i++) {
     const v = hist[i];
     const bh = Math.max(2, Math.min(h - 1, Math.round((v / maxV) * (h - 2))));
-    ctx.fillStyle = v <= targetMs ? "#22C55E" : (v <= targetMs * 1.8 ? "#38BDF8" : "#F59E0B");
+    ctx.fillStyle = (i === hist.length - 1 || v > targetMs * 1.4) ? accentCol : quietCol;
     ctx.fillRect(i * bw, h - bh, Math.max(1, bw - 1), bh);
   }
 }
@@ -540,10 +543,10 @@ async function runSimdArena() {
 
     $("tco-showdown").style.display = "grid";
     $("tco-wasm-res").textContent = `PASS \u00b7 depth=${DEPTH.toLocaleString()} \u2192 ${Number(wRes).toLocaleString()} in ${wMs.toFixed(2)} ms`;
-    $("tco-wasm-res").style.color = "var(--accent)";
+    $("tco-wasm-res").style.color = "var(--ok)";
     $("tco-wasm-detail").textContent = `Exact O(1) stack via 0x12 return_call (decoded live in axon_studio.wasm)`;
     $("tco-js-res").textContent = jsErr.startsWith("Completed") ? jsErr : `CRASHED at depth ${jsDepth.toLocaleString()}!`;
-    $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--cyan)" : "var(--rose)";
+    $("tco-js-res").style.color = jsErr.startsWith("Completed") ? "var(--ok)" : "var(--err)";
     $("tco-js-detail").textContent = jsErr;
   }
 
@@ -598,6 +601,7 @@ async function runSimdArena() {
     simd.free(sa); simd.free(sb); scal.free(ca); scal.free(cb);
     results.push({
       hero: true,
+      lead: true,
       barType: "relaxed",
       name: "Wasm 3.0 INT8 LLM Dot (0xFD 0x113)",
       desc: `i32x4.relaxed_dot_i8x16_i7x16_add_s \u00b7 ${gops.toFixed(1)} GIOP/s`,
@@ -843,14 +847,14 @@ async function runSimdArena() {
     const spVsJs = r.msJs / Math.max(r.msSimd, 0.01);
     geoProd *= spVsScal;
     const maxMs = Math.max(r.msSimd, r.msScal, r.msJs, 0.1);
-    const card = makeEl("div", `bench-card${r.hero ? " hero-bench" : ""}`);
+    const card = makeEl("div", `bench-card${r.hero ? " hero-bench" : ""}${r.lead ? " lead-span" : ""}`);
 
     const head = makeEl("div", "bench-head");
     const infoBox = makeEl("div");
     infoBox.appendChild(makeEl("div", "bench-name", r.name));
     const desc = makeEl("div", "bench-desc", `${r.desc} \u00b7 `);
     const statusSpan = makeEl("span", "", r.ok ? "EXACT MATCH" : "DIFF");
-    statusSpan.style.color = r.ok ? "var(--accent)" : "var(--rose)";
+    statusSpan.style.color = r.ok ? "var(--ok)" : "var(--err)";
     desc.appendChild(statusSpan);
     infoBox.appendChild(desc);
     head.appendChild(infoBox);
@@ -860,14 +864,14 @@ async function runSimdArena() {
     const addBar = (labelText, barClass, valText, accent) => {
       const row = makeEl("div", "bar-row");
       const lbl = makeEl("span", "bar-label", labelText);
-      if (accent) lbl.style.color = r.hero ? "#c084fc" : "var(--accent)";
+      if (accent) lbl.style.color = "var(--accent)";
       const track = makeEl("div", "bar-track");
       const fill = makeEl("div", `bar-fill ${barClass}`);
       const pct = barClass === "scalar" ? (r.msScal / maxMs) * 100 : (barClass === "js" ? (r.msJs / maxMs) * 100 : (r.msSimd / maxMs) * 100);
       fill.style.width = `${Math.max(3, pct)}%`;
       track.appendChild(fill);
       const val = makeEl("span", "bar-val", valText);
-      if (accent) val.style.color = r.hero ? "#c084fc" : "var(--accent)";
+      if (accent) val.style.color = "var(--accent)";
       row.append(lbl, track, val);
       card.appendChild(row);
     };
@@ -926,11 +930,11 @@ async function ensureIdeCompiler() {
   const res = await sendIdeWorker({ action: "init" });
   if (res.ok) {
     ide.ready = true;
-    $("ide-compiler-status").textContent = `axc.wasm v1.2.3 ready (${fmtBytes(res.compilerBytes)}, booted in ${res.loadMs.toFixed(0)} ms)`;
-    $("ide-compiler-status").style.color = "var(--accent)";
+    $("ide-compiler-status").textContent = `axc.wasm 1.2.3 ready (${fmtBytes(res.compilerBytes)}, ${res.loadMs.toFixed(0)} ms)`;
+    $("ide-compiler-status").style.color = "var(--ok)";
   } else {
     $("ide-compiler-status").textContent = "axc.wasm init error";
-    $("ide-compiler-status").style.color = "var(--rose)";
+    $("ide-compiler-status").style.color = "var(--err)";
   }
 }
 
@@ -1310,7 +1314,7 @@ async function runAtomicStress() {
   const outEl = $("mt-stress-out");
   if (ok) {
     const lead = makeEl("strong", "", `PASS (0 data races in ${dt.toFixed(1)} ms):`);
-    lead.style.color = "var(--accent)";
+    lead.style.color = "var(--ok)";
     outEl.replaceChildren(
       lead,
       document.createTextNode(` ${nWorkers} workers \u00d7 ${ITERS.toLocaleString()} `),
@@ -1321,7 +1325,7 @@ async function runAtomicStress() {
     );
   } else {
     const lead = makeEl("strong", "", "MISMATCH:");
-    lead.style.color = "var(--rose)";
+    lead.style.color = "var(--err)";
     outEl.replaceChildren(lead, document.createTextNode(` got ${got}, expected ${want}`));
   }
   $("mt-stress-btn").disabled = false;
@@ -1368,12 +1372,12 @@ async function renderXray(binKey) {
     dot.style.cssText = "display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:7px;";
     dot.style.background = s.color;
     const idTag = makeEl("span", "", `(id ${s.id})`);
-    idTag.style.cssText = "color:var(--fg-dim);font-family:var(--mono)";
+    idTag.style.cssText = "color:var(--ink-3);font-family:var(--mono)";
     kSpan.append(dot, document.createTextNode(`${s.name} `), idTag);
 
     const vSpan = makeEl("span", "v", `${s.size.toLocaleString()} B `);
     const pctSpan = makeEl("span", "", `(${pct.toFixed(1)}%)`);
-    pctSpan.style.color = "var(--fg-dim)";
+    pctSpan.style.color = "var(--ink-3)";
     vSpan.appendChild(pctSpan);
     row.append(kSpan, vSpan);
     secList.appendChild(row);
@@ -1439,6 +1443,27 @@ function switchTab(tabId) {
 }
 
 function initUI() {
+  // Theme Switcher (Carbon Dark <-> Swiss Paper Light)
+  const themeBtn = $("theme-toggle");
+  const syncThemeLabel = () => {
+    const isPaper = document.documentElement.getAttribute("data-theme") === "paper";
+    $("theme-label").textContent = isPaper ? "Carbon" : "Paper";
+  };
+  syncThemeLabel();
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const isPaper = document.documentElement.getAttribute("data-theme") === "paper";
+      if (isPaper) {
+        document.documentElement.removeAttribute("data-theme");
+        localStorage.setItem("axon_studio_theme", "carbon");
+      } else {
+        document.documentElement.setAttribute("data-theme", "paper");
+        localStorage.setItem("axon_studio_theme", "paper");
+      }
+      syncThemeLabel();
+    });
+  }
+
   document.querySelectorAll(".tab-btn").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
