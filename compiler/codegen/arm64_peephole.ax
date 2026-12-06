@@ -11,19 +11,59 @@
 use compiler::frontend::ast
 use compiler::sema::pass_registry
 
+struct A64PeepArenas {
+    words: IntBuf
+    prot: IntBuf
+    slot_read: IntBuf
+    remap: IntBuf
+    ol_ht: IntBuf
+    ol_meta: IntBuf
+    ol_words: IntBuf
+    ol_offs: IntBuf
+    ol_cs: IntBuf
+    ol_on: i64
+}
+
+fn a64_peep_arenas_new(cap: i64, do_ol: bool) -> A64PeepArenas {
+    mut c := cap
+    if c < 4096 { c = 4096 }
+    big := c >= 32768
+    ht_cap := if do_ol { if big { 131072 } else { 8192 } } else { 16 }
+    ol_ht := ibuf_new(ht_cap)
+    if do_ol {
+        hp := (ol_ht as i64) + 16
+        mut zi := 0
+        while zi < ht_cap {
+            unsafe { ptr_write_i64(hp, zi, 0) }
+            zi = zi +% 1
+        }
+        unsafe { ptr_write_i64(ol_ht as i64, 0, ht_cap) }
+    }
+    ol_meta := ibuf_new(if do_ol { if big { 524288 } else { 32768 } } else { 16 })
+    ol_words := ibuf_new(if do_ol { if big { 524288 } else { 32768 } } else { 16 })
+    ol_offs := ibuf_new(if do_ol { if big { 32768 } else { 2048 } } else { 16 })
+    ol_cs := ibuf_new(if do_ol { if big { 65536 } else { 8192 } } else { 16 })
+    return A64PeepArenas(ibuf_new(c), ibuf_new(c), ibuf_new(4096), ibuf_new(c), ol_ht, ol_meta, ol_words, ol_offs, ol_cs, if do_ol { 1 } else { 0 })
+}
+
+fn a64_peep_arenas_free(move a: A64PeepArenas) {
+    buf_free(move a.ol_cs)
+    buf_free(move a.ol_offs)
+    buf_free(move a.ol_words)
+    buf_free(move a.ol_meta)
+    buf_free(move a.ol_ht)
+    buf_free(move a.words)
+    buf_free(move a.prot)
+    buf_free(move a.slot_read)
+    buf_free(move a.remap)
+}
+
 fn a64_read_u32(c: ByteBuf, off: i64) -> i64 {
-    b0 := buf_get(c, off)
-    b1 := buf_get(c, off + 1)
-    b2 := buf_get(c, off + 2)
-    b3 := buf_get(c, off + 3)
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    return unsafe { ptr_read_u32((c as i64) + 16 + off, 0) } & 0xFFFFFFFF
 }
 
 fn a64_write_u32(c: ByteBuf, off: i64, w: i64) {
-    buf_set(c, off, w & 255)
-    buf_set(c, off + 1, (w >> 8) & 255)
-    buf_set(c, off + 2, (w >> 16) & 255)
-    buf_set(c, off + 3, (w >> 24) & 255)
+    unsafe { ptr_write_u32((c as i64) + 16 + off, 0, w) }
 }
 
 fn a64_sext(val: i64, bits: i64) -> i64 {
@@ -54,9 +94,13 @@ fn a64_is_ldp_sp(w: i64) -> bool {
     return (w & 0xFFC003E0) == 0xA94003E0
 }
 
-// Check if instruction is `SUB SP, SP, #0, LSL #12` (`0xD14003FF`) or `ADD SP, SP, #0, LSL #12` (`0x914003FF`)
+// Check if instruction is a 0-immediate no-op `ADD/SUB Xd, Xd, #0` (including `SUB/ADD SP, SP, #0, LSL #12`)
 fn a64_is_nop_sp_hi12(w: i64) -> bool {
-    return w == 0xD14003FF or w == 0x914003FF
+    if w == 0xD14003FF or w == 0x914003FF { return true }
+    if (w & 0xFFBFFC00) == 0x91000000 or (w & 0xFFBFFC00) == 0xD1000000 {
+        return (w & 31) == ((w >> 5) & 31)
+    }
+    return false
 }
 
 // Check if instruction is `MOV Xd, Xd` (`ORR Xd, XZR, Xd`)
@@ -67,18 +111,144 @@ fn a64_is_self_mov(w: i64) -> bool {
     return rd == rm
 }
 
+// Check if instruction `w` is guaranteed NOT to read NZCV condition flags
+fn a64_ignores_flags(w: i64) -> bool {
+    if (w & 0xFF000010) == 0x54000000 { return false } // B.cc
+    if (w & 0x1FE00000) == 0x1A800000 { return false } // CSEL/CSINC/CSINV/CSNEG (incl. CSET)
+    if (w & 0x1FE0FC00) == 0x1A000000 { return false } // ADC/SBC
+    if (w & 0x1FE00400) == 0x1A400000 { return false } // CCMP/CCMN
+    return true
+}
+
 // Check if instruction `w` unconditionally overwrites `reg` without reading it (safe deadness proof!)
 fn a64_overwrites_reg_blindly(w: i64, reg: i64) -> bool {
     if reg < 0 or reg >= 31 { return false }
     // MOVZ / MOVN Xreg, #imm (`0xD2800000` / `0x92800000`)
     if ((w & 0xFF800000) == 0xD2800000 or (w & 0xFF800000) == 0x92800000) and (w & 31) == reg { return true }
-    // LDR Xreg, [SP, #q]
-    if a64_is_ldr_sp(w) and (w & 31) == reg { return true }
+    // LDR Xreg, [Xn, #off] or LDRB Wreg, [Xn, #off] (base `Xn != reg`, incl. `SP`)
+    if ((w & 0xFFC00000) == 0xF9400000 or (w & 0xFFC00000) == 0x39400000) and (w & 31) == reg and ((w >> 5) & 31) != reg { return true }
+    // LDP Xt1, Xt2, [SP, #q]
+    if a64_is_ldp_sp(w) and ((w & 31) == reg or ((w >> 10) & 31) == reg) { return true }
     // ADRP Xreg, page
     if (w & 0x9F000000) == 0x90000000 and (w & 31) == reg { return true }
     // MOV Xreg, Xm (where Xm != reg)
     if (w & 0xFFE0FFE0) == 0xAA0003E0 and (w & 31) == reg and ((w >> 16) & 31) != reg { return true }
+    // ADD/SUB Xreg, Xn, #imm (where Xn != reg)
+    if ((w & 0xFF800000) == 0x91000000 or (w & 0xFF800000) == 0xD1000000) and (w & 31) == reg and ((w >> 5) & 31) != reg { return true }
+    // BL clobbers caller-saved scratch registers X9..X15 (never function arguments!)
+    if (w & 0xFC000000) == 0x94000000 and reg >= 9 and reg <= 15 { return true }
     return false
+}
+
+// Strict whitelist of position-independent, SP-preserving, X30-preserving AArch64 prefix instructions safe for `BL thunk -> B target`!
+fn a64_is_ol_safe_prefix(w: i64) -> bool {
+    rd := w & 31
+    if a64_is_ldr_sp(w) { return rd < 30 }
+    if a64_is_str_sp(w) { return rd != 30 }
+    if a64_is_ldp_sp(w) { return rd < 30 and ((w >> 10) & 31) < 30 }
+    if a64_is_stp_sp(w) { return rd != 30 and ((w >> 10) & 31) != 30 }
+    if (w & 0xFF800000) == 0xD2800000 or (w & 0xFF800000) == 0x92800000 or (w & 0xFF800000) == 0xF2800000 { return rd < 30 }
+    if (w & 0xFFE0FFE0) == 0xAA0003E0 { return rd < 30 and ((w >> 16) & 31) != 30 }
+    if (w & 0xFF800000) == 0x91000000 or (w & 0xFF800000) == 0xD1000000 { return rd < 30 and ((w >> 5) & 31) != 30 }
+    if (w & 0xFFC00000) == 0xF9400000 or (w & 0xFFC00000) == 0x39400000 { return rd < 30 and ((w >> 5) & 31) != 30 }
+    if (w & 0xFFFFFC00) == 0x9E670000 or (w & 0xFFFFFC00) == 0x9E660000 { return rd < 30 and ((w >> 5) & 31) != 30 }
+    return false
+}
+
+fn a64_ol_precount(pa: A64PeepArenas, w_ptr: i64, fn_start: i64, p_idx_ptr: i64, p_start: i64, klen: i64, tgt_f: i64, h: i64) -> i64 {
+    mask := unsafe { ptr_read_i64(pa.ol_ht as i64, 0) } -% 1
+    if mask <= 0 { return -1 }
+    ht_ptr := (pa.ol_ht as i64) + 16
+    meta_ptr := (pa.ol_meta as i64) + 16
+    ow_ptr := (pa.ol_words as i64) + 16
+    fn_tag := fn_start +% 1
+    mut slot := h & mask
+    mut pr := 0
+    while pr < 64 {
+        v := unsafe { ptr_read_i64(ht_ptr, slot) }
+        if v == 0 {
+            mlen := unsafe { ptr_read_i64(pa.ol_meta as i64, 0) }
+            boff := unsafe { ptr_read_i64(pa.ol_words as i64, 0) }
+            if mlen +% 6 > unsafe { ptr_read_i64(pa.ol_meta as i64, 1) } -% 6 or boff +% klen > unsafe { ptr_read_i64(pa.ol_words as i64, 1) } -% 8 { return -1 }
+            mut ci := 0
+            while ci < klen {
+                wi := unsafe { ptr_read_i64(p_idx_ptr, p_start +% ci) }
+                unsafe { ptr_write_i64(ow_ptr, boff +% ci, ptr_read_i64(w_ptr, wi)) }
+                ci = ci +% 1
+            }
+            unsafe {
+                ptr_write_i64(pa.ol_words as i64, 0, boff +% klen)
+                ptr_write_i64(meta_ptr, mlen, h)
+                ptr_write_i64(meta_ptr, mlen +% 1, tgt_f)
+                ptr_write_i64(meta_ptr, mlen +% 2, boff)
+                ptr_write_i64(meta_ptr, mlen +% 3, klen)
+                ptr_write_i64(meta_ptr, mlen +% 4, 1)
+                ptr_write_i64(meta_ptr, mlen +% 5, (fn_tag << 16) | 1)
+                ptr_write_i64(pa.ol_meta as i64, 0, mlen +% 6)
+                ptr_write_i64(ht_ptr, slot, mlen +% 1)
+            }
+            return mlen
+        }
+        mb := v -% 1
+        if unsafe { ptr_read_i64(meta_ptr, mb) } == h and unsafe { ptr_read_i64(meta_ptr, mb +% 1) } == tgt_f and unsafe { ptr_read_i64(meta_ptr, mb +% 3) } == klen {
+            boff := unsafe { ptr_read_i64(meta_ptr, mb +% 2) }
+            mut eq := true
+            mut ci := 0
+            while ci < klen {
+                wi := unsafe { ptr_read_i64(p_idx_ptr, p_start +% ci) }
+                if unsafe { ptr_read_i64(ow_ptr, boff +% ci) } != unsafe { ptr_read_i64(w_ptr, wi) } { eq = false; break }
+                ci = ci +% 1
+            }
+            if eq {
+                st := unsafe { ptr_read_i64(meta_ptr, mb +% 4) }
+                if st >= 0 {
+                    unsafe { ptr_write_i64(meta_ptr, mb +% 4, st +% 1) }
+                    ftc := unsafe { ptr_read_i64(meta_ptr, mb +% 5) }
+                    if (ftc >> 16) == fn_tag {
+                        cc := ftc & 0xFFFF
+                        if cc < 65000 { unsafe { ptr_write_i64(meta_ptr, mb +% 5, (fn_tag << 16) | (cc +% 1)) } }
+                    } else {
+                        unsafe { ptr_write_i64(meta_ptr, mb +% 5, (fn_tag << 16) | 1) }
+                    }
+                }
+                return mb
+            }
+        }
+        slot = (slot +% 1) & mask
+        pr = pr +% 1
+    }
+    return -1
+}
+
+fn a64_emit_ol_thunks(code: ByteBuf, fixups: IntBuf, pa: A64PeepArenas) {
+    if pa.ol_on == 0 { return }
+    mlen := unsafe { ptr_read_i64(pa.ol_meta as i64, 0) }
+    meta_ptr := (pa.ol_meta as i64) + 16
+    ow_ptr := (pa.ol_words as i64) + 16
+    offs_ptr := (pa.ol_offs as i64) + 16
+    mut mb := 0
+    while mb < mlen {
+        st := unsafe { ptr_read_i64(meta_ptr, mb +% 4) }
+        if st < 0 {
+            tid := (0 -% st) -% 1
+            tgt_f := unsafe { ptr_read_i64(meta_ptr, mb +% 1) }
+            boff := unsafe { ptr_read_i64(meta_ptr, mb +% 2) }
+            klen := unsafe { ptr_read_i64(meta_ptr, mb +% 3) }
+            thunk_off := buf_len(code)
+            unsafe { ptr_write_i64(offs_ptr, tid, thunk_off) }
+            mut ci := 0
+            while ci < klen {
+                buf_push_u32(code, unsafe { ptr_read_i64(ow_ptr, boff +% ci) })
+                ci = ci +% 1
+            }
+            b_pos := buf_len(code)
+            buf_push_u32(code, 0x14000000) // B rel26 tail jump to `tgt_f` (preserves SP + X30!)
+            ibuf_push(fixups, b_pos)
+            ibuf_push(fixups, 1)
+            ibuf_push(fixups, tgt_f)
+        }
+        mb = mb +% 6
+    }
 }
 
 // Next live (non-deleted) instruction index strictly after `idx`, or `-1`
@@ -119,6 +289,13 @@ fn a64_patch_branch_delta(w: i64, bk: i64, new_delta: i64) -> i64 {
 // updating `fixups[fx_start_idx ..]` cleanly and preserving 100% of branch targets!
 // Returns number of 32-bit instructions eliminated.
 fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i64, fx_start_idx: i64, is_secret: bool) -> i64 {
+    pa := a64_peep_arenas_new(131072, false)
+    saved := bt_arm64_peephole_fn_with_arenas(code, fixups, sym, fn_start, fx_start_idx, is_secret, pa)
+    a64_peep_arenas_free(move pa)
+    return saved
+}
+
+fn bt_arm64_peephole_fn_with_arenas(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i64, fx_start_idx: i64, is_secret: bool, pa: A64PeepArenas) -> i64 {
     if is_secret { return 0 }
     fn_end := buf_len(code)
     fn_bytes := fn_end - fn_start
@@ -127,13 +304,25 @@ fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i6
     if n > 131072 { return 0 }
 
     // 1. Snapshot original 32-bit instruction stream & mark protected instructions (branch targets + fixup sites)
-    words := ibuf_new(n + 4)
-    prot := ibuf_new(n + 4)   // bit0=BRANCH_TARGET, bit1=FIXUP_SITE, bit2=DELETED
+    words := pa.words
+    prot := pa.prot
+    slot_read := pa.slot_read
+    remap := pa.remap
+    if n + 4 > unsafe { ptr_read_i64(words as i64, 1) } { return 0 }
+    w_ptr := (words as i64) + 16
+    p_ptr := (prot as i64) + 16
+    c_base := (code as i64) + 16 + fn_start
     mut i := 0
     while i < n {
-        ibuf_push(words, a64_read_u32(code, fn_start + i * 4))
-        ibuf_push(prot, 0)
-        i += 1
+        unsafe {
+            ptr_write_i64(w_ptr, i, ptr_read_u32(c_base, i) & 0xFFFFFFFF)
+            ptr_write_i64(p_ptr, i, 0)
+        }
+        i = i +% 1
+    }
+    unsafe {
+        ptr_write_i64(words as i64, 0, n)
+        ptr_write_i64(prot as i64, 0, n)
     }
 
     // Mark every fixup site inside this function as protected (so ADRP+ADD data relocs & BL calls are NEVER dropped!)
@@ -143,10 +332,15 @@ fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i6
         foff := ibuf_get(fixups, fi * 3)
         if foff >= fn_start and foff < fn_end {
             wi := (foff - fn_start) >> 2
-            ibuf_set(prot, wi, ibuf_get(prot, wi) | 2)
             fk := ibuf_get(fixups, fi * 3 + 1)
+            mut fbits := 2
+            if fk == 1 {
+                frel := fi - fx_start_idx + 1
+                if frel < 16777215 { fbits = fbits | (frel << 8) }
+            }
+            unsafe { ptr_write_i64(p_ptr, wi, ptr_read_i64(p_ptr, wi) | fbits) }
             if (fk == 2 or fk == 3 or fk == 4 or fk == 5) and wi + 1 < n {
-                ibuf_set(prot, wi + 1, ibuf_get(prot, wi + 1) | 2)
+                unsafe { ptr_write_i64(p_ptr, wi +% 1, ptr_read_i64(p_ptr, wi +% 1) | 2) }
             }
         }
         fi += 1
@@ -156,176 +350,310 @@ fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i6
     mut has_untracked_pcrel := false
     i = 0
     while i < n {
-        w := ibuf_get(words, i)
+        w := unsafe { ptr_read_i64(w_ptr, i) }
         bk := a64_branch_kind(w)
-        if bk == 5 and (ibuf_get(prot, i) & 2) == 0 {
+        if bk == 5 and (unsafe { ptr_read_i64(p_ptr, i) } & 2) == 0 {
             has_untracked_pcrel = true
             break
         }
-        if bk >= 1 and bk <= 4 and (ibuf_get(prot, i) & 2) == 0 {
+        if bk >= 1 and bk <= 4 and (unsafe { ptr_read_i64(p_ptr, i) } & 2) == 0 {
             d := a64_branch_delta(w, bk)
             tgt := i + d
             if tgt >= 0 and tgt < n {
-                ibuf_set(prot, tgt, ibuf_get(prot, tgt) | 1)
+                unsafe {
+                    ptr_write_i64(p_ptr, tgt, ptr_read_i64(p_ptr, tgt) | 1)
+                    if tgt < i and i -% tgt <= 64 {
+                        ptr_write_i64(p_ptr, tgt, ptr_read_i64(p_ptr, tgt) +% (1 << 32))
+                        ptr_write_i64(p_ptr, i, ptr_read_i64(p_ptr, i) +% (1 << 48))
+                    }
+                }
             } else {
                 has_untracked_pcrel = true
                 break
             }
         }
-        i += 1
+        i = i +% 1
     }
 
     if has_untracked_pcrel {
-        buf_free(move words)
-        buf_free(move prot)
         return 0
     }
 
     mut saved := 0
     mut changed := false
 
-    // 2A. Pass 1: Zero-SP / self-MOV deletion + `STR Xt, [SP, #q]; LDR Xd, [SP, #q]` forwarding
+    // 2A. Pass 1: Zero-SP / self-MOV / fallthrough-`B` deletion + `CMP #0; B.EQ/NE -> CBZ/CBNZ` + Intra-BB `[SP, #q]` Reg-Cache!
+    //     Reuses `remap[0..32)` temporarily as `reg_slot[0..31]` (`q+1` if `Xr` holds `[SP, #q]`, else `0`).
+    rc_ptr := (remap as i64) + 16
+    mut rci := 0
+    while rci < 32 { unsafe { ptr_write_i64(rc_ptr, rci, 0) }; rci = rci +% 1 }
     i = 0
     while i < n {
-        if (ibuf_get(prot, i) & 4) != 0 { i += 1; continue }
-        w0 := ibuf_get(words, i)
-        p0 := ibuf_get(prot, i)
+        p0 := unsafe { ptr_read_i64(p_ptr, i) }
+        if (p0 & 4) != 0 { i = i +% 1; continue }
+        if (p0 & 1) != 0 {
+            rci = 0
+            while rci < 31 { unsafe { ptr_write_i64(rc_ptr, rci, 0) }; rci = rci +% 1 }
+        }
+        w0 := unsafe { ptr_read_i64(w_ptr, i) }
 
-        // Rule A: Zero-immediate `SUB/ADD SP, SP, #0, LSL #12` or self `MOV Xd, Xd`
+        // Rule A: Zero-immediate `ADD/SUB Xd, Xd, #0` or self `MOV Xd, Xd`
         if (p0 & 3) == 0 and (a64_is_nop_sp_hi12(w0) or a64_is_self_mov(w0)) {
-            ibuf_set(prot, i, p0 | 4)
+            unsafe { ptr_write_i64(p_ptr, i, p0 | 4) }
             saved += 1
             changed = true
-            i += 1
+            i = i +% 1
             continue
         }
-
         j := a64_next_live(prot, n, i)
-        if j >= 0 and (ibuf_get(prot, j) & 3) == 0 {
-            w1 := ibuf_get(words, j)
-            // Rule B: `STR Xt, [SP, #q]; LDR Xd, [SP, #q]` (exact store-reload elimination / reg-reg forwarding!)
-            if a64_is_str_sp(w0) and a64_is_ldr_sp(w1) {
-                q0 := (w0 >> 10) & 0xFFF
-                q1 := (w1 >> 10) & 0xFFF
-                if q0 == q1 {
-                    rt0 := w0 & 31
-                    rt1 := w1 & 31
-                    if rt0 == rt1 {
-                        ibuf_set(prot, j, ibuf_get(prot, j) | 4)
+        if (p0 & 2) == 0 and (w0 & 0xFC000000) == 0x14000000 and j >= 0 {
+            if i + a64_sext(w0 & 0x3FFFFFF, 26) == j {
+                unsafe { ptr_write_i64(p_ptr, i, p0 | 4) }
+                saved += 1
+                changed = true
+                i = i +% 1
+                continue
+            }
+        }
+        // Intra-BB `[SP, #q]` load/store cache: eliminate redundant `LDR Xt, [SP, #q]` (or forward to `MOV`)!
+        if a64_is_ldr_sp(w0) and (p0 & 2) == 0 {
+            rt := w0 & 31
+            q := (w0 >> 10) & 0xFFF
+            if rt < 31 and q >= 2 {
+                if (p0 & 3) == 0 and unsafe { ptr_read_i64(rc_ptr, rt) } == q +% 1 {
+                    unsafe { ptr_write_i64(p_ptr, i, p0 | 4) }
+                    saved += 1
+                    changed = true
+                    i = i +% 1
+                    continue
+                }
+                if (p0 & 3) == 0 {
+                    mut hit_r := -1
+                    mut hr := 0
+                    while hr < 29 {
+                        if unsafe { ptr_read_i64(rc_ptr, hr) } == q +% 1 { hit_r = hr; break }
+                        hr = hr +% 1
+                    }
+                    if hit_r >= 0 and hit_r != rt {
+                        unsafe {
+                            ptr_write_i64(w_ptr, i, 0xAA0003E0 | (hit_r << 16) | rt)
+                            ptr_write_i64(rc_ptr, rt, q +% 1)
+                        }
+                        changed = true
+                        i = i +% 1
+                        continue
+                    }
+                }
+                unsafe { ptr_write_i64(rc_ptr, rt, q +% 1) }
+                i = i +% 1
+                continue
+            }
+        }
+        if a64_is_str_sp(w0) and (p0 & 2) == 0 {
+            rt := w0 & 31
+            q := (w0 >> 10) & 0xFFF
+            // Invalidate any register that previously cached old value of `[SP, #q]`
+            mut hr := 0
+            while hr < 31 {
+                if unsafe { ptr_read_i64(rc_ptr, hr) } == q +% 1 {
+                    unsafe { ptr_write_i64(rc_ptr, hr, 0) }
+                }
+                hr = hr +% 1
+            }
+            if rt < 31 and q >= 2 {
+                unsafe { ptr_write_i64(rc_ptr, rt, q +% 1) }
+            }
+            i = i +% 1
+            continue
+        }
+        if j >= 0 and (unsafe { ptr_read_i64(p_ptr, j) } & 3) == 0 {
+            w1 := unsafe { ptr_read_i64(w_ptr, j) }
+            // Rule H: `CMP Xn, #0; B.EQ/B.NE tgt` -> `CBZ/CBNZ Xn, tgt` (-4 B & -1 insn!)
+            if (p0 & 2) == 0 and (w0 & 0xFFFFFC1F) == 0xF100001F and (w1 & 0xFF00001E) == 0x54000000 {
+                rn_c := (w0 >> 5) & 31
+                if rn_c < 31 {
+                    k_f := a64_next_live(prot, n, j)
+                    if k_f < 0 or a64_ignores_flags(unsafe { ptr_read_i64(w_ptr, k_f) }) {
+                        cb_op := if (w1 & 1) != 0 { 0xB5000000 } else { 0xB4000000 }
+                        unsafe {
+                            ptr_write_i64(p_ptr, i, p0 | 4)
+                            ptr_write_i64(w_ptr, j, cb_op | (w1 & 0x00FFFFE0) | rn_c)
+                        }
                         saved += 1
                         changed = true
-                        i = j + 1
-                        continue
-                    } else if rt0 != 31 and rt1 != 31 {
-                        ibuf_set(words, j, 0xAA0003E0 | (rt0 << 16) | rt1)
-                        changed = true
-                        i = j + 1
+                        rci = 0
+                        while rci < 31 { unsafe { ptr_write_i64(rc_ptr, rci, 0) }; rci = rci +% 1 }
+                        i = j +% 1
                         continue
                     }
                 }
             }
         }
-        i += 1
+        // Update `rc_ptr` for non-SP instructions: keep cache on pure reg-writing insns, flush on calls/branches/stores!
+        op_hi := w0 & 0xFC000000
+        if (w0 & 0xFFE0FFE0) == 0xAA0003E0 {
+            rd_m := w0 & 31
+            rm_m := (w0 >> 16) & 31
+            if rd_m < 31 {
+                unsafe { ptr_write_i64(rc_ptr, rd_m, if rm_m < 31 { ptr_read_i64(rc_ptr, rm_m) } else { 0 }) }
+            }
+        } else if (w0 & 0xFF800000) == 0xD2800000 or (w0 & 0xFF800000) == 0x92800000 or (w0 & 0xFF800000) == 0xF2800000 or (w0 & 0x9F000000) == 0x90000000 or (w0 & 0xFFC00000) == 0xF9400000 or (w0 & 0xFFC00000) == 0x39400000 {
+            rd_m := w0 & 31
+            if rd_m < 31 { unsafe { ptr_write_i64(rc_ptr, rd_m, 0) } }
+        } else if (w0 & 0x1F000000) == 0x11000000 or (w0 & 0x1F200000) == 0x0B000000 or (w0 & 0x1F000000) == 0x0A000000 {
+            // ADD/SUB/SUBS/AND/ORR/EOR: only kills Rd (unless Rd == SP, flush all)
+            rd_m := w0 & 31
+            if rd_m == 31 and (w0 & 0x20000000) == 0 {
+                rci = 0
+                while rci < 31 { unsafe { ptr_write_i64(rc_ptr, rci, 0) }; rci = rci +% 1 }
+            } else if rd_m < 31 {
+                unsafe { ptr_write_i64(rc_ptr, rd_m, 0) }
+            }
+        } else if (w0 & 0xFF000010) == 0x54000000 or (w0 & 0x7E000000) == 0x34000000 or (w0 & 0x7E000000) == 0x36000000 {
+            // Conditional branch does NOT clobber registers (only control flow splits)
+        } else if op_hi == 0x94000000 or (w0 & 0xFFC00000) == 0xF9000000 or (w0 & 0xFFC00000) == 0x39000000 or (w0 & 0xFFC00000) == 0xA9000000 {
+            // BL or memory store: conservatively flush cache (store could alias SP, call clobbers X0..X18)
+            rci = 0
+            while rci < 31 { unsafe { ptr_write_i64(rc_ptr, rci, 0) }; rci = rci +% 1 }
+        } else {
+            rci = 0
+            while rci < 31 { unsafe { ptr_write_i64(rc_ptr, rci, 0) }; rci = rci +% 1 }
+        }
+        i = i +% 1
     }
 
     // 2B. Pass 2 (Rule F): Function-wide Dead Stack-Slot Store Elimination (`STR Xt, [SP, #q]` where `q` is never loaded!)
-    // Strictly guarded: bails conservatively if SP ever escapes into a register or any unrecognized SP load/store exists.
-    mut sp_unsafe := false
-    slot_read := ibuf_new(4096)
+    //     Precision `min_sp_esc_q`: `ADD Xd, SP, #imm` only aliases slots `>= imm/8`, so lower local slots STILL get DSE!
+    mut min_sp_esc_q := 4096
+    sr_ptr := (slot_read as i64) + 16
     mut szi := 0
-    while szi < 4096 { ibuf_push(slot_read, 0); szi += 1 }
+    while szi < 4096 { unsafe { ptr_write_i64(sr_ptr, szi, 0) }; szi = szi +% 1 }
+    unsafe { ptr_write_i64(slot_read as i64, 0, 4096) }
     i = 0
-    while i < n and not sp_unsafe {
-        if (ibuf_get(prot, i) & 4) != 0 { i += 1; continue }
-        w := ibuf_get(words, i)
+    while i < n and min_sp_esc_q > 2 {
+        if (unsafe { ptr_read_i64(p_ptr, i) } & 4) != 0 { i = i +% 1; continue }
+        w := unsafe { ptr_read_i64(w_ptr, i) }
         rn := (w >> 5) & 31
         if rn == 31 {
-            // Check AArch64 Load/Store family (`bit 27 == 1 and bit 25 == 0`)
             if (w & 0x0A000000) == 0x08000000 {
                 if a64_is_ldr_sp(w) {
-                    q := (w >> 10) & 0xFFF
-                    ibuf_set(slot_read, q, 1)
+                    unsafe { ptr_write_i64(sr_ptr, (w >> 10) & 0xFFF, 1) }
                 } else if a64_is_ldp_sp(w) {
                     q := (w >> 15) & 0x7F
-                    if q < 64 { ibuf_set(slot_read, q, 1); ibuf_set(slot_read, q + 1, 1) }
-                    else { sp_unsafe = true }
+                    if q < 64 { unsafe { ptr_write_i64(sr_ptr, q, 1); ptr_write_i64(sr_ptr, q +% 1, 1) } }
+                    else { min_sp_esc_q = 0 }
                 } else if a64_is_str_sp(w) or a64_is_stp_sp(w) {
                     // Pure SP store — does not read or escape SP
                 } else {
-                    sp_unsafe = true
+                    min_sp_esc_q = 0
                 }
             } else if (w & 0x1F000000) == 0x11000000 {
-                // ADD/SUB (immediate) with Rn == SP: only safe if Rd == SP (prologue/epilogue) or `MOV X29, SP` (`0x910003FD`)
                 rd := w & 31
                 if rd != 31 and w != 0x910003FD {
-                    sp_unsafe = true
+                    // `ADD Xd, SP, #imm` (bit 30 == 0, bit 29 == 0) only addresses slots `>= esc_q`!
+                    if (w & 0xFF800000) == 0x91000000 {
+                        mut esc_b := (w >> 10) & 0xFFF
+                        if (w & 0x400000) != 0 { esc_b = esc_b << 12 }
+                        esc_q := esc_b >> 3
+                        if esc_q < min_sp_esc_q { min_sp_esc_q = esc_q }
+                    } else {
+                        min_sp_esc_q = 0
+                    }
                 }
             } else if (w & 0x1FE00000) == 0x0B200000 {
-                // ADD/SUB (extended register) with Rn == SP -> SP address escape!
-                sp_unsafe = true
+                min_sp_esc_q = 0
             }
         }
-        i += 1
+        i = i +% 1
     }
-    if not sp_unsafe {
+    if min_sp_esc_q > 2 {
         i = 0
         while i < n {
-            if (ibuf_get(prot, i) & 7) == 0 {
-                w := ibuf_get(words, i)
+            pi_f := unsafe { ptr_read_i64(p_ptr, i) }
+            if (pi_f & 7) == 0 {
+                w := unsafe { ptr_read_i64(w_ptr, i) }
                 if a64_is_str_sp(w) {
                     q := (w >> 10) & 0xFFF
-                    if q >= 2 and ibuf_get(slot_read, q) == 0 {
-                        ibuf_set(prot, i, ibuf_get(prot, i) | 4)
+                    if q >= 2 and q < min_sp_esc_q and unsafe { ptr_read_i64(sr_ptr, q) } == 0 {
+                        unsafe { ptr_write_i64(p_ptr, i, pi_f | 4) }
                         saved += 1
                         changed = true
                     }
                 }
             }
-            i += 1
+            i = i +% 1
         }
     }
-    buf_free(move slot_read)
 
-    // 2C. Pass 3: Zero-store folding (`MOVZ Xd, #0; STR Xd, [SP, #q]` -> `STR XZR`),
-    //     MOV destination folding (`MOVZ/MOVN/LDR X0; MOV Xd, X0` -> direct `Xd`), and `STP`/`LDP` pair fusion!
+    // 2C. Pass 3: Dead pure def elim, zero/MOV-store folding, MOV/LDR destination folding, and `STP`/`LDP` pair fusion!
     i = 0
     while i < n {
-        if (ibuf_get(prot, i) & 4) != 0 { i += 1; continue }
-        w0 := ibuf_get(words, i)
-        p0 := ibuf_get(prot, i)
+        p0 := unsafe { ptr_read_i64(p_ptr, i) }
+        if (p0 & 4) != 0 { i = i +% 1; continue }
+        w0 := unsafe { ptr_read_i64(w_ptr, i) }
         j := a64_next_live(prot, n, i)
-        if j >= 0 and (ibuf_get(prot, j) & 3) == 0 {
-            w1 := ibuf_get(words, j)
+        if j >= 0 and (unsafe { ptr_read_i64(p_ptr, j) } & 3) == 0 {
+            w1 := unsafe { ptr_read_i64(w_ptr, j) }
 
-            // Rule E: `MOVZ Xd, #0; STR Xd, [SP, #q]` when `Xd` is immediately overwritten next -> `STR XZR, [SP, #q]` (-4 B!)
-            if (p0 & 3) == 0 and (w0 & 0xFFFFFFE0) == 0xD2800000 and a64_is_str_sp(w1) {
+            // Rule L: Dead pure def (`MOVZ`/`MOVN`/`MOV`/`LDR [SP]`) immediately blindly overwritten by `j` (-4 B!)
+            if (p0 & 3) == 0 {
+                is_pure_d := (w0 & 0xFF800000) == 0xD2800000 or (w0 & 0xFF800000) == 0x92800000 or (w0 & 0xFFE0FFE0) == 0xAA0003E0 or a64_is_ldr_sp(w0)
+                if is_pure_d and a64_overwrites_reg_blindly(w1, w0 & 31) {
+                    unsafe { ptr_write_i64(p_ptr, i, p0 | 4) }
+                    saved += 1
+                    changed = true
+                    i = j
+                    continue
+                }
+            }
+
+            // Rule E/J: `MOVZ Xd, #0 / MOV Xd, Xm; STR Xd, [SP, #q]` when `Xd` is blindly overwritten next -> `STR XZR/Xm, [SP, #q]` (-4 B!)
+            if (p0 & 3) == 0 and a64_is_str_sp(w1) {
                 rd0 := w0 & 31
                 if rd0 < 31 and (w1 & 31) == rd0 {
-                    k := a64_next_live(prot, n, j)
-                    if k >= 0 and a64_overwrites_reg_blindly(ibuf_get(words, k), rd0) {
-                        ibuf_set(prot, i, p0 | 4)
-                        ibuf_set(words, j, (w1 & 0xFFFFFFE0) | 31)
-                        saved += 1
-                        changed = true
-                        i = j + 1
-                        continue
+                    mut src_s := -1
+                    if (w0 & 0xFFFFFFE0) == 0xD2800000 { src_s = 31 }
+                    else if (w0 & 0xFFE0FFE0) == 0xAA0003E0 { src_s = (w0 >> 16) & 31 }
+                    if src_s >= 0 {
+                        k := a64_next_live(prot, n, j)
+                        if k >= 0 and a64_overwrites_reg_blindly(unsafe { ptr_read_i64(w_ptr, k) }, rd0) {
+                            unsafe {
+                                ptr_write_i64(p_ptr, i, p0 | 4)
+                                ptr_write_i64(w_ptr, j, (w1 & 0xFFFFFFE0) | src_s)
+                            }
+                            saved += 1
+                            changed = true
+                            i = j +% 1
+                            continue
+                        }
                     }
                 }
             }
 
-            // Rule G: `MOVZ/MOVN/LDR X0, ...; MOV Xd, X0` when `X0` is immediately overwritten next -> write directly to `Xd` (-4 B!)
+            // Rule G+: `MOVZ/MOVN/MOV/LDR Xrm1, ...; MOV Xd, Xrm1` when `Xrm1` is blindly overwritten next -> write directly to `Xd` (-4 B!)
             if (p0 & 3) == 0 and (w1 & 0xFFE0FFE0) == 0xAA0003E0 {
                 rm1 := (w1 >> 16) & 31
                 rd1 := w1 & 31
-                is_single_def := (w0 & 0xFF800000) == 0xD2800000 or (w0 & 0xFF800000) == 0x92800000 or a64_is_ldr_sp(w0)
+                is_mov0 := (w0 & 0xFFE0FFE0) == 0xAA0003E0
+                is_single_def := (w0 & 0xFF800000) == 0xD2800000 or (w0 & 0xFF800000) == 0x92800000 or (w0 & 0xFFC00000) == 0xF9400000 or is_mov0
                 if is_single_def and (w0 & 31) == rm1 and rm1 < 31 and rd1 < 31 and rd1 != rm1 {
                     k := a64_next_live(prot, n, j)
-                    if k >= 0 and a64_overwrites_reg_blindly(ibuf_get(words, k), rm1) {
-                        ibuf_set(words, i, (w0 & 0xFFFFFFE0) | rd1)
-                        ibuf_set(prot, j, ibuf_get(prot, j) | 4)
-                        saved += 1
+                    if k >= 0 and a64_overwrites_reg_blindly(unsafe { ptr_read_i64(w_ptr, k) }, rm1) {
+                        if is_mov0 and ((w0 >> 16) & 31) == rd1 {
+                            unsafe {
+                                ptr_write_i64(p_ptr, i, p0 | 4)
+                                ptr_write_i64(p_ptr, j, ptr_read_i64(p_ptr, j) | 4)
+                            }
+                            saved += 2
+                        } else {
+                            unsafe {
+                                ptr_write_i64(w_ptr, i, (w0 & 0xFFFFFFE0) | rd1)
+                                ptr_write_i64(p_ptr, j, ptr_read_i64(p_ptr, j) | 4)
+                            }
+                            saved += 1
+                        }
                         changed = true
-                        i = j + 1
+                        i = j +% 1
                         continue
                     }
                 }
@@ -339,20 +667,24 @@ fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i6
                 rt1 := w1 & 31
                 if q0 >= 2 and q0 <= 63 and q1 == q0 + 1 {
                     stp := 0xA90003E0 | ((q0 & 0x7F) << 15) | (rt1 << 10) | rt0
-                    ibuf_set(words, i, stp)
-                    ibuf_set(prot, j, ibuf_get(prot, j) | 4)
+                    unsafe {
+                        ptr_write_i64(w_ptr, i, stp)
+                        ptr_write_i64(p_ptr, j, ptr_read_i64(p_ptr, j) | 4)
+                    }
                     saved += 1
                     changed = true
-                    i = j + 1
+                    i = j +% 1
                     continue
                 }
                 if q1 >= 2 and q1 <= 63 and q0 == q1 + 1 {
                     stp := 0xA90003E0 | ((q1 & 0x7F) << 15) | (rt0 << 10) | rt1
-                    ibuf_set(words, i, stp)
-                    ibuf_set(prot, j, ibuf_get(prot, j) | 4)
+                    unsafe {
+                        ptr_write_i64(w_ptr, i, stp)
+                        ptr_write_i64(p_ptr, j, ptr_read_i64(p_ptr, j) | 4)
+                    }
                     saved += 1
                     changed = true
-                    i = j + 1
+                    i = j +% 1
                     continue
                 }
             }
@@ -366,65 +698,248 @@ fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i6
                 if rt0 != 31 and rt1 != 31 and rt0 != rt1 {
                     if q0 >= 2 and q0 <= 63 and q1 == q0 + 1 {
                         ldp := 0xA94003E0 | ((q0 & 0x7F) << 15) | (rt1 << 10) | rt0
-                        ibuf_set(words, i, ldp)
-                        ibuf_set(prot, j, ibuf_get(prot, j) | 4)
+                        unsafe {
+                            ptr_write_i64(w_ptr, i, ldp)
+                            ptr_write_i64(p_ptr, j, ptr_read_i64(p_ptr, j) | 4)
+                        }
                         saved += 1
                         changed = true
-                        i = j + 1
+                        i = j +% 1
                         continue
                     }
                     if q1 >= 2 and q1 <= 63 and q0 == q1 + 1 {
                         ldp := 0xA94003E0 | ((q1 & 0x7F) << 15) | (rt0 << 10) | rt1
-                        ibuf_set(words, i, ldp)
-                        ibuf_set(prot, j, ibuf_get(prot, j) | 4)
+                        unsafe {
+                            ptr_write_i64(w_ptr, i, ldp)
+                            ptr_write_i64(p_ptr, j, ptr_read_i64(p_ptr, j) | 4)
+                        }
                         saved += 1
                         changed = true
-                        i = j + 1
+                        i = j +% 1
                         continue
                     }
                 }
             }
         }
-        i += 1
+        i = i +% 1
+    }
+
+    // 2D. Pass 4 (-Os): Loop-Aware AArch64 Call-Prefix Thunk Outlining (`prefix[1..5] + BL fn` -> `BL thunk`, thunk = `prefix + B fn`!)
+    //     On AArch64, `BL` sets `X30` leaving `SP` 100% unchanged, so `[SP, #q]` prefix loads execute identically inside the thunk!
+    if pa.ol_on != 0 and n >= 8 {
+        cs_ptr := (pa.ol_cs as i64) + 16
+        cs_cap := unsafe { ptr_read_i64(pa.ol_cs as i64, 1) } -% 24
+        fx_ptr_o := (fixups as i64) + 16
+        // Reuse `remap[0..16)` as tiny 5-word rolling prefix-index buffer before step 3!
+        pbuf := (remap as i64) + 16
+        mut pcnt_r := 0
+        mut cs_len := 0
+        mut hot_ld := 0
+        i = 0
+        while i < n {
+            p0 := unsafe { ptr_read_i64(p_ptr, i) }
+            hot_ld = hot_ld +% ((p0 >> 32) & 0xFFFF)
+            if (p0 & 4) == 0 {
+                if (p0 & 1) != 0 { pcnt_r = 0 }
+                w0 := unsafe { ptr_read_i64(w_ptr, i) }
+                if (p0 & 2) != 0 {
+                    frel := (p0 >> 8) & 0xFFFFFF
+                    if frel > 0 and pcnt_r > 0 and hot_ld == 0 and (p0 & 1) == 0 and (w0 & 0xFC000000) == 0x94000000 {
+                        fi_abs := fx_start_idx +% frel -% 1
+                        if unsafe { ptr_read_i64(fx_ptr_o, fi_abs *% 3 +% 1) } == 1 {
+                            tgt_f := unsafe { ptr_read_i64(fx_ptr_o, fi_abs *% 3 +% 2) }
+                            if tgt_f != 10000009 and cs_len +% 3 +% pcnt_r *% 3 <= cs_cap {
+                                hdr := cs_len
+                                mut mc := 0
+                                mut cur_c := hdr +% 3
+                                mut rh := (0xCBF29CE484222325 ^ (tgt_f *% 0x9E3779B97F4A7C15)) *% 0x100000001B3
+                                mut pk := 1
+                                while pk <= pcnt_r {
+                                    wi_k := unsafe { ptr_read_i64(pbuf, pcnt_r -% pk) }
+                                    rh = (rh ^ unsafe { ptr_read_i64(w_ptr, wi_k) }) *% 0x100000001B3
+                                    mb := a64_ol_precount(pa, w_ptr, fn_start, pbuf, pcnt_r -% pk, pk, tgt_f, (rh ^ pk) *% 0x100000001B3)
+                                    if mb >= 0 {
+                                        unsafe {
+                                            ptr_write_i64(cs_ptr, cur_c, pk)
+                                            ptr_write_i64(cs_ptr, cur_c +% 1, wi_k)
+                                            ptr_write_i64(cs_ptr, cur_c +% 2, mb)
+                                        }
+                                        cur_c = cur_c +% 3
+                                        mc = mc +% 1
+                                    }
+                                    pk = pk +% 1
+                                }
+                                if mc > 0 {
+                                    // Reverse so longest prefix is checked first!
+                                    mut lo_r := hdr +% 3
+                                    mut hi_r := cur_c -% 3
+                                    while lo_r < hi_r {
+                                        unsafe {
+                                            t0 := ptr_read_i64(cs_ptr, lo_r); t1 := ptr_read_i64(cs_ptr, lo_r +% 1); t2 := ptr_read_i64(cs_ptr, lo_r +% 2)
+                                            ptr_write_i64(cs_ptr, lo_r, ptr_read_i64(cs_ptr, hi_r))
+                                            ptr_write_i64(cs_ptr, lo_r +% 1, ptr_read_i64(cs_ptr, hi_r +% 1))
+                                            ptr_write_i64(cs_ptr, lo_r +% 2, ptr_read_i64(cs_ptr, hi_r +% 2))
+                                            ptr_write_i64(cs_ptr, hi_r, t0); ptr_write_i64(cs_ptr, hi_r +% 1, t1); ptr_write_i64(cs_ptr, hi_r +% 2, t2)
+                                        }
+                                        lo_r = lo_r +% 3
+                                        hi_r = hi_r -% 3
+                                    }
+                                    // Save exact prefix word indices right after pairs if needed? Wait: `wi_k` is already the start; walk live words `[wi_k .. i)`!
+                                    unsafe {
+                                        ptr_write_i64(cs_ptr, hdr, i)
+                                        ptr_write_i64(cs_ptr, hdr +% 1, fi_abs)
+                                        ptr_write_i64(cs_ptr, hdr +% 2, mc)
+                                    }
+                                    cs_len = cur_c
+                                }
+                            }
+                        }
+                    }
+                    pcnt_r = 0
+                } else if (p0 & 1) == 0 and a64_is_ol_safe_prefix(w0) {
+                    if pcnt_r < 7 {
+                        unsafe { ptr_write_i64(pbuf, pcnt_r, i) }
+                        pcnt_r = pcnt_r +% 1
+                    } else {
+                        unsafe {
+                            ptr_write_i64(pbuf, 0, ptr_read_i64(pbuf, 1))
+                            ptr_write_i64(pbuf, 1, ptr_read_i64(pbuf, 2))
+                            ptr_write_i64(pbuf, 2, ptr_read_i64(pbuf, 3))
+                            ptr_write_i64(pbuf, 3, ptr_read_i64(pbuf, 4))
+                            ptr_write_i64(pbuf, 4, ptr_read_i64(pbuf, 5))
+                            ptr_write_i64(pbuf, 5, ptr_read_i64(pbuf, 6))
+                            ptr_write_i64(pbuf, 6, i)
+                        }
+                    }
+                } else {
+                    pcnt_r = 0
+                }
+            }
+            hot_ld = hot_ld -% ((p0 >> 48) & 0x7FFF)
+            i = i +% 1
+        }
+
+        if cs_len > 0 {
+            meta_ptr := (pa.ol_meta as i64) + 16
+            fn_tag := fn_start +% 1
+            mut last_used_i := -1
+            mut cp_i := 0
+            while cp_i < cs_len {
+                i_bl := unsafe { ptr_read_i64(cs_ptr, cp_i) }
+                fi_abs := unsafe { ptr_read_i64(cs_ptr, cp_i +% 1) }
+                mc := unsafe { ptr_read_i64(cs_ptr, cp_i +% 2) }
+                pb_c := cp_i +% 3
+                cp_i = pb_c +% mc *% 3
+                if i_bl <= last_used_i { continue }
+                mut pick_start := -1
+                mut pick_k := 0
+                mut pick_tid := -1
+                mut cand_mb := -1
+                mut cand_start := -1
+                mut cand_k := 0
+                mut cand_strong := false
+                mut pi := 0
+                while pi < mc {
+                    pk := unsafe { ptr_read_i64(cs_ptr, pb_c +% pi *% 3) }
+                    j_st := unsafe { ptr_read_i64(cs_ptr, pb_c +% pi *% 3 +% 1) }
+                    if j_st > last_used_i {
+                        mb := unsafe { ptr_read_i64(cs_ptr, pb_c +% pi *% 3 +% 2) }
+                        st := unsafe { ptr_read_i64(meta_ptr, mb +% 4) }
+                        if st < 0 {
+                            if cand_strong and cand_k -% pk >= 2 {
+                                break
+                            }
+                            pick_start = j_st
+                            pick_k = pk
+                            pick_tid = (0 -% st) -% 1
+                            break
+                        } else if cand_mb < 0 {
+                            ftc := unsafe { ptr_read_i64(meta_ptr, mb +% 5) }
+                            cur_cnt := if (ftc >> 16) == fn_tag { ftc & 0xFFFF } else { 0 }
+                            ok_ol := (pk >= 3 and (cur_cnt >= 2 or st >= 2)) or (pk == 2 and (cur_cnt >= 2 or st >= 3)) or (pk == 1 and (cur_cnt >= 3 or st >= 4))
+                            if ok_ol {
+                                cand_mb = mb
+                                cand_start = j_st
+                                cand_k = pk
+                                cand_strong = st >= 4 or cur_cnt >= 3
+                            }
+                        }
+                    }
+                    pi = pi +% 1
+                }
+                if pick_tid < 0 and cand_mb >= 0 {
+                    offs_n := unsafe { ptr_read_i64(pa.ol_offs as i64, 0) }
+                    if offs_n < unsafe { ptr_read_i64(pa.ol_offs as i64, 1) } -% 4 {
+                        unsafe {
+                            ptr_write_i64((pa.ol_offs as i64) + 16, offs_n, 0)
+                            ptr_write_i64(pa.ol_offs as i64, 0, offs_n +% 1)
+                            ptr_write_i64(meta_ptr, cand_mb +% 4, 0 -% (offs_n +% 1))
+                        }
+                        pick_start = cand_start
+                        pick_k = cand_k
+                        pick_tid = offs_n
+                    }
+                }
+                if pick_tid >= 0 {
+                    mut dj := pick_start
+                    while dj < i_bl {
+                        pd := unsafe { ptr_read_i64(p_ptr, dj) }
+                        if (pd & 4) == 0 {
+                            unsafe { ptr_write_i64(p_ptr, dj, pd | 4) }
+                        }
+                        dj = dj +% 1
+                    }
+                    unsafe {
+                        ptr_write_i64(fx_ptr_o, fi_abs *% 3 +% 1, 6)
+                        ptr_write_i64(fx_ptr_o, fi_abs *% 3 +% 2, pick_tid)
+                    }
+                    saved += pick_k
+                    changed = true
+                    last_used_i = i_bl
+                }
+            }
+        }
     }
 
     if not changed {
-        buf_free(move words)
-        buf_free(move prot)
         return 0
     }
 
     // 3. Build exact `old_word -> new_word` remap table
-    remap := ibuf_new(n + 4)
+    rm_ptr := (remap as i64) + 16
     mut new_n := 0
     i = 0
     while i < n {
-        ibuf_push(remap, new_n)
-        if (ibuf_get(prot, i) & 4) == 0 {
-            new_n += 1
+        unsafe { ptr_write_i64(rm_ptr, i, new_n) }
+        if (unsafe { ptr_read_i64(p_ptr, i) } & 4) == 0 {
+            new_n = new_n +% 1
         }
-        i += 1
+        i = i +% 1
     }
-    ibuf_push(remap, new_n)
+    unsafe {
+        ptr_write_i64(rm_ptr, n, new_n)
+        ptr_write_i64(remap as i64, 0, n +% 1)
+    }
 
     // 4. Emit compacted words with exact remapped intra-function branch offsets
-    mut out_pos := fn_start
+    mut out_idx := 0
     i = 0
     while i < n {
-        if (ibuf_get(prot, i) & 4) == 0 {
-            mut w := ibuf_get(words, i)
+        pi_e := unsafe { ptr_read_i64(p_ptr, i) }
+        if (pi_e & 4) == 0 {
+            mut w := unsafe { ptr_read_i64(w_ptr, i) }
             bk := a64_branch_kind(w)
-            if bk >= 1 and bk <= 4 and (ibuf_get(prot, i) & 2) == 0 {
+            if bk >= 1 and bk <= 4 and (pi_e & 2) == 0 {
                 old_d := a64_branch_delta(w, bk)
                 old_tgt := i + old_d
-                new_src := ibuf_get(remap, i)
-                new_tgt := ibuf_get(remap, old_tgt)
+                new_src := unsafe { ptr_read_i64(rm_ptr, i) }
+                new_tgt := unsafe { ptr_read_i64(rm_ptr, old_tgt) }
                 w = a64_patch_branch_delta(w, bk, new_tgt - new_src)
             }
-            a64_write_u32(code, out_pos, w)
-            out_pos += 4
+            unsafe { ptr_write_u32(c_base, out_idx, w) }
+            out_idx = out_idx +% 1
         }
-        i += 1
+        i = i +% 1
     }
 
     // 5. Remap all cross-function fixups belonging to this function
@@ -433,7 +948,7 @@ fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i6
         foff := ibuf_get(fixups, fi * 3)
         if foff >= fn_start and foff < fn_end {
             old_wi := (foff - fn_start) >> 2
-            new_wi := ibuf_get(remap, old_wi)
+            new_wi := unsafe { ptr_read_i64(rm_ptr, old_wi) }
             ibuf_set(fixups, fi * 3, fn_start + new_wi * 4)
         }
         fi += 1
@@ -441,8 +956,5 @@ fn bt_arm64_peephole_fn(code: ByteBuf, fixups: IntBuf, sym: IntBuf, fn_start: i6
 
     buf_truncate(code, fn_start + new_n * 4)
     bt_ext_add(sym, btext_arm64_saved_insns(), saved)
-    buf_free(move remap)
-    buf_free(move words)
-    buf_free(move prot)
     return saved
 }
