@@ -8,15 +8,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **WebAssembly 3.0 Supercharged Backend & Interactive Monograph Studio (`compiler/backend/wasm*.vyn`, `std/wasm.vyn`, `docs/wasm-demo/`):**
-  - Added full W3C WebAssembly 3.0 emission (`--wasm-3`, `--emit-js`, `--emit-wit`, `--wasm-threads`) supporting `0xFD` Relaxed SIMD (`f64x2.relaxed_madd`, `i32x4.relaxed_dot_i8x16_i7x16_add_s`), `0x12`/`0x13` Tail Calls (`return_call`), W3C Component Model WIT contracts (`@1.2.4`), `0xFE` Atomics + `SharedArrayBuffer`, and self-hosted in-browser compiler `vync.wasm` (`780,795 B`, `vync_wasm_version = 10204`).
+  - Added full W3C WebAssembly 3.0 emission (`--wasm-3`, `--emit-js`, `--emit-wit`, `--wasm-threads`) supporting `0xFD` Relaxed SIMD (`f64x2.relaxed_madd`, `i32x4.relaxed_dot_i8x16_i7x16_add_s`), `0x12`/`0x13` Tail Calls (`return_call`), W3C Component Model WIT contracts (`@1.2.4`), `0xFE` Atomics + `SharedArrayBuffer`, and self-hosted in-browser compiler `vync.wasm` (`780,767 B`, `vync_wasm_version = 10204`).
   - Shipped the Editorial Archival Paper Monograph WebAssembly 3.0 Studio (`docs/wasm-demo/`) with live Black Hole raymarching, Navier-Stokes fluid & 65K galaxy physics, 1M-deep tail-call showdown, live `vync.wasm` IDE, and **`163/163`** verified WASM test suites (`tests/wasm/run_all_wasm_tests.mjs`).
 - **Lumina v4 Desktop UI Engine, Pit-of-Success Agent Kit & UI Doctor (`std/lumina.vyn`, `std/ui_*.vyn`, `.agents/skills/lumina-ui/`):**
   - Direct2D 1.1 + DirectWrite rendering with 12 WCAG-AA themes, 66 Lucide SVG icons, sub-pixel typography & Vietnamese diacritic centering, W3C single-line half-leading, smooth scroll physics, and dynamic DOM relayout.
   - Zero-boilerplate Pit-of-Success Agent Kit (`lumina_workspace`, `"cmd:arg"` action shorthand, `lumina_switch_view`, `lumina_toast`, `lumina_modal_show`/`hide`) and 7-viewport × 22-detector `lumina_verify` UI Doctor with zero-alloc `StyleCache` (10× WASM audit speedup).
-- **Compiler & Stdlib Extreme Performance (23× PeakCommit Cut & Rounds 1–4 Hardening):**
-  - Exact import-graph pre-sizer + frontend/lexer/sema/VynIR/MIR/x86-64/ARM64 peephole optimizations cutting compiler PeakCommit up to 23×, shrinking `bin/vync.exe` by `73.7 KB` (`2,388,480 B` -> `2,314,752 B`), and cutting `suite_30` compile time from `374.6 ms` to `247.9 ms`.
+- **Compiler & Stdlib Extreme Performance (Wave 7–8: 23× PeakCommit Cut & 58/58 Benchmark Sweep):**
+  - Exact import-graph pre-sizer + frontend/lexer/sema/VynIR/VynMIR/x86-64/ARM64 peephole optimizations cutting compiler PeakCommit up to 23×, shrinking `bin/vync.exe` by `65.5 KB` (`2,388,480 B` -> `2,322,944 B`), and compiling `suite_30` `1.72x` faster than MSVC (`274.0 ms` vs `472.3 ms`).
+  - Wave 8 runtime & kernel upgrades: 15-class 2 MB O(1) slab freelist (`x86_asm.vyn`, `runtime_core.vyn`, `jit/core.vyn`), Dekker-safe physical-core AI pool + 2D-sharded `KC=48` 2x-unrolled FMA3 GEMM (`runtime_ai_simd.vyn`), 16-wide 4-acc AVX2+FMA3 `f64` vectorizer (`loops_opt.vyn`), zero-scan CSS theme SSC (`std/css.vyn`), AVX2 quote-jump HTML parser (`std/html.vyn`), fast 64-bit short-span `h_buf_fill_u32`, and true-leaf DDA raycaster (`std/game2d.vyn`).
   - Optimized and security-hardened 52+ stdlib modules across 4 rounds (AVX2 + `mulhi_u64` crypto, `avx_gemm_f64`, zero-copy parsing, memory zeroization, CSPRNG & CWE hardening, slab double-free/UAF traps).
-  - Live `v1.2.4` benchmarks: **`fair_suite`** `2.36x` / `2.92x` GeoMean vs Rust (`4.52x` / `5.41x` vs C++20; `15.4 ms` build, `22.5 KB`), **`suite_hard`** **6/6 wins** vs both Rust (`2.29x` GeoMean) & C (`3.09x` GeoMean; `hashmap` cut `3.48 -> 2.98 ms`), **`suite_30`** 29/30 wins (`9.18x` GeoMean, `73.89 ms` vs `1,343.39 ms`, `1.68x` faster compile, `leaks: 0`), and **`py50_bench`** **`22.83x` GeoMean** / **`26.07x` Median** vs Python 3.11.
+  - Live `v1.2.4` benchmarks: **`fair_suite`** `2.47x` / `3.06x` GeoMean vs Rust (`5.04x` / `6.01x` vs C++20; `17.5 ms` build, `22.5 KB`; even `-Os --strip` `12.0 KB` beats Rust `-O3` at `1.06x` / `1.52x`), **`suite_hard`** **6/6 wins** vs both Rust (`2.63x` GeoMean) & C (`3.16x` GeoMean), **`suite_30`** **`30/30` SWEEP** (`9.92x` GeoMean, `70.69 ms` vs `1,449.07 ms` = **`20.50x`** aggregate, `B11` `5.16 ms` vs `6.24 ms`, `leaks: 0`), and **`py50_bench`** **`16/16` SWEEP** (**`24.27x` GeoMean** / **`26.91x` Median**, beating all 10 compiled C/C++/Cython/oneDNN extensions incl. `conv2d` `1.88 ms` vs `2.16 ms` `EXACT`).
 
 ### Fixed
 - **Lossless 32-Bit Wrapper Type Encoding (`compiler/frontend/ast.vyn`, `sema/*`, `codegen/*`, `backend/wasm.vyn`):**
@@ -27,7 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `.env` / `.env.*` ignore rules in `.gitignore`, pinned all GitHub Actions across `.github/workflows/*.yml` to verified 40-char commit SHAs, excluded `serve.mjs` & `build.ps1` from GitHub Pages deployment, cleaned up WASI temp files in `tests/wasm/02_wasm32_v2_full_suite.vyn`, and encoded permanent structural fitness gates in `tools/check_repo_hygiene.py`.
 
 ### Changed
-- Standardized toolchain, compiler (`76` files, `126,128` LOC), stdlib (`230` modules: `180` core + `50` `std/py`, `154,909` LOC), test suite (`186` `pass`, `185` `fail_compile`, `163` WASM suites), manifests, installers, and multi-OS binaries (`win-x64`, `linux-x64`, `macos-arm64`, `vync_jit.dll`, `vync.wasm`) to **`v1.2.4`**.
+- **100% Vyn Rebrand & Zero-Legacy Lock:** Standardized the entire repository (`887` tracked files, CLI `vync`, `vyn.toml`, `vynpm`, `VynIR`, `VynSmith`, `vync.wasm`, editors, installers, CI, GitHub repo `Khangdz82/Vyn` & Pages) on **Vyn (`.vyn`)** with permanent `check_no_legacy_brand()` enforcement in `tools/check_repo_hygiene.py`.
+- Standardized toolchain, compiler (`76` files, `126,488` LOC), stdlib (`230` modules: `180` core + `50` `std/py`, `155,014` LOC), test suite (`186` `pass`, `185` `fail_compile`, `163` WASM suites), manifests, installers, and multi-OS binaries (`win-x64`, `linux-x64`, `macos-arm64`, `vync_jit.dll`, `vync.wasm`) to **`v1.2.4`**.
 
 ## [1.2.3] - 2026-12-05
 

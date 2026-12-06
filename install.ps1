@@ -115,5 +115,5 @@ if (-not $AlreadyInPath) {
 
 $TotalBytes = (Get-ChildItem -Path $VynRoot -Recurse -File | Measure-Object -Property Length -Sum).Sum
 $TotalKB = [math]::Round($TotalBytes / 1KB, 1)
-Write-Host "[+] Installed Vyn v$Version ($TotalKB KB: 11-target compiler + linker + vynpm + LSP + MCP + stdlib) to $VynRoot" -ForegroundColor Green
+Write-Host "[+] Installed Vyn v$Version ($TotalKB KB: 14-target compiler + linker + vynpm + LSP + MCP + stdlib) to $VynRoot" -ForegroundColor Green
 & $VyncExe version
