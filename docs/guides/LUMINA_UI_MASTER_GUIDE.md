@@ -2,7 +2,7 @@
 
 > **Audience:** Human application developers, UI engine contributors, and autonomous AI coding agents working in Axon (`.ax`).  
 > **Scope:** 100% Pure-Axon Desktop UI/UX Stack (`std::lumina`, `std::ui`, `std::ui_layout`, `std::ui_audit`, `std::html`, `std::css`, `std::ui_tailwind`, `std::ui_svg`, `std::gui`, `std::ui_js`, `std::ui_js_vm`, `std::ui_signal`, `std::ui_3d`, `std::ui_aot`).  
-> **Golden Rule:** Build **100% in pure Axon** using Lumina's verified builders and **ALWAYS pass `lumina_ui_doctor_assert(mut app)` (7 viewports `390..1920px` × 20 detectors) + E2E mouse-coordinate click verification** before shipping any UI!
+> **Golden Rule:** Build **100% in pure Axon** using Lumina's Pit-of-Success Agent Kit (`lumina_workspace`, `"cmd:arg"` action shorthand, `lumina_switch_view`, `lumina_switch_theme`, `lumina_toast`, `lumina_modal_show`, `lumina_sync_slider`, `lumina_table`, `lumina_theme_id`) and **ALWAYS pass `lumina_verify(mut app, true)` (7 viewports `390..1920px` × 22 detectors incl. `E_DUPLICATE_ID` & `E_BAD_EVENT_HANDLER`)** before shipping any UI! See [`.agents/skills/lumina-ui/SKILL.md`](../../.agents/skills/lumina-ui/SKILL.md) for the 40-line zero-boilerplate template.
 
 ---
 
