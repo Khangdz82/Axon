@@ -205,17 +205,20 @@ fn is_direct_alloc_call(pool: ByteBuf, csoff: i64, cslen: i64) -> bool {
     return false
 }
 
-fn scan_alloc_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, enid: i64) -> i64 {
+fn scan_effect_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, enid: i64, is_rt: bool) -> i64 {
     if enid <= 0 {
         return 0
     }
     k := ast_kind(nodes, enid)
     sp := ast_span(nodes, enid)
-    if k == nk_table_alloc() or k == nk_spawn() {
+    if k == nk_spawn() {
         return sp
     }
-    if k == nk_fstr() {
+    if not is_rt and (k == nk_table_alloc() or k == nk_fstr()) {
         // Every `nk_fstr` calls `h_buf_new()` on the heap in codegen, even 1-part `f"{x}"`!
+        return sp
+    }
+    if is_rt and k == nk_await() {
         return sp
     }
     if k == nk_call() {
@@ -224,12 +227,18 @@ fn scan_alloc_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edg
         if pool_str_eq_lit(pool, cs, cl, "fn_addr") or pool_str_eq_lit(pool, cs, cl, "callback_ptr") {
             return 0
         }
-        if is_direct_alloc_call(pool, cs, cl) {
-            return sp
+        if is_rt {
+            if is_direct_rt_blocking_call(pool, cs, cl) { return sp }
+        } else {
+            if is_direct_alloc_call(pool, cs, cl) { return sp }
         }
-        // Record call edge `(caller_fi, callee_fi, sp)` for transitive `@no_alloc` propagation (fail-closed on edge cap!)
+        // Record call edge `(caller_fi, callee_fi, sp)` for transitive `@no_alloc` / `@rt_audio` propagation (fail-closed on edge cap!)
         callee_fi := ct_find_fn_by_name(pool, sym, cs, cl)
         if callee_fi >= 0 {
+            if is_rt and (ibuf_get(sym, ibuf_get(sym, 7) + callee_fi * 10 + 9) & fnflag_extern()) != 0 {
+                // Opaque external C function cannot be proven lock-free/wait-free!
+                return sp
+            }
             if not effect_push_edge(edges, edges_cap, caller_fi, callee_fi, sp) { return sp }
         }
         aoff := ast_get(nodes, enid, 3)
@@ -237,16 +246,20 @@ fn scan_alloc_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edg
         mut i := 0
         while i < acnt {
             ca := ibuf_get(extra, aoff + i)
-            r := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ca, 4))
+            r := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ca, 4), is_rt)
             if r != 0 { return r }
             i += 1
         }
         return 0
     }
     if k == nk_method_call() {
-        r0 := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
+        // Built-in blocking `Job.join()` / `Coro.join()` marked by `sema_perceus` in slot 6
+        if is_rt and ast_get(nodes, enid, 6) == 1 {
+            return sp
+        }
+        r0 := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1), is_rt)
         if r0 != 0 { return r0 }
-        // Record call edges to any struct/interface methods matching `msoff..mslen` (conservative transitive `@no_alloc` enforcement)
+        // Record call edges to any struct/interface methods matching `msoff..mslen`
         msoff := ast_get(nodes, enid, 2)
         mslen := ast_get(nodes, enid, 3)
         f_base := ibuf_get(sym, 7)
@@ -260,6 +273,7 @@ fn scan_alloc_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edg
                 tail_off := fn_off + fn_len - mslen
                 if buf_get(pool, tail_off - 1) == 95 and buf_get(pool, tail_off - 2) == 95 {
                     if pool_str_eq2(pool, tail_off, mslen, msoff) {
+                        if is_rt and (ibuf_get(sym, mfo + 9) & fnflag_extern()) != 0 { return sp }
                         if not effect_push_edge(edges, edges_cap, caller_fi, mfi, sp) { return sp }
                     }
                 }
@@ -271,133 +285,128 @@ fn scan_alloc_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edg
         mut i := 0
         while i < acnt {
             ca := ibuf_get(extra, aoff + i)
-            r := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ca, 4))
+            r := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ca, 4), is_rt)
             if r != 0 { return r }
             i += 1
         }
         return 0
     }
     if k == nk_unary() {
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2), is_rt)
     }
     if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_await() or k == nk_comptime_expr() {
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1), is_rt)
     }
-    if k == nk_or_return() {
-        r1 := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
+    if k == nk_or_return() or k == nk_index() {
+        r1 := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1), is_rt)
         if r1 != 0 { return r1 }
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2), is_rt)
     }
     if k == nk_binary() {
         // Heap-allocating `str + str` marked by sema_perceus in slot 4
-        if ast_get(nodes, enid, 4) == 1 {
+        if not is_rt and ast_get(nodes, enid, 4) == 1 {
             return sp
         }
-        r1 := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
+        r1 := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2), is_rt)
         if r1 != 0 { return r1 }
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3))
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3), is_rt)
     }
     if k == nk_in_range() {
-        r1 := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
+        r1 := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2), is_rt)
         if r1 != 0 { return r1 }
-        r2 := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3))
+        r2 := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3), is_rt)
         if r2 != 0 { return r2 }
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 4))
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 4), is_rt)
     }
-    if k == nk_index() {
-        r1 := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
-        if r1 != 0 { return r1 }
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
-    }
-    if k == nk_tuple() {
+    if k == nk_tuple() or (is_rt and k == nk_fstr()) {
         off := ast_get(nodes, enid, 1)
         cnt := ast_get(nodes, enid, 2)
         mut i := 0
         while i < cnt {
-            r := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ibuf_get(extra, off + i))
+            r := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ibuf_get(extra, off + i), is_rt)
             if r != 0 { return r }
             i += 1
         }
         return 0
     }
     if k == nk_if_expr() {
-        r1 := scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
+        r1 := scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1), is_rt)
         if r1 != 0 { return r1 }
         tb := ast_get(nodes, enid, 2)
-        r2 := scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, tb)
+        r2 := scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, tb, is_rt)
         if r2 != 0 { return r2 }
         eb := ast_get(nodes, enid, 3)
         if eb > 0 {
             if ast_kind(nodes, eb) == nk_if_expr() {
-                return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
+                return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb, is_rt)
             }
-            return scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
+            return scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb, is_rt)
         }
         return 0
     }
     if k == nk_unsafe_block() {
         ub := ast_get(nodes, enid, 1)
-        r1 := scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ub)
+        r1 := scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ub, is_rt)
         if r1 != 0 { return r1 }
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ub, 3))
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ub, 3), is_rt)
     }
     if k == nk_block() {
-        r1 := scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, enid)
+        r1 := scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, enid, is_rt)
         if r1 != 0 { return r1 }
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3))
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3), is_rt)
     }
     return 0
 }
 
-fn scan_alloc_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, st: i64) -> i64 {
+fn scan_effect_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, st: i64, is_rt: bool) -> i64 {
     if st <= 0 { return 0 }
     sk := ast_kind(nodes, st)
     mut r := 0
     if sk == nk_var_decl() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 5))
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 5), is_rt)
     } else if sk == nk_tuple_destruct() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3), is_rt)
     } else if sk == nk_assign() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2))
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2), is_rt)
         if r == 0 {
-            r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
+            r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3), is_rt)
         }
     } else if sk == nk_if() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1))
-        if r == 0 { r = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2)) }
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1), is_rt)
+        if r == 0 { r = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2), is_rt) }
         eb := ast_get(nodes, st, 3)
         if r == 0 and eb > 0 {
             if ast_kind(nodes, eb) == nk_if() {
-                r = scan_alloc_stmt(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
+                r = scan_effect_stmt(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb, is_rt)
             } else {
-                r = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
+                r = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb, is_rt)
             }
         }
     } else if sk == nk_while() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1))
-        if r == 0 { r = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2)) }
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1), is_rt)
+        if r == 0 { r = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2), is_rt) }
     } else if sk == nk_for_range() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
-        if r == 0 { r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 4)) }
-        if r == 0 { r = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 5)) }
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3), is_rt)
+        if r == 0 { r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 4), is_rt) }
+        if r == 0 { r = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 5), is_rt) }
     } else if sk == nk_par_for_range() or sk == nk_par_for_each() {
         r = ast_span(nodes, st)
     } else if sk == nk_for_each() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
-        if r == 0 { r = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 4)) }
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3), is_rt)
+        if r == 0 { r = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 4), is_rt) }
     } else if sk == nk_return() or sk == nk_expr_stmt() {
-        r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1))
+        r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1), is_rt)
     } else if sk == nk_block() {
-        r = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, st)
+        r = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, st, is_rt)
     } else if sk == nk_unsafe_block() {
         ub := ast_get(nodes, st, 1)
-        r = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ub)
-        if r == 0 { r = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ub, 3)) }
+        r = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ub, is_rt)
+        if r == 0 { r = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ub, 3), is_rt) }
     }
     return r
 }
 
-fn scan_alloc_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, bnid: i64) -> i64 {
+fn scan_effect_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, bnid: i64, is_rt: bool) -> i64 {
     if bnid <= 0 {
         return 0
     }
@@ -405,7 +414,7 @@ fn scan_alloc_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, ed
     cnt := ast_get(nodes, bnid, 2)
     mut i := 0
     while i < cnt {
-        r := scan_alloc_stmt(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ibuf_get(extra, off + i))
+        r := scan_effect_stmt(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ibuf_get(extra, off + i), is_rt)
         if r != 0 {
             return r
         }
@@ -413,7 +422,7 @@ fn scan_alloc_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, ed
     }
     tail := ast_get(nodes, bnid, 3)
     if tail > 0 {
-        return scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, tail)
+        return scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, tail, is_rt)
     }
     return 0
 }
@@ -448,12 +457,12 @@ fn verify_program_no_alloc(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: Int
         mut pi := 0
         while pi < pcnt and sp == 0 {
             pn := ibuf_get(extra, pl_off + pi)
-            sp = scan_alloc_expr(pool, nodes, extra, sym, edges, edges_cap, fi, ast_get(nodes, pn, 5))
+            sp = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, fi, ast_get(nodes, pn, 5), false)
             pi += 1
         }
         if sp == 0 {
             body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
-            sp = scan_alloc_block(pool, nodes, extra, sym, edges, edges_cap, fi, body)
+            sp = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, fi, body, false)
         }
         ibuf_push(alloc_sp, sp)
         fi += 1
@@ -529,214 +538,6 @@ fn is_direct_rt_blocking_call(pool: ByteBuf, csoff: i64, cslen: i64) -> bool {
     return false
 }
 
-fn scan_rt_expr(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, enid: i64) -> i64 {
-    if enid <= 0 {
-        return 0
-    }
-    k := ast_kind(nodes, enid)
-    sp := ast_span(nodes, enid)
-    if k == nk_spawn() or k == nk_await() {
-        return sp
-    }
-    if k == nk_call() {
-        cs := ast_get(nodes, enid, 1)
-        cl := ast_get(nodes, enid, 2)
-        if pool_str_eq_lit(pool, cs, cl, "fn_addr") or pool_str_eq_lit(pool, cs, cl, "callback_ptr") {
-            return 0
-        }
-        if is_direct_rt_blocking_call(pool, cs, cl) {
-            return sp
-        }
-        callee_fi := ct_find_fn_by_name(pool, sym, cs, cl)
-        if callee_fi >= 0 {
-            cflags := ibuf_get(sym, ibuf_get(sym, 7) + callee_fi * 10 + 9)
-            if (cflags & fnflag_extern()) != 0 {
-                // Opaque external C function cannot be proven lock-free/wait-free!
-                return sp
-            }
-            if not effect_push_edge(edges, edges_cap, caller_fi, callee_fi, sp) { return sp }
-        }
-        aoff := ast_get(nodes, enid, 3)
-        acnt := ast_get(nodes, enid, 4)
-        mut i := 0
-        while i < acnt {
-            ca := ibuf_get(extra, aoff + i)
-            r := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ca, 4))
-            if r != 0 { return r }
-            i += 1
-        }
-        return 0
-    }
-    if k == nk_method_call() {
-        // Built-in blocking `Job.join()` / `Coro.join()` marked by `sema_perceus` in slot 6
-        if ast_get(nodes, enid, 6) == 1 {
-            return sp
-        }
-        r0 := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
-        if r0 != 0 { return r0 }
-        msoff := ast_get(nodes, enid, 2)
-        mslen := ast_get(nodes, enid, 3)
-        f_base := ibuf_get(sym, 7)
-        f_cnt := ibuf_get(sym, 8)
-        mut mfi := 0
-        while mfi < f_cnt {
-            mfo := f_base + mfi * 10
-            fn_off := ibuf_get(sym, mfo)
-            fn_len := ibuf_get(sym, mfo + 1)
-            if fn_len > mslen + 2 {
-                tail_off := fn_off + fn_len - mslen
-                if buf_get(pool, tail_off - 1) == 95 and buf_get(pool, tail_off - 2) == 95 {
-                    if pool_str_eq2(pool, tail_off, mslen, msoff) {
-                        if (ibuf_get(sym, mfo + 9) & fnflag_extern()) != 0 { return sp }
-                        if not effect_push_edge(edges, edges_cap, caller_fi, mfi, sp) { return sp }
-                    }
-                }
-            }
-            mfi += 1
-        }
-        aoff := ast_get(nodes, enid, 4)
-        acnt := ast_get(nodes, enid, 5)
-        mut i := 0
-        while i < acnt {
-            ca := ibuf_get(extra, aoff + i)
-            r := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ca, 4))
-            if r != 0 { return r }
-            i += 1
-        }
-        return 0
-    }
-    if k == nk_unary() {
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
-    }
-    if k == nk_cast() or k == nk_field() or k == nk_tuple_idx() or k == nk_comptime_expr() {
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
-    }
-    if k == nk_or_return() or k == nk_index() {
-        r1 := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
-        if r1 != 0 { return r1 }
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
-    }
-    if k == nk_binary() {
-        r1 := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
-        if r1 != 0 { return r1 }
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3))
-    }
-    if k == nk_in_range() {
-        r1 := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 2))
-        if r1 != 0 { return r1 }
-        r2 := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3))
-        if r2 != 0 { return r2 }
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 4))
-    }
-    if k == nk_tuple() or k == nk_fstr() {
-        off := ast_get(nodes, enid, 1)
-        cnt := ast_get(nodes, enid, 2)
-        mut i := 0
-        while i < cnt {
-            r := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ibuf_get(extra, off + i))
-            if r != 0 { return r }
-            i += 1
-        }
-        return 0
-    }
-    if k == nk_if_expr() {
-        r1 := scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 1))
-        if r1 != 0 { return r1 }
-        tb := ast_get(nodes, enid, 2)
-        r2 := scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, tb)
-        if r2 != 0 { return r2 }
-        eb := ast_get(nodes, enid, 3)
-        if eb > 0 {
-            if ast_kind(nodes, eb) == nk_if_expr() {
-                return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
-            }
-            return scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
-        }
-        return 0
-    }
-    if k == nk_unsafe_block() {
-        ub := ast_get(nodes, enid, 1)
-        r1 := scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ub)
-        if r1 != 0 { return r1 }
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ub, 3))
-    }
-    if k == nk_block() {
-        r1 := scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, enid)
-        if r1 != 0 { return r1 }
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, enid, 3))
-    }
-    return 0
-}
-
-fn scan_rt_stmt(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, st: i64) -> i64 {
-    if st <= 0 { return 0 }
-    sk := ast_kind(nodes, st)
-    mut r := 0
-    if sk == nk_var_decl() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 5))
-    } else if sk == nk_tuple_destruct() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
-    } else if sk == nk_assign() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2))
-        if r == 0 {
-            r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
-        }
-    } else if sk == nk_if() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1))
-        if r == 0 { r = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2)) }
-        eb := ast_get(nodes, st, 3)
-        if r == 0 and eb > 0 {
-            if ast_kind(nodes, eb) == nk_if() {
-                r = scan_rt_stmt(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
-            } else {
-                r = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, eb)
-            }
-        }
-    } else if sk == nk_while() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1))
-        if r == 0 { r = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 2)) }
-    } else if sk == nk_for_range() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
-        if r == 0 { r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 4)) }
-        if r == 0 { r = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 5)) }
-    } else if sk == nk_par_for_range() or sk == nk_par_for_each() {
-        r = ast_span(nodes, st)
-    } else if sk == nk_for_each() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 3))
-        if r == 0 { r = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 4)) }
-    } else if sk == nk_return() or sk == nk_expr_stmt() {
-        r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, st, 1))
-    } else if sk == nk_block() {
-        r = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, st)
-    } else if sk == nk_unsafe_block() {
-        ub := ast_get(nodes, st, 1)
-        r = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ub)
-        if r == 0 { r = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ast_get(nodes, ub, 3)) }
-    }
-    return r
-}
-
-fn scan_rt_block(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf, edges: IntBuf, edges_cap: i64, caller_fi: i64, bnid: i64) -> i64 {
-    if bnid <= 0 {
-        return 0
-    }
-    off := ast_get(nodes, bnid, 1)
-    cnt := ast_get(nodes, bnid, 2)
-    mut i := 0
-    while i < cnt {
-        r := scan_rt_stmt(pool, nodes, extra, sym, edges, edges_cap, caller_fi, ibuf_get(extra, off + i))
-        if r != 0 {
-            return r
-        }
-        i += 1
-    }
-    tail := ast_get(nodes, bnid, 3)
-    if tail > 0 {
-        return scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, caller_fi, tail)
-    }
-    return 0
-}
-
 fn verify_program_rt_audio(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: IntBuf) {
     f_base := ibuf_get(sym, 7)
     f_cnt := ibuf_get(sym, 8)
@@ -769,12 +570,12 @@ fn verify_program_rt_audio(pool: ByteBuf, nodes: IntBuf, extra: IntBuf, sym: Int
         mut pi := 0
         while pi < pcnt and sp == 0 {
             pn := ibuf_get(extra, pl_off + pi)
-            sp = scan_rt_expr(pool, nodes, extra, sym, edges, edges_cap, fi, ast_get(nodes, pn, 5))
+            sp = scan_effect_expr(pool, nodes, extra, sym, edges, edges_cap, fi, ast_get(nodes, pn, 5), true)
             pi += 1
         }
         if sp == 0 {
             body := ast_get(nodes, fnid, 6) & 0xFFFFFFFF
-            sp = scan_rt_block(pool, nodes, extra, sym, edges, edges_cap, fi, body)
+            sp = scan_effect_block(pool, nodes, extra, sym, edges, edges_cap, fi, body, true)
         }
         ibuf_push(rt_sp, sp)
         fi += 1
