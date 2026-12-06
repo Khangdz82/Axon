@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Axon v1.2.3 Ultra-Strict Reproducible Multi-Language Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
+Axon v1.2.4 Ultra-Strict Reproducible Multi-Language Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
 - 100% identical algorithms across Axon (-O3 / -Os --strip), C++20 (/O2 /arch:AVX2), Rust (-O3 target-cpu=native),
   Go, C# (.NET 10), Java 21 LTS, Bun, Node.js, and Python 3.
 - Verifies BIT-IDENTICAL checksums across EVERY language before reporting any number.
@@ -53,8 +53,8 @@ def find_vcvars64():
             vc = os.path.join(vs, "VC", "Auxiliary", "Build", "vcvars64.bat")
             if os.path.isfile(vc):
                 return vc
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[warn] vswhere lookup failed: {exc}", file=sys.stderr)
     return None
 
 
@@ -95,8 +95,8 @@ def capture_first_line(cmd, env=None):
             s = line.strip()
             if s:
                 return s
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[warn] command probe failed ({cmd[0]}): {exc}", file=sys.stderr)
     return "unknown"
 
 
@@ -113,8 +113,8 @@ def get_cpu_name():
             lines = [l.strip() for l in p.stdout.splitlines() if l.strip() and l.strip() != "Name"]
             if lines:
                 return lines[0]
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[warn] wmic cpu lookup failed: {exc}", file=sys.stderr)
     return platform.processor() or platform.machine()
 
 
@@ -234,7 +234,7 @@ def main():
         # 1. Axon (-O3) & Axon (-Os --strip)
         ax_o3 = os.path.join(tmp, f"axon_fair_o3{EXE}")
         ax_os = os.path.join(tmp, f"axon_fair_os{EXE}")
-        report["toolchains"]["Axon"] = f"axc v1.2.3 ({report['environment']['git_commit']})"
+        report["toolchains"]["Axon"] = f"axc v1.2.4 ({report['environment']['git_commit']})"
         targets.append(("Axon (-O3)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-O3", "-o", ax_o3], None, [ax_o3], ax_o3, args.trials, 1, None))
         targets.append(("Axon (-Os --strip)", [axc, "build", os.path.join(SUITE, "axon_fair.ax"), "-Os", "--strip", "-o", ax_os], None, [ax_os], ax_os, args.trials, 1, None))
 

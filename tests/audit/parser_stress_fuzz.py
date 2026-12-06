@@ -45,8 +45,8 @@ def run_axc_check(source_code: str):
         if os.path.exists(TMP_FILE):
             try:
                 os.remove(TMP_FILE)
-            except OSError:
-                pass
+            except OSError as exc:
+                print(f"[warn] failed to remove {TMP_FILE}: {exc}", file=sys.stderr)
 
 def test_cases():
     cases = []

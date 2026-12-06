@@ -1,5 +1,5 @@
 {
-  description = "Axon v1.2.3 — Self-hosted multi-OS native systems language with Perceus 0-GC, capability security, LSP & MCP";
+  description = "Axon v1.2.4 — Self-hosted multi-OS native systems language with Perceus 0-GC, capability security, LSP & MCP";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -17,7 +17,7 @@
         in {
           default = pkgs.stdenvNoCC.mkDerivation {
             pname = "axon";
-            version = "1.2.3";
+            version = "1.2.4";
             src = ./.;
             installPhase = ''
               mkdir -p $out/bin $out/std

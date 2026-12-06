@@ -1,4 +1,4 @@
-// Axon v1.2.3 Self-Hosted In-Browser Compiler Worker (`axc.wasm`)
+// Axon v1.2.4 Self-Hosted In-Browser Compiler Worker (`axc.wasm`)
 // Compiles pure Axon source directly to WebAssembly 3.0, WebAssembly 2.0, W3C WIT & WebGPU WGSL off the main thread.
 import { instantiate } from "./dist/axc.mjs";
 

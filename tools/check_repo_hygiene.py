@@ -139,11 +139,35 @@ def check_architecture_invariants() -> None:
         err("Legacy flat `compiler_ax/` directory must not exist; use layered `compiler/` subsystems")
     comp_dir = ROOT / "compiler"
     if comp_dir.is_dir():
+        raw_wrap_re = re.compile(r"\bty_make\s*\(\s*(13|15|16|22)\s*,\s*([^)]+\)?)")
+        raw_tag_re = re.compile(r"(?:ty_tag\([^)]+\)|\b(?:tg|et|at)\b)\s*==\s*(13|15|16|22)\b")
+        prim_wraps = {"ty_str()", "ty_int()", "ty_bytebuf()", "ty_any()"}
         for p in sorted(comp_dir.rglob("*.ax")):
-            loc = len(p.read_text(encoding="utf-8", errors="ignore").splitlines())
-            if loc > MAX_COMPILER_FILE_LOC:
-                rel = p.relative_to(ROOT).as_posix()
-                err(f"Oversized compiler monolith ({loc} LOC > {MAX_COMPILER_FILE_LOC}): {rel}")
+            rel = p.relative_to(ROOT).as_posix()
+            lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if len(lines) > MAX_COMPILER_FILE_LOC:
+                err(f"Oversized compiler monolith ({len(lines)} LOC > {MAX_COMPILER_FILE_LOC}): {rel}")
+            for lineno, line in enumerate(lines, 1):
+                for m in raw_wrap_re.finditer(line):
+                    if m.group(2).strip() not in prim_wraps:
+                        err(f"Raw non-primitive wrapper ty_make({m.group(1)}, ...) in {rel}:{lineno} (use ty_wrap)")
+                if raw_tag_re.search(line):
+                    window = "\n".join(lines[lineno - 1 : min(len(lines), lineno + 3)])
+                    if "ty_pay(" in window:
+                        err(f"Direct ty_pay() on wrapper tag in {rel}:{lineno} (use ty_unwrap)")
+    gitignore_txt = (ROOT / ".gitignore").read_text(encoding="utf-8", errors="ignore")
+    if not re.search(r"^\.env$", gitignore_txt, flags=re.M):
+        err(".gitignore must ignore .env secret files")
+    wf_dir = ROOT / ".github" / "workflows"
+    if wf_dir.is_dir():
+        uses_re = re.compile(r"^\s*uses:\s*([^\s#]+)")
+        pinned_re = re.compile(r"@[0-9a-f]{40}$")
+        for wf in sorted(wf_dir.glob("*.yml")):
+            rel = wf.relative_to(ROOT).as_posix()
+            for lineno, line in enumerate(wf.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                um = uses_re.match(line)
+                if um and not um.group(1).startswith("./") and not pinned_re.search(um.group(1)):
+                    err(f"Unpinned GitHub Action in {rel}:{lineno}: {um.group(1)} (pin to 40-char commit SHA)")
     for sub in ("pass", "fail_compile"):
         tdir = ROOT / "tests" / sub
         if not tdir.is_dir():

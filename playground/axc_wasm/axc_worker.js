@@ -214,7 +214,7 @@ self.addEventListener("message", async (ev) => {
       const exec = await runCompiledWasm(bytes);
       const runMs = (performance.now() - t1).toFixed(2);
       const summary = [
-        `[axc.wasm v1.2.3] Compiled ${bytes.length} bytes of ${useWasm3 ? "WebAssembly 3.0 (-O3 Relaxed SIMD + Tail Calls)" : "WebAssembly 2.0 (-O2 SIMD128)"} in ${compileMs} ms`,
+        `[axc.wasm v1.2.4] Compiled ${bytes.length} bytes of ${useWasm3 ? "WebAssembly 3.0 (-O3 Relaxed SIMD + Tail Calls)" : "WebAssembly 2.0 (-O2 SIMD128)"} in ${compileMs} ms`,
         `[sandbox]         Executed main() -> exit=${exec.exitCode} in ${runMs} ms`,
         "--- stdout ---",
         exec.stdout || "(no output)",

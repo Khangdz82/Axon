@@ -1,4 +1,4 @@
-# Axon Language Specification & Stability Policy (`v1.2.3`)
+# Axon Language Specification & Stability Policy (`v1.2.4`)
 
 This document defines the normative core grammar, static type and ownership model, security boundaries, ABI guarantees, and SemVer stability tiers of the Axon programming language (`.ax`).
 

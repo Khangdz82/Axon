@@ -404,7 +404,7 @@ def main():
     try:
         axc_ver_line = subprocess.check_output([axc, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0].strip()
     except Exception:
-        axc_ver_line = "axc v1.2.3-selfhosted"
+        axc_ver_line = "axc v1.2.4-selfhosted"
 
     import importlib
     def _pkg_ver(mod_name):
@@ -413,8 +413,8 @@ def main():
         except Exception:
             return "n/a"
 
-    # Write docs/PY50_BENCHMARK_REPORT.md
-    md_path = os.path.join(root, "docs", "PY50_BENCHMARK_REPORT.md")
+    # Write docs/specs/PY50_BENCHMARK_REPORT.md
+    md_path = os.path.join(root, "docs", "specs", "PY50_BENCHMARK_REPORT.md")
     with open(md_path, "w", encoding="utf-8") as f:
         f.write("# PY50 Pure-Axon vs Python 3.11 Benchmark & Parity Report\n\n")
         f.write(f"- **Git Commit:** `{git_sha}`\n")

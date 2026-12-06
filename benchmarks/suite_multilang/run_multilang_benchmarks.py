@@ -29,8 +29,8 @@ def extract_json(stdout):
         if line.startswith("{") and line.endswith("}"):
             try:
                 return json.loads(line)
-            except:
-                pass
+            except json.JSONDecodeError:
+                continue
     return None
 
 def main():

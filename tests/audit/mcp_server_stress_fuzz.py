@@ -342,8 +342,8 @@ def main():
             if os.path.exists(tmp):
                 try:
                     os.remove(tmp)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    print(f"[warn] failed to remove {tmp}: {exc}", file=sys.stderr)
 
 if __name__ == "__main__":
     sys.exit(main())

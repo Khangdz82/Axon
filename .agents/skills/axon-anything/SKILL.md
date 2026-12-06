@@ -1,9 +1,9 @@
 ---
 name: axon-anything
-description: Autonomous, zero-drift, 10x+ speedup code migration & porting engine from ANY language (Python/NumPy/Pandas/Scikit-Learn, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, Lua) into 100% Pure Axon (`.ax` v1.2.3). Activate whenever the user asks to port, rewrite, translate, migrate, or accelerate code/repos into Axon.
+description: Autonomous, zero-drift, 10x+ speedup code migration & porting engine from ANY language (Python/NumPy/Pandas/Scikit-Learn, Rust, C/C++, Go, Java, TypeScript/Node.js, C#, Ruby, PHP, Kotlin, Swift, Zig, Lua) into 100% Pure Axon (`.ax` v1.2.4). Activate whenever the user asks to port, rewrite, translate, migrate, or accelerate code/repos into Axon.
 ---
 
-# `axon-anything` v1.2.3 — Zero-Drift, 10x-Speedup Universal Porting Engine (`axc` v1.2.3)
+# `axon-anything` v1.2.4 — Zero-Drift, 10x-Speedup Universal Porting Engine (`axc` v1.2.4)
 
 Deterministic **8-Stage Measure-First Porting Pipeline** (`ISOLATE -> ANALYZE -> RECORD -> BRIDGE -> PORT -> VERIFY -> LIFT -> SEAL`) backed by Axon's **143 native `std/*.ax` modules**, `AxIR` (`-O2`/`-O3`/`-Os`, `SRoA`, `MagicDiv`, `RCE`, `Auto-SIMD` AVX2/NEON/WASM), Perceus 0-GC ownership verifier, and `--shield` runtime safety traps.
 

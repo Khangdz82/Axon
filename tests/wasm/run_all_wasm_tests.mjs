@@ -1,4 +1,4 @@
-// Axon v1.2.3 — Ultra-Fast Parallel WebAssembly Full Verification Runner
+// Axon v1.2.4 — Ultra-Fast Parallel WebAssembly Full Verification Runner
 // Runs all dedicated `tests/wasm/*` suites (WASI, `@test`, Web `--emit-js`, SIMD128 benchmarks,
 // W3C Threads / SharedArrayBuffer 4-worker concurrency) + all 75 portable `tests/pass/*.ax` in parallel!
 import { readdirSync, readFileSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";

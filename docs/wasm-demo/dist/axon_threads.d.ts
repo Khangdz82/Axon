@@ -1,4 +1,4 @@
-// Auto-generated TypeScript declarations by Axon v1.2.3 (`--emit-js` — WebAssembly 3.0)
+// Auto-generated TypeScript declarations by Axon v1.2.4 (`--emit-js` — WebAssembly 3.0)
 
 export interface WasmFeatureSupport {
   simd128: boolean;

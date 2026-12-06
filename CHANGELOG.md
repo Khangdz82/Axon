@@ -4,6 +4,31 @@ All notable changes to the Axon programming language and toolchain are documente
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-12-06
+
+### Added
+- **WebAssembly 3.0 Supercharged Backend & Interactive Monograph Studio (`compiler/backend/wasm*.ax`, `std/wasm.ax`, `docs/wasm-demo/`):**
+  - Added full W3C WebAssembly 3.0 emission (`--wasm-3`, `--emit-js`, `--emit-wit`, `--wasm-threads`) supporting `0xFD` Relaxed SIMD (`f64x2.relaxed_madd`, `i32x4.relaxed_dot_i8x16_i7x16_add_s`), `0x12`/`0x13` Tail Calls (`return_call`), W3C Component Model WIT contracts (`@1.2.4`), `0xFE` Atomics + `SharedArrayBuffer`, and self-hosted in-browser compiler `axc.wasm` (`780,795 B`, `axc_wasm_version = 10204`).
+  - Shipped the Editorial Archival Paper Monograph WebAssembly 3.0 Studio (`docs/wasm-demo/`) with live Black Hole raymarching, Navier-Stokes fluid & 65K galaxy physics, 1M-deep tail-call showdown, live `axc.wasm` IDE, and **`163/163`** verified WASM test suites (`tests/wasm/run_all_wasm_tests.mjs`).
+- **Lumina v4 Desktop UI Engine, Pit-of-Success Agent Kit & UI Doctor (`std/lumina.ax`, `std/ui_*.ax`, `.agents/skills/lumina-ui/`):**
+  - Direct2D 1.1 + DirectWrite rendering with 12 WCAG-AA themes, 66 Lucide SVG icons, sub-pixel typography & Vietnamese diacritic centering, W3C single-line half-leading, smooth scroll physics, and dynamic DOM relayout.
+  - Zero-boilerplate Pit-of-Success Agent Kit (`lumina_workspace`, `"cmd:arg"` action shorthand, `lumina_switch_view`, `lumina_toast`, `lumina_modal_show`/`hide`) and 7-viewport × 22-detector `lumina_verify` UI Doctor with zero-alloc `StyleCache` (10× WASM audit speedup).
+- **Compiler & Stdlib Extreme Performance (23× PeakCommit Cut & Rounds 1–4 Hardening):**
+  - Exact import-graph pre-sizer + frontend/lexer/sema/AxIR/MIR/x86-64/ARM64 peephole optimizations cutting compiler PeakCommit up to 23×, shrinking `bin/axc.exe` by `73.7 KB` (`2,388,480 B` -> `2,314,752 B`), and cutting `suite_30` compile time from `374.6 ms` to `247.9 ms`.
+  - Optimized and security-hardened 52+ stdlib modules across 4 rounds (AVX2 + `mulhi_u64` crypto, `avx_gemm_f64`, zero-copy parsing, memory zeroization, CSPRNG & CWE hardening, slab double-free/UAF traps).
+  - Live `v1.2.4` benchmarks: **`fair_suite`** `2.36x` / `2.92x` GeoMean vs Rust (`4.52x` / `5.41x` vs C++20; `15.4 ms` build, `22.5 KB`), **`suite_hard`** **6/6 wins** vs both Rust (`2.29x` GeoMean) & C (`3.09x` GeoMean; `hashmap` cut `3.48 -> 2.98 ms`), **`suite_30`** 29/30 wins (`9.18x` GeoMean, `73.89 ms` vs `1,343.39 ms`, `1.68x` faster compile, `leaks: 0`), and **`py50_bench`** **`22.83x` GeoMean** / **`26.07x` Median** vs Python 3.11.
+
+### Fixed
+- **Lossless 32-Bit Wrapper Type Encoding (`compiler/frontend/ast.ax`, `sema/*`, `codegen/*`, `backend/wasm.ax`):**
+  - Replaced raw bit-shifted `ty_make(13|15|16|22, inner_ty)` / `ty_pay(...)` with lossless `ty_wrap` / `ty_unwrap` (direct 23-bit embedding with automatic bit-23 `sym` indirection), eliminating silent `desc_off & 0xFFFF` truncation when `ibuf_len(sym) >= 65536` that previously caused `STATUS_STACK_OVERFLOW` (`-1073741571`) or false `E0402` on `tests/pass/sec_hardening_hostile_round4.ax` (`tests/pass/type_wrap_high_sym_regression.ax`).
+  - Deferred `sym` allocation in `compiler/main.ax` until after `load_and_merge_program_v7` to guarantee safe `sym_cap` on dense short-function and large multi-module programs.
+- **Security & CI Supply-Chain Hardening:**
+  - Enforced POSIX `os_exec` exit-code checks in `std/webview.ax` (profile cleanup & browser launch) and eliminated silent `except: pass` blocks in benchmark/audit scripts.
+  - Added `.env` / `.env.*` ignore rules in `.gitignore`, pinned all GitHub Actions across `.github/workflows/*.yml` to verified 40-char commit SHAs, excluded `serve.mjs` & `build.ps1` from GitHub Pages deployment, cleaned up WASI temp files in `tests/wasm/02_wasm32_v2_full_suite.ax`, and encoded permanent structural fitness gates in `tools/check_repo_hygiene.py`.
+
+### Changed
+- Standardized toolchain, compiler (`76` files, `126,128` LOC), stdlib (`230` modules: `180` core + `50` `std/py`, `154,909` LOC), test suite (`186` `pass`, `185` `fail_compile`, `163` WASM suites), manifests, installers, and multi-OS binaries (`win-x64`, `linux-x64`, `macos-arm64`, `axc_jit.dll`, `axc.wasm`) to **`v1.2.4`**.
+
 ## [1.2.3] - 2026-12-05
 
 ### Added

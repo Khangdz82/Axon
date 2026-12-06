@@ -1,4 +1,4 @@
-# Axon v1.2.3 — Memory Architecture & Zero-Leak Guide
+# Axon v1.2.4 — Memory Architecture & Zero-Leak Guide
 
 Axon achieves **zero garbage-collector pauses** and **0 B memory leaks** through compile-time **Perceus linear ownership** paired with deterministic runtime memory primitives in [`std/mem_guard.ax`](../std/mem_guard.ax).
 
