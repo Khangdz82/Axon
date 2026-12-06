@@ -21,6 +21,7 @@ struct DomTree {
     dynamic_buf: ByteBuf
     dyn_cap: i64
     placeholders: IntBuf // triples [node_idx, ph_start, ph_len] (keeps placeholder separate from typed value!)
+    placeholders_cap: i64
     id_map: IntBuf       // O(1) open-addressed FNV-1a ID hash table: pairs [hash, node_idx]
     id_map_mask: i64     // buckets - 1 (power of 2)
     id_map_count: i64    // number of active ID entries
@@ -265,6 +266,7 @@ fn dom_tree_new(html: str) -> DomTree {
         dynamic_buf = db,
         dyn_cap = 64,
         placeholders = ph,
+        placeholders_cap = 256,
         id_map = im,
         id_map_mask = 63,
         id_map_count = 0,
@@ -467,19 +469,27 @@ fn _html_compact_lower(raw: str) -> str {
 fn _html_is_safe_uri(raw: str) -> bool {
     dec := _html_decode_entities(raw)
     norm := _html_compact_lower(dec)
-    if str_starts_with(norm, "javascript:") or str_starts_with(norm, "vbscript:") { return false }
-    if str_starts_with(norm, "data:text/html") or str_starts_with(norm, "data:image/svg") or
-       str_starts_with(norm, "data:application/xhtml") or str_starts_with(norm, "data:text/javascript") or
-       str_starts_with(norm, "data:application/javascript") or str_starts_with(norm, "data:text/xml") or
-       str_starts_with(norm, "data:application/xml") {
+    if str_starts_with(norm, "javascript:") or str_starts_with(norm, "vbscript:") or
+       str_starts_with(norm, "file:") or str_starts_with(norm, "blob:") {
+        return false
+    }
+    if str_starts_with(norm, "data:") {
+        // Strict allowlist for data: URIs (only raster images, never html/svg/xml/js/text)
+        if str_starts_with(norm, "data:image/png") or str_starts_with(norm, "data:image/jpeg") or
+           str_starts_with(norm, "data:image/jpg") or str_starts_with(norm, "data:image/gif") or
+           str_starts_with(norm, "data:image/webp") {
+            return true
+        }
         return false
     }
     return true
 }
 
 // Shared CWE-79 CSS value / inline-style sanitizer across HTML innerHTML, SVG, ui_js, and ui_js_vm.
-// Blocks CSS escape smuggling (`\`), comment smuggling (`/*`), braces/tags, `expression(`, `@import`, `behavior:`, and active-scheme `url(...)`.
-fn _html_is_safe_css_val(v: str, max_len: i64, allow_semi: bool, block_any_url: bool) -> bool {
+// Blocks HTML-entity & CSS-escape smuggling (`\`), comment smuggling (`/*`), braces/tags, `expression(`, `@import`, `behavior:`, and active-scheme `url(...)`.
+fn _html_is_safe_css_val(v_in: str, max_len: i64, allow_semi: bool, block_any_url: bool) -> bool {
+    if str_len(v_in) > max_len { return false }
+    v := _html_decode_entities(v_in)
     n := str_len(v)
     if n > max_len { return false }
     mut i := 0
@@ -494,6 +504,7 @@ fn _html_is_safe_css_val(v: str, max_len: i64, allow_semi: bool, block_any_url: 
        str_contains(comp, "javascript:") or str_contains(comp, "vbscript:") or
        str_contains(comp, "@import") or str_contains(comp, "behavior:") or
        str_contains(comp, "url(data:") or str_contains(comp, "url(\"data:") or str_contains(comp, "url('data:") or
+       str_contains(comp, "url(file:") or str_contains(comp, "url(\"file:") or str_contains(comp, "url('file:") or
        str_contains(comp, "url(javascript:") or str_contains(comp, "url(\"javascript:") or str_contains(comp, "url('javascript:") or
        str_contains(comp, "url(vbscript:") or str_contains(comp, "url(\"vbscript:") or str_contains(comp, "url('vbscript:") {
         return false
@@ -542,6 +553,12 @@ fn _html_sanitize_svg_body(raw: str) -> str {
         if lt > i {
             buf_push_str(out, str_slice(raw, i, lt))
         }
+        // Skip XML comments safely so quotes inside comments cannot desync tag scanning
+        if lt + 3 < n and str_byte(raw, lt + 1) == 33 and str_byte(raw, lt + 2) == 45 and str_byte(raw, lt + 3) == 45 {
+            end_c := str_find(raw, "-->", lt + 4)
+            i = if end_c >= 0 { end_c + 3 } else { n }
+            continue
+        }
         gt := _html_find_tag_end(raw, lt + 1)
         if gt < 0 { break }
         mut ts := lt + 1
@@ -562,7 +579,14 @@ fn _html_sanitize_svg_body(raw: str) -> str {
             close_pat := "</" + tname
             cp := str_find(low, close_pat, gt + 1)
             if cp < 0 {
-                // Self-contained or unclosed blocked element (`<animate ...>`): drop element tag
+                // Unclosed container blocked tags (`<script>`, `<style>`, `<foreignobject>`, `<iframe>`, `<object>`, `<handler>`)
+                // drop to end-of-input so trailing script/style payload cannot survive sanitization!
+                if str_eq(tname, "script") or str_eq(tname, "style") or str_eq(tname, "foreignobject") or
+                   str_eq(tname, "iframe") or str_eq(tname, "object") or str_eq(tname, "handler") {
+                    i = n
+                    continue
+                }
+                // Self-contained animation tags (`<animate ...>`, `<set ...>`): drop element tag
                 i = gt + 1
                 continue
             }
@@ -733,7 +757,9 @@ fn dom_compact_dyn_buf(mut tree: DomTree, add_len: i64) {
             st := ibuf_get(tree.nodes, base + slot)
             ln := ibuf_get(tree.nodes, base + slot + 1)
             if is_live and st < 0 and ln > 0 {
-                ibuf_set(tree.nodes, base + slot, _dom_copy_dyn_entry(tree.dynamic_buf, new_db, new_cap, st, ln))
+                nst := _dom_copy_dyn_entry(tree.dynamic_buf, new_db, new_cap, st, ln)
+                ibuf_set(tree.nodes, base + slot, nst)
+                if nst == 0 { ibuf_set(tree.nodes, base + slot + 1, 0) }
             } else if st < 0 {
                 ibuf_set(tree.nodes, base + slot, 0)
                 if not is_live { ibuf_set(tree.nodes, base + slot + 1, 0) }
@@ -742,19 +768,30 @@ fn dom_compact_dyn_buf(mut tree: DomTree, add_len: i64) {
         }
         i += 1
     }
+    // Compact placeholders in-place: reclaim detached entries so table never permanently saturates!
+    mut ph_w := 0
     pi = 0
     while pi + 2 < ph_n {
         p_node := ibuf_get(tree.placeholders, pi)
         p_st := ibuf_get(tree.placeholders, pi + 1)
         p_ln := ibuf_get(tree.placeholders, pi + 2)
-        if p_node >= 0 and p_node < tree.count and ibuf_get(tree.nodes, p_node * 16 + 13) != 0 and p_st < 0 and p_ln > 0 {
-            ibuf_set(tree.placeholders, pi + 1, _dom_copy_dyn_entry(tree.dynamic_buf, new_db, new_cap, p_st, p_ln))
-        } else if p_st < 0 {
-            ibuf_set(tree.placeholders, pi + 1, 0)
-            ibuf_set(tree.placeholders, pi + 2, 0)
+        if p_node >= 0 and p_node < tree.count and ibuf_get(tree.nodes, p_node * 16 + 13) != 0 and p_ln > 0 {
+            mut nst := p_st
+            mut nln := p_ln
+            if p_st < 0 {
+                nst = _dom_copy_dyn_entry(tree.dynamic_buf, new_db, new_cap, p_st, p_ln)
+                if nst == 0 { nln = 0 }
+            }
+            if nln > 0 {
+                ibuf_set(tree.placeholders, ph_w, p_node)
+                ibuf_set(tree.placeholders, ph_w + 1, nst)
+                ibuf_set(tree.placeholders, ph_w + 2, nln)
+                ph_w += 3
+            }
         }
         pi += 3
     }
+    unsafe { ptr_write_i64(tree.placeholders as i64, 0, ph_w) }
 
     buf_free(move tree.dynamic_buf)
     tree.dynamic_buf = new_db
@@ -797,21 +834,26 @@ fn dom_set_dyn_slot(mut tree: DomTree, node_idx: i64, off_slot: i64, new_val: st
     mut val_src := new_val
     if buf_len(tree.dynamic_buf) + 4 + alloc_cap > tree.dyn_cap {
         val_src = "" + new_val
+        // Keep old slot intact if compaction fails at 64 MB ceiling (prevents data loss)
+        old_ln := ibuf_get(tree.nodes, base + off_slot + 1)
         ibuf_set(tree.nodes, base + off_slot, 0)
         ibuf_set(tree.nodes, base + off_slot + 1, 0)
-        if n <= 0 { return }
         dom_compact_dyn_buf(mut tree, alloc_cap)
         if buf_len(tree.dynamic_buf) + 4 + alloc_cap > tree.dyn_cap {
             if buf_len(tree.dynamic_buf) + 4 + n <= tree.dyn_cap {
                 alloc_cap = n
             } else {
+                // Only safe to restore if old slot pointed to raw_html (st >= 0)
+                if old_st >= 0 {
+                    ibuf_set(tree.nodes, base + off_slot, old_st)
+                    ibuf_set(tree.nodes, base + off_slot + 1, old_ln)
+                }
                 return
             }
         }
     } else {
         ibuf_set(tree.nodes, base + off_slot, 0)
         ibuf_set(tree.nodes, base + off_slot + 1, 0)
-        if n <= 0 { return }
     }
     buf_push(tree.dynamic_buf, alloc_cap & 0xFF)
     buf_push(tree.dynamic_buf, (alloc_cap >> 8) & 0xFF)
@@ -1194,6 +1236,82 @@ fn _html_append_child_fast(tree: DomTree, last_child: IntBuf, parent_idx: i64, c
     html_append_child(tree, parent_idx, child_idx)
 }
 
+// Case-insensitive closing tag finder `</tag ...>` (handles mixed-case `</Script>` and trailing whitespace)
+fn _html_find_close_tag_ci(src: str, start: i64, tag_low: str) -> (i64, i64) {
+    n := str_len(src)
+    tl := str_len(tag_low)
+    mut scan := start
+    while scan + tl + 2 <= n {
+        lt := str_find_byte(src, 60, scan)
+        if lt < 0 { break }
+        if lt + 2 + tl <= n and str_byte(src, lt + 1) == 47 and _html_slice_eq_ci(src, lt + 2, tl, tag_low) {
+            mut k := lt + 2 + tl
+            while k < n and html_is_ws(str_byte(src, k)) { k += 1 }
+            if k < n and str_byte(src, k) == 62 {
+                return (lt, k + 1)
+            }
+        }
+        scan = lt + 1
+    }
+    return (-1, n)
+}
+
+// Nested-depth-aware case-insensitive `</svg>` finder (prevents inner `</svg>` from truncating outer SVG!)
+fn _html_find_svg_close_ci(src: str, start: i64) -> (i64, i64) {
+    n := str_len(src)
+    mut scan := start
+    mut depth := 1
+    while scan + 4 <= n {
+        lt := str_find_byte(src, 60, scan)
+        if lt < 0 { break }
+        if lt + 5 <= n and str_byte(src, lt + 1) == 47 and _html_slice_eq_ci(src, lt + 2, 3, "svg") {
+            mut k := lt + 5
+            while k < n and html_is_ws(str_byte(src, k)) { k += 1 }
+            if k < n and str_byte(src, k) == 62 {
+                depth -= 1
+                if depth <= 0 { return (lt, k + 1) }
+                scan = k + 1
+                continue
+            }
+        } else if lt + 4 <= n and _html_slice_eq_ci(src, lt + 1, 3, "svg") {
+            b4 := if lt + 4 < n { str_byte(src, lt + 4) } else { 0 }
+            if html_is_ws(b4) or b4 == 62 or b4 == 47 {
+                gt := html_find_tag_end(src, lt + 4)
+                is_sc := gt > lt + 1 and str_byte(src, gt - 1) == 47
+                if not is_sc { depth += 1 }
+                scan = if gt < n { gt + 1 } else { n }
+                continue
+            }
+        }
+        scan = lt + 1
+    }
+    return (-1, n)
+}
+
+fn _dom_push_placeholder(mut tree: DomTree, node_idx: i64, ph_st: i64, ph_l: i64) {
+    pn := ibuf_len(tree.placeholders)
+    if pn + 3 > tree.placeholders_cap {
+        if tree.placeholders_cap >= 98304 { return } // 32768 triples CWE-400 cap
+        mut ncap := tree.placeholders_cap * 2
+        if ncap < pn + 12 { ncap = pn + 12 }
+        if ncap > 98304 { ncap = 98304 }
+        mut nb := ibuf_new(ncap)
+        if pn > 0 {
+            unsafe {
+                np := nb as i64
+                mem_copy(np + 16, (tree.placeholders as i64) + 16, pn * 8)
+                ptr_write_i64(np, 0, pn)
+            }
+        }
+        buf_free(move tree.placeholders)
+        tree.placeholders = nb
+        tree.placeholders_cap = ncap
+    }
+    ibuf_push(tree.placeholders, node_idx)
+    ibuf_push(tree.placeholders, ph_st)
+    ibuf_push(tree.placeholders, ph_l)
+}
+
 fn html_parse(raw_html: str) -> DomTree ! i64 {
     n := str_len(raw_html)
     if n > 16777216 { return err(-2) } // Anti-OOM (CWE-400): reject >16 MB HTML documents cleanly
@@ -1283,11 +1401,8 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
                     p = if tag_end < n { tag_end + 1 } else { n }
                     continue
                 }
-                mut style_close := str_find(raw_html, "</style>", tag_end + 1)
-                if style_close < 0 {
-                    style_close = str_find(raw_html, "</STYLE>", tag_end + 1)
-                }
                 body_start := if tag_end < n { tag_end + 1 } else { n }
+                (style_close, style_next) := _html_find_close_tag_ci(raw_html, body_start, "style")
                 if style_close >= 0 {
                     css_snippet := str_slice(raw_html, body_start, style_close)
                     if str_len(tree.extracted_css) == 0 {
@@ -1295,7 +1410,7 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
                     } else {
                         tree.extracted_css = tree.extracted_css + "\n" + css_snippet
                     }
-                    p = style_close + 8
+                    p = style_next
                 } else {
                     css_snippet := str_slice(raw_html, body_start, n)
                     if str_len(tree.extracted_css) == 0 {
@@ -1314,16 +1429,13 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
                     p = if tag_end < n { tag_end + 1 } else { n }
                     continue
                 }
-                mut script_close := str_find(raw_html, "</script>", tag_end + 1)
-                if script_close < 0 {
-                    script_close = str_find(raw_html, "</SCRIPT>", tag_end + 1)
-                }
                 js_start := if tag_end < n { tag_end + 1 } else { n }
+                (script_close, script_next) := _html_find_close_tag_ci(raw_html, js_start, "script")
                 if script_close >= 0 {
                     js_snip := str_slice(raw_html, js_start, script_close)
                     if str_len(tree.extracted_js) == 0 { tree.extracted_js = js_snip }
                     else { tree.extracted_js = tree.extracted_js + "\n" + js_snip }
-                    p = script_close + 9
+                    p = script_next
                 } else {
                     js_snip := str_slice(raw_html, js_start, n)
                     if str_len(tree.extracted_js) == 0 { tree.extracted_js = js_snip }
@@ -1476,17 +1588,24 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
                 }
             }
 
-            // Inline <svg ...>...</svg> raw vector body capture (zero DOM child explosion!)
+            // Inline <svg ...>...</svg> raw vector body capture (zero DOM child explosion; nested-safe + CWE-79 sanitized!)
             mut svg_raw_end := -1
+            mut svg_clean_body := ""
+            mut has_svg_clean := false
             if tag_l == 3 and c0_low == 115 and not is_self_closing and _html_slice_eq_ci(raw_html, tag_st, 3, "svg") {
-                mut sc_pos := str_find(raw_html, "</svg>", tag_end + 1)
-                if sc_pos < 0 { sc_pos = str_find(raw_html, "</SVG>", tag_end + 1) }
+                (sc_pos, sc_next) := _html_find_svg_close_ci(raw_html, tag_end + 1)
                 if sc_pos >= 0 {
                     if val_l == 0 and sc_pos > tag_end + 1 {
-                        val_st = tag_end + 1
-                        val_l = sc_pos - (tag_end + 1)
+                        raw_body := str_slice(raw_html, tag_end + 1, sc_pos)
+                        svg_clean_body = _html_sanitize_svg_body(raw_body)
+                        if str_eq(svg_clean_body, raw_body) {
+                            val_st = tag_end + 1
+                            val_l = sc_pos - (tag_end + 1)
+                        } else {
+                            has_svg_clean = true
+                        }
                     }
-                    svg_raw_end = sc_pos + 6
+                    svg_raw_end = sc_next
                 }
             }
 
@@ -1497,6 +1616,7 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
             }
             node_idx := html_alloc_node(mut tree, tag_st, tag_l, id_st, id_l, cls_st, cls_l, st_st, st_l, val_st, val_l, cur_parent, 1, clk_st, clk_l)
             tree.count += 1
+            if has_svg_clean { dom_set_text(mut tree, node_idx, svg_clean_body) }
             if id_l > 0 { _dom_id_map_put(mut tree, node_idx) }
             if is_chk {
                 dom_set_placeholder(mut tree, node_idx, "__type:checkbox")
@@ -1538,10 +1658,8 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
                 lc_cap = new_lcc
             }
             ibuf_push(last_child, -1)
-            if not is_chk and not is_rad and not is_rng and ph_l > 0 and ibuf_len(tree.placeholders) + 3 <= 256 {
-                ibuf_push(tree.placeholders, node_idx)
-                ibuf_push(tree.placeholders, ph_st)
-                ibuf_push(tree.placeholders, ph_l)
+            if not is_chk and not is_rad and not is_rng and ph_l > 0 {
+                _dom_push_placeholder(mut tree, node_idx, ph_st, ph_l)
             }
 
             if tree.root_idx < 0 { tree.root_idx = node_idx }
@@ -1553,7 +1671,7 @@ fn html_parse(raw_html: str) -> DomTree ! i64 {
                 continue
             }
 
-            if not is_self_closing and not is_void and stack_len < 512 {
+            if not is_self_closing and not is_void and stack_len < 128 {
                 if stack_len < ibuf_len(stack) {
                     ibuf_set(stack, stack_len, cur_parent)
                 } else {
@@ -1659,15 +1777,11 @@ fn dom_set_placeholder(mut tree: DomTree, node_idx: i64, val: str) {
         }
         pi += 3
     }
-    if pn + 3 <= 256 {
-        ibuf_push(tree.placeholders, node_idx)
-        ibuf_push(tree.placeholders, st)
-        ibuf_push(tree.placeholders, vl)
-    }
+    _dom_push_placeholder(mut tree, node_idx, st, vl)
 }
 
 fn _dom_detach_subtree(tree: DomTree, node_idx: i64, depth: i64 = 0) {
-    if depth >= 64 or node_idx < 0 or node_idx >= tree.count { return }
+    if depth >= 128 or node_idx < 0 or node_idx >= tree.count { return }
     mut ch := dom_first_child(tree, node_idx)
     while ch >= 0 {
         nx := dom_next_sibling(tree, ch)
@@ -1928,8 +2042,13 @@ fn dom_parse_fragment_into(mut tree: DomTree, parent_idx: i64, frag_in: str) -> 
                         }
                         else if str_len(val_v) == 0 and (str_eq_ignore_case(aname, "data-icon") or str_eq_ignore_case(aname, "icon") or str_eq_ignore_case(aname, "data-path")) { val_v = aval }
                         else if str_eq_ignore_case(aname, "placeholder") or (str_len(ph_v) == 0 and (str_eq_ignore_case(aname, "max") or str_eq_ignore_case(aname, "viewbox"))) { ph_v = aval }
-                        else if str_eq_ignore_case(aname, "type") and str_eq_ignore_case(aval, "checkbox") { is_chk = true }
+                        else if str_eq_ignore_case(aname, "type") {
+                            if str_eq_ignore_case(aval, "checkbox") { is_chk = true }
+                            else if str_eq_ignore_case(aval, "radio") { is_rad = true }
+                            else if str_eq_ignore_case(aval, "range") { is_rng = true }
+                        }
                         else if str_eq_ignore_case(aname, "checked") { is_checked = not str_eq_ignore_case(aval, "false") }
+                        else if str_eq_ignore_case(aname, "selected") { is_selected = not str_eq_ignore_case(aval, "false") }
                         else if str_eq_ignore_case(aname, "width") and tag_l == 12 and str_eq_ignore_case(tag_raw, "gpu_viewport") {
                             sw := _html_sanitize_gvp_dim(aval)
                             if str_len(ph_v) > 6 and str_eq(str_slice(ph_v, 0, 6), "__gvp:") {
@@ -1946,6 +2065,8 @@ fn dom_parse_fragment_into(mut tree: DomTree, parent_idx: i64, frag_in: str) -> 
                         }
                     } else if a_en - a_st == 7 and str_eq_ignore_case(str_slice(frag, a_st, a_en), "checked") {
                         is_checked = true
+                    } else if a_en - a_st == 8 and str_eq_ignore_case(str_slice(frag, a_st, a_en), "selected") {
+                        is_selected = true
                     }
                     if ap == prev_ap { ap += 1 }
                 }
@@ -1953,12 +2074,12 @@ fn dom_parse_fragment_into(mut tree: DomTree, parent_idx: i64, frag_in: str) -> 
 
             mut frag_svg_end := -1
             if tag_l == 3 and c0_low == 115 and not is_sc and str_eq_ignore_case(tag_raw, "svg") {
-                fsc := str_find(str_to_lower(frag), "</svg>", tag_end + 1)
+                (fsc, fsc_next) := _html_find_svg_close_ci(frag, tag_end + 1)
                 if fsc >= 0 {
                     if str_len(val_v) == 0 and fsc > tag_end + 1 {
                         val_v = _html_sanitize_svg_body(str_slice(frag, tag_end + 1, fsc))
                     }
-                    frag_svg_end = fsc + 6
+                    frag_svg_end = fsc_next
                 }
             }
             nid := _dom_alloc_dynamic_node(mut tree, cur_parent, 1, mut reuse_cursor)
@@ -1974,12 +2095,19 @@ fn dom_parse_fragment_into(mut tree: DomTree, parent_idx: i64, frag_in: str) -> 
             if is_chk {
                 dom_set_placeholder(mut tree, nid, "__type:checkbox")
                 dom_set_text(mut tree, nid, if is_checked { "1" } else { "0" })
+            } else if is_rad {
+                dom_set_placeholder(mut tree, nid, "__type:radio")
+                dom_set_text(mut tree, nid, if is_checked { "1" } else { "0" })
+            } else if is_rng {
+                dom_set_placeholder(mut tree, nid, "__type:range")
+                if str_len(val_v) == 0 { dom_set_text(mut tree, nid, "50") }
             } else if str_len(ph_v) > 0 {
                 dom_set_placeholder(mut tree, nid, ph_v)
             }
             if sp < cend {
                 _dom_capture_extra_attrs(mut tree, nid, frag, sp, cend, true)
             }
+            if is_selected { dom_set_attr(mut tree, nid, "selected", "1") }
             if cur_tail < 0 {
                 ibuf_set(tree.nodes, cur_parent * 16 + 11, nid)
             } else {
@@ -2075,7 +2203,8 @@ fn dom_find_by_id(tree: DomTree, id: str) -> i64 {
 
 fn dom_find_by_tag(tree: DomTree, tag: str) -> IntBuf {
     t_len := str_len(tag)
-    mut out := ibuf_new(tree.count + 4)
+    mut cap := 32
+    mut out := ibuf_new(cap)
     if t_len == 0 { return out }
     t0 := str_byte(tag, 0) | 32
     mut i := 0
@@ -2085,15 +2214,28 @@ fn dom_find_by_tag(tree: DomTree, tag: str) -> IntBuf {
             l := ibuf_get(tree.nodes, base + 1)
             if l == t_len {
                 st := ibuf_get(tree.nodes, base)
+                mut matched := false
                 if st >= 0 {
-                    if (str_byte(tree.raw_html, st) | 32) == t0 and str_eq_ignore_case(str_slice(tree.raw_html, st, st + l), tag) {
-                        ibuf_push(out, i)
-                    }
+                    matched = (str_byte(tree.raw_html, st) | 32) == t0 and str_eq_ignore_case(str_slice(tree.raw_html, st, st + l), tag)
                 } else {
                     off := (0 - st) - 1
-                    if (buf_get(tree.dynamic_buf, off) | 32) == t0 and str_eq_ignore_case(buf_slice_str(tree.dynamic_buf, off, off + l), tag) {
-                        ibuf_push(out, i)
+                    matched = (buf_get(tree.dynamic_buf, off) | 32) == t0 and str_eq_ignore_case(buf_slice_str(tree.dynamic_buf, off, off + l), tag)
+                }
+                if matched {
+                    cur_n := ibuf_len(out)
+                    if cur_n >= cap {
+                        ncap := cap * 2
+                        mut nb := ibuf_new(ncap)
+                        unsafe {
+                            np := nb as i64
+                            mem_copy(np + 16, (out as i64) + 16, cur_n * 8)
+                            ptr_write_i64(np, 0, cur_n)
+                        }
+                        buf_free(move out)
+                        out = nb
+                        cap = ncap
                     }
+                    ibuf_push(out, i)
                 }
             }
         }
@@ -2146,7 +2288,7 @@ fn _dom_match_selector(tree: DomTree, node_idx: i64, selector: str) -> bool {
     if not _dom_match_simple_sel(tree, node_idx, leaf_sel) { return false }
     mut p := dom_parent(tree, node_idx)
     mut d := 0
-    while p >= 0 and d < 64 {
+    while p >= 0 and d < 128 {
         if _dom_match_simple_sel(tree, p, anc_sel) { return true }
         p = dom_parent(tree, p)
         d += 1
@@ -2172,11 +2314,25 @@ fn dom_query_selector(tree: DomTree, selector: str) -> i64 {
 // Standard DOM `document.querySelectorAll(selector)`
 fn dom_query_selector_all(tree: DomTree, selector: str) -> IntBuf {
     s := str_trim(selector)
-    out := ibuf_new(tree.count + 4)
+    mut cap := 32
+    mut out := ibuf_new(cap)
     if str_len(s) == 0 { return out }
     mut i := 0
     while i < tree.count {
         if _dom_match_selector(tree, i, s) {
+            cur_n := ibuf_len(out)
+            if cur_n >= cap {
+                ncap := cap * 2
+                mut nb := ibuf_new(ncap)
+                unsafe {
+                    np := nb as i64
+                    mem_copy(np + 16, (out as i64) + 16, cur_n * 8)
+                    ptr_write_i64(np, 0, cur_n)
+                }
+                buf_free(move out)
+                out = nb
+                cap = ncap
+            }
             ibuf_push(out, i)
         }
         i += 1
@@ -2207,31 +2363,39 @@ fn _dom_compact_attr_buf(mut tree: DomTree, extra_need: i64) {
     if ncap > 4194304 { ncap = 4194304 }
     mut nb := buf_new(ncap)
     old_len := buf_len(tree.attr_buf)
+    mut write_i := 0
     i = 0
     while i < tree.attr_count {
         b := i * 5
-        if ibuf_get(tree.attrs, b) >= 0 {
+        n_id := ibuf_get(tree.attrs, b)
+        if n_id >= 0 and n_id < tree.count and ibuf_get(tree.nodes, n_id * 16 + 13) != 0 {
             no := ibuf_get(tree.attrs, b + 1); nl := ibuf_get(tree.attrs, b + 2)
             vo := ibuf_get(tree.attrs, b + 3); vl := ibuf_get(tree.attrs, b + 4)
             if no >= 0 and nl > 0 and no + nl <= old_len and buf_len(nb) + nl <= ncap {
                 n_no := buf_len(nb)
                 mut k := 0
                 while k < nl { buf_push(nb, buf_get(tree.attr_buf, no + k)); k += 1 }
-                ibuf_set(tree.attrs, b + 1, n_no)
+                mut n_vo := 0
+                mut n_vl := 0
                 if vo >= 0 and vl > 0 and vo + vl <= old_len and buf_len(nb) + vl <= ncap {
-                    n_vo := buf_len(nb)
+                    n_vo = buf_len(nb)
+                    n_vl = vl
                     k = 0
                     while k < vl { buf_push(nb, buf_get(tree.attr_buf, vo + k)); k += 1 }
-                    ibuf_set(tree.attrs, b + 3, n_vo)
-                } else {
-                    ibuf_set(tree.attrs, b + 3, 0); ibuf_set(tree.attrs, b + 4, 0)
                 }
-            } else {
-                ibuf_set(tree.attrs, b, -1)
+                wb := write_i * 5
+                ibuf_set(tree.attrs, wb, n_id)
+                ibuf_set(tree.attrs, wb + 1, n_no)
+                ibuf_set(tree.attrs, wb + 2, nl)
+                ibuf_set(tree.attrs, wb + 3, n_vo)
+                ibuf_set(tree.attrs, wb + 4, n_vl)
+                write_i += 1
             }
         }
         i += 1
     }
+    tree.attr_count = write_i
+    unsafe { ptr_write_i64(tree.attrs as i64, 0, write_i * 5) }
     buf_free(move tree.attr_buf)
     tree.attr_buf = nb
     tree.attr_buf_cap = ncap
@@ -2305,8 +2469,22 @@ fn dom_set_attr(mut tree: DomTree, node_idx: i64, name: str, val: str) {
     nl := ne - ns
     if nl == 0 or nl > 128 { return }
     if nl == 5 and _dom_span_eq_lower(name, ns, nl, "class") { dom_set_class(mut tree, node_idx, val); return }
-    if nl == 5 and _dom_span_eq_lower(name, ns, nl, "style") { dom_set_style(mut tree, node_idx, val); return }
+    if nl == 5 and _dom_span_eq_lower(name, ns, nl, "style") {
+        if str_len(val) == 0 or _html_is_safe_css_val(val, 4096, true, false) {
+            dom_set_style(mut tree, node_idx, val)
+        }
+        return
+    }
     if nl == 11 and _dom_span_eq_lower(name, ns, nl, "placeholder") { dom_set_placeholder(mut tree, node_idx, val); return }
+    if nl == 3 and _dom_span_eq_lower(name, ns, nl, "src") {
+        if str_len(val) == 0 or _html_is_safe_uri(val) {
+            dom_set_text(mut tree, node_idx, val)
+        }
+        return
+    }
+    if (nl == 4 and _dom_span_eq_lower(name, ns, nl, "href")) or (nl == 6 and _dom_span_eq_lower(name, ns, nl, "action")) or (nl == 10 and _dom_span_eq_lower(name, ns, nl, "formaction")) or (nl == 10 and _dom_span_eq_lower(name, ns, nl, "xlink:href")) {
+        if str_len(val) > 0 and not _html_is_safe_uri(val) { return }
+    }
     if nl == 2 and _dom_span_eq_lower(name, ns, nl, "id") {
         dom_set_dyn_slot(mut tree, node_idx, 2, val)
         _dom_id_map_put(mut tree, node_idx)
@@ -2356,8 +2534,11 @@ fn dom_set_attr(mut tree: DomTree, node_idx: i64, name: str, val: str) {
             return
         }
     }
-    // CWE-400: cap total attributes per document at 16384
-    if tree.attr_count >= 16384 { return }
+    // CWE-400: reclaim dead tombstones before enforcing the 16384 live-attribute ceiling
+    if tree.attr_count >= 16384 {
+        _dom_compact_attr_buf(mut tree, 0)
+        if tree.attr_count >= 16384 { return }
+    }
     if (tree.attr_count + 1) * 5 > tree.attrs_cap {
         mut ncap := tree.attrs_cap * 2
         if ncap < (tree.attr_count + 16) * 5 { ncap = (tree.attr_count + 16) * 5 }
@@ -2463,8 +2644,13 @@ fn dom_remove_attr(mut tree: DomTree, node_idx: i64, name: str) -> bool {
     if node_idx < 0 or node_idx >= tree.count { return false }
     (ns, ne) := _dom_attr_trim_span(name)
     nl := ne - ns
+    if nl == 0 { return false }
+    if nl == 2 and _dom_span_eq_lower(name, ns, nl, "id") { dom_set_dyn_slot(mut tree, node_idx, 2, ""); return true }
+    if nl == 5 and _dom_span_eq_lower(name, ns, nl, "class") { dom_set_class(mut tree, node_idx, ""); return true }
+    if nl == 5 and _dom_span_eq_lower(name, ns, nl, "style") { dom_set_style(mut tree, node_idx, ""); return true }
+    if nl == 3 and _dom_span_eq_lower(name, ns, nl, "src") { dom_set_text(mut tree, node_idx, ""); return true }
     ac := tree.attr_count
-    if nl == 0 or ac <= 0 or ibuf_len(tree.attrs) < ac * 5 { return false }
+    if ac <= 0 or ibuf_len(tree.attrs) < ac * 5 { return false }
     ab_len := buf_len(tree.attr_buf)
     unsafe {
         ap := (tree.attrs as i64) + 16
@@ -2542,7 +2728,7 @@ fn dom_prev_element_sibling(tree: DomTree, node_idx: i64) -> i64 {
     mut prev_el := -1
     mut ch := dom_first_child(tree, par)
     mut hops := 0
-    while ch >= 0 and hops < 4096 {
+    while ch >= 0 and hops < tree.count {
         if ch == node_idx { return prev_el }
         if dom_node_type(tree, ch) == 1 { prev_el = ch }
         ch = dom_next_sibling(tree, ch)
@@ -2558,7 +2744,7 @@ fn dom_element_child_index(tree: DomTree, node_idx: i64) -> i64 {
     mut idx := 0
     mut ch := dom_first_child(tree, par)
     mut hops := 0
-    while ch >= 0 and hops < 4096 {
+    while ch >= 0 and hops < tree.count {
         if dom_node_type(tree, ch) == 1 { idx += 1 }
         if ch == node_idx { return idx }
         ch = dom_next_sibling(tree, ch)
@@ -2570,7 +2756,7 @@ fn dom_element_child_index(tree: DomTree, node_idx: i64) -> i64 {
 fn dom_is_last_element_child(tree: DomTree, node_idx: i64) -> bool {
     mut nx := dom_next_sibling(tree, node_idx)
     mut hops := 0
-    while nx >= 0 and hops < 4096 {
+    while nx >= 0 and hops < tree.count {
         if dom_node_type(tree, nx) == 1 { return false }
         nx = dom_next_sibling(tree, nx)
         hops += 1
@@ -2591,10 +2777,10 @@ fn dom_append_child(mut tree: DomTree, parent_idx: i64, child_idx: i64) -> bool 
     if parent_idx < 0 or parent_idx >= tree.count or child_idx < 0 or child_idx >= tree.count or parent_idx == child_idx {
         return false
     }
-    // Cycle guard: ensure child_idx is not an ancestor of parent_idx
+    // Cycle guard: ensure child_idx is not an ancestor of parent_idx (unified depth 128)
     mut anc := parent_idx
     mut hops := 0
-    while anc >= 0 and hops < 64 {
+    while anc >= 0 and hops < 128 {
         if anc == child_idx { return false }
         anc = dom_parent(tree, anc)
         hops += 1
@@ -2605,7 +2791,7 @@ fn dom_append_child(mut tree: DomTree, parent_idx: i64, child_idx: i64) -> bool 
         mut prev := -1
         mut cur := dom_first_child(tree, old_p)
         mut dh := 0
-        while cur >= 0 and dh < 4096 {
+        while cur >= 0 and dh < tree.count {
             if cur == child_idx {
                 nx := dom_next_sibling(tree, cur)
                 if prev < 0 { ibuf_set(tree.nodes, old_p * 16 + 11, nx) }
@@ -2625,7 +2811,7 @@ fn dom_append_child(mut tree: DomTree, parent_idx: i64, child_idx: i64) -> bool 
     } else {
         mut tail := fc
         mut th := 0
-        while dom_next_sibling(tree, tail) >= 0 and th < 4096 {
+        while dom_next_sibling(tree, tail) >= 0 and th < tree.count {
             tail = dom_next_sibling(tree, tail)
             th += 1
         }
@@ -2642,7 +2828,7 @@ fn dom_insert_before(mut tree: DomTree, parent_idx: i64, new_child: i64, ref_chi
     if dom_parent(tree, ref_child) != parent_idx { return dom_append_child(mut tree, parent_idx, new_child) }
     mut anc := parent_idx
     mut hops := 0
-    while anc >= 0 and hops < 64 {
+    while anc >= 0 and hops < 128 {
         if anc == new_child { return false }
         anc = dom_parent(tree, anc)
         hops += 1
@@ -2653,7 +2839,7 @@ fn dom_insert_before(mut tree: DomTree, parent_idx: i64, new_child: i64, ref_chi
         mut dprev := -1
         mut dcur := dom_first_child(tree, old_p)
         mut dh := 0
-        while dcur >= 0 and dh < 4096 {
+        while dcur >= 0 and dh < tree.count {
             if dcur == new_child {
                 nx := dom_next_sibling(tree, dcur)
                 if dprev < 0 { ibuf_set(tree.nodes, old_p * 16 + 11, nx) }
@@ -2675,7 +2861,7 @@ fn dom_insert_before(mut tree: DomTree, parent_idx: i64, new_child: i64, ref_chi
     }
     mut prev := fc
     mut sh := 0
-    while prev >= 0 and sh < 4096 {
+    while prev >= 0 and sh < tree.count {
         if dom_next_sibling(tree, prev) == ref_child {
             ibuf_set(tree.nodes, new_child * 16 + 12, ref_child)
             ibuf_set(tree.nodes, prev * 16 + 12, new_child)

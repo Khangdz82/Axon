@@ -720,6 +720,9 @@ struct JsVm {
     has_break: bool
     has_continue: bool
     dom_mutated: bool
+    c2d_dirty: bool
+    ev_stopped: bool
+    ev_obj_id: i64
     fuel: i64
     prng: i64
     c2d: JsCanvas2D
@@ -727,6 +730,26 @@ struct JsVm {
     logs: ByteBuf
     invoke_meta: IntBuf // 4 ints/invoke: [cmd_off, cmd_len, arg_off, arg_len]
     invoke_count: i64
+}
+
+@inline
+fn _jvm_match_at(s: str, pos: i64, op: str, ol: i64) -> bool {
+    if ol == 1 { return str_byte(s, pos) == str_byte(op, 0) }
+    if ol == 2 { return str_byte(s, pos) == str_byte(op, 0) and str_byte(s, pos + 1) == str_byte(op, 1) }
+    mut k := 0
+    while k < ol {
+        if str_byte(s, pos + k) != str_byte(op, k) { return false }
+        k += 1
+    }
+    return true
+}
+
+@inline
+fn _jvm_str_concat_cap(a: str, b: str) -> str {
+    la := str_len(a); lb := str_len(b)
+    if la + lb <= 262144 { return a + b }
+    if la >= 262144 { return str_slice(a, 0, 262144) }
+    return a + str_slice(b, 0, 262144 - la)
 }
 
 fn _jvm_hash(s: str) -> i64 {
@@ -768,11 +791,11 @@ fn js_vm_new() -> JsVm {
         obj_props = ibuf_new(64),
         obj_prop_cnt = 0,
         obj_prop_cap = 16,
-        fn_meta = ibuf_new(256 * 6),
+        fn_meta = ibuf_new(48),
         fn_count = 0,
-        ev_meta = ibuf_new(256 * 4),
+        ev_meta = ibuf_new(32),
         ev_count = 0,
-        timer_meta = ibuf_new(128 * 7),
+        timer_meta = ibuf_new(28),
         timer_count = 0,
         next_timer_id = 1,
         has_return = false,
@@ -782,6 +805,9 @@ fn js_vm_new() -> JsVm {
         has_break = false,
         has_continue = false,
         dom_mutated = false,
+        c2d_dirty = false,
+        ev_stopped = false,
+        ev_obj_id = 0,
         fuel = 50000,
         prng = 0x5DEECE66D,
         c2d = empty_c2d,
@@ -808,6 +834,21 @@ fn js_vm_free(move vm: JsVm) {
     buf_free(move vm.invoke_meta)
 }
 
+fn _jvm_grow_ibuf_copy(move old: IntBuf, min_cap: i64) -> IntBuf {
+    cur := ibuf_len(old)
+    mut nc := cur * 2
+    if nc < min_cap { nc = min_cap }
+    nb := ibuf_new(nc)
+    if cur > 0 {
+        unsafe {
+            mem_copy((nb as i64) + 16, (old as i64) + 16, cur * 8)
+            ptr_write_i64(nb as i64, 0, cur)
+        }
+    }
+    buf_free(move old)
+    return nb
+}
+
 fn _jvm_pool_add(mut vm: JsVm, s: str) -> (i64, i64) {
     sl := str_len(s)
     if sl == 0 or sl > 262144 { return (0, 0) } // CWE-400: 256 KB single-string cap
@@ -817,14 +858,20 @@ fn _jvm_pool_add(mut vm: JsVm, s: str) -> (i64, i64) {
         if ncap < cur + sl + 1024 { ncap = cur + sl + 1024 }
         if ncap > 4194304 { return (0, 0) } // CWE-400: 4 MB hard cap
         mut nb := buf_new(ncap)
-        mut i := 0
-        while i < cur { buf_push(nb, buf_get(vm.pool, i)); i += 1 }
+        if cur > 0 {
+            unsafe {
+                mem_copy((nb as i64) + 16, (vm.pool as i64) + 16, cur)
+                ptr_write_i64(nb as i64, 0, cur)
+            }
+        }
         buf_free(move vm.pool)
         vm.pool = nb
         vm.pool_cap = ncap
     }
-    mut i := 0
-    while i < sl { buf_push(vm.pool, str_byte(s, i)); i += 1 }
+    unsafe {
+        mem_copy((vm.pool as i64) + 16 + cur, s as i64, sl)
+        ptr_write_i64(vm.pool as i64, 0, cur + sl)
+    }
     return (cur, sl)
 }
 
@@ -863,18 +910,20 @@ fn _jvm_alloc_val(mut vm: JsVm, v: JsVal) -> i64 {
         if ncap > 32768 { ncap = 32768 }
         mut nb := ibuf_new(ncap * 4)
         cur_n := ibuf_len(vm.vals_i)
-        mut i := 0
-        while i < cur_n { ibuf_push(nb, ibuf_get(vm.vals_i, i)); i += 1 }
+        if cur_n > 0 {
+            unsafe {
+                mem_copy((nb as i64) + 16, (vm.vals_i as i64) + 16, cur_n * 8)
+                ptr_write_i64(nb as i64, 0, cur_n)
+            }
+        }
         buf_free(move vm.vals_i)
         vm.vals_i = nb
         mut nvf := 0
         unsafe {
             nvf = mem_alloc_aligned(ncap * 8 + 64)
             if nvf != 0 and vm.vals_f_ptr != 0 {
-                mut fi := 0
-                while fi < vm.val_count {
-                    ptr_write_f64(nvf, fi, ptr_read_f64(vm.vals_f_ptr, fi))
-                    fi += 1
+                if vm.val_count > 0 {
+                    mem_copy(nvf, vm.vals_f_ptr, vm.val_count * 8)
                 }
                 mem_free_aligned(vm.vals_f_ptr)
             }
@@ -1136,7 +1185,25 @@ fn js_vm_obj_get(vm: JsVm, obj_id: i64, key: str) -> JsVal {
 
 // --- Functions, Event Listeners & Timers/rAF ---
 fn js_vm_reg_fn(mut vm: JsVm, name: str, params: str, body: str) -> i64 {
+    // Deduplicate anonymous arrow/function literals by exact (params, body) so loops/events never exhaust 250 fn slots!
+    if str_len(name) == 0 {
+        pl_want := str_len(params)
+        bl_want := str_len(body)
+        mut fi := 0
+        while fi < vm.fn_count {
+            fb := fi * 6
+            if ibuf_get(vm.fn_meta, fb + 1) == 0 and ibuf_get(vm.fn_meta, fb + 3) == pl_want and ibuf_get(vm.fn_meta, fb + 5) == bl_want {
+                if str_eq(_jvm_pool_get(vm, ibuf_get(vm.fn_meta, fb + 2), pl_want), params) and str_eq(_jvm_pool_get(vm, ibuf_get(vm.fn_meta, fb + 4), bl_want), body) {
+                    return fi
+                }
+            }
+            fi += 1
+        }
+    }
     if vm.fn_count >= 250 { return -1 }
+    if ibuf_len(vm.fn_meta) + 6 > unsafe { ptr_read_i64(vm.fn_meta as i64, 1) } {
+        vm.fn_meta = _jvm_grow_ibuf_copy(move vm.fn_meta, (vm.fn_count + 16) * 6)
+    }
     (no, nl) := _jvm_pool_add(mut vm, name)
     (po, pl) := _jvm_pool_add(mut vm, params)
     (bo, bl) := _jvm_pool_add(mut vm, body)
@@ -1151,6 +1218,9 @@ fn js_vm_reg_fn(mut vm: JsVm, name: str, params: str, body: str) -> i64 {
 
 fn js_vm_add_listener(mut vm: JsVm, elem_id: str, ev_type: str, handler_code: str) {
     if vm.ev_count >= 250 or str_len(handler_code) == 0 { return }
+    if ibuf_len(vm.ev_meta) + 4 > unsafe { ptr_read_i64(vm.ev_meta as i64, 1) } {
+        vm.ev_meta = _jvm_grow_ibuf_copy(move vm.ev_meta, (vm.ev_count + 16) * 4)
+    }
     (co, cl) := _jvm_pool_add(mut vm, handler_code)
     ibuf_push(vm.ev_meta, _jvm_hash(elem_id))
     ibuf_push(vm.ev_meta, _jvm_hash(str_to_lower(ev_type)))
@@ -1191,6 +1261,9 @@ fn js_vm_schedule_timer(mut vm: JsVm, kind: i64, delay_ms: i64, now_ms: i64, cod
         i += 1
     }
     if vm.timer_count >= 120 { return -1 }
+    if ibuf_len(vm.timer_meta) + 7 > unsafe { ptr_read_i64(vm.timer_meta as i64, 1) } {
+        vm.timer_meta = _jvm_grow_ibuf_copy(move vm.timer_meta, (vm.timer_count + 16) * 7)
+    }
     (co, cl) := _jvm_pool_add(mut vm, code)
     ibuf_push(vm.timer_meta, tid)
     ibuf_push(vm.timer_meta, kind)
@@ -1201,6 +1274,21 @@ fn js_vm_schedule_timer(mut vm: JsVm, kind: i64, delay_ms: i64, now_ms: i64, cod
     ibuf_push(vm.timer_meta, cl)
     vm.timer_count += 1
     return tid
+}
+
+// Returns earliest due timestamp (ms) among active JS timers, or -1 if no timers are currently active (enables 0.00% idle CPU!)
+fn js_vm_next_timer_ms(vm: JsVm) -> i64 {
+    mut best := -1
+    mut i := 0
+    while i < vm.timer_count {
+        b := i * 7
+        if ibuf_get(vm.timer_meta, b + 4) != 0 {
+            due := ibuf_get(vm.timer_meta, b + 2)
+            if best < 0 or due < best { best = due }
+        }
+        i += 1
+    }
+    return best
 }
 
 fn js_vm_clear_timer(mut vm: JsVm, tid: i64) {
@@ -1214,9 +1302,15 @@ fn js_vm_clear_timer(mut vm: JsVm, tid: i64) {
 // ==============================================================================
 // JSON.stringify & JSON.parse (Depth-Bounded, CWE-400 Safe!)
 // ==============================================================================
+fn _jvm_hex_nib(v: i64) -> i64 {
+    d := v & 15
+    return if d < 10 { 48 + d } else { 87 + d }
+}
+
 fn _jvm_escape_json_str(s: str) -> str {
     n := str_len(s)
-    out := buf_new(n + 8)
+    // Worst-case \u00XX expansion = 6x + 8 bytes (eliminates OOB crash on quotes/controls!)
+    out := buf_new(n * 6 + 8)
     buf_push(out, 34)
     mut i := 0
     while i < n {
@@ -1226,7 +1320,10 @@ fn _jvm_escape_json_str(s: str) -> str {
         else if b == 10 { buf_push(out, 92); buf_push(out, 110) }
         else if b == 13 { buf_push(out, 92); buf_push(out, 114) }
         else if b == 9 { buf_push(out, 92); buf_push(out, 116) }
-        else { buf_push(out, b) }
+        else if b < 32 {
+            buf_push(out, 92); buf_push(out, 117); buf_push(out, 48); buf_push(out, 48)
+            buf_push(out, _jvm_hex_nib(b >> 4)); buf_push(out, _jvm_hex_nib(b))
+        } else { buf_push(out, b) }
         i += 1
     }
     buf_push(out, 34)
@@ -1438,7 +1535,7 @@ fn _jvm_find_op_rtl(s: str, op: str) -> i64 {
             else if b == 125 { cdep += 1 }
             else if b == 123 { if cdep > 0 { cdep -= 1 } }
             else if pdep == 0 and bdep == 0 and cdep == 0 and i + ol <= n {
-                if str_eq(str_slice(s, i, i + ol), op) {
+                if _jvm_match_at(s, i, op, ol) {
                     if ol == 1 {
                         prev := if i > 0 { str_byte(s, i - 1) } else { 0 }
                         next := if i + 1 < n { str_byte(s, i + 1) } else { 0 }
@@ -1530,7 +1627,7 @@ fn _jvm_set_dom_attr_safe(mut vm: JsVm, mut tree: DomTree, nid: i64, ak: str, av
         return true
     }
     dom_set_attr(mut tree, nid, lak, av)
-    if route_class_style { vm.dom_mutated = true }
+    if route_class_style or str_eq(lak, "id") { vm.dom_mutated = true }
     return true
 }
 
@@ -1553,8 +1650,21 @@ fn _jvm_dom_get_style_prop(tree: DomTree, nid: i64, prop: str) -> str {
     return found
 }
 
+fn _jvm_is_safe_css_prop(prop: str) -> bool {
+    pn := str_len(prop)
+    if pn < 1 or pn > 64 { return false }
+    mut i := 0
+    while i < pn {
+        b := str_byte(prop, i)
+        ok := (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45
+        if not ok { return false }
+        i += 1
+    }
+    return true
+}
+
 fn _jvm_dom_set_style_prop(mut tree: DomTree, nid: i64, prop: str, val_in: str) -> bool {
-    if nid < 0 or nid >= tree.count or str_len(prop) == 0 { return false }
+    if nid < 0 or nid >= tree.count or not _jvm_is_safe_css_prop(prop) { return false }
     val := str_trim(val_in)
     if not _jvm_is_safe_css_val(val) { return false }
     sty := dom_get_style(tree, nid)
@@ -1635,30 +1745,44 @@ fn _jvm_dom_is_descendant(tree: DomTree, root: i64, cand: i64) -> bool {
     return false
 }
 
+fn _jvm_push_esc_html(out: ByteBuf, s: str, is_attr: bool) {
+    n := str_len(s)
+    mut i := 0
+    while i < n and buf_len(out) + 8 < 64000 {
+        b := str_byte(s, i)
+        if b == 38 { buf_push_str(out, "&amp;") }
+        else if b == 60 { buf_push_str(out, "&lt;") }
+        else if b == 62 { buf_push_str(out, "&gt;") }
+        else if is_attr and b == 34 { buf_push_str(out, "&quot;") }
+        else { buf_push(out, b) }
+        i += 1
+    }
+}
+
 fn _jvm_serialize_inner_html_rec(tree: DomTree, nid: i64, out: ByteBuf, depth: i64) {
     if depth >= 24 or buf_len(out) >= 64000 { return }
     mut c := dom_first_child(tree, nid)
     if c < 0 {
         t := dom_get_text(tree, nid)
-        if str_len(t) > 0 and buf_len(out) + str_len(t) < 64000 { buf_push_str(out, t) }
+        if str_len(t) > 0 { _jvm_push_esc_html(out, t, false) }
         return
     }
     while c >= 0 and buf_len(out) < 64000 {
         nt := dom_node_type(tree, c)
         if nt == 2 {
             t := dom_get_text(tree, c)
-            if buf_len(out) + str_len(t) < 64000 { buf_push_str(out, t) }
+            if str_len(t) > 0 { _jvm_push_esc_html(out, t, false) }
         } else if nt == 1 {
             tg := dom_get_tag(tree, c)
             id_s := dom_get_id(tree, c)
             cls_s := dom_get_class(tree, c)
             if buf_len(out) + str_len(tg) + 8 < 64000 {
                 buf_push(out, 60); buf_push_str(out, tg)
-                if str_len(id_s) > 0 and buf_len(out) + str_len(id_s) + 8 < 64000 {
-                    buf_push_str(out, " id=\""); buf_push_str(out, id_s); buf_push(out, 34)
+                if str_len(id_s) > 0 and buf_len(out) + 12 < 64000 {
+                    buf_push_str(out, " id=\""); _jvm_push_esc_html(out, id_s, true); buf_push(out, 34)
                 }
-                if str_len(cls_s) > 0 and buf_len(out) + str_len(cls_s) + 12 < 64000 {
-                    buf_push_str(out, " class=\""); buf_push_str(out, cls_s); buf_push(out, 34)
+                if str_len(cls_s) > 0 and buf_len(out) + 16 < 64000 {
+                    buf_push_str(out, " class=\""); _jvm_push_esc_html(out, cls_s, true); buf_push(out, 34)
                 }
                 buf_push(out, 62)
                 _jvm_serialize_inner_html_rec(tree, c, out, depth + 1)
@@ -1673,7 +1797,7 @@ fn _jvm_serialize_inner_html_rec(tree: DomTree, nid: i64, out: ByteBuf, depth: i
 
 fn _jvm_serialize_inner_html(tree: DomTree, nid: i64) -> str {
     if nid < 0 or nid >= tree.count { return "" }
-    out := buf_new(512)
+    out := buf_new(65536)
     _jvm_serialize_inner_html_rec(tree, nid, out, 0)
     return buf_to_owned_str(move out)
 }
@@ -1888,8 +2012,8 @@ fn _jvm_call_c2d_method(mut vm: JsVm, mut tree: DomTree, mname: str, args: str, 
     if not vm.has_c2d { return false }
     if str_eq(mname, "beginPath") { c2d_begin_path(mut vm.c2d); return false }
     if str_eq(mname, "closePath") { c2d_close_path(mut vm.c2d); return false }
-    if str_eq(mname, "fill") { c2d_fill_path(mut vm.c2d); vm.dom_mutated = true; return true }
-    if str_eq(mname, "stroke") { c2d_stroke_path(mut vm.c2d); vm.dom_mutated = true; return true }
+    if str_eq(mname, "fill") { c2d_fill_path(mut vm.c2d); vm.c2d_dirty = true; return true }
+    if str_eq(mname, "stroke") { c2d_stroke_path(mut vm.c2d); vm.c2d_dirty = true; return true }
     if str_eq(mname, "moveTo") or str_eq(mname, "lineTo") {
         c1 := _jvm_split_top_char(args, 44, 0)
         if c1 > 0 {
@@ -1933,7 +2057,7 @@ fn _jvm_call_c2d_method(mut vm: JsVm, mut tree: DomTree, mname: str, args: str, 
             tx := jv_to_num(_jvm_read_val(vm, ibuf_get(slots, 1))) as i64
             ty := jv_to_num(_jvm_read_val(vm, ibuf_get(slots, 2))) as i64
             c2d_fill_text(mut vm.c2d, txt, tx, ty)
-            vm.dom_mutated = true
+            vm.c2d_dirty = true
         }
         buf_free(move slots)
         return true
@@ -1957,7 +2081,7 @@ fn _jvm_call_c2d_method(mut vm: JsVm, mut tree: DomTree, mname: str, args: str, 
             } else {
                 c2d_draw_line(mut vm.c2d, rx, ry, rw, rh, _c2d_with_alpha(vm.c2d.stroke_col, vm.c2d.global_alpha), vm.c2d.line_w)
             }
-            vm.dom_mutated = true
+            vm.c2d_dirty = true
         }
         buf_free(move slots)
         return true
@@ -1969,7 +2093,7 @@ fn _jvm_call_c2d_method(mut vm: JsVm, mut tree: DomTree, mname: str, args: str, 
             cy := jv_to_num(_jvm_read_val(vm, ibuf_get(slots, 1))) as i64
             cr := jv_to_num(_jvm_read_val(vm, ibuf_get(slots, 2))) as i64
             c2d_fill_circle(mut vm.c2d, cx, cy, cr, _c2d_with_alpha(vm.c2d.fill_col, vm.c2d.global_alpha))
-            vm.dom_mutated = true
+            vm.c2d_dirty = true
         }
         buf_free(move slots)
         return true
@@ -2121,7 +2245,7 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
     if p_add > 0 and p_add >= p_sub {
         a := js_vm_eval_expr(mut vm, mut tree, str_slice(s, 0, p_add), depth + 1)
         b := js_vm_eval_expr(mut vm, mut tree, str_slice(s, p_add + 1, n), depth + 1)
-        if a.tag == 4 or b.tag == 4 { return jv_str(jv_to_str(a) + jv_to_str(b)) }
+        if a.tag == 4 or b.tag == 4 { return jv_str(_jvm_str_concat_cap(jv_to_str(a), jv_to_str(b))) }
         return jv_num(jv_to_num(a) + jv_to_num(b))
     }
     if p_sub > 0 {
@@ -2304,12 +2428,20 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
                 if str_eq(mname, "min") { return jv_num(if a < b { a } else { b }) }
                 if str_eq(mname, "max") { return jv_num(if a > b { a } else { b }) }
                 if str_eq(mname, "pow") {
-                    mut p := 1.0
-                    mut bi := b as i64
-                    if bi >= 0 and bi <= 32 {
-                        mut k := 0
-                        while k < bi { p = p * a; k += 1 }
-                        return jv_num(p)
+                    if b == 0.0 { return jv_num(1.0) }
+                    if b == 0.5 and a >= 0.0 { return jv_num(sqrt_f64(a)) }
+                    bi := b as i64
+                    if (bi as f64) == b and bi >= -1024 and bi <= 1024 {
+                        mut exp := if bi < 0 { 0 - bi } else { bi }
+                        mut base := a
+                        mut res := 1.0
+                        while exp > 0 {
+                            if (exp & 1) != 0 { res = res * base }
+                            base = base * base
+                            exp = exp >> 1
+                        }
+                        if bi < 0 { return if res != 0.0 { jv_num(1.0 / res) } else { jv_num(0.0) } }
+                        return jv_num(res)
                     }
                     return jv_num(a)
                 }
@@ -2343,7 +2475,8 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
         sel := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(s, 26, n - 1), depth + 1))
         aid := js_vm_arr_new(mut vm)
         mut i := 0
-        while i < tree.count {
+        while i < tree.count and vm.fuel > 0 {
+            vm.fuel -= 1
             if dom_node_type(tree, i) == 1 and css_selector_matches(tree, i, sel) {
                 _ := js_vm_arr_push(mut vm, aid, jv_el(i))
             }
@@ -2353,8 +2486,8 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
     }
     if str_starts_with(s, "document.createElement(") and _jvm_find_match(s, 22, 40, 41) == n - 1 {
         tag := str_to_lower(str_trim(jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(s, 23, n - 1), depth + 1))))
-        // Security (CWE-79): block active code/frame elements from dynamic JS creation
-        if str_eq(tag, "script") or str_eq(tag, "iframe") or str_eq(tag, "object") or str_eq(tag, "embed") {
+        // Security (CWE-79): block active code, stylesheet, SVG & frame elements from dynamic JS creation
+        if str_eq(tag, "script") or str_eq(tag, "iframe") or str_eq(tag, "object") or str_eq(tag, "embed") or str_eq(tag, "style") or str_eq(tag, "svg") or str_eq(tag, "link") or str_eq(tag, "meta") or str_eq(tag, "base") {
             return jv_num(-1.0)
         }
         nid := dom_create_element(mut tree, tag)
@@ -2727,6 +2860,7 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
                         key_v := js_vm_arr_get(vm, recv.hid, i)
                         mut j := i - 1
                         while j >= 0 and vm.fuel > 0 {
+                            vm.fuel -= 1
                             cur_v := js_vm_arr_get(vm, recv.hid, j)
                             mut gt := false
                             if cmp_v.tag == 7 {
@@ -2848,7 +2982,8 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
                     subl := str_len(sub); sl := str_len(recv.sval)
                     if subl == 0 { return jv_num(sl as f64) }
                     mut last := -1; mut pos := 0
-                    while pos <= sl - subl {
+                    while pos <= sl - subl and vm.fuel > 0 {
+                        vm.fuel -= 1
                         nx := str_find(recv.sval, sub, pos)
                         if nx < 0 { break }
                         last = nx; pos = nx + 1
@@ -2877,11 +3012,11 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
                         needle := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(args, 0, c1), depth + 1))
                         rep := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(args, c1 + 1, str_len(args)), depth + 1))
                         nl := str_len(needle); sl := str_len(recv.sval)
-                        if nl == 0 { return jv_str(rep + recv.sval) }
+                        if nl == 0 { return jv_str(_jvm_str_concat_cap(rep, recv.sval)) }
                         if str_eq(mname, "replace") {
                             idx := str_find(recv.sval, needle, 0)
                             if idx < 0 { return recv }
-                            return jv_str(str_slice(recv.sval, 0, idx) + rep + str_slice(recv.sval, idx + nl, sl))
+                            return jv_str(_jvm_str_concat_cap(_jvm_str_concat_cap(str_slice(recv.sval, 0, idx), rep), str_slice(recv.sval, idx + nl, sl)))
                         }
                         out := buf_new(if sl * 2 + 32 > 65536 { 65536 } else { sl * 2 + 32 })
                         mut pos := 0; mut reps := 0
@@ -2952,6 +3087,7 @@ fn js_vm_eval_expr(mut vm: JsVm, mut tree: DomTree, raw_in: str, depth: i64 = 0)
                 }
                 if str_eq(mname, "stopPropagation") {
                     js_vm_obj_set(mut vm, recv.hid, "propagationStopped", jv_bool(true))
+                    vm.ev_stopped = true
                     return jv_undef()
                 }
                 fv := js_vm_obj_get(vm, recv.hid, mname)
@@ -3304,8 +3440,8 @@ fn js_vm_exec_block(mut vm: JsVm, mut tree: DomTree, code: str, depth: i64 = 0) 
                 sw_v := js_vm_eval_expr(mut vm, mut tree, str_slice(code, lp + 1, rp), depth + 1)
                 sw_body := str_slice(code, lb + 1, rb)
                 sbn := str_len(sw_body)
-                // Collect top-level case/default clauses: [kind(0=case,1=default), expr_st, expr_en, body_st]
-                clauses := ibuf_new(128)
+                // Collect top-level case/default clauses: 5 ints/clause * max 32 = 160 ints (fixes 26-case OOB crash!)
+                clauses := ibuf_new(160)
                 mut ccnt := 0
                 mut sp := 0
                 mut dep_b := 0; mut in_q := 0
@@ -3381,7 +3517,7 @@ fn js_vm_exec_block(mut vm: JsVm, mut tree: DomTree, code: str, depth: i64 = 0) 
             lb := _jvm_skip_ws_comm(code, p + 3)
             rb := _jvm_find_match(code, lb, 123, 125)
             if rb > lb {
-                _ := js_vm_exec_block(mut vm, mut tree, str_slice(code, lb + 1, rb), depth + 1)
+                if js_vm_exec_block(mut vm, mut tree, str_slice(code, lb + 1, rb), depth + 1) { mutated = true }
                 mut cur := rb + 1
                 nx := _jvm_skip_ws_comm(code, cur)
                 if nx + 5 <= n and str_eq(str_slice(code, nx, nx + 5), "catch") {
@@ -3414,7 +3550,13 @@ fn js_vm_exec_block(mut vm: JsVm, mut tree: DomTree, code: str, depth: i64 = 0) 
         if str_len(stmt) > 0 {
             if js_vm_exec_stmt(mut vm, mut tree, stmt, depth + 1) { mutated = true }
         }
-        p = if st_end < n { st_end + 1 } else { n }
+        if st_end + 1 < n and str_byte(code, st_end) == 47 and str_byte(code, st_end + 1) == 47 {
+            // Advance past trailing `// ...` single-line comment so comment text is NEVER executed!
+            nl_c := str_find_byte(code, 10, st_end + 2)
+            p = if nl_c >= 0 { nl_c + 1 } else { n }
+        } else {
+            p = if st_end < n { st_end + 1 } else { n }
+        }
     }
     return mutated
 }
@@ -3528,6 +3670,13 @@ fn _jvm_assign_lhs(mut vm: JsVm, mut tree: DomTree, lhs: str, rhs: JsVal, is_dec
                 vm.dom_mutated = true
                 return true
             }
+            if str_eq(prop, "id") {
+                ids := jv_to_str(rhs)
+                safe_id := if str_len(ids) > 256 { str_slice(ids, 0, 256) } else { ids }
+                dom_set_attr(mut tree, nid, "id", safe_id)
+                vm.dom_mutated = true
+                return true
+            }
             return false
         }
     }
@@ -3591,13 +3740,14 @@ fn js_vm_exec_stmt(mut vm: JsVm, mut tree: DomTree, raw_stmt: str, depth: i64) -
         return false
     }
 
-    // Timers & `requestAnimationFrame`: `setTimeout(code, ms)`, `setInterval(code, ms)`, `requestAnimationFrame(code)`, `clearTimeout(id)`
+    // Timers & `requestAnimationFrame`: accepts BOTH function callbacks (`fn`/`() => ...`) AND code strings!
     now_ms := (clock_ns() / 1000000) & 0x7FFFFFFFFFFFFFFF
     if str_starts_with(s, "setTimeout(") and str_ends_with(s, ")") {
         args := str_slice(s, 11, n - 1)
         cm := _jvm_split_top_char(args, 44, 0)
         if cm > 0 {
-            cb := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(args, 0, cm), depth + 1))
+            cb_v := js_vm_eval_expr(mut vm, mut tree, str_slice(args, 0, cm), depth + 1)
+            cb := if cb_v.tag == 7 { "__fn__:" + str_from_i64(cb_v.hid) } else { jv_to_str(cb_v) }
             dl := jv_to_num(js_vm_eval_expr(mut vm, mut tree, str_slice(args, cm + 1, str_len(args)), depth + 1)) as i64
             _ := js_vm_schedule_timer(mut vm, 0, dl, now_ms, cb)
         }
@@ -3607,14 +3757,16 @@ fn js_vm_exec_stmt(mut vm: JsVm, mut tree: DomTree, raw_stmt: str, depth: i64) -
         args := str_slice(s, 12, n - 1)
         cm := _jvm_split_top_char(args, 44, 0)
         if cm > 0 {
-            cb := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(args, 0, cm), depth + 1))
+            cb_v := js_vm_eval_expr(mut vm, mut tree, str_slice(args, 0, cm), depth + 1)
+            cb := if cb_v.tag == 7 { "__fn__:" + str_from_i64(cb_v.hid) } else { jv_to_str(cb_v) }
             dl := jv_to_num(js_vm_eval_expr(mut vm, mut tree, str_slice(args, cm + 1, str_len(args)), depth + 1)) as i64
             _ := js_vm_schedule_timer(mut vm, 1, dl, now_ms, cb)
         }
         return false
     }
     if str_starts_with(s, "requestAnimationFrame(") and str_ends_with(s, ")") {
-        cb := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(s, 22, n - 1), depth + 1))
+        cb_v := js_vm_eval_expr(mut vm, mut tree, str_slice(s, 22, n - 1), depth + 1)
+        cb := if cb_v.tag == 7 { "__fn__:" + str_from_i64(cb_v.hid) } else { jv_to_str(cb_v) }
         _ := js_vm_schedule_timer(mut vm, 2, 16, now_ms, cb)
         return false
     }
@@ -3685,12 +3837,14 @@ fn js_vm_exec_stmt(mut vm: JsVm, mut tree: DomTree, raw_stmt: str, depth: i64) -
                 txt := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(a, c1 + 1, str_len(a)), depth + 1))
                 safe_t := if str_len(txt) > 65536 { str_slice(txt, 0, 65536) } else { txt }
                 dom_set_text(mut tree, nid, safe_t)
+                vm.dom_mutated = true
                 return true
             }
             if str_eq(mn, "appendChild") and c1 > 0 {
                 pid := jv_to_num(js_vm_eval_expr(mut vm, mut tree, str_slice(a, 0, c1), depth + 1)) as i64
                 cid := jv_to_num(js_vm_eval_expr(mut vm, mut tree, str_slice(a, c1 + 1, str_len(a)), depth + 1)) as i64
-                return dom_append_child(mut tree, pid, cid)
+                if dom_append_child(mut tree, pid, cid) { vm.dom_mutated = true; return true }
+                return false
             }
             if str_eq(mn, "setAttr") and c1 > 0 {
                 c2 := _jvm_split_top_char(a, 44, c1 + 1)
@@ -3698,7 +3852,7 @@ fn js_vm_exec_stmt(mut vm: JsVm, mut tree: DomTree, raw_stmt: str, depth: i64) -
                     nid := jv_to_num(js_vm_eval_expr(mut vm, mut tree, str_slice(a, 0, c1), depth + 1)) as i64
                     ak := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(a, c1 + 1, c2), depth + 1))
                     av := jv_to_str(js_vm_eval_expr(mut vm, mut tree, str_slice(a, c2 + 1, str_len(a)), depth + 1))
-                    if _jvm_set_dom_attr_safe(mut vm, mut tree, nid, ak, av, false) { return true }
+                    if _jvm_set_dom_attr_safe(mut vm, mut tree, nid, ak, av, false) { vm.dom_mutated = true; return true }
                 }
             }
         }
@@ -3732,7 +3886,7 @@ fn js_vm_exec_stmt(mut vm: JsVm, mut tree: DomTree, raw_stmt: str, depth: i64) -
         lhs := str_trim(str_slice(vsrc, 0, p_pe))
         cur := js_vm_eval_expr(mut vm, mut tree, lhs, depth + 1)
         rv := js_vm_eval_expr(mut vm, mut tree, str_slice(vsrc, p_pe + 2, vn), depth + 1)
-        new_v := if cur.tag == 4 or rv.tag == 4 { jv_str(jv_to_str(cur) + jv_to_str(rv)) } else { jv_num(jv_to_num(cur) + jv_to_num(rv)) }
+        new_v := if cur.tag == 4 or rv.tag == 4 { jv_str(_jvm_str_concat_cap(jv_to_str(cur), jv_to_str(rv))) } else { jv_num(jv_to_num(cur) + jv_to_num(rv)) }
         return _jvm_assign_lhs(mut vm, mut tree, lhs, new_v, false, depth)
     }
     p_me := _jvm_find_op_rtl(vsrc, "-=")
@@ -3760,9 +3914,16 @@ fn js_vm_exec_stmt(mut vm: JsVm, mut tree: DomTree, raw_stmt: str, depth: i64) -
     return did_m
 }
 
-// Builds a standard W3C DOM Event object `{ type, target, currentTarget, value, key, defaultPrevented, propagationStopped }`
+// Builds or reuses a dedicated W3C DOM Event object `{ type, target, currentTarget, value, key, defaultPrevented, propagationStopped }`
+// Reusing a single scratch object at top-level prevents 1,019-click object-arena exhaustion!
 fn _jvm_make_event_obj(mut vm: JsVm, tree: DomTree, target_nid: i64, ev_type: str, extra_val: str, extra_key: str) -> JsVal {
-    oid := js_vm_obj_new(mut vm)
+    mut oid := 0
+    if vm.frame_depth == 0 {
+        if vm.ev_obj_id <= 0 { vm.ev_obj_id = js_vm_obj_new(mut vm) }
+        oid = vm.ev_obj_id
+    } else {
+        oid = js_vm_obj_new(mut vm)
+    }
     js_vm_obj_set(mut vm, oid, "type", jv_str(ev_type))
     js_vm_obj_set(mut vm, oid, "target", jv_el(target_nid))
     js_vm_obj_set(mut vm, oid, "currentTarget", jv_el(target_nid))
@@ -3776,7 +3937,8 @@ fn _jvm_make_event_obj(mut vm: JsVm, tree: DomTree, target_nid: i64, ev_type: st
 
 // Dispatches registered `addEventListener` callbacks (both function refs AND code strings) with W3C `event` object!
 fn js_vm_dispatch_event_node(mut vm: JsVm, mut tree: DomTree, target_nid: i64, elem_id: str, ev_type: str, extra_val: str = "", extra_key: str = "") -> bool {
-    if vm.ev_count <= 0 { return false }
+    if vm.ev_count <= 0 or vm.frame_depth >= 32 { return false }
+    if vm.frame_depth > 0 and vm.fuel <= 0 { return false }
     eh1 := if str_len(elem_id) > 0 { _jvm_hash(elem_id) } else { 0 }
     eh2 := if target_nid >= 0 { _jvm_hash("__nid__" + str_from_i64(target_nid)) } else { 0 }
     th := _jvm_hash(str_to_lower(ev_type))
@@ -3786,7 +3948,13 @@ fn js_vm_dispatch_event_node(mut vm: JsVm, mut tree: DomTree, target_nid: i64, e
         b := i * 4
         h_ev := ibuf_get(vm.ev_meta, b)
         if ((eh1 != 0 and h_ev == eh1) or (eh2 != 0 and h_ev == eh2)) and ibuf_get(vm.ev_meta, b + 1) == th {
-            vm.fuel = 50000
+            // Security (CWE-400): NEVER refill fuel on nested recursive dispatches (blocks `el.click()` infinite DoS!)
+            if vm.frame_depth == 0 {
+                vm.fuel = 50000
+                vm.c2d_dirty = false
+            } else if vm.fuel <= 0 {
+                break
+            }
             vm.has_return = false
             vm.has_throw = false
             vm.has_break = false
@@ -3798,14 +3966,14 @@ fn js_vm_dispatch_event_node(mut vm: JsVm, mut tree: DomTree, target_nid: i64, e
                 fid := parse_i64(str_slice(code, 7, str_len(code))) or -999999
                 if fid >= 0 {
                     _ := js_vm_call_fn(mut vm, mut tree, fid, ev_obj, jv_undef(), jv_undef(), 1, 0)
-                    if vm.dom_mutated { any = true }
+                    if vm.dom_mutated or vm.c2d_dirty { any = true }
                 }
             } else {
                 vm.frame_depth += 1
                 js_vm_set_var(mut vm, "event", ev_obj, true)
                 js_vm_set_var(mut vm, "e", ev_obj, true)
                 js_vm_set_var(mut vm, "this", jv_el(target_nid), true)
-                if js_vm_exec_block(mut vm, mut tree, code, 0) or vm.dom_mutated { any = true }
+                if js_vm_exec_block(mut vm, mut tree, code, 0) or vm.dom_mutated or vm.c2d_dirty { any = true }
                 _jvm_pop_frame(mut vm)
             }
         }
@@ -3822,8 +3990,13 @@ fn js_vm_dispatch_event(mut vm: JsVm, mut tree: DomTree, elem_id: str, ev_type: 
 
 // Executes an inline HTML `onclick` / `onchange` / `oninput` JS handler inside `JsVm` with `event` & `this` bound!
 fn js_vm_exec_inline_handler(mut vm: JsVm, mut tree: DomTree, target_nid: i64, ev_type: str, handler_code: str) -> bool {
-    if str_len(handler_code) == 0 or str_len(handler_code) > 65536 { return false }
-    vm.fuel = 50000
+    if str_len(handler_code) == 0 or str_len(handler_code) > 65536 or vm.frame_depth >= 32 { return false }
+    if vm.frame_depth == 0 {
+        vm.fuel = 50000
+        vm.c2d_dirty = false
+    } else if vm.fuel <= 0 {
+        return false
+    }
     vm.has_return = false
     vm.has_throw = false
     vm.has_break = false
@@ -3834,14 +4007,16 @@ fn js_vm_exec_inline_handler(mut vm: JsVm, mut tree: DomTree, target_nid: i64, e
     js_vm_set_var(mut vm, "event", ev_obj, true)
     js_vm_set_var(mut vm, "e", ev_obj, true)
     js_vm_set_var(mut vm, "this", jv_el(target_nid), true)
-    did := js_vm_exec_block(mut vm, mut tree, handler_code, 0) or vm.dom_mutated
+    did := js_vm_exec_block(mut vm, mut tree, handler_code, 0) or vm.dom_mutated or vm.c2d_dirty
     _jvm_pop_frame(mut vm)
     return did
 }
 
-// Ticks active `setTimeout`, `setInterval`, and `requestAnimationFrame` callbacks!
+// Ticks active `setTimeout`, `setInterval`, and `requestAnimationFrame` callbacks (supports both functions & code strings!)
 fn js_vm_tick_timers(mut vm: JsVm, mut tree: DomTree, now_ms: i64) -> bool {
     mut any := false
+    mut any_dom := false
+    vm.c2d_dirty = false
     mut i := 0
     cnt := vm.timer_count
     while i < cnt {
@@ -3861,11 +4036,23 @@ fn js_vm_tick_timers(mut vm: JsVm, mut tree: DomTree, now_ms: i64) -> bool {
                 vm.has_break = false
                 vm.has_continue = false
                 vm.dom_mutated = false
-                if js_vm_exec_block(mut vm, mut tree, code, 0) or vm.dom_mutated { any = true }
+                if str_starts_with(code, "__fn__:") {
+                    fid := parse_i64(str_slice(code, 7, str_len(code))) or -999999
+                    if fid >= 0 {
+                        _ := js_vm_call_fn(mut vm, mut tree, fid, jv_num(now_ms as f64), jv_undef(), jv_undef(), 1, 0)
+                        if vm.dom_mutated { any_dom = true; any = true }
+                        if vm.c2d_dirty { any = true }
+                    }
+                } else {
+                    ran_m := js_vm_exec_block(mut vm, mut tree, code, 0)
+                    if vm.dom_mutated { any_dom = true; any = true }
+                    else if ran_m or vm.c2d_dirty { any = true }
+                }
             }
         }
         i += 1
     }
+    vm.dom_mutated = any_dom
     return any
 }
 
@@ -3877,6 +4064,7 @@ fn js_vm_run(mut vm: JsVm, mut tree: DomTree, script: str) -> JsVal {
     vm.has_break = false
     vm.has_continue = false
     vm.dom_mutated = false
+    vm.c2d_dirty = false
     vm.throw_msg = ""
     _ := js_vm_exec_block(mut vm, mut tree, script, 0)
     if vm.has_return { return _jvm_read_val(vm, vm.ret_slot) }
