@@ -1,20 +1,27 @@
-# Axon v1.2.3 — WebAssembly 2.0 Studio Demo
+# Axon v1.2.3 — WebAssembly 3.0 Studio
 
-Zero-LLVM, zero-Emscripten, zero-Binaryen interactive showcase compiled 100% directly from pure Axon (`.ax`) to W3C WebAssembly 2.0.
+Zero-LLVM, zero-Emscripten, zero-Binaryen interactive showcase compiled 100% directly from pure Axon (`.ax`) to W3C WebAssembly 3.0.
 
 ## Highlights
-- **Real-Time 3D SDF Raymarcher (`11,196 B` / `10.9 KiB`, `0 imports`)**: 3 presets (Liquid Chrome Metaballs, Cyber Torus Reactor, Infinite Crystal Vault) rendered straight from WASM linear memory via zero-copy `Uint8ClampedArray`.
-- **65,536-Particle Interactive N-Body Galaxy**: SoA `f32` physics + 64-bit SWAR trail fade (`2 px / i64 op`) + HDR velocity splat, 1 `putImageData` call per frame.
-- **Live In-Browser SIMD128 (`0xFD`) Arena**: Races `axon_studio.wasm` (`0xFD` SIMD128) vs `axon_studio_scalar.wasm` (`--simd=scalar`) vs JavaScript JIT on 5 real workloads (`2x8` GEMM `f32`, LLM Dot `f32`, `32B/iter` Byte Sum, 8-wide Elementwise `f32`, `f64x2` Dot).
-- **W3C WebAssembly Threads (`2,589 B` / `2.53 KiB`, `0xFE` Atomics + `SharedArrayBuffer`)**: Multi-core lock-free work-stealing Mandelbrot renderer + atomic contention & spinlock slab stress test (enabled on GitHub Pages automatically via `coi-sw.js` COOP/COEP Service Worker).
-- **Live W3C Binary X-Ray & Source Viewer**: Parses the live loaded `.wasm` bytes in-browser (section map, `0xFD`/`0xFE` opcode histogram, imports/exports, downloadable `.wasm`/`.mjs`/`.d.ts`).
+- **Relativistic Black Hole & 3D SDF Raymarcher (`20,714 B` / `20.2 KB`, `0 imports`, `0 WebGL`)**: Real-time Schwarzschild null-geodesic gravitational lensing (`Gargantua Black Hole` with Doppler-beamed accretion plasma & Einstein rings) + 3 SDF presets (Liquid Chrome Metaballs, Cyber Torus Reactor, Infinite Crystal Vault), rendered zero-copy from WASM linear memory.
+- **Interactive Physics Lab (Navier-Stokes Neon Ink Fluid + 65,536-Particle Galaxy)**: Incompressible 2D Navier-Stokes solver (`200×112` grid with vorticity confinement, 10-pass Gauss-Seidel pressure projection & semi-Lagrangian bilinear advection) + 65K SoA particle galaxy with 64-bit SWAR trail fade (`2 px / i64 op`), both inside the same `20.2 KB` binary.
+- **Live WebAssembly 3.0 Arena (`0xFD` Relaxed SIMD + `0x12` Tail Calls)**: Live hardware feature probe (`detectWasmFeatures()`), **1,000,000-deep Tail-Call Showdown** (`0x12 return_call` O(1) stack vs live caught JS `RangeError` stack overflow), and 7 CPU benchmark races leading with `i32x4.relaxed_dot_i8x16_i7x16_add_s` (`11–13×` speedup) and `f64x2.relaxed_madd` GEMM (`3×+` speedup).
+- **Self-Hosted In-Browser Compiler (`axc.wasm` v1.2.3, `773 KB`)**: Edit pure Axon code inside the browser and compile live in milliseconds to WebAssembly 3.0 (`-O3` Relaxed SIMD + Tail Calls), WebAssembly 2.0 (`-O2`), W3C Component Model `.wit`, and WebGPU `.wgsl` — including live 60 FPS procedural shader execution, formal SMT `@verified` checks, and 1-click `.wasm`/`.wit` downloads.
+- **W3C WebAssembly Threads (`2,583 B` / `2.52 KB`, `0xFE` Atomics + `SharedArrayBuffer`)**: Multi-core lock-free work-stealing Mandelbrot renderer + atomic contention & spinlock slab stress test (enabled on GitHub Pages automatically via `coi-sw.js`).
+- **Live W3C Binary X-Ray & WIT Contract Viewer**: Decodes all 5 loaded `.wasm` binaries live (`axon_studio.wasm`, `-Os`, `scalar`, `axon_threads.wasm`, `axc.wasm`) with color-coded Relaxed SIMD, Tail Call, Atomic, and SIMD128 tags plus `.wit` / `.d.ts` inspection.
 
 ## Local Preview (with COOP/COEP for Real Multi-Core `SharedArrayBuffer`)
 ```powershell
-node -e "const h=require('http'),f=require('fs'),p=require('path'),m={'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.wasm':'application/wasm','.ax':'text/plain','.ts':'text/plain'};h.createServer((q,s)=>{const u=p.join('docs/wasm-demo',q.url==='/'?'index.html':q.url.split('?')[0]);if(!f.existsSync(u)){s.writeHead(404);return s.end();}s.writeHead(200,{'Content-Type':m[p.extname(u)]||'application/octet-stream','Cross-Origin-Opener-Policy':'same-origin','Cross-Origin-Embedder-Policy':'credentialless'});f.createReadStream(u).pipe(s);}).listen(4173,()=>console.log('http://localhost:4173'));"
+node docs/wasm-demo/serve.mjs
+# Open http://127.0.0.1:4173/
+```
+
+## Rebuild All Artifacts Directly with Axon
+```powershell
+powershell -ExecutionPolicy Bypass -File docs/wasm-demo/build.ps1
 ```
 
 ## Deploy to GitHub Pages
-1. Push to `master` (includes `.github/workflows/deploy-wasm-demo.yml` and prebuilt `docs/wasm-demo/dist/*.wasm`).
+1. Merge `feat/wasm-3.0-upgrade` into `master` (includes `.github/workflows/deploy-wasm-demo.yml` and prebuilt `docs/wasm-demo/dist/*`).
 2. In GitHub repo **Settings -> Pages -> Build and deployment -> Source**, select **GitHub Actions**.
 3. Live URL: `https://khangdz82.github.io/Axon/`
