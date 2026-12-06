@@ -10,8 +10,10 @@ use std::css
 
 // Layout box per node: [x, y, w, h] (4 integers per node)
 struct LayoutTree {
-    boxes: IntBuf     // node_idx * 4 -> [x, y, w, h]
-    ord_buf: IntBuf   // Re-entrant scratch stack for CSS `order`/reverse children (ZERO per-container alloc!)
+    boxes: IntBuf      // node_idx * 4 -> [x, y, w, h]
+    content_wh: IntBuf // node_idx -> (content_w << 32) | (content_h & 0xFFFFFFFF) for O(1) scroll content bounds!
+    ord_buf: IntBuf    // Re-entrant scratch stack for CSS `order`/reverse children (ZERO per-container alloc!)
+    meta: IntBuf       // [0]: remaining secondary flex-relayout budget (blocks O(2^D) nested-flex DoS!)
     count: i64
     cap: i64
 }
@@ -20,15 +22,21 @@ fn layout_tree_new(cap_nodes: i64) -> LayoutTree {
     mut c := if cap_nodes < 16 { 16 } else { cap_nodes }
     total_slots := c * 4
     mut b := ibuf_new(total_slots + 16)
+    mut cwh := ibuf_new(c + 4)
     unsafe {
         bp := b as i64
         mem_set(bp + 16, 0, total_slots * 8)
         ptr_write_i64(bp, 0, total_slots)
+        cp := cwh as i64
+        mem_set(cp + 16, 0, c * 8)
+        ptr_write_i64(cp, 0, c)
     }
     mut ord_cap := c * 2
     if ord_cap < 32 { ord_cap = 32 }
-    if ord_cap > 1024 { ord_cap = 1024 }
-    return LayoutTree(boxes = b, ord_buf = ibuf_new(ord_cap), count = cap_nodes, cap = c)
+    if ord_cap > 4096 { ord_cap = 4096 }
+    mut m := ibuf_new(4)
+    ibuf_push(m, c * 2 + 64)
+    return LayoutTree(boxes = b, content_wh = cwh, ord_buf = ibuf_new(ord_cap), meta = m, count = cap_nodes, cap = c)
 }
 
 fn layout_tree_reset(mut lt: LayoutTree, needed_nodes: i64) {
@@ -37,17 +45,23 @@ fn layout_tree_reset(mut lt: LayoutTree, needed_nodes: i64) {
         if nc < needed_nodes + 16 { nc = needed_nodes + 16 }
         total := nc * 4
         mut nb := ibuf_new(total + 16)
+        mut ncwh := ibuf_new(nc + 4)
         unsafe {
             np := nb as i64
             mem_set(np + 16, 0, total * 8)
             ptr_write_i64(np, 0, total)
+            cp := ncwh as i64
+            mem_set(cp + 16, 0, nc * 8)
+            ptr_write_i64(cp, 0, nc)
         }
         buf_free(move lt.boxes)
+        buf_free(move lt.content_wh)
         lt.boxes = nb
+        lt.content_wh = ncwh
         lt.cap = nc
         mut want_ord := nc * 2
         if want_ord < 32 { want_ord = 32 }
-        if want_ord > 1024 { want_ord = 1024 }
+        if want_ord > 4096 { want_ord = 4096 }
         if unsafe { ptr_read_i64(lt.ord_buf as i64, 1) } < want_ord {
             buf_free(move lt.ord_buf)
             lt.ord_buf = ibuf_new(want_ord)
@@ -55,10 +69,44 @@ fn layout_tree_reset(mut lt: LayoutTree, needed_nodes: i64) {
     } else if needed_nodes > 0 {
         unsafe {
             mem_set((lt.boxes as i64) + 16, 0, needed_nodes * 32)
+            mem_set((lt.content_wh as i64) + 16, 0, needed_nodes * 8)
         }
     }
     if ibuf_len(lt.ord_buf) > 0 { buf_truncate(lt.ord_buf, 0) }
+    if ibuf_len(lt.meta) > 0 { ibuf_set(lt.meta, 0, needed_nodes * 2 + 64) }
     lt.count = needed_nodes
+}
+
+@inline
+fn layout_set_content_wh(lt: LayoutTree, node_idx: i64, cw_in: i64, ch_in: i64) {
+    if node_idx < 0 or node_idx >= lt.count { return }
+    mut cw := cw_in; mut ch := ch_in
+    if cw < 0 { cw = 0 } else if cw > 1000000 { cw = 1000000 }
+    if ch < 0 { ch = 0 } else if ch > 1000000 { ch = 1000000 }
+    unsafe { ptr_write_i64((lt.content_wh as i64) + 16, node_idx, (cw << 32) | (ch & 0xFFFFFFFF)) }
+}
+
+@inline
+fn layout_get_content_w(lt: LayoutTree, node_idx: i64) -> i64 {
+    if node_idx < 0 or node_idx >= lt.count { return 0 }
+    return unsafe { ptr_read_i64((lt.content_wh as i64) + 16, node_idx) >> 32 }
+}
+
+@inline
+fn layout_get_content_h(lt: LayoutTree, node_idx: i64) -> i64 {
+    if node_idx < 0 or node_idx >= lt.count { return 0 }
+    return unsafe { ptr_read_i64((lt.content_wh as i64) + 16, node_idx) & 0xFFFFFFFF }
+}
+
+@inline
+fn _layout_resolve_pct_h(v: i64, ref_h: i64) -> i64 {
+    if v <= -1000 {
+        mut pct := 0 - (v + 1000)
+        if pct > 1000 { pct = 1000 }
+        if pct > 0 and ref_h > 0 { return (ref_h * pct) / 100 }
+        return 0
+    }
+    return v
 }
 
 @inline
@@ -100,11 +148,13 @@ fn layout_set_box(lt: LayoutTree, node_idx: i64, x: i64, y: i64, w: i64, h: i64)
 
 fn layout_tree_free(move lt: LayoutTree) {
     buf_free(move lt.boxes)
+    buf_free(move lt.content_wh)
     buf_free(move lt.ord_buf)
+    buf_free(move lt.meta)
 }
 
 fn layout_shift_subtree(tree: DomTree, lt: LayoutTree, node_idx: i64, dx: i64, dy: i64, depth: i64 = 0) {
-    if depth >= 64 or node_idx < 0 or node_idx >= lt.count { return }
+    if depth >= 128 or node_idx < 0 or node_idx >= lt.count { return }
     if dx == 0 and dy == 0 { return }
     base := node_idx * 4
     ibuf_set(lt.boxes, base, ibuf_get(lt.boxes, base) + dx)
@@ -302,7 +352,8 @@ fn layout_count_text_lines(text: str, font_size: i64, max_w: i64, no_wrap: bool 
     if lim < 40 { lim = 40 }
     mut fz := font_size
     if fz <= 0 { fz = 14 }
-    lim_units := (lim * 100) / fz
+    // DirectWrite Segoe UI averages ~6-8% wider than nominal heuristic units; reserve 8% wrap headroom to prevent last-line clipping!
+    lim_units := (lim * 92) / fz
     mut lines := 1
     mut line_u := 0
     mut word_u := 0
@@ -347,17 +398,56 @@ fn layout_count_text_lines(text: str, font_size: i64, max_w: i64, no_wrap: bool 
     return lines
 }
 
-// Estimates total width of an inline node including its <span>/<strong> inline children
+// Estimates intrinsic single-row content width of an inline / inline-flex node across ALL visible in-flow children
+// (counts explicit-width icons/dots, bold/mono text, child padding/border/margin, and parent flex gap!)
 fn layout_estimate_inline_tree_w_cached(tree: DomTree, sheet: Stylesheet, scache: StyleCache, node_idx: i64, font_size: i64 = 14) -> i64 {
-    mut w := layout_estimate_text_width(dom_get_text(tree, node_idx), font_size)
+    p_st := if scache.valid and node_idx >= 0 and node_idx < scache.count { style_cache_read(scache, node_idx) } else { style_default() }
+    efz := if p_st.font_size > 0 { p_st.font_size } else { font_size }
+    mut w := layout_estimate_text_width_styled(dom_get_text(tree, node_idx), efz, p_st.font_mono, p_st.font_weight, p_st.letter_spacing)
+    p_gap := if p_st.gap_x >= 0 { p_st.gap_x } else if p_st.gap > 0 { p_st.gap } else { 0 }
+    mut vis_c := 0
     mut ch := dom_first_child(tree, node_idx)
-    mut pstyle := style_default()
-    pstyle.font_size = font_size
     while ch >= 0 {
-        cs := if scache.valid { style_cache_read(scache, ch) } else { css_compute_node_style_inherited(tree, ch, sheet, pstyle, true, false, false, false) }
-        if cs.display == 2 {
-            cfz := if cs.font_size > 0 { cs.font_size } else { font_size }
-            w += layout_estimate_text_width(dom_get_text(tree, ch), cfz) + cs.padding_x + 6
+        cs := if scache.valid and ch < scache.count { style_cache_read(scache, ch) } else { css_compute_node_style_inherited(tree, ch, sheet, p_st, true, false, false, false) }
+        if cs.display != 3 and _layout_is_in_flow(cs.position) {
+            if vis_c > 0 { w += p_gap }
+            mut cw := 0
+            if cs.width > 0 {
+                cw = cs.width
+            } else {
+                cfz := if cs.font_size > 0 { cs.font_size } else { efz }
+                ct := dom_get_text(tree, ch)
+                if str_len(ct) > 0 {
+                    cw = layout_estimate_text_width_styled(ct, cfz, cs.font_mono, cs.font_weight, cs.letter_spacing) + cs.padding_x + cs.border_width * 2 + 8
+                } else if dom_first_child(tree, ch) >= 0 {
+                    // 1-level nested inline/inline-flex child (e.g., tooltip -> badge, button -> icon + label)
+                    mut gc := dom_first_child(tree, ch)
+                    mut gw := 0
+                    mut gvis := 0
+                    c_gap := if cs.gap_x >= 0 { cs.gap_x } else if cs.gap > 0 { cs.gap } else { 0 }
+                    while gc >= 0 {
+                        gs := if scache.valid and gc < scache.count { style_cache_read(scache, gc) } else { css_compute_node_style_inherited(tree, gc, sheet, cs, true, false, false, false) }
+                        if gs.display != 3 and _layout_is_in_flow(gs.position) {
+                            if gvis > 0 { gw += c_gap }
+                            if gs.width > 0 {
+                                gw += gs.width + gs.margin_x
+                            } else {
+                                gfz := if gs.font_size > 0 { gs.font_size } else { cfz }
+                                gt := dom_get_text(tree, gc)
+                                if str_len(gt) > 0 {
+                                    gw += layout_estimate_text_width_styled(gt, gfz, gs.font_mono, gs.font_weight, gs.letter_spacing) + gs.padding_x + gs.border_width * 2 + gs.margin_x + 8
+                                }
+                            }
+                            gvis += 1
+                        }
+                        gc = dom_next_sibling(tree, gc)
+                    }
+                    cw = gw + cs.padding_x + cs.border_width * 2
+                }
+            }
+            if cs.min_width > 0 and cw < cs.min_width { cw = cs.min_width }
+            w += cw + cs.margin_x
+            vis_c += 1
         }
         ch = dom_next_sibling(tree, ch)
     }
@@ -417,7 +507,7 @@ fn _layout_grid_track_w(style: ComputedStyle, content_w: i64, gap_col: i64, cols
 }
 
 fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: StyleCache, lt: LayoutTree, node_idx: i64, style: ComputedStyle, avail_x: i64, avail_y: i64, avail_w: i64, avail_h: i64, depth: i64 = 0, vp_w: i64 = 0, vp_h: i64 = 0) {
-    if depth >= 64 or node_idx < 0 or node_idx >= tree.count { return }
+    if depth >= 128 or node_idx < 0 or node_idx >= tree.count { return }
     if dom_node_type(tree, node_idx) == 0 or style.display == 3 { // detached or display: none
         layout_set_box(lt, node_idx, 0, 0, 0, 0)
         return
@@ -452,7 +542,16 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
 
     mut box_w := style.width
     mut box_h := style.height
-    if is_checkbox or is_radio {
+    if is_checkbox {
+        is_sw := str_eq(dom_get_attr(tree, node_idx, "data-switch"), "1") or str_eq(dom_get_attr(tree, node_idx, "role"), "switch")
+        if is_sw {
+            if box_w < 0 { box_w = 40 }
+            if box_h < 0 { box_h = 22 }
+        } else {
+            if box_w < 0 { box_w = 18 }
+            if box_h < 0 { box_h = 18 }
+        }
+    } else if is_radio {
         if box_w < 0 { box_w = 18 }
         if box_h < 0 { box_h = 18 }
     } else if is_range {
@@ -522,7 +621,11 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
             efz := if style.font_size > 0 { style.font_size } else { 14 }
             mut sample_t := dom_get_text(tree, node_idx)
             if str_len(sample_t) == 0 { sample_t = dom_get_placeholder(tree, node_idx) }
-            tlen_w := layout_estimate_text_width_styled(sample_t, efz, style.font_mono, style.font_weight, style.letter_spacing) + pad_w + 16
+            mut tlen_w := layout_estimate_text_width_styled(sample_t, efz, style.font_mono, style.font_weight, style.letter_spacing) + pad_w + style.border_width * 2 + 16
+            if str_len(sample_t) == 0 and dom_first_child(tree, node_idx) >= 0 {
+                ch_w := layout_estimate_inline_tree_w_cached(tree, sheet, scache, node_idx, efz) + pad_w + style.border_width * 2 + 12
+                if ch_w > tlen_w { tlen_w = ch_w }
+            }
             box_w = if tlen_w < avail_w - style.margin_x { tlen_w } else { avail_w - style.margin_x }
         } else if box_w <= -1000 {
             pct := 0 - box_w - 1000
@@ -575,8 +678,10 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
         if inner_w < 60 { inner_w = 60 }
         is_single_ctl := style.display == 2 or style.white_space == 1 or is_btn_n or is_inp_n
         mut n_lines := if is_single_ctl { 1 } else { layout_count_text_lines(txt, efz, inner_w, style.white_space == 2) }
-        mut min_th := txt_line_h * n_lines + pad_h
-        if is_btn_n or is_inp_n or is_h1_n {
+        mut min_th := txt_line_h * n_lines + pad_h + (if n_lines > 1 { 4 } else { 0 })
+        if is_btn_n or is_inp_n {
+            if min_th < 32 { min_th = 32 }
+        } else if is_h1_n {
             if min_th < 34 + pad_h { min_th = 34 + pad_h }
         } else if is_ta_n {
             if min_th < 64 + pad_h { min_th = 64 + pad_h }
@@ -647,25 +752,34 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                     row_start_node = cur_g
                 }
 
-                // Exact x offset & spanned width across heterogeneous px/fr tracks!
+                // Exact x offset & spanned width across heterogeneous px/fr tracks (precomputed O(1) for uniform grids!)
                 mut cx := content_x
-                mut ci_k := 0
-                while ci_k < col_i {
-                    cx += _layout_grid_track_w(style, content_w, gap_col, cols, ci_k) + gap_col
-                    ci_k += 1
-                }
                 mut span_w := 0
-                mut sp_k := 0
-                while sp_k < span {
-                    span_w += _layout_grid_track_w(style, content_w, gap_col, cols, col_i + sp_k)
-                    if sp_k + 1 < span { span_w += gap_col }
-                    sp_k += 1
+                if style.grid_t0 == 0 and style.grid_t1 == 0 and style.grid_t2 == 0 and style.grid_t3 == 0 {
+                    mut col_u := (content_w - gap_col * (cols - 1)) / cols
+                    if col_u < 1 { col_u = 1 }
+                    cx = content_x + col_i * (col_u + gap_col)
+                    span_w = col_u * span + gap_col * (span - 1)
+                } else {
+                    mut ci_k := 0
+                    while ci_k < col_i {
+                        cx += _layout_grid_track_w(style, content_w, gap_col, cols, ci_k) + gap_col
+                        ci_k += 1
+                    }
+                    mut sp_k := 0
+                    while sp_k < span {
+                        span_w += _layout_grid_track_w(style, content_w, gap_col, cols, col_i + sp_k)
+                        if sp_k + 1 < span { span_w += gap_col }
+                        sp_k += 1
+                    }
                 }
                 layout_solve_node_styled_cached(tree, sheet, scache, lt, cur_g, gs, cx, cur_y, span_w, avail_h, depth + 1, eff_vp_w, eff_vp_h)
                 if gs.row_span > 1 {
                     cur_gh := layout_get_h(lt, cur_g)
                     if cur_gh > 0 {
-                        layout_set_box(lt, cur_g, layout_get_x(lt, cur_g), layout_get_y(lt, cur_g), layout_get_w(lt, cur_g), cur_gh * gs.row_span + gap_row * (gs.row_span - 1))
+                        mut sp_h := cur_gh * gs.row_span + gap_row * (gs.row_span - 1)
+                        if sp_h > 1000000 { sp_h = 1000000 }
+                        layout_set_box(lt, cur_g, layout_get_x(lt, cur_g), layout_get_y(lt, cur_g), layout_get_w(lt, cur_g), sp_h)
                     }
                 }
                 gh := layout_get_h(lt, cur_g) + gs.margin_y
@@ -689,15 +803,22 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                 }
                 cur_g = nxt_g
             }
+            grid_content_h := (cur_y - content_y) + pad_h
             if box_h < 0 {
-                box_h = (cur_y - content_y) + pad_h
+                box_h = grid_content_h
                 if box_h < 32 + pad_h { box_h = 32 + pad_h }
             }
+            eff_g_min_h := _layout_resolve_pct_h(style.min_height, eff_vp_h)
+            eff_g_max_h := _layout_resolve_pct_h(style.max_height, eff_vp_h)
+            if eff_g_min_h > 0 and box_h < eff_g_min_h { box_h = eff_g_min_h }
+            if eff_g_max_h > 0 and box_h > eff_g_max_h { box_h = eff_g_max_h }
             layout_set_box(lt, node_idx, pos_x, pos_y, box_w, box_h)
+            layout_set_content_wh(lt, node_idx, box_w, grid_content_h)
             if not has_pos_child { return }
         } else if style.display == 5 {
             // REAL W3C HTML `<table>` LAYOUT (`thead`/`tbody`/`tfoot` -> `tr` -> `th`/`td` + `colspan`!)
-            rows := ibuf_new(64)
+            // Fixed CWE-787 OOB crash: match rows buffer capacity (512) to loop cap `r_cnt < 512`!
+            rows := ibuf_new(512)
             mut r_cnt := 0
             mut sec := fc
             while sec >= 0 and r_cnt < 512 {
@@ -821,6 +942,7 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                             cx_c := ibuf_get(col_x, col_idx)
                             mut cell_st := tds
                             cell_st.width = span_w
+                            cell_st.box_sizing = 0
                             layout_solve_node_styled_cached(tree, sheet, scache, lt, td, cell_st, cx_c, cur_ty, span_w, avail_h, depth + 1, eff_vp_w, eff_vp_h)
                             ch_c := layout_get_h(lt, td)
                             if ch_c > row_h { row_h = ch_c }
@@ -867,13 +989,21 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
             buf_free(move col_x)
             buf_free(move col_w)
             buf_free(move rows)
-            if box_h < 0 { box_h = (cur_ty - content_y) + pad_h }
+            table_nat_h := (cur_ty - content_y) + pad_h
+            if box_h < 0 { box_h = table_nat_h }
+            eff_t_min_h := _layout_resolve_pct_h(style.min_height, eff_vp_h)
+            eff_t_max_h := _layout_resolve_pct_h(style.max_height, eff_vp_h)
+            if eff_t_min_h > 0 and box_h < eff_t_min_h { box_h = eff_t_min_h }
+            if eff_t_max_h > 0 and box_h > eff_t_max_h { box_h = eff_t_max_h }
+            table_nat_w := if table_inner_w + pad_w > box_w { table_inner_w + pad_w } else { box_w }
             layout_set_box(lt, node_idx, pos_x, pos_y, box_w, box_h)
+            layout_set_content_wh(lt, node_idx, table_nat_w, table_nat_h)
             if not has_pos_child { return }
         } else {
             // Block containers, rich inline-flow with `<br>`, and Flex (row / column / row-reverse / column-reverse + `order`)!
+            // W3C CSS Flexbox §4: Flex containers (`display == 1`) NEVER fall into horizontal inline-flow; direct children are flex items!
             first_c_style := (if scache.valid { style_cache_read(scache, fc) } else { css_compute_node_style_inherited(tree, fc, sheet, style, true, false, false, false) })
-            mut has_inline_flow := first_c_style.display == 2
+            mut has_inline_flow := style.display == 0 and first_c_style.display == 2
             if style.display == 0 {
                 // Rich inline flow: active when block has inline/text/<br> children and NO block/flex/grid/table children
                 mut found_inl := has_inline_flow
@@ -962,6 +1092,13 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                             fixed_row_w += rs.margin_x
                         } else if rs.width == -2 {
                             flex_grow_count += 1
+                        } else if rs.width == -3 {
+                            rfz := if rs.font_size > 0 { rs.font_size } else { 14 }
+                            mut est_fit := layout_estimate_inline_tree_w_cached(tree, sheet, scache, rc, rfz) + rs.padding_x + rs.border_width * 2 + 12
+                            if rs.min_width > 0 and est_fit < rs.min_width { est_fit = rs.min_width }
+                            if rs.max_width > 0 and est_fit > rs.max_width { est_fit = rs.max_width }
+                            if est_fit > content_w { est_fit = content_w }
+                            fixed_row_w += est_fit + rs.margin_x
                         } else if rs.width > 0 {
                             fixed_row_w += rs.width + rs.margin_x
                         } else if rs.display != 2 and dom_first_child(tree, rc) >= 0 {
@@ -1067,7 +1204,9 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                 } else if cw < 0 {
                     if not is_col {
                         if c_style.display == 2 {
-                            cw = layout_estimate_text_width_styled(c_txt, c_fz, c_style.font_mono, c_style.font_weight, c_style.letter_spacing) + c_style.padding_x + 8
+                            cw = layout_estimate_text_width_styled(c_txt, c_fz, c_style.font_mono, c_style.font_weight, c_style.letter_spacing) + c_style.padding_x + c_style.border_width * 2 + 10
+                        } else if cw == -3 {
+                            cw = layout_estimate_inline_tree_w_cached(tree, sheet, scache, cur_child, c_fz) + c_style.padding_x + c_style.border_width * 2 + 12
                         } else if cw == -2 and not style.flex_wrap {
                             cw = flex_each_w - c_style.margin_x
                             if cw < 0 { cw = 0 }
@@ -1109,7 +1248,8 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                         if c_lh < min_clh { c_lh = min_clh }
                     }
                     if str_eq_ignore_case(c_tag, "button") or str_eq_ignore_case(c_tag, "input") {
-                        ch = (if c_lh > 24 { c_lh } else { 24 }) + c_style.padding_y + 8
+                        ch = c_lh + c_style.padding_y
+                        if ch < 32 { ch = 32 }
                     } else if str_eq_ignore_case(c_tag, "textarea") {
                         ch = (if c_lh * 3 > 64 { c_lh * 3 } else { 64 }) + c_style.padding_y
                     } else if str_eq_ignore_case(c_tag, "h1") {
@@ -1126,10 +1266,12 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                         mut c_inner_w := cw - c_style.padding_x
                         if c_inner_w < 60 { c_inner_w = 60 }
                         clines := layout_count_text_lines(c_txt, c_fz, c_inner_w, c_style.white_space == 2)
-                        ch = c_lh * clines + c_style.padding_y
+                        ch = c_lh * clines + c_style.padding_y + (if clines > 1 { 4 } else { 0 })
                     }
-                    if c_style.min_height > 0 and ch < c_style.min_height { ch = c_style.min_height }
-                    if c_style.max_height > 0 and ch > c_style.max_height { ch = c_style.max_height }
+                    c_min_h := _layout_resolve_pct_h(c_style.min_height, avail_h)
+                    c_max_h := _layout_resolve_pct_h(c_style.max_height, avail_h)
+                    if c_min_h > 0 and ch < c_min_h { ch = c_min_h }
+                    if c_max_h > 0 and ch > c_max_h { ch = c_max_h }
                 } else if not is_col and style.display == 1 and style.align_items == 0 and box_h > 0 and ch < 0 and not style.flex_wrap {
                     ch = box_h - pad_h - c_style.margin_y
                     if ch < 0 { ch = 0 }
@@ -1168,6 +1310,7 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                     stretch_h := box_h - pad_h - c_style.margin_y
                     if stretch_h > 0 {
                         c_style_pass.height = stretch_h
+                        c_style_pass.box_sizing = 0
                     }
                 }
                 layout_solve_node_styled_cached(tree, sheet, scache, lt, cur_child, c_style_pass, cursor_x, cursor_y, child_avail_w, child_avail_h, depth + 1, eff_vp_w, eff_vp_h)
@@ -1197,6 +1340,21 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                 vis_count += 1
                 ord_iter += 1
                 cur_child = if use_ord { (if ord_iter < ord_cnt { ibuf_get(lt.ord_buf, ord_base + ord_iter * 2) } else { -1 }) } else { dom_next_sibling(tree, cur_child) }
+            }
+
+            // Fit-content (`inline-flex` / `w-fit`, `style.width == -3`): snap `box_w` to exact measured children width
+            // before horizontal flex-shrink runs so chips/buttons/badges NEVER clip their own text!
+            if style.width == -3 and not is_col and not do_wrap and vis_count > 0 {
+                mut fit_w := total_main + pad_w + style.border_width * 2
+                max_fit := avail_w - style.margin_x
+                if eff_min_w > 0 and fit_w < eff_min_w { fit_w = eff_min_w }
+                if eff_max_w > 0 and fit_w > eff_max_w { fit_w = eff_max_w }
+                if max_fit > 0 and fit_w > max_fit { fit_w = max_fit }
+                if fit_w > box_w {
+                    box_w = fit_w
+                    content_w = box_w - pad_w
+                    if content_w < 0 { content_w = 0 }
+                }
             }
 
             // Horizontal `flex-shrink` overflow protection: keeps non-wrapping flex rows inside `content_w`!
@@ -1236,7 +1394,8 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                                         cur_x := layout_get_x(lt, hsc)
                                         cur_y := layout_get_y(lt, hsc)
                                         cur_h := layout_get_h(lt, hsc)
-                                        if dom_first_child(tree, hsc) >= 0 and depth < 12 {
+                                        if dom_first_child(tree, hsc) >= 0 and depth < 12 and ibuf_get(lt.meta, 0) > 0 {
+                                            ibuf_set(lt.meta, 0, ibuf_get(lt.meta, 0) - 1)
                                             mut hs_fix := hs
                                             hs_fix.width = nw
                                             hs_fix.box_sizing = 0
@@ -1280,7 +1439,8 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                     }
                     if total_grow > 0 {
                         mut cum_dy := 0
-                        gc = fc
+                        mut vg_ord_i := 0
+                        gc = if use_ord { (if ord_cnt > 0 { ibuf_get(lt.ord_buf, ord_base) } else { -1 }) } else { fc }
                         while gc >= 0 {
                             gs := (if scache.valid { style_cache_read(scache, gc) } else { css_compute_node_style_inherited(tree, gc, sheet, style, true, false, false, false) })
                             if gs.display != 3 and _layout_is_in_flow(gs.position) {
@@ -1295,9 +1455,11 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                                     cur_y := layout_get_y(lt, gc)
                                     cur_w := layout_get_w(lt, gc)
                                     new_h := layout_get_h(lt, gc) + add_h
-                                    if dom_first_child(tree, gc) >= 0 and depth < 12 {
+                                    if dom_first_child(tree, gc) >= 0 and depth < 12 and ibuf_get(lt.meta, 0) > 0 {
+                                        ibuf_set(lt.meta, 0, ibuf_get(lt.meta, 0) - 1)
                                         mut gs_fix := gs
                                         gs_fix.height = new_h
+                                        gs_fix.box_sizing = 0
                                         layout_solve_node_styled_cached(tree, sheet, scache, lt, gc, gs_fix, cur_x - style_mar_left(gs), cur_y - style_mar_top(gs), cur_w + gs.margin_x, new_h + gs.margin_y, depth + 1, eff_vp_w, eff_vp_h)
                                     } else {
                                         layout_set_box(lt, gc, cur_x, cur_y, cur_w, new_h)
@@ -1305,7 +1467,8 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                                     cum_dy += add_h
                                 }
                             }
-                            gc = dom_next_sibling(tree, gc)
+                            vg_ord_i += 1
+                            gc = if use_ord { (if vg_ord_i < ord_cnt { ibuf_get(lt.ord_buf, ord_base + vg_ord_i * 2) } else { -1 }) } else { dom_next_sibling(tree, gc) }
                         }
                         total_main = col_content_h
                     }
@@ -1328,7 +1491,8 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                     if shrink_cnt > 0 {
                         mut need_cut := 0 - extra_v
                         mut cum_dy := 0
-                        sc = fc
+                        mut vs_ord_i := 0
+                        sc = if use_ord { (if ord_cnt > 0 { ibuf_get(lt.ord_buf, ord_base) } else { -1 }) } else { fc }
                         while sc >= 0 {
                             ss := (if scache.valid { style_cache_read(scache, sc) } else { css_compute_node_style_inherited(tree, sc, sheet, style, true, false, false, false) })
                             if ss.display != 3 and _layout_is_in_flow(ss.position) {
@@ -1337,17 +1501,20 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                                 }
                                 if ss.flex_shrink != 0 and (ss.flex_grow > 0 or ss.overflow_scroll) and need_cut > 0 {
                                     cur_h := layout_get_h(lt, sc)
-                                    min_keep := if ss.min_height > 0 { ss.min_height } else { 40 }
+                                    ss_min_h := _layout_resolve_pct_h(ss.min_height, if col_content_h > 0 { col_content_h } else { eff_vp_h })
+                                    min_keep := if ss_min_h > 0 { ss_min_h } else { 40 }
                                     mut cut := need_cut / shrink_cnt
                                     if cut <= 0 { cut = need_cut }
                                     if cur_h - cut < min_keep { cut = cur_h - min_keep }
                                     if cut > 0 {
                                         new_h := cur_h - cut
-                                        if ss.overflow_scroll or dom_first_child(tree, sc) < 0 or depth >= 12 {
+                                        if ss.overflow_scroll or dom_first_child(tree, sc) < 0 or depth >= 12 or ibuf_get(lt.meta, 0) <= 0 {
                                             layout_set_box(lt, sc, layout_get_x(lt, sc), layout_get_y(lt, sc), layout_get_w(lt, sc), new_h)
                                         } else {
+                                            ibuf_set(lt.meta, 0, ibuf_get(lt.meta, 0) - 1)
                                             mut ss_fix := ss
                                             ss_fix.height = new_h
+                                            ss_fix.box_sizing = 0
                                             layout_solve_node_styled_cached(tree, sheet, scache, lt, sc, ss_fix, layout_get_x(lt, sc) - style_mar_left(ss), layout_get_y(lt, sc) - style_mar_top(ss), layout_get_w(lt, sc) + ss.margin_x, new_h + ss.margin_y, depth + 1, eff_vp_w, eff_vp_h)
                                         }
                                         cum_dy -= cut
@@ -1357,25 +1524,34 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                                     shrink_cnt -= 1
                                 }
                             }
-                            sc = dom_next_sibling(tree, sc)
+                            vs_ord_i += 1
+                            sc = if use_ord { (if vs_ord_i < ord_cnt { ibuf_get(lt.ord_buf, ord_base + vs_ord_i * 2) } else { -1 }) } else { dom_next_sibling(tree, sc) }
                         }
                     }
                 }
             }
 
-            if box_h < 0 {
-                if vis_count == 0 {
-                    box_h = if pad_h > 0 { pad_h } else { 32 }
-                } else if is_col {
-                    box_h = total_main + pad_h
-                } else if do_wrap or wrapped_total_h > 0 {
-                    box_h = wrapped_total_h + line_max_h + pad_h
-                } else {
-                    box_h = max_child_h + pad_h
-                }
+            mut natural_h := 0
+            mut natural_w := box_w
+            if vis_count == 0 {
+                natural_h = if pad_h > 0 { pad_h } else { 32 }
+            } else if is_col {
+                natural_h = total_main + pad_h
+                if max_child_w + pad_w > natural_w { natural_w = max_child_w + pad_w }
+            } else if do_wrap or wrapped_total_h > 0 {
+                natural_h = wrapped_total_h + line_max_h + pad_h
+            } else {
+                natural_h = max_child_h + pad_h
+                if total_main + pad_w > natural_w { natural_w = total_main + pad_w }
             }
-            if style.min_height > 0 and box_h < style.min_height { box_h = style.min_height }
-            if style.max_height > 0 and box_h > style.max_height { box_h = style.max_height }
+            if box_h < 0 {
+                box_h = natural_h
+            }
+            eff_min_h := _layout_resolve_pct_h(style.min_height, eff_vp_h)
+            eff_max_h := _layout_resolve_pct_h(style.max_height, eff_vp_h)
+            if eff_min_h > 0 and box_h < eff_min_h { box_h = eff_min_h }
+            if eff_max_h > 0 and box_h > eff_max_h { box_h = eff_max_h }
+            layout_set_content_wh(lt, node_idx, natural_w, natural_h)
 
             mut content_h := box_h - pad_h
             if content_h < 0 { content_h = 0 }
@@ -1517,9 +1693,25 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                 box_h = 0
             }
         }
-        if style.min_height > 0 and box_h < style.min_height { box_h = style.min_height }
-        if style.max_height > 0 and box_h > style.max_height { box_h = style.max_height }
+        eff_leaf_min_h := _layout_resolve_pct_h(style.min_height, eff_vp_h)
+        eff_leaf_max_h := _layout_resolve_pct_h(style.max_height, eff_vp_h)
+        mut leaf_nat_h := box_h
+        if style.overflow_scroll or is_ta_n {
+            l_txt := dom_get_text(tree, node_idx)
+            if str_len(l_txt) > 0 {
+                l_fz := if style.font_size > 0 { style.font_size } else { 14 }
+                l_lh := _layout_eff_line_height(l_fz, style.line_height)
+                mut l_iw := box_w - pad_w
+                if l_iw < 40 { l_iw = 40 }
+                l_lines := layout_count_text_lines(l_txt, l_fz, l_iw, style.white_space == 2 or is_ta_n)
+                t_nat := l_lines * l_lh + pad_h + 8
+                if t_nat > leaf_nat_h { leaf_nat_h = t_nat }
+            }
+        }
+        if eff_leaf_min_h > 0 and box_h < eff_leaf_min_h { box_h = eff_leaf_min_h }
+        if eff_leaf_max_h > 0 and box_h > eff_leaf_max_h { box_h = eff_leaf_max_h }
         layout_set_box(lt, node_idx, pos_x, pos_y, box_w, box_h)
+        layout_set_content_wh(lt, node_idx, box_w, if leaf_nat_h > box_h { leaf_nat_h } else { box_h })
     }
     if style.position == 0 {
         mut rel_dx := 0
@@ -1559,7 +1751,7 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                     } else {
                         pt := dom_get_text(tree, pc)
                         pfz := if ps.font_size > 0 { ps.font_size } else { 14 }
-                        aw = if str_len(pt) > 0 { layout_estimate_text_width(pt, pfz) + ps.padding_x + 20 } else { ref_w }
+                        aw = if str_len(pt) > 0 { layout_estimate_text_width_styled(pt, pfz, ps.font_mono, ps.font_weight, ps.letter_spacing) + ps.padding_x + 8 } else { ref_w }
                     }
                 }
                 if ah < 0 {
@@ -1575,8 +1767,16 @@ fn layout_solve_node_styled_cached(tree: DomTree, sheet: Stylesheet, scache: Sty
                 mut fy := ref_y
                 if ps.pos_left > -999999 { fx = ref_x + ps.pos_left }
                 else if ps.pos_right > -999999 { fx = ref_x + ref_w - ps.pos_right - fw }
+                else if ps.position == 1 and style.display == 1 {
+                    if style.justify_content == 1 { fx = ref_x + (ref_w - fw) / 2 }
+                    else if style.justify_content == 2 { fx = ref_x + ref_w - fw }
+                }
                 if ps.pos_top > -999999 { fy = ref_y + ps.pos_top }
                 else if ps.pos_bottom > -999999 { fy = ref_y + ref_h - ps.pos_bottom - fh }
+                else if ps.position == 1 and style.display == 1 {
+                    if style.align_items == 1 { fy = ref_y + (ref_h - fh) / 2 }
+                    else if style.align_items == 3 { fy = ref_y + ref_h - fh }
+                }
                 dx := fx - layout_get_x(lt, pc)
                 dy := fy - layout_get_y(lt, pc)
                 if dx != 0 or dy != 0 {
