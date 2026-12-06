@@ -335,7 +335,12 @@ fn load_and_merge_program_v7(in_path: str, pool: ByteBuf, nodes: IntBuf, extra: 
     buf_free(move toml_src)
 
     mut load_ok := true
-    mtoks_shared := ibuf_new(if ibuf_len(mod_queue) > 0 { 524288 } else { 16 })
+    mut mtoks_shared_cap := 16
+    if ibuf_len(mod_queue) > 0 {
+        nc_cur := unsafe { ptr_read_i64(nodes as i64, 1) }
+        mtoks_shared_cap = if nc_cur >= 4000000 { 262144 } else { 131072 }
+    }
+    mtoks_shared := ibuf_new(mtoks_shared_cap)
 
     // 1. Recursively load & parse multi-segment `use` `.ax` modules (with `[dependencies]` capability sandboxing + auto `std::frame_cache`)
     mut auto_fc_checked := false
@@ -1669,11 +1674,11 @@ fn run_mcp_server_stdio() -> i32 {
                             mcp_emit_tool_text_resp(raw_id, true, f"Invalid or unknown target `{tstr}`")
                         } else {
                             pool := buf_new(1048576)
-                            nodes := ibuf_new(16777216)
-                            extra := ibuf_new(16777216)
-                            sym := ibuf_new(4194304)
+                            nodes := ibuf_new(9437184)
+                            extra := ibuf_new(786432)
+                            sym := ibuf_new(262144)
                             fmeta := ibuf_new(4096)
-                            sarena := buf_new(16777216)
+                            sarena := buf_new(6815744)
                             eout := ibuf_new(8)
                             ibuf_push(eout, 0); ibuf_push(eout, 0); ibuf_push(eout, 0)
                             if not load_and_merge_program_v7(fpath, pool, nodes, extra, fmeta, sarena, eout, true) {
@@ -1686,7 +1691,9 @@ fn run_mcp_server_stdio() -> i32 {
                             } else {
                                 pbuf := buf_new(2048)
                                 opath := derive_output_path_v7(pbuf, fpath, tid, false)
-                                bout := buf_new(8388608)
+                                mut mb_cap := ibuf_len(nodes) / 2 + ibuf_get(sym, 8) * 768 + buf_len(pool) + 393216
+                                if mb_cap < 262144 { mb_cap = 262144 }
+                                bout := buf_new(mb_cap)
                                 elibs := ibuf_new(4)
                                 _fc := compile_for_target_v7(pool, nodes, extra, sym, tid, false, false, want_shield, -1, elibs, bout)
                                 wr := fs_write_file(opath, bout) or -1
@@ -1914,6 +1921,178 @@ fn print_size_report_v2(pool: ByteBuf, nodes: IntBuf, sym: IntBuf, bin_out: Byte
     }
 }
 
+// Lightweight import-graph byte estimator: scans `use a::b` lines (no lex/parse!) to right-size AST/sym/src arenas!
+// Returns total source bytes across entry + transitive imports, or `-1` to fall back to the full compiler tier.
+fn probe_scan_buf_uses(src: ByteBuf, seen_pool: ByteBuf, seen_meta: IntBuf) -> bool {
+    n := buf_len(src)
+    p := (src as i64) + 16
+    mut i := 0
+    while i < n {
+        // Fast check for `@cImport` / `@frame_pure` anywhere on line
+        mut sol := i
+        while sol < n {
+            c := unsafe { ptr_read_u8(p, sol) }
+            if c != 32 and c != 9 { break }
+            sol = sol +% 1
+        }
+        if sol + 4 <= n {
+            b0 := unsafe { ptr_read_u8(p, sol) }
+            if b0 == 64 and sol + 8 <= n {
+                b1 := unsafe { ptr_read_u8(p, sol +% 1) }
+                b2 := unsafe { ptr_read_u8(p, sol +% 2) }
+                if (b1 == 99 and b2 == 73) or (b1 == 102 and b2 == 114 and unsafe { ptr_read_u8(p, sol +% 6) } == 95 and unsafe { ptr_read_u8(p, sol +% 7) } == 112) { return false } // `@cImport` / `@frame_pure`
+            } else if b0 == 117 and unsafe { ptr_read_u8(p, sol +% 1) } == 115 and unsafe { ptr_read_u8(p, sol +% 2) } == 101 and (unsafe { ptr_read_u8(p, sol +% 3) } == 32 or unsafe { ptr_read_u8(p, sol +% 3) } == 9) {
+                mut j := sol +% 4
+                while j < n {
+                    c := unsafe { ptr_read_u8(p, j) }
+                    if c != 32 and c != 9 { break }
+                    j = j +% 1
+                }
+                s0 := buf_len(seen_pool)
+                mut segs := 1
+                mut valid := true
+                mut prev_col := false
+                while j < n {
+                    ch := unsafe { ptr_read_u8(p, j) }
+                    if ch == 10 or ch == 13 or ch == 32 or ch == 9 or ch == 59 { break }
+                    if ch == 47 and j +% 1 < n and unsafe { ptr_read_u8(p, j +% 1) } == 47 { break }
+                    if buf_len(seen_pool) + 16 >= 8192 or (buf_len(seen_pool) - s0) >= 512 { return false }
+                    if ch == 58 and j +% 1 < n and unsafe { ptr_read_u8(p, j +% 1) } == 58 {
+                        buf_push(seen_pool, 47) // '/'
+                        segs = segs +% 1
+                        j = j +% 2
+                        prev_col = true
+                        continue
+                    }
+                    is_id := (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95
+                    if not is_id { valid = false; break }
+                    buf_push(seen_pool, ch)
+                    prev_col = false
+                    j = j +% 1
+                }
+                if not valid or prev_col {
+                    // Fail safe on v2 dot/braced/glob imports (`use std.{str, prelude}` etc.): fall back to full arena tier!
+                    buf_truncate(seen_pool, s0)
+                    return false
+                } else if segs >= 2 {
+                    buf_push_str(seen_pool, ".ax")
+                    slen := buf_len(seen_pool) - s0
+                    // Dedup against already-queued paths
+                    mut dup := false
+                    mcnt := ibuf_len(seen_meta) / 2
+                    mut mi := 0
+                    while mi < mcnt {
+                        if ibuf_get(seen_meta, mi * 2 + 1) == slen and pool_str_eq2(seen_pool, ibuf_get(seen_meta, mi * 2), slen, s0) {
+                            dup = true
+                            break
+                        }
+                        mi = mi +% 1
+                    }
+                    if dup {
+                        buf_truncate(seen_pool, s0)
+                    } else {
+                        if mcnt >= 80 { return false }
+                        ibuf_push(seen_meta, s0)
+                        ibuf_push(seen_meta, slen)
+                    }
+                } else {
+                    buf_truncate(seen_pool, s0)
+                }
+            }
+        }
+        // Advance to next line (also catch inline `@cImport` / `@frame_pure`)
+        while i < n {
+            ch := unsafe { ptr_read_u8(p, i) }
+            if ch == 10 { i = i +% 1; break }
+            if ch == 64 and i +% 8 <= n {
+                b1 := unsafe { ptr_read_u8(p, i +% 1) }
+                b2 := unsafe { ptr_read_u8(p, i +% 2) }
+                if (b1 == 99 and b2 == 73) or (b1 == 102 and b2 == 114 and unsafe { ptr_read_u8(p, i +% 6) } == 95 and unsafe { ptr_read_u8(p, i +% 7) } == 112) { return false }
+            }
+            i = i +% 1
+        }
+    }
+    return true
+}
+
+fn probe_program_src_bytes(entry_probe: ByteBuf, in_path: str, temp_entry: bool) -> i64 {
+    mut tot := buf_len(entry_probe)
+    if tot <= 0 or tot >= 65536 { return -1 }
+    seen_pool := buf_new(8192)
+    seen_meta := ibuf_new(256)
+    if not probe_scan_buf_uses(entry_probe, seen_pool, seen_meta) {
+        buf_free(move seen_meta)
+        buf_free(move seen_pool)
+        return -1
+    }
+    if ibuf_len(seen_meta) == 0 {
+        buf_free(move seen_meta)
+        buf_free(move seen_pool)
+        return tot
+    }
+    ps := buf_new(4096)
+    entry_dir := if temp_entry { "" } else { get_parent_dir_prefix(ps, in_path) }
+    install_dir := get_install_root_prefix(ps)
+    mut qi := 0
+    mut ok := true
+    while ok and qi < ibuf_len(seen_meta) / 2 {
+        roff := ibuf_get(seen_meta, qi * 2)
+        rlen := ibuf_get(seen_meta, qi * 2 + 1)
+        rel := buf_slice_str(seen_pool, roff, roff + rlen)
+        qi += 1
+        is_std := rlen >= 4 and buf_get(seen_pool, roff) == 115 and buf_get(seen_pool, roff + 1) == 116 and buf_get(seen_pool, roff + 2) == 100 and buf_get(seen_pool, roff + 3) == 47
+        p_mark := buf_len(ps)
+        if p_mark + str_len(install_dir) + str_len(entry_dir) + rlen * 2 + 16 >= 4096 {
+            ok = false
+            break
+        }
+        mut p_inst := ""
+        if str_len(install_dir) > 0 {
+            s0 := buf_len(ps)
+            buf_push_str(ps, install_dir); buf_push_str(ps, rel)
+            p_inst = buf_slice_str(ps, s0, buf_len(ps))
+            buf_push(ps, 0)
+        }
+        mut p_ent := ""
+        if str_len(entry_dir) > 0 {
+            s0 := buf_len(ps)
+            buf_push_str(ps, entry_dir); buf_push_str(ps, rel)
+            p_ent = buf_slice_str(ps, s0, buf_len(ps))
+            buf_push(ps, 0)
+        }
+        mut msrc := buf_new(0)
+        if is_std and str_len(p_inst) > 0 {
+            buf_free(move msrc)
+            msrc = fs_read_file(p_inst) or (fs_read_file(rel) or buf_new(0))
+        } else {
+            buf_free(move msrc)
+            msrc = fs_read_file(rel) or (if str_len(p_ent) > 0 { fs_read_file(p_ent) or buf_new(0) } else { buf_new(0) })
+            if buf_len(msrc) == 0 and str_len(p_inst) > 0 {
+                buf_free(move msrc)
+                msrc = fs_read_file(p_inst) or buf_new(0)
+            }
+        }
+        buf_truncate(ps, p_mark)
+        mlen := buf_len(msrc)
+        if mlen <= 0 {
+            buf_free(move msrc)
+            ok = false
+            break
+        }
+        tot += mlen
+        if tot >= 2621440 or not probe_scan_buf_uses(msrc, seen_pool, seen_meta) {
+            buf_free(move msrc)
+            ok = false
+            break
+        }
+        buf_free(move msrc)
+    }
+    buf_free(move ps)
+    buf_free(move seen_meta)
+    buf_free(move seen_pool)
+    return if ok { tot } else { -1 }
+}
+
 @shield
 fn main() -> i32 {
     t0 := clock_ns()
@@ -2128,7 +2307,6 @@ fn main() -> i32 {
     mut cli_temp_entry := false
     test_mode := cmd == "test"
 
-    pool := buf_new(1048576)
     static_libs := ibuf_new(64)
     patch_specs := ibuf_new(128)
     spec_pool := buf_new(16384)
@@ -2159,7 +2337,7 @@ fn main() -> i32 {
             ai += 2
         } else if (arg == "--link-lib" or arg == "-l") and ai + 1 < argc {
             lpath := args_get(ai + 1)
-            lsoff := pool_intern_str(pool, lpath)
+            lsoff := pool_intern_str(spec_pool, lpath)
             ibuf_push(static_libs, lsoff)
             ibuf_push(static_libs, str_len(lpath))
             ai += 2
@@ -2377,45 +2555,48 @@ fn main() -> i32 {
         }
     }
 
-    // Wave 14: Single-read entry probe -> right-size AST/src arenas for standalone files (zero double I/O, ~25x lighter Commit!)
+    // Wave 15: Exact import-graph source-byte pre-sizer -> cuts standalone & multi-module PeakCommit 4x-15x!
     mut entry_probe := buf_new(0)
     mut use_probe := false
-    mut nodes_cap := 9437184
+    mut nodes_cap := 8912896
     mut extra_cap := 786432
     mut sym_cap := 262144
-    mut src_cap := 8388608
+    mut src_cap := 6815744
+    mut pool_cap := 1048576
     if cmd != "hot-compile" and cmd != "spans" {
         buf_free(move entry_probe)
         entry_probe = fs_read_file(in_path) or buf_new(0)
         ep_len := buf_len(entry_probe)
         if ep_len > 0 {
             use_probe = true
-            ep_p := (entry_probe as i64) + 16
-            mut has_imp := false
-            mut pi_e := 0
-            while pi_e + 4 <= ep_len {
-                b0 := unsafe { ptr_read_u8(ep_p, pi_e) }
-                if b0 == 117 and unsafe { ptr_read_u8(ep_p, pi_e +% 1) } == 115 and unsafe { ptr_read_u8(ep_p, pi_e +% 2) } == 101 and (unsafe { ptr_read_u8(ep_p, pi_e +% 3) } == 32 or unsafe { ptr_read_u8(ep_p, pi_e +% 3) } == 9) {
-                    has_imp = true; break
-                } else if b0 == 64 and pi_e + 8 <= ep_len {
-                    b1 := unsafe { ptr_read_u8(ep_p, pi_e +% 1) }
-                    if b1 == 99 or b1 == 102 { has_imp = true; break } // `@cImport` / `@frame_pure`
-                }
-                pi_e = pi_e +% 1
-            }
-            if not has_imp {
-                nodes_cap = ep_len * 20 + 131072
-                if nodes_cap < 262144 { nodes_cap = 262144 }
-                if nodes_cap > 9437184 { nodes_cap = 9437184 }
-                extra_cap = ep_len * 4 + 32768
-                if extra_cap < 65536 { extra_cap = 65536 }
+            tot_src := probe_program_src_bytes(entry_probe, in_path, cli_temp_entry)
+            if tot_src > 0 {
+                nodes_cap = tot_src * 3 + 196608
+                if nodes_cap < 196608 { nodes_cap = 196608 }
+                if nodes_cap > 8912896 { nodes_cap = 8912896 }
+                extra_cap = tot_src / 2 + 32768
+                if extra_cap < 32768 { extra_cap = 32768 }
                 if extra_cap > 786432 { extra_cap = 786432 }
-                sym_cap = 32768
-                src_cap = ep_len + 8192
+                sym_cap = tot_src / 12 + 32768
+                if sym_cap < 32768 { sym_cap = 32768 }
+                if sym_cap > 262144 { sym_cap = 262144 }
+                src_cap = tot_src + 32768
                 if src_cap < 32768 { src_cap = 32768 }
-                if src_cap > 8388608 { src_cap = 8388608 }
+                if src_cap > 6815744 { src_cap = 6815744 }
+                pool_cap = tot_src / 2 + 65536
+                if pool_cap < 65536 { pool_cap = 65536 }
+                if pool_cap > 1048576 { pool_cap = 1048576 }
             }
         }
+    }
+    pool := buf_new(pool_cap)
+    mut sli := 0
+    while sli < ibuf_len(static_libs) {
+        s_off := ibuf_get(static_libs, sli)
+        s_len := ibuf_get(static_libs, sli + 1)
+        p_off := pool_intern_str(pool, buf_slice_str(spec_pool, s_off, s_off + s_len))
+        ibuf_set(static_libs, sli, p_off)
+        sli += 2
     }
     nodes := ibuf_new(nodes_cap)
     extra := ibuf_new(extra_cap)
@@ -2725,8 +2906,8 @@ fn main() -> i32 {
     }
 
     t_cg0 := clock_ns()
-    mut bout_cap := if opt_level == 4 { ibuf_len(nodes) / 2 + ibuf_get(sym, 8) * 768 + buf_len(pool) + 393216 } else { (ibuf_len(nodes) * 3) / 4 + ibuf_get(sym, 8) * 1024 + buf_len(pool) + 393216 }
-    if target_id == tgt_macos_arm64() or target_id == tgt_linux_arm64() { bout_cap = (bout_cap * 3) / 2 }
+    mut bout_cap := if opt_level == 4 { ibuf_len(nodes) / 4 + ibuf_get(sym, 8) * 640 + buf_len(pool) + 393216 } else { ibuf_len(nodes) / 2 + ibuf_get(sym, 8) * 768 + buf_len(pool) + 393216 }
+    if target_id == tgt_macos_arm64() or target_id == tgt_linux_arm64() { bout_cap = (bout_cap * 3) / 2 + 524288 }
     if ibuf_len(static_libs) > 0 { bout_cap += 33554432 }
     if bout_cap < 262144 { bout_cap = 262144 }
     bin_out := buf_new(bout_cap)
