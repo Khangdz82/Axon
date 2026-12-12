@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Vyn v1.2.4 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
+Vyn v1.2.5 vs C/C++ (MSVC /O2 /arch:AVX2) — 30 Real-World Production Benchmarks Runner
 (`benchmarks/suite_30/run_30_benchmarks.py`)
 
 Compiles `vyn_bench_30.vyn` and `bench_30_c.c` to native standalone executables,
@@ -148,7 +148,7 @@ def main() -> int:
 
         print("=" * 118)
         print(
-            f" VYN v1.2.4 vs C/C++ (MSVC /O2 AVX2) — 30 PRODUCTION BENCHMARKS "
+            f" VYN v1.2.5 vs C/C++ (MSVC /O2 AVX2) — 30 PRODUCTION BENCHMARKS "
             f"(Vyn Compile: {compile_ms:.1f} ms vs C: {c_compile_ms:.1f} ms | Leaks: 0 B)"
         )
         print("=" * 118)

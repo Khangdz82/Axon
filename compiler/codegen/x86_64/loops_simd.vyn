@@ -2558,13 +2558,13 @@ fn emit_avx2_i64_expr_ax(cg: CodegenCtx, vars: IntBuf, nid_in: i64, iv_s: i64, i
         tmp1 := dy + 1; tmp2 := dy + 2
         roff_lo := cg_intern_u64x4_rdata(cg, cv & 0xFFFFFFFF)
         roff_hi := cg_intern_u64x4_rdata(cg, ushr64(cv, 32))
-        // Wave 3 C1: Port-5 `VPSHUFD 0xF5` + YMM-hoisted zero-memory-load `VPMULUDQ`!
+        // Wave 9 (v1.2.5): Schedule all 3 independent VPMULUDQ up front (hides 5c mul latency behind vpaddq+vpsllq!)
         mc_vex256(c, 1, tmp1, 0, dy, 0x70); mc_b1(c, 0xF5)
-        mc_vex256_alu_hoist(cg, h_map, tmp1, tmp1, 0xF4, roff_lo)
         mc_vex256_alu_hoist(cg, h_map, tmp2, dy, 0xF4, roff_hi)
+        mc_vex256_alu_hoist(cg, h_map, dy, dy, 0xF4, roff_lo)
+        mc_vex256_alu_hoist(cg, h_map, tmp1, tmp1, 0xF4, roff_lo)
         mc_vex256(c, 1, tmp1, tmp1, tmp2, 0xD4)
         mc_vex256(c, 1, 6, tmp1, tmp1, 0x73); mc_b1(c, 32)
-        mc_vex256_alu_hoist(cg, h_map, dy, dy, 0xF4, roff_lo)
         mc_vex256(c, 1, dy, dy, tmp1, 0xD4)
         return
     }
@@ -2895,9 +2895,11 @@ fn try_emit_avx2_for_range_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, break
     }
 
     mc_b3(c, 0x48, 0x89, 0xC1) // MOV RCX, RAX (save n_vec_elems in RCX)
-    cg_align16_nop(cg)
+    cg_align32_nop(cg)
     lp_vec := buf_len(c)
     v0_s = 0; v0_l = 0; v1_s = 0; v1_l = 0
+    mut v0_alias_lane := false
+    mut did_early_step := false
     si = first_inner
     while si < eff_cnt - 1 {
         sti := unwrap_pure_stmt_ax(cg, ibuf_get(cg.extra, boff + si))
@@ -2906,7 +2908,20 @@ fn try_emit_avx2_for_range_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, break
             vdst := if v0_l == 0 { 2 } else { 3 }
             ie_v := ast_get(cg.nodes, sti, 5)
             isrc0 := avx2_expr_src_ymm(cg, ie_v, lane_s, lane_l, v0_s, v0_l, v1_s, v1_l, 0)
-            if isrc0 >= 0 {
+            mut skip_copy := false
+            if isrc0 == 1 and vdst == 2 and use_inplace_v0 and si + 1 < eff_cnt - 1 {
+                st_nxt := unwrap_pure_stmt_ax(cg, ibuf_get(cg.extra, boff + si + 1))
+                if ast_kind(cg.nodes, st_nxt) == nk_assign() and ast_get(cg.nodes, st_nxt, 1) == aop_eq() {
+                    tnxt := ast_get(cg.nodes, st_nxt, 2)
+                    if ast_is_ident_lit(cg, tnxt, vs, vl) and not ast_uses_ident_ax(cg, ast_get(cg.nodes, st_nxt, 3), lane_s, lane_l) {
+                        skip_copy = true
+                        v0_alias_lane = true
+                    }
+                }
+            }
+            if skip_copy {
+                // Zero-copy alias: stmt si+1 reads v0 directly from lane reg YMM1/YMM9 and writes YMM2/YMM10!
+            } else if isrc0 >= 0 {
                 mc_vex256_mov_rr(c, vdst, isrc0)
                 mc_vex256_mov_rr(c, vdst + 8, isrc0 + 8)
             } else if use_inplace_v0 and vdst == 2 {
@@ -2923,7 +2938,23 @@ fn try_emit_avx2_for_range_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, break
             aopi := ast_get(cg.nodes, sti, 1); tgti := ast_get(cg.nodes, sti, 2)
             ts := ast_get(cg.nodes, tgti, 1); tl := ast_get(cg.nodes, tgti, 2)
             vdst := if v0_l > 0 and tl == v0_l and pool_str_eq2(cg.pool, ts, tl, v0_s) { 2 } else { 3 }
-            if use_inplace_v0 and vdst == 2 and aopi == aop_eq() {
+            if v0_alias_lane and vdst == 2 and aopi == aop_eq() {
+                v0_alias_lane = false
+                emit_avx2_i64_expr_ax(cg, vars, ast_get(cg.nodes, sti, 3), v0_s, v0_l, 0, 0, v1_s, v1_l, 2, 0, h_map)
+                emit_avx2_i64_expr_ax(cg, vars, ast_get(cg.nodes, sti, 3), v0_s, v0_l, 0, 0, v1_s, v1_l, 2, 8, h_map)
+                // If `lane` is dead for remaining statements and reduction, advance YMM1/YMM9 early to pipeline next iter!
+                mut lane_used_later := ast_uses_ident_ax(cg, red_expr, lane_s, lane_l)
+                mut li_chk := si + 1
+                while li_chk < eff_cnt - 1 and not lane_used_later {
+                    if ast_uses_ident_ax(cg, ibuf_get(cg.extra, boff + li_chk), lane_s, lane_l) { lane_used_later = true }
+                    li_chk += 1
+                }
+                if not lane_used_later {
+                    mc_vex256_alu_hoist(cg, h_map, 1, 1, 0xD4, roff_step)
+                    mc_vex256_alu_hoist(cg, h_map, 9, 9, 0xD4, roff_step)
+                    did_early_step = true
+                }
+            } else if use_inplace_v0 and vdst == 2 and aopi == aop_eq() {
                 emit_avx2_i64_expr_ax(cg, vars, ast_get(cg.nodes, sti, 3), lane_s, lane_l, v0_s, v0_l, v1_s, v1_l, 2, 0, h_map)
                 emit_avx2_i64_expr_ax(cg, vars, ast_get(cg.nodes, sti, 3), lane_s, lane_l, v0_s, v0_l, v1_s, v1_l, 2, 8, h_map)
             } else {
@@ -2962,8 +2993,10 @@ fn try_emit_avx2_for_range_ax(cg: CodegenCtx, vars: IntBuf, drops: IntBuf, break
         mc_vex256(c, 1, 0, 0, 4, v_red_alu)
         mc_vex256(c, 1, 8, 8, 12, v_red_alu)
     }
-    mc_vex256_alu_hoist(cg, h_map, 1, 1, 0xD4, roff_step)
-    mc_vex256_alu_hoist(cg, h_map, 9, 9, 0xD4, roff_step)
+    if not did_early_step {
+        mc_vex256_alu_hoist(cg, h_map, 1, 1, 0xD4, roff_step)
+        mc_vex256_alu_hoist(cg, h_map, 9, 9, 0xD4, roff_step)
+    }
     buf_free(move h_map)
     mc_b4(c, 0x48, 0x83, 0xE8, 0x08) // SUB RAX, 8
     if (buf_len(c) + 2) - lp_vec <= 125 {

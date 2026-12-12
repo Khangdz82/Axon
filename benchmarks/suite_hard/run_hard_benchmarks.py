@@ -86,11 +86,11 @@ def main():
             results.append(run_json(["bun", os.path.join(DIR, "js_hard.js")]))
         print("[6/7] Python 3.11...")
         results.append(run_json([sys.executable, os.path.join(DIR, "python_hard.py")], trials=1, warmup=0))
-        print("[7/7] Vyn v1.2.4 (-O3 Native Zero-GC)...")
+        print("[7/7] Vyn v1.2.5 (-O3 Native Zero-GC)...")
         a_exe = os.path.join(tmp, "vyn_hard.exe")
         subprocess.run([VYNC, "build", os.path.join(DIR, "vyn_hard.vyn"), "-O3", "-o", a_exe], check=True)
         a = run_json([a_exe])
-        a["lang"] = "Vyn v1.2.4 (-O3 Zero-GC)"
+        a["lang"] = "Vyn v1.2.5 (-O3 Zero-GC)"
         results.append(a)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

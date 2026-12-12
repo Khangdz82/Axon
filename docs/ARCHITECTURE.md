@@ -1,4 +1,4 @@
-# Vyn Repository & Compiler Architecture (`v1.2.4`)
+# Vyn Repository & Compiler Architecture (`v1.2.5`)
 
 ## Top-Level Layout
 

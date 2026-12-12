@@ -1,4 +1,4 @@
-# Vyn Benchmark Suite & Methodology (`v1.2.4`)
+# Vyn Benchmark Suite & Methodology (`v1.2.5`)
 
 All published performance numbers in this repository are generated from reproducible scripts, verified for deterministic checksum parity, and accompanied by explicit disclosures of algorithmic and code-generation differences.
 

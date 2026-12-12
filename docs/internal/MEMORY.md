@@ -1,30 +1,31 @@
-# MEMORY.md — Persistent Architecture, Compiler, `VynIR`/`VynMIR`, Perceus, Perf & Security Reference (`vync` v1.2.4)
+# MEMORY.md — Persistent Architecture, Compiler, `VynIR`/`VynMIR`, Perceus, Perf & Security Reference (`vync` v1.2.5)
 
 > Canonical engineering memory bank for **Humans** and **AI Coding Agents** working on the Vyn compiler (`compiler/`), standard library (`std/`), `vyn-anything` porting suite, Lumina v4 UI, WebAssembly 3.0 Studio, and native applications.
 
 ---
 
-## 1. Golden Project Invariants (`vync v1.2.4`)
+## 1. Golden Project Invariants (`vync v1.2.5`)
 
 1. **100% Pure Vyn Self-Hosting & Zero Legacy Brand Drift:**
-   - Every compiler module ([`compiler/`](../../compiler/) — **`76` files, `126,488` LOC**, every file `<= 4,601` LOC, organized in **9 layered subsystems**) and standard library module ([`std/`](../../std/) — **`230` files: `180` core `std/*.vyn` [`135,567` LOC] + `50` `std/py/*.vyn` [`19,447` LOC] = `155,014` LOC**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
+   - Every compiler module ([`compiler/`](../../compiler/) — **`76` files, `126,612` LOC**, every file `<= 4,610` LOC, organized in **9 layered subsystems**) and standard library module ([`std/`](../../std/) — **`230` files: `180` core `std/*.vyn` [`135,567` LOC] + `50` `std/py/*.vyn` [`19,447` LOC] = `155,014` LOC**) is 100% pure `.vyn` with zero LLVM/GCC/Clang/MSVC/Python/Node runtime or build dependencies and **zero build/run temp garbage**.
    - **Zero Legacy Brand Lock:** Enforced permanently by `tools/check_repo_hygiene.py` (`check_no_legacy_brand`) — `0` legacy brand tokens across tracked filenames, source/docs, `bin/vync*`, and `docs/wasm-demo/dist/*`. Canonical repo URL: `https://github.com/Khangdz82/Vyn`, Live Studio: `https://khangdz82.github.io/Vyn/`.
-2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.4`):** Any edit to `compiler/**/*.vyn` MUST pass:
+2. **Deterministic 3-Stage Bootstrap Gate (`vync v1.2.5`):** Any edit to `compiler/**/*.vyn` MUST pass:
    ```powershell
    .\bin\vync.exe build compiler/main.vyn -Os -o _s1.exe
    .\_s1.exe build compiler/main.vyn -Os --verify-ir -o _s2.exe
-   .\_s2.exe build compiler/main.vyn -Os -o _s3.exe
+   .\_s2.exe build compiler/main.vyn -Os --verify-ir -o _s3.exe
    ```
-   - Verified `SHA256(_s2.exe) == SHA256(_s3.exe) == SHA256(bin/vync.exe) = 27F8CA5CE9331216368D85095DCF1916C972926B9C7D9EF4D95A824C8C1A0672` (`2,322,944` B `win-x64`, `2,027` units, `0 S1` across `2,064` Win64 SEH `RUNTIME_FUNCTION`s).
+   - Verified `-Os`: `SHA256(_s2.exe) == SHA256(_s3.exe) == SHA256(bin/vync.exe) = 794C2403F4F3E5C660F2B52B0F181A3DBF6D7A33EC2BDEE6D01E42BAD14B2BA7` (`2,325,504` B `win-x64`, `2,029` units, `--verify-ir` `2,902` fns / `76,444` BBs / `586,489` SSA insts -> **`0 IR errors`**, `0 S1` across `2,066` Win64 SEH `RUNTIME_FUNCTION`s).
+   - Verified `-O2`: `SHA256(O2_S2) == SHA256(O2_S3) = DD7F945F59CD02845D047942386032929CCAC23505AC75A1F41306359FD6E2A1` (`3,214,848` B, `1,876` units, `0 IR errors`).
    - Cross-compiled & JIT artifacts:
-     - `bin/vync-linux-x64`: `2,321,064` B (`SHA256=034753AFE3F8E978CE9135AC700D3DC6171BB1EB9FC9E899BBB5259C99CCACBD`)
-     - `bin/vync-macos-arm64`: `2,790,752` B (`SHA256=8AF3FDFEAF9A6CD07695C0DA796F7818A894D5FAE476737E688069D23B038E56`)
-     - `bin/vync_jit.dll`: `1,502,720` B (`SHA256=021DB1A8CF29375BD8FB284775FD4CAC7D6CD8F67973BB029D1D83F7958ABF5A`, `0 S1` across `1,378` SEH `RUNTIME_FUNCTION`s)
+     - `bin/vync-linux-x64`: `2,322,648` B (`SHA256=ADCA13FFC44A7A75F1D8C6D14746828ED1C2E2FD4AA5D49C0AC990C52DCC9044`)
+     - `bin/vync-macos-arm64`: `2,807,264` B (`SHA256=2323814593E35365052A6D19A63B336BA89F61B269B8E5BC45058CC6635A88FA`)
+     - `bin/vync_jit.dll`: `1,504,768` B (`SHA256=55EB1782C43AA09734A5E6E6EC8B5E15192561697949F23940E1D4F250FBCCCE`, `0 S1` across `1,380` SEH `RUNTIME_FUNCTION`s)
 3. **Full Regression & Verification Gate:**
    - [`tests/pass/*.vyn`](../../tests/pass/): **`186 / 186`** pass (`vync check` + `verify_gate.vyn -- --all`).
    - [`tests/fail_compile/*.vyn`](../../tests/fail_compile/): **`185 / 185`** rejected (`0` unexpected pass).
-   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`163 / 163`** WebAssembly 3.0 suites (`vync.wasm` `780,767` B + Relaxed SIMD + Tail Calls + WIT + SharedArrayBuffer threads + 157 portable stdlib/test suites).
-   - Formal & differential gates: `tools/alive_check.vyn`, `tools/vynsmith_fuzz.vyn` (`20/20 × 6` configs), `--strict-seh`, `--shield`, `--simd=scalar`, `-O0`/`-O2`/`-O3`/`-Os`, `python tools/check_repo_hygiene.py`, `python tools/migrate_to_vyn.py --verify`.
+   - [`tests/wasm/run_all_wasm_tests.mjs`](../../tests/wasm/run_all_wasm_tests.mjs): **`163 / 163`** WebAssembly 3.0 suites (`vync.wasm` `781,018` B, `vync_wasm_version = 10205`, WIT `@1.2.5` + Relaxed SIMD + Tail Calls + SharedArrayBuffer threads + 157 portable stdlib/test suites; enforced in CI).
+   - Formal & differential gates: `--verify-ir` (`0` errors on all 3 OS CIs), `tools/alive_check.vyn` (6-config bit-exact `hash=-8900639317723735877`), `tools/vynsmith_fuzz.vyn` (`20/20 × 6` configs), `--strict-seh`, `--shield`, `--simd=scalar`, `-O0`/`-O2`/`-O3`/`-Os`, `python tools/check_repo_hygiene.py`, `python tools/migrate_to_vyn.py --verify`.
 
 ---
 
@@ -50,7 +51,12 @@
 ### 3.1 `VynIR` / `VynMIR` / Machine-Code Pipeline
 - **Flags (`sym[35]`):** `0 = -O0`, `1 = -O1`, `2 = -O2`, `3 = -O3` (default hardened `VynMIR` + E-Graph + Linear-Scan RegAlloc v2 + AVX2/NEON/SIMD128 + polyhedral L1D tiling + GEMM microkernels), `4 = -Os` / `-Oz` (compact size, no loop unrolling).
 - **`VynIR` (`vynir_opt.vyn`):** `DCE-0` BFS reachability -> frequency-weighted bottom-up inliner -> `SRoA` (1..4 scalar structs) -> Shield-safe `ConstProp`/`GVN`/`CSE`/dead-branch fold (`nk_block()`) -> trap-free `LICM`. Capacity invariant: `ir_collect_muts_stmt` uses `32768`-slot tables.
-- **`mc_peephole.vyn` & `mc_cfg.vyn` `ph_flags` bits:** `1`=BB leader, `2`=fixup/reloc, `4`=raw short jump span, `8`=valid insn boundary (never include `8` in hazard mask — use `54`/`55`), `16`=rewritten, `32`=pre-existing `br_del`, `64`=LIVE rewrite (`br_mov_*`, never treat bit `64` as deleted).
+- **`mc_peephole.vyn`, `mc_cfg.vyn` & `mc_relax.vyn` Invariants:**
+  - `ph_flags` bits: `1`=BB leader, `2`=fixup/reloc, `4`=raw/unrecorded jump span (NEVER resize `br_align16` when `(ph_flags[roff] & 4) != 0`), `8`=valid insn boundary (never include `8` in hazard mask — use `54`/`55`), `16`=rewritten, `32`=pre-existing `br_del`, `64`=LIVE rewrite (`br_mov_*`, never treat bit `64` as deleted). Sentinel `ph_flags[flen + 8] = 0xAA` proves complete decode (`flen` itself can be written by jumps targeting `fn_end`).
+  - `br_*` kind IDs: `10..15` (`mc_relax.vyn`), `16..19` & `22, 24..31` (`mc_peephole.vyn`), `23` (`br_jt_slot`), **`32`** (`br_align16`). NEVER reuse `10..31`.
+  - **2-Phase Monotonic Relaxation (`mc_relax.vyn`):** When any record can grow (`br_align16`), `rpass 0..4` shrinks/aligns/widens and `rpass 5..7` is widen-only covering ALL `clen == 2` branches (`br_jcc8`, `br_jcc32`, `br_jmp32`).
+  - **3-Byte VEX (`0xC4`) Decoder (`mc_peephole.vyn:136`):** `0x70..0x73`, `0xC2`, `0xC6` take `imm8` under `mp == 1`; `mp == 3` (`0F 3A`) always takes `imm8`.
+  - **`mir_arena_near_full` (`compiler/middle/mir.vyn`):** Uses large verification headroom (`31000 / 250000 / 62000 / 15500`) when `st[8] == 0` (`--verify-ir`, `--mir-egraph`, `mir_regalloc`) vs compact codegen cap (`3800 / 28000 / 7500 / 3800`) when `st[8] != 0`.
 - **Per-function `cg.state[fb + 140..149]`:** `140=rce_iv`, `141=rce_bsl`, `142=rce_k_bound`, `143=nonneg_iv_sl`, `144=safe_ovf`, `145=has_drops/has_secret` (disables DSE & coloring when `has_secret != 0`), `146=stub_rel`/`far_traps`, `147=epil_rel`, `148=iv_bound_sl`, `149=iv_bound_cls`.
 
 ### 3.2 Memory Model: Perceus 0-GC + 15-Class 2 MB O(1) Slab Allocator
@@ -72,17 +78,18 @@
   5. **Zero-Scan CSS Theme SSC (`std/css.vyn`) + AVX2 `str_find_byte` Quote-Jump HTML Parser (`std/html.vyn`):** Single `mem_set` SSC init + top-down `_css_node_dark_state` + AVX2 tag-end scan -> `B11` HTML5 DOM+CSS+Flexbox drops `8.09 ms -> 5.16 ms` (**beating C MSVC `6.24 ms`, achieving 30/30 on `suite_30`!**).
   6. **True-Leaf DDA Raycaster (`std/game2d.vyn`):** `g2_raycast_grid_dda` keeps cold OOB path inlined with zero call spills.
   7. **DO NOT Manually Unroll AXPY (`std/linalg.vyn`):** Keep canonical sequential `j += 1` `f64` loops so `loops_opt.vyn` auto-vectorizes to FMA3 (`VFMADD231PD`).
+  8. **Wave 9 Zero-Copy AVX2 SplitMix + 32B Loop Alignment (`loops_simd.vyn`, `loops_opt.vyn`, `mc_relax.vyn`, `arm64.vyn`, `wasm.vyn`):** `v0_alias_lane` aliases `mut z := s` directly to `YMM1`/`YMM9`, schedules all 3 independent `VPMULUDQ` upfront, aligns loop entry to exact 32 bytes (`cg_align32_nop`), allows non-owned scalar `nk_var_decl` in 8× scalar pure-ALU unrolling, and fuses `(x >> k) & ushr64(-1, k)` to 1-instruction `LSR` (ARM64) / `i64.shr_u` (WASM32) -> **`fair_suite` 6/6 sweep over Rust (`splitmix20m` `10.83 ms` vs `11.82 ms`)**.
 
 ---
 
-## 4. Live Verified `v1.2.4` Benchmarks (Intel i5-10400F, Windows 10 x64)
+## 4. Live Verified `v1.2.5` Benchmarks (Intel i5-10400F, Windows 10 x64)
 
 | Suite | Result | Headline Speedup | Notes |
 | :--- | :--- | :--- | :--- |
-| **`fair_suite`** (9 langs, `n=7`) | **6/6 vs C++20**, **5/6 vs Rust** (`splitmix` 0.99x) | **`6.01x` / `5.04x`** vs C++20 · **`3.06x` / `2.47x`** vs Rust | `-O3` `22.5 KB` (`17.5 ms` build); `-Os --strip` `12.0 KB` (`1.52x`/`1.06x` vs Rust `-O3`) |
-| **`suite_hard`** (7 langs, `n=5`) | **6/6 vs C & Rust** | **`3.16x`** vs C · **`2.63x`** vs Rust | `19.5 KB`, `6 ms` build; `nbody` `1.95 ms`, `matmul64` `0.27 ms`, `hashmap` `3.22 ms` |
-| **`suite_30`** (vs C MSVC) | **`30 / 30` SWEEP** | **`20.50x`** aggregate · **`9.92x`** GeoMean | `70.69 ms` vs `1,449.07 ms`; `B11` `5.16 ms` vs `6.24 ms` (`1.21x`); `leaks = 0` |
-| **`py50_bench`** (vs Python 3.11) | **`16 / 16` SWEEP** | **`24.27x`** GeoMean · **`26.91x`** Median · **`2,429.4x`** Peak | Beats all 10 compiled C/C++/Cython/oneDNN extensions incl. `conv2d` (`1.88 ms` vs `2.16 ms`, `EXACT`) |
+| **`fair_suite`** (9 langs, `n=7`) | **6/6 SWEEP vs C++20 & Rust** | **`5.69x` / `4.80x`** vs C++20 · **`3.05x` / `2.49x`** vs Rust | `-O3` `22.0 KB` (`15.3 ms` build); `splitmix20m` `10.83 ms` vs Rust `11.82 ms`; `-Os --strip` `11.5 KB` (`1.48x`/`1.04x` vs Rust `-O3`) |
+| **`suite_hard`** (7 langs, `n=5`) | **5/6 + `arx` 0.99x tie vs C & Rust** | **`2.60x`** vs C · **`2.00x`** vs Rust | `19.5 KB`, `5 ms` build; `nbody` `2.04 ms`, `matmul64` `0.35 ms`, `dijkstra` `0.90 ms`, `knapsack` `0.53 ms` |
+| **`suite_30`** (vs C MSVC) | **`30 / 30` SWEEP** | **`19.02x`** aggregate · **`9.49x`** GeoMean | `70.18 ms` vs `1,334.96 ms`; `2.64x` faster compile (`249.3 vs 658.6 ms`); `B11` `5.10 vs 6.12 ms`; `leaks = 0` |
+| **`py50_bench`** (vs Python 3.11) | **`16 / 16` SWEEP** | **`23.94x`** GeoMean · **`24.13x`** Median · **`3,627.2x`** Peak | Beats all 10 compiled C/C++/Cython/oneDNN extensions incl. `conv2d` (`2.23 ms` vs `8.16 ms` = `3.7x`, `EXACT`) |
 
 Full tables & JSON links: [`benchmarks/BENCHMARK_REPORT.md`](../../benchmarks/BENCHMARK_REPORT.md) · [`docs/specs/PY50_BENCHMARK_REPORT.md`](../specs/PY50_BENCHMARK_REPORT.md).
 
@@ -107,7 +114,7 @@ Because module merging uses a flat namespace, **every new module MUST prefix hel
 ## 6. WebAssembly 3.0 & Browser Engine Invariants (`compiler/backend/wasm*.vyn`, `docs/wasm-demo/`)
 
 - **Targets & Flags:** `wasm32` (WASI Preview1 + SIMD128 + Bulk-Memory), `wasm32-web` (zero-WASI Browser/Edge + typed JS ABI), `--wasm-3` (`Relaxed SIMD` + `0x12`/`0x13` Tail Calls), `--wasm-threads` (`SharedArrayBuffer` shared `env.memory` + `0xFE` atomics), `--emit-js` (`.mjs` + `.d.ts`), `--emit-wit` (W3C Component Model `.wit`).
-- **Self-Hosted Browser Compiler (`docs/wasm-demo/dist/`):** `vync.wasm` (`780,767` B), `vyn_studio.wasm` (`21,950` B), `vyn_studio_os.wasm` (`21,353` B), `vyn_studio_scalar.wasm` (`20,321` B), `vyn_threads.wasm` (`2,666` B) + `.mjs`/`.d.ts`/`.wit` — **13/13 artifacts verified `0` legacy brand bytes**, rebuilt via `docs/wasm-demo/build.ps1`.
+- **Self-Hosted Browser Compiler (`docs/wasm-demo/dist/`):** `vync.wasm` (`781,018` B), `vyn_studio.wasm` (`21,950` B), `vyn_studio_os.wasm` (`21,353` B), `vyn_studio_scalar.wasm` (`20,321` B), `vyn_threads.wasm` (`2,666` B) + `.mjs`/`.d.ts`/`.wit` — **13/13 artifacts verified `0` legacy brand bytes**, rebuilt via `docs/wasm-demo/build.ps1`.
 - **Owned-Local Tracking:** `wc.state[224..255]` (`wst_owned_bits()`) 2048-bit mask prevents double-free/alias drop; `wasm_emit_block_val` handles `nk_block()` from `vynir_opt` dead-branch folding.
 - **Browser Demo Security:** `docs/wasm-demo/app.js` uses `textContent`/`replaceChildren` only (`0` `.innerHTML` XSS sinks); `playground/index.html` enforces strict CSP with `#code=` auto-exec disabled.
 
@@ -163,7 +170,7 @@ node tests/wasm/run_all_wasm_tests.mjs
 python tools/check_repo_hygiene.py
 python tools/migrate_to_vyn.py --verify
 
-# 4. `vyn-anything` v1.2.4 porting harness
+# 4. `vyn-anything` v1.2.5 porting harness
 .\bin\vync.exe run .agents/skills/vyn-anything/scripts/vyn_anything.vyn -- analyze <source_dir_or_file>
 .\bin\vync.exe run .agents/skills/vyn-anything/scripts/vyn_anything.vyn -- gate path/to/ported.vyn
 .\bin\vync.exe run .agents/skills/vyn-anything/scripts/vyn_anything.vyn -- speedup "<legacy_cmd>" path/to/ported.vyn 5

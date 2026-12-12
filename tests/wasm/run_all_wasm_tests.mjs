@@ -1,4 +1,4 @@
-// Vyn v1.2.4 — Ultra-Fast Parallel WebAssembly Full Verification Runner
+// Vyn v1.2.5 — Ultra-Fast Parallel WebAssembly Full Verification Runner
 // Runs all dedicated `tests/wasm/*` suites (WASI, `@test`, Web `--emit-js`, SIMD128 benchmarks,
 // W3C Threads / SharedArrayBuffer 4-worker concurrency) + all 75 portable `tests/pass/*.vyn` in parallel!
 import { readdirSync, readFileSync, rmSync, mkdirSync, existsSync, statSync } from "node:fs";
@@ -7,7 +7,7 @@ import { resolve, basename } from "node:path";
 import { cpus } from "node:os";
 
 const root = process.cwd();
-const vync = (process.env.VYNC_BIN || process.env.VYNC_BIN) ? resolve(root, (process.env.VYNC_BIN || process.env.VYNC_BIN)) : resolve(root, "bin/vync.exe");
+const vync = process.env.VYNC_BIN ? resolve(root, process.env.VYNC_BIN) : resolve(root, "bin/vync.exe");
 const tmpDir = resolve(root, "tests/wasm/_tmp_runner");
 const maxWorkers = Math.max(4, Math.min(cpus().length, 12));
 

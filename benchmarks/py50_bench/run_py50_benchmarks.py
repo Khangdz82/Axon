@@ -404,7 +404,7 @@ def main():
     try:
         vync_ver_line = subprocess.check_output([vync, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0].strip()
     except Exception:
-        vync_ver_line = "vync v1.2.4-selfhosted"
+        vync_ver_line = "vync v1.2.5-selfhosted"
 
     import importlib
     def _pkg_ver(mod_name):

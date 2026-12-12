@@ -4,6 +4,28 @@ All notable changes to the Vyn programming language and toolchain are documented
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.5] - 2026-12-12
+
+### Added
+- **Compiler Core Soundness & Whole-Compiler `VynMIR` Verification (`compiler/middle/mir.vyn`, `.github/workflows/*.yml`):**
+  - Fixed `mir_arena_near_full` arena-headroom logic when `st[8] == 0` (`--verify-ir` / `--mir-egraph` / `mir_regalloc`) so large compiler functions use the full verification arena (`31,000` BBs / `250,000` SSA insts / `62,000` args / `15,500` locals) instead of aborting early at the small codegen cap.
+  - `--verify-ir` now verifies all **`2,902` compiler functions (`76,444` basic blocks, `586,489` SSA instructions) with `0 IR errors`** across Linux x64, Windows x64, and Apple Silicon ARM64 CI gates (`ci-protect.yml` & `release.yml`).
+- **x86-64 / AVX2 / ARM64 / WASM Codegen Performance Wave 9 (`compiler/codegen/`, `compiler/backend/wasm.vyn`, `tools/alive_check.vyn`):**
+  - **Exact Post-Relaxation 16B / 32B Loop Alignment (`mc_relax.vyn`, `reg_scan.vyn`, `mc_peephole.vyn`):** Added `br_align16() = 32`, `mc_emit_nops`, `cg_align16_nop`, and `cg_align32_nop` with 2-phase monotonic relaxation convergence (`rpass 0..4` shrink/align + `rpass 5..7` widen-only across all `clen == 2` branch kinds `br_jcc8`/`br_jmp32`/`br_jcc32`), guarded by decode-completion sentinel `ph_flags[flen + 8] == 0xAA` and unrecorded-jump span hazard `(ph_flags[roff] & 4) == 0`.
+  - **Zero-Copy AVX2 SplitMix64 Lane Aliasing & 3-VPMULUDQ Scheduling (`loops_simd.vyn`, `loops_opt.vyn`):** Fixed a latent 3-byte VEX (`0xC4`) decoder bug in `mc_peephole.vyn` (`mp == 1`, `0x71..0x73` vector shifts `imm8`), scheduled all 3 independent `VPMULUDQ` upfront, added zero-copy `v0_alias_lane` (`mut z := s` reads `YMM1`/`YMM9` directly without `vmovdqu`), emitted early `vpaddq` lane advances with exact 32-byte loop alignment, and unlocked 8× scalar pure-ALU unrolling for loops declaring non-owned scalar `nk_var_decl`.
+  - **Cross-Target Shift-Mask Logical SHR Lowering (`arm64.vyn`, `backend/wasm.vyn`, `alive_check.vyn`):** Lowered `(x >> k) & ushr64(-1, k)` to 1-instruction `LSR` (`0xD340FC00`) on ARM64 and `i64.shr_u` (`0x88`) on WebAssembly, backed by bit-exact `Alive2-lite` identity checks across all 6 compiler configs.
+  - **Live `v1.2.5` Benchmarks:** **`fair_suite` full 6/6 SWEEP vs BOTH Rust `-O3 native` AND C++20 `MSVC /O2 AVX2`** (`splitmix20m` **`10.83 ms`** vs Rust `11.82 ms` = `1.09x`, **`2.49x` / `3.05x`** GeoMean vs Rust, **`4.80x` / `5.69x`** vs C++20, `15.3 ms` build, `22.0 KB` `-O3` / `11.5 KB` `-Os --strip`), **`suite_30`** **`30/30` SWEEP** (`70.18 ms` vs `1,334.96 ms` = **`19.02x`** aggregate, **`9.49x`** GeoMean, **`2.64x`** faster compile at `249.3 ms` vs `658.6 ms`, `leaks: 0`), **`py50_bench`** **`16/16` SWEEP** (**`23.94x`** GeoMean / **`24.13x`** Median / **`3,627.2x`** Peak, `conv2d` `2.23 ms` vs `8.16 ms` = `3.7x` `EXACT`), and **`suite_hard`** **`2.00x`** GeoMean vs Rust / **`2.60x`** vs C (`5 ms` build, `19.5 KB`).
+- **CI Hardening & Node 24 Action Upgrades (`.github/workflows/*.yml`):**
+  - Enforced `--verify-ir` on Linux, Windows, macOS ARM64, and Release builds; enforced the **`163/163` WebAssembly 3.0 gate** (`tests/wasm/run_all_wasm_tests.mjs`) on Windows CI plus Wasm 3.0 + Threads + `vync.wasm` on Linux CI using Node 24.
+  - Upgraded all pinned 40-char commit SHAs to native Node 24 releases (`actions/checkout@v7.0.1`, `actions/setup-node@v7.2.0`, `actions/configure-pages@v6.0.0`, `actions/attest-build-provenance@v4.2.2`, `softprops/action-gh-release@v3.0.5`).
+
+### Fixed
+- Fixed Windows mixed-case `Path` vs `PATH` lookup in `benchmarks/fair_suite/run_fair_benchmarks.py` so MSVC C++20 detection succeeds reliably across all shells.
+- Removed dead duplicate `--vync=` CLI branch checks in `tools/verify_gate.vyn` and `tools/vynsmith_fuzz.vyn` and redundant `process.env.VYNC_BIN` expressions in `tests/wasm/*.mjs`.
+
+### Changed
+- Standardized toolchain, compiler (`76` files, `126,612` LOC), stdlib (`230` modules: `180` core + `50` `std/py`, `155,014` LOC), manifests, installers, editors, `vync.wasm` (`781,018 B`, `vync_wasm_version = 10205`, WIT `@1.2.5`), and multi-OS 3-stage deterministic binaries (`win-x64`, `linux-x64`, `macos-arm64`, `vync_jit.dll`) to **`v1.2.5`**.
+
 ## [1.2.4] - 2026-12-06
 
 ### Added

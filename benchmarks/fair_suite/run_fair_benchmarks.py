@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Vyn v1.2.4 Ultra-Strict Reproducible Multi-Language Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
+Vyn v1.2.5 Ultra-Strict Reproducible Multi-Language Benchmark Runner (`benchmarks/fair_suite/run_fair_benchmarks.py`)
 - 100% identical algorithms across Vyn (-O3 / -Os --strip), C++20 (/O2 /arch:AVX2), Rust (-O3 target-cpu=native),
   Go, C# (.NET 10), Java 21 LTS, Bun, Node.js, and Python 3.
 - Verifies BIT-IDENTICAL checksums across EVERY language before reporting any number.
@@ -234,7 +234,7 @@ def main():
         # 1. Vyn (-O3) & Vyn (-Os --strip)
         ax_o3 = os.path.join(tmp, f"vyn_fair_o3{EXE}")
         ax_os = os.path.join(tmp, f"vyn_fair_os{EXE}")
-        report["toolchains"]["Vyn"] = f"vync v1.2.4 ({report['environment']['git_commit']})"
+        report["toolchains"]["Vyn"] = f"vync v1.2.5 ({report['environment']['git_commit']})"
         targets.append(("Vyn (-O3)", [vync, "build", os.path.join(SUITE, "vyn_fair.vyn"), "-O3", "-o", ax_o3], None, [ax_o3], ax_o3, args.trials, 1, None))
         targets.append(("Vyn (-Os --strip)", [vync, "build", os.path.join(SUITE, "vyn_fair.vyn"), "-Os", "--strip", "-o", ax_os], None, [ax_os], ax_os, args.trials, 1, None))
 
@@ -242,7 +242,8 @@ def main():
         cpp_src = os.path.join(SUITE, "cpp_fair.cpp")
         cpp_bin = os.path.join(tmp, f"cpp_fair{EXE}")
         vc_env = load_vcvars_env(vcvars) if vcvars else None
-        cl_exe = shutil.which("cl.exe", path=vc_env.get("PATH", "")) if vc_env else None
+        vc_path = next((v for k, v in vc_env.items() if k.upper() == "PATH"), "") if vc_env else ""
+        cl_exe = shutil.which("cl.exe", path=vc_path) if vc_path else None
         if vc_env and cl_exe:
             cpp_obj = os.path.join(tmp, "cpp_fair.obj")
             vc_ver = capture_first_line([cl_exe], env=vc_env)
